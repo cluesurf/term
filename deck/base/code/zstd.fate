@@ -1,0 +1,2654 @@
+# Zstandard (RFC 8878), written in Term, so `zstd` gives the same
+# bytes for the same input on every backend and `unzstd` reads
+# what any Zstandard writer wrote, with no host library on any
+# backend. A host encoder each would pack the same data to
+# different bytes (each picks its own matches and tables), which a
+# digest or a cache key cannot live with.
+#
+# zstd one frame: single segment, the content size, a content
+# checksum. Each block of up to 128 KiB is an RLE block when
+# every byte is the same, else a compressed block (raw literals,
+# the sequences of a greedy match finder over a hash chain,
+# coded with the predefined FSE tables) when that is shorter,
+# else raw unzstd every frame in turn, skippable frames skipped:
+# raw, RLE and compressed blocks, Huffman literals (one or four
+# streams, a tree given directly or FSE coded, or repeated), FSE
+# sequences (predefined, RLE, coded or repeated tables), the
+# repeat offsets, the content size and the XXH64 checksum
+# checked. A frame that needs
+#            a dictionary is refused
+#   unzstd-within
+# unzstd with an output bound: it refuses as soon as the frames'
+# content size, a block, or one sequence would take the output
+# past `limit`, so memory stays near the limit whatever the
+# frame says
+#   xxhash-64
+# the XXH64 of bytes (seed 0) as 16 lowercase hex digits, the
+# checksum a frame carries the low half of
+#
+# Data that is not Zstandard, or is cut short, or fails its
+# check, raises `zstd-mismatch` with the byte position and the
+# reason. Every bitwise operand stays inside 32 bits and every
+# number under 2^53, where a host number is exact: a 64-bit word
+# is two 32-bit halves, a product goes through 16-bit halves,
+# and no read takes more than 24 bits at once.
+mark stable
+
+load @fate/base/bytes
+  find to-byte-list
+  find from-byte-list
+  find to-hex
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find shift-left
+  find shift-right
+
+load @fate/base/exception
+  find mismatch
+
+form zstd-mismatch
+  like mismatch
+    bind note, 'Not Zstandard data'
+    link at, like number
+    link reason, like text
+
+# a 64-bit word as two 32-bit halves
+form word-64
+  link high, like number
+  link low, like number
+
+# where a backward bitstream stands: the bytes from `start`, and
+# how many of its bits are still unread. Bits below the start
+# read as zeros
+form back-reader, mark shared
+  link data, like list, like number
+  link start, like number
+  link left, like number
+
+# a place in the data a task moves on
+form cursor, mark shared
+  link at, like number
+
+# an FSE decoding table: per state its symbol, the bits to read
+# and the base the next state adds them to
+form fse-table
+  link log, like number
+  link symbols, like list, like number
+  link bits, like list, like number
+  link base, like list, like number
+
+# a Huffman decoding table over `max-bits` bits: per index its
+# symbol and its code length
+form huffman-table
+  link max-bits, like number
+  link symbols, like list, like number
+  link bits, like list, like number
+
+# what one frame carries from block to block
+form frame-state, mark shared
+  link start, like number
+  link rep, like list, like number
+  link literal-table, like fse-table
+  link offset-table, like fse-table
+  link match-table, like fse-table
+  link has-literal-table, like boolean
+  link has-offset-table, like boolean
+  link has-match-table, like boolean
+  link huffman, like huffman-table
+  link has-huffman, like boolean
+
+# the bits written but not yet a whole byte, least significant
+# first, and the bytes so far
+form bit-writer, mark shared
+  link out, like list, like number
+  link buffer, like number
+  link held, like number
+
+# an FSE encoding table (FSE_buildCTable): the next states, and
+# per symbol its bit and state deltas
+form fse-encoder
+  link log, like number
+  link state, like list, like number
+  link delta-bits, like list, like number
+  link delta-find, like list, like number
+
+# a running FSE encoder state
+form fse-state, mark shared
+  link value, like number
+
+task refuse-zstd, mark private
+  take at, like number
+  take reason, like text
+  like number
+
+  halt zstd-mismatch
+    bind thing, 'zstd'
+    bind at, at
+    bind reason, reason
+
+task refuse-limit, mark private
+  take at, like number
+  take limit, like number
+  like number
+
+  halt zstd-mismatch
+    bind thing, 'zstd'
+    bind at, at
+    bind reason, 'the output passes the limit of {limit} bytes'
+
+# whether `size` output bytes pass `limit`. A limit below 0 is
+# no limit
+task passes-limit, mark private
+  take size, like number
+  take limit, like number
+  like boolean
+
+  back
+    and
+      is-minimum(limit, 0)
+      is-above(read(size), limit)
+
+# a list read that is 0 past either end
+task item, mark private
+  take data, like list, like number
+  take at, like number
+  like number
+
+  case
+    and
+      is-minimum(at, 0)
+      is-below(at, data.length)
+
+    back read data.{at}
+
+  back 0
+
+# a list write that does nothing past either end
+task place, mark private
+  take data, like list, like number
+  take at, like number
+  take value, like number
+  like number
+
+  case
+    and
+      is-minimum(at, 0)
+      is-below(at, data.length)
+
+    data.set(at, value)
+
+  back value
+
+# a list of `count` copies of `value`
+task filled, mark private
+  take count, like number
+  take value, like number
+  like list, like number
+
+  flex out, make list
+  flex k, 0
+
+  walk case, is-below(k, count)
+    out.push(value)
+
+    save k, increment(k)
+
+  back out
+
+# 2^n
+task power-of-two, mark private
+  take n, like number
+  like number
+
+  back shift-left(1, n)
+
+# the low n bits set
+task low-mask, mark private
+  take n, like number
+  like number
+
+  back subtract(shift-left(1, n), 1)
+
+# the place of the highest set bit of a positive number (floor
+# of its base-2 logarithm)
+task high-bit, mark private
+  take value, like number
+  like number
+
+  flex k, 0
+  flex v, value
+
+  walk case, is-minimum(v, 2)
+    save v, shift-right(v, 1)
+    save k, increment(k)
+
+  back k
+
+# the little-endian number of `count` bytes at `at`, count at
+# most 6
+task number-at, mark private
+  take data, like list, like number
+  take at, like number
+  take count, like number
+  like number
+
+  flex v, 0
+  flex scale, 1
+  flex k, 0
+
+  walk case, is-below(k, count)
+    save v, add(v, multiply(item(data, add(at, k)), scale))
+    save scale, multiply(scale, 256)
+    save k, increment(k)
+
+  back v
+
+# ---------------------------------------------------------------- XXH64 on 32-bit
+# halves
+task word, mark private
+  take high, like number
+  take low, like number
+  like word-64
+
+  back
+    make word-64
+      bind high, high
+      bind low, low
+
+# the five XXH64 primes, 1 to 5
+task xxh-prime, mark private
+  take n, like number
+  like word-64
+
+  fork
+    case is-equal(n, 1)
+      back word(2654435761, 2246822535)
+    case is-equal(n, 2)
+      back word(3266489917, 668265295)
+    case is-equal(n, 3)
+      back word(374761393, 2654435833)
+    case is-equal(n, 4)
+      back word(2246822519, 3266489955)
+
+  back word(668265263, 374761413)
+
+task add-64, mark private
+  take a, like word-64
+  take b, like word-64
+  like word-64
+
+  flex low, add(a.low, b.low)
+  flex carry, 0
+
+  case is-minimum(low, 4294967296)
+    save low, subtract(low, 4294967296)
+    save carry, 1
+
+  flex high, add(add(a.high, b.high), carry)
+
+  case is-minimum(high, 4294967296)
+    save high, subtract(high, 4294967296)
+
+  back word(high, low)
+
+# the low 32 bits of a * b, both under 2^32
+task multiply-low-32, mark private
+  take a, like number
+  take b, like number
+  like number
+
+  firm a0, bitwise-and(a, 65535)
+  firm a1, shift-right(a, 16)
+  firm b0, bitwise-and(b, 65535)
+  firm b1, shift-right(b, 16)
+  firm cross
+    bitwise-and
+      add(bitwise-and(multiply(a0, b1), 65535), bitwise-and(multiply(a1, b0), 65535))
+      65535
+  flex sum, add(multiply(a0, b0), shift-left(cross, 16))
+
+  case is-minimum(sum, 4294967296)
+    save sum, subtract(sum, 4294967296)
+
+  back sum
+
+# the whole product a * b of two numbers under 2^32
+task multiply-full, mark private
+  take a, like number
+  take b, like number
+  like word-64
+
+  firm a0, bitwise-and(a, 65535)
+  firm a1, shift-right(a, 16)
+  firm b0, bitwise-and(b, 65535)
+  firm b1, shift-right(b, 16)
+  firm mid, add(multiply(a0, b1), multiply(a1, b0))
+  firm mid-high, shift-right(mid, 16)
+  firm mid-low, subtract(mid, shift-left(mid-high, 16))
+
+  flex low, add(multiply(a0, b0), shift-left(mid-low, 16))
+  flex carry, 0
+
+  case is-minimum(low, 4294967296)
+    save low, subtract(low, 4294967296)
+    save carry, 1
+
+  flex high, add(add(multiply(a1, b1), mid-high), carry)
+  back word(high, low)
+
+task multiply-64, mark private
+  take a, like word-64
+  take b, like word-64
+  like word-64
+
+  flex p, multiply-full(a.low, b.low)
+  flex high
+    add(add(p.high, multiply-low-32(a.high, b.low)), multiply-low-32(a.low, b.high))
+
+  walk case, is-minimum(high, 4294967296)
+    save high, subtract(high, 4294967296)
+
+  back word(high, p.low)
+
+task xor-64, mark private
+  take a, like word-64
+  take b, like word-64
+  like word-64
+
+  back word(bitwise-exclusive-or(a.high, b.high), bitwise-exclusive-or(a.low, b.low))
+
+# x << r inside 32 bits, 0 < r < 32: the bits that would pass 32
+# dropped first
+task shift-left-32, mark private
+  take x, like number
+  take r, like number
+  like number
+
+  back shift-left(bitwise-and(x, low-mask(subtract(32, r))), r)
+
+task rotate-left-64, mark private
+  take a, like word-64
+  take r, like number
+  like word-64
+
+  flex high, a.high
+  flex low, a.low
+  flex turn, r
+
+  case is-minimum(read(turn), 32)
+    save high, a.low
+    save low, a.high
+    save turn, subtract(read(turn), 32)
+
+  case is-equal(read(turn), 0)
+    back word(high, low)
+
+  firm back-turn, subtract(32, read turn)
+
+  back
+    word add(shift-left-32(high, read turn), shift-right(low, back-turn))
+      add(shift-left-32(low, read turn), shift-right(high, back-turn))
+
+task shift-right-64, mark private
+  take a, like word-64
+  take n, like number
+  like word-64
+
+  case is-minimum(n, 32)
+    back word(0, shift-right(a.high, subtract(n, 32)))
+
+  back
+    word shift-right(a.high, n)
+      add(shift-right(a.low, n), shift-left(bitwise-and(a.high, low-mask(n)), subtract(32, n)))
+
+task word-32-at, mark private
+  take data, like list, like number
+  take at, like number
+  like number
+
+  back number-at(data, at, 4)
+
+task word-64-at, mark private
+  take data, like list, like number
+  take at, like number
+  like word-64
+
+  back word(word-32-at(data, add(at, 4)), word-32-at(data, at))
+
+task xxh-round, mark private
+  take acc, like word-64
+  take input, like word-64
+  like word-64
+
+  flex sum, add-64(acc, multiply-64(input, xxh-prime(2)))
+  back multiply-64(rotate-left-64(sum, 31), xxh-prime(1))
+
+task xxh-merge, mark private
+  take h, like word-64
+  take v, like word-64
+  like word-64
+
+  firm mixed, xor-64(h, xxh-round(word(0, 0), v))
+  back add-64(multiply-64(mixed, xxh-prime(1)), xxh-prime(4))
+
+# XXH64 with seed 0 of the bytes from `from` up to `to`
+task xxh64, mark private
+  take data, like list, like number
+  take from, like number
+  take to, like number
+  like word-64
+
+  flex p, from
+  flex size, subtract(to, from)
+  flex h, xxh-prime(5)
+
+  case is-minimum(read(size), 32)
+    flex v1, add-64(xxh-prime(1), xxh-prime(2))
+    flex v2, xxh-prime(2)
+    flex v3, word(0, 0)
+
+    # 2^64 - prime 1
+    flex v4, word(1640531534, 2048144761)
+
+    walk case, is-maximum(add(p, 32), to)
+      save v1, xxh-round(v1, word-64-at(data, p))
+      save v2, xxh-round(v2, word-64-at(data, add(p, 8)))
+      save v3, xxh-round(v3, word-64-at(data, add(p, 16)))
+      save v4, xxh-round(v4, word-64-at(data, add(p, 24)))
+      save p, add(p, 32)
+
+    save h
+      add-64 add-64(rotate-left-64(v1, 1), rotate-left-64(v2, 7))
+        add-64(rotate-left-64(v3, 12), rotate-left-64(v4, 18))
+    save h, xxh-merge(h, v1)
+    save h, xxh-merge(h, v2)
+    save h, xxh-merge(h, v3)
+    save h, xxh-merge(h, v4)
+
+  firm size-high, shift-right(read(size), 32)
+  save h, add-64(h, word(size-high, subtract(read(size), shift-left(size-high, 32))))
+
+  walk case, is-maximum(add(p, 8), to)
+    save h, xor-64(h, xxh-round(word(0, 0), word-64-at(data, p)))
+    save h, add-64(multiply-64(rotate-left-64(h, 27), xxh-prime(1)), xxh-prime(4))
+    save p, add(p, 8)
+
+  case is-maximum(add(p, 4), to)
+    save h, xor-64(h, multiply-64(word(0, word-32-at(data, p)), xxh-prime(1)))
+    save h, add-64(multiply-64(rotate-left-64(h, 23), xxh-prime(2)), xxh-prime(3))
+    save p, add(p, 4)
+
+  walk case, is-below(p, to)
+    save h, xor-64(h, multiply-64(word(0, item(data, p)), xxh-prime(5)))
+    save h, multiply-64(rotate-left-64(h, 11), xxh-prime(1))
+    save p, increment(p)
+
+  save h, xor-64(h, shift-right-64(h, 33))
+  save h, multiply-64(h, xxh-prime(2))
+  save h, xor-64(h, shift-right-64(h, 29))
+  save h, multiply-64(h, xxh-prime(3))
+  save h, xor-64(h, shift-right-64(h, 32))
+
+  back h
+
+# the XXH64 of the bytes, seed 0, as 16 lowercase hex digits
+task xxhash-64
+  take data, like bytes
+  like text
+
+  firm input, to-byte-list(data)
+
+  flex h, xxh64(input, 0, input.length)
+  flex out, make list
+  flex k, 0
+
+  walk case, is-below(k, 4)
+    out.push(bitwise-and(shift-right(h.high, multiply(subtract(3, k), 8)), 255))
+
+    save k, increment(k)
+
+  save k, 0
+
+  walk case, is-below(k, 4)
+    out.push(bitwise-and(shift-right(h.low, multiply(subtract(3, k), 8)), 255))
+
+    save k, increment(k)
+
+  back to-hex(from-byte-list(out))
+
+# ---------------------------------------------------------------- bit readers
+# the bits [low, low + n) of the bytes from `start`, n at most
+# 24, low at least 0
+task bits-at, mark private
+  take data, like list, like number
+  take start, like number
+  take low, like number
+  take n, like number
+  like number
+
+  case is-equal(n, 0)
+    back 0
+
+  # 24 bits from any bit of a byte span at most 4 bytes, read
+  # whole (past the end they are zeros)
+  flex first, shift-right(low, 3)
+  flex at, add(start, first)
+  flex v
+    add add(item(data, at), multiply(item(data, add(at, 1)), 256))
+      add(multiply(item(data, add(at, 2)), 65536), multiply(item(data, add(at, 3)), 16777216))
+
+  back bitwise-and(shift-right(v, bitwise-and(low, 7)), low-mask(n))
+
+# a backward reader over the bytes [start, end): its last byte's
+# highest set bit marks where the stream begins
+task back-reader-of, mark private
+  take data, like list, like number
+  take start, like number
+  take end, like number
+  like back-reader
+
+  case is-maximum(end, start)
+    refuse-zstd start, 'a bitstream is empty', halt kink
+
+  flex last, item(data, subtract(end, 1))
+
+  case is-equal(last, 0)
+    refuse-zstd subtract(end, 1)
+      'a bitstream does not end in its marker bit'
+      halt kink
+
+  back
+    make back-reader
+      bind data, data
+      bind start, start
+      bind left, add(multiply(subtract(subtract(end, 1), start), 8), high-bit(last))
+
+# the next n bits of a backward stream, at most 24, the first
+# read the highest, without moving on
+task peek-back, mark private
+  take reader, like back-reader
+  take n, like number
+  like number
+
+  flex low, subtract(reader.left, n)
+
+  case is-minimum(low, 0)
+    back bits-at(reader.data, reader.start, low, n)
+
+  firm m, add(n, low)
+
+  case is-maximum(m, 0)
+    back 0
+
+  back shift-left(bits-at(reader.data, reader.start, 0, m), subtract(0, low))
+
+task read-back, mark private
+  take reader, like back-reader
+  take n, like number
+  like number
+
+  firm value, peek-back(reader, n)
+  save reader.left, subtract(reader.left, n)
+
+  back value
+
+# a read of up to 31 bits, the top ones first
+task read-back-wide, mark private
+  take reader, like back-reader
+  take n, like number
+  like number
+
+  case is-maximum(n, 24)
+    back read-back(reader, n)
+
+  firm top, read-back(reader, subtract(n, 24))
+  back add(multiply(top, 16777216), read-back(reader, 24))
+
+# n bits (at most 24) at bit `p` of the bytes from `at`, least
+# significant first; past `end` the bits are zeros
+task peek-forward, mark private
+  take data, like list, like number
+  take at, like number
+  take end, like number
+  take p, like number
+  take n, like number
+  like number
+
+  flex first, shift-right(p, 3)
+  flex last, shift-right(subtract(add(p, n), 1), 3)
+  flex v, 0
+  flex scale, 1
+  flex k, first
+
+  walk case, is-maximum(k, last)
+    firm place-at, add(at, k)
+
+    case is-below(place-at, end)
+      save v, add(v, multiply(item(data, place-at), scale))
+
+    save scale, multiply(scale, 256)
+    save k, increment(k)
+
+  back bitwise-and(shift-right(v, subtract(p, multiply(first, 8))), low-mask(n))
+
+# ---------------------------------------------------------------- FSE tables
+# the symbol of each state: the low-probability symbols (count
+# -1) from the top down, the rest spread by the step. Answers
+# the list with one more entry, 1 when the spread came back to 0
+# as it must
+task spread-symbols, mark private
+  take counts, like list, like number
+  take log, like number
+  like list, like number
+
+  flex size, power-of-two(log)
+  firm table-mask, subtract(read(size), 1)
+  firm symbols, filled(read(size), 0)
+
+  flex high, subtract(read(size), 1)
+  flex s, 0
+
+  walk case, is-below(s, counts.length)
+    case is-equal(read(counts.{s}), -1)
+      place(symbols, high, s)
+
+      save high, subtract(high, 1)
+
+    save s, increment(s)
+
+  flex step, add(add(shift-right(read(size), 1), shift-right(read(size), 3)), 3)
+  flex position, 0
+  save s, 0
+
+  walk case, is-below(s, counts.length)
+    flex count, read counts.{s}
+    flex i, 0
+
+    walk case, is-below(i, count)
+      place(symbols, position, s)
+
+      save position, bitwise-and(add(position, read step), table-mask)
+
+      walk case, is-above(position, high)
+        save position, bitwise-and(add(position, read step), table-mask)
+
+      save i, increment(i)
+
+    save s, increment(s)
+
+  fork
+    case is-equal(position, 0)
+      symbols.push(1)
+    miss
+      symbols.push(0)
+
+  back symbols
+
+# the decoding table of normalized counts (-1 for a
+# low-probability symbol)
+task decode-table, mark private
+  take counts, like list, like number
+  take log, like number
+  take at, like number
+  like fse-table
+
+  flex size, power-of-two(log)
+  firm symbols, spread-symbols(counts, log)
+
+  case is-unequal(item(symbols, read size), 1)
+    refuse-zstd at, 'an FSE table does not spread', halt kink
+
+  flex next, make list
+
+  walk counts
+    take site, name c
+
+    fork
+      case is-equal(c, -1)
+        call next.push(code 1)
+      miss
+        call next.push(read c)
+
+  flex bits, make list
+  flex base, make list
+  flex u, 0
+
+  walk case, is-below(u, read size)
+    flex s, item(symbols, u)
+    firm state, item(read(next), s)
+
+    place(read(next), s, add(state, 1))
+
+    flex nb, subtract(log, high-bit(state))
+
+    bits.push(nb)
+    call
+      base.push subtract(shift-left(state, nb), read size)
+
+    save u, increment(u)
+
+  flex table-symbols, make list
+  save u, 0
+
+  walk case, is-below(u, read size)
+    table-symbols.push(item(symbols, u))
+
+    save u, increment(u)
+
+  back
+    make fse-table
+      bind log, log
+      bind symbols, table-symbols
+      bind bits, bits
+      bind base, read base
+
+# the table of one symbol: no bits, the same symbol every time
+task rle-table, mark private
+  take symbol, like number
+  like fse-table
+
+  flex symbols, make list
+  symbols.push(symbol)
+
+  flex bits, make list
+  bits.push(0)
+
+  flex base, make list
+
+  call base.push(code 0)
+
+  back
+    make fse-table
+      bind log, 0
+      bind symbols, symbols
+      bind bits, bits
+      bind base, read base
+
+# the normalized counts of a table description at the cursor
+# (RFC 8878 4.1.1), the cursor moved past it
+task read-fse-counts, mark private
+  take data, like list, like number
+  take place-at, like cursor
+  take end, like number
+  take max-symbol, like number
+  take max-log, like number
+  take log-out, like cursor
+  like list, like number
+
+  flex at, place-at.at
+  flex p, 0
+  firm log, add(peek-forward(data, at, end, p, 4), 5)
+  save p, 4
+
+  case is-above(log, max-log)
+    refuse-zstd at, 'an FSE table is too large', halt kink
+
+  flex remaining, add(power-of-two(log), 1)
+  flex threshold, power-of-two(log)
+  flex nb, add(log, 1)
+  flex counts, make list
+  flex previous-zero, false
+  flex going, true
+
+  walk case
+    and
+      going
+      is-above(remaining, 1)
+      is-maximum(counts.length, max-symbol)
+
+    case previous-zero
+      flex zeros, counts.length
+      flex r, peek-forward(data, at, end, p, 2)
+
+      walk case
+        and
+          is-equal(r, 3)
+          is-maximum(zeros, add(max-symbol, 1))
+
+        save zeros, add(zeros, 3)
+        save p, add(p, 2)
+        save r, peek-forward(data, at, end, p, 2)
+
+      save zeros, add(zeros, r)
+      save p, add(p, 2)
+
+      case is-above(zeros, add(max-symbol, 1))
+        refuse-zstd at, 'an FSE table has too many symbols', halt kink
+
+      walk case, is-below(counts.length, zeros)
+        counts.push(0)
+
+      case is-above(counts.length, max-symbol)
+        save going, false
+
+    case going
+      firm most, subtract(subtract(multiply(threshold, 2), 1), remaining)
+      flex v, peek-forward(data, at, end, p, nb)
+      flex low, bitwise-and(v, subtract(threshold, 1))
+      flex count, 0
+
+      fork
+        case is-below(low, most)
+          save count, low
+          save p, add(p, subtract(nb, 1))
+        miss
+          save count, v
+
+          case is-minimum(count, threshold)
+            save count, subtract(count, most)
+
+          save p, add(p, nb)
+
+      save count, subtract(count, 1)
+
+      fork
+        case is-below(count, 0)
+          save remaining, add(remaining, count)
+        miss
+          save remaining, subtract(remaining, count)
+
+      counts.push(count)
+
+      save previous-zero, is-equal(count, 0)
+
+      walk case
+        and
+          is-below(remaining, threshold)
+          is-above(nb, 1)
+
+        save nb, subtract(nb, 1)
+        save threshold, shift-right(threshold, 1)
+
+  case is-unequal(remaining, 1)
+    refuse-zstd at, 'an FSE table does not add up', halt kink
+
+  firm used, shift-right(add(p, 7), 3)
+
+  case is-above(add(at, used), end)
+    refuse-zstd at, 'an FSE table is cut short', halt kink
+
+  save place-at.at, add(at, used)
+  save log-out.at, log
+
+  back counts
+
+task read-fse, mark private
+  take data, like list, like number
+  take place-at, like cursor
+  take end, like number
+  take max-symbol, like number
+  take max-log, like number
+  like fse-table
+
+  flex at, place-at.at
+  firm log-out, make cursor, bind at, 0
+  firm counts
+    read-fse-counts(data, place-at, end, max-symbol, max-log, log-out, halt kink)
+
+  back decode-table(counts, log-out.at, at, halt kink)
+
+# ---------------------------------------------------------------- the fixed tables
+# (RFC 8878 3.1.1.3.2.1)
+firm literal-base
+  0
+  1
+  2
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  12
+  13
+  14
+  15
+  16
+  18
+  20
+  22
+  24
+  28
+  32
+  40
+  48
+  64
+  128
+  256
+  512
+  1024
+  2048
+  4096
+  8192
+  16384
+  32768
+  65536
+
+firm literal-extra
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  1
+  1
+  1
+  1
+  2
+  2
+  3
+  3
+  4
+  6
+  7
+  8
+  9
+  10
+  11
+  12
+  13
+  14
+  15
+  16
+
+firm match-base
+  3
+  4
+  5
+  6
+  7
+  8
+  9
+  10
+  11
+  12
+  13
+  14
+  15
+  16
+  17
+  18
+  19
+  20
+  21
+  22
+  23
+  24
+  25
+  26
+  27
+  28
+  29
+  30
+  31
+  32
+  33
+  34
+  35
+  37
+  39
+  41
+  43
+  47
+  51
+  59
+  67
+  83
+  99
+  131
+  259
+  515
+  1027
+  2051
+  4099
+  8195
+  16387
+  32771
+  65539
+
+firm match-extra
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+  1
+  1
+  1
+  1
+  2
+  2
+  3
+  3
+  4
+  4
+  5
+  7
+  8
+  9
+  10
+  11
+  12
+  13
+  14
+  15
+  16
+
+# the predefined distributions, each count plus 1 (so -1, a
+# low-probability symbol, is 0)
+firm literal-counts
+  5
+  4
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  2
+  2
+  2
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  3
+  4
+  3
+  2
+  2
+  2
+  2
+  2
+  0
+  0
+  0
+  0
+
+firm match-counts
+  2
+  5
+  4
+  3
+  3
+  3
+  3
+  3
+  3
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  0
+  0
+  0
+  0
+  0
+  0
+  0
+
+firm offset-counts
+  2
+  2
+  2
+  2
+  2
+  2
+  3
+  3
+  3
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  2
+  0
+  0
+  0
+  0
+  0
+
+# a predefined distribution as normalized counts: 0
+# literal-codes, 1 offset codes, 2 match codes
+task fixed-counts, mark private
+  take kind, like number
+  like list, like number
+
+  flex counts, make list
+
+  fork
+    case is-equal(kind, 0)
+      walk literal-counts
+        take site, name c
+        counts.push(subtract(c, 1))
+    case is-equal(kind, 1)
+      walk offset-counts
+        take site, name c
+        counts.push(subtract(c, 1))
+    miss
+      walk match-counts
+        take site, name c
+        counts.push(subtract(c, 1))
+
+  back counts
+
+task fixed-log, mark private
+  take kind, like number
+  like number
+
+  case is-equal(kind, 1)
+    back 5
+
+  back 6
+
+task fixed-table, mark private
+  take kind, like number
+  like fse-table
+
+  back decode-table(fixed-counts(kind), fixed-log(kind), 0, halt kink)
+
+task max-symbol-of, mark private
+  take kind, like number
+  like number
+
+  fork
+    case is-equal(kind, 0)
+      back 35
+    case is-equal(kind, 1)
+      back 31
+
+  back 52
+
+task max-log-of, mark private
+  take kind, like number
+  like number
+
+  case is-equal(kind, 1)
+    back 8
+
+  back 9
+
+# ---------------------------------------------------------------- Huffman literals
+# the weights of a Huffman tree description at the cursor, the
+# cursor moved past it
+task read-huffman-weights, mark private
+  take data, like list, like number
+  take place-at, like cursor
+  take end, like number
+  like list, like number
+
+  flex at, place-at.at
+
+  case is-minimum(at, end)
+    refuse-zstd at, 'a Huffman tree is cut short', halt kink
+
+  flex head, read data.{at}
+  flex weights, make list
+
+  fork
+    case is-below(read(head), 128)
+      firm stop, add(add(at, 1), read head)
+
+      case is-above(stop, end)
+        refuse-zstd at, 'a Huffman tree is cut short', halt kink
+
+      firm inner, make cursor, bind at, add(at, 1)
+      firm table, read-fse(data, inner, stop, 255, 6, halt kink)
+      firm reader, back-reader-of(data, inner.at, stop, halt kink)
+      flex first, read-back(reader, table.log)
+      flex second, read-back(reader, table.log)
+      flex going, true
+
+      walk case, going
+        case is-minimum(weights.length, 255)
+          refuse-zstd at, 'a Huffman tree has too many weights', halt kink
+
+        weights.push(item(table.symbols, first))
+
+        save first
+          add(item(table.base, first), read-back(reader, item(table.bits, first)))
+
+        fork
+          case is-below(reader.left, 0)
+            weights.push(item(table.symbols, second))
+
+            save going, false
+          miss
+            case is-minimum(weights.length, 255)
+              refuse-zstd at, 'a Huffman tree has too many weights', halt kink
+
+            weights.push(item(table.symbols, second))
+
+            save second
+              add item(table.base, second)
+                read-back(reader, item(table.bits, second))
+
+            case is-below(reader.left, 0)
+              weights.push(item(table.symbols, first))
+
+              save going, false
+
+      save place-at.at, stop
+    miss
+      flex count, subtract(read(head), 127)
+      firm stop, add(add(at, 1), shift-right(add(count, 1), 1))
+
+      case is-above(stop, end)
+        refuse-zstd at, 'a Huffman tree is cut short', halt kink
+
+      flex i, 0
+
+      walk case, is-below(i, count)
+        firm b, item(data, add(add(at, 1), shift-right(i, 1)))
+
+        fork
+          case is-equal(bitwise-and(i, 1), 0)
+            weights.push(shift-right(b, 4))
+          miss
+            weights.push(bitwise-and(b, 15))
+
+        save i, increment(i)
+
+      save place-at.at, stop
+
+  back weights
+
+# a Huffman tree description at the cursor as its decoding
+# table, the cursor moved past it
+task read-huffman, mark private
+  take data, like list, like number
+  take place-at, like cursor
+  take end, like number
+  like huffman-table
+
+  flex at, place-at.at
+  firm weights, read-huffman-weights(data, place-at, end, halt kink)
+  flex sum, 0
+
+  walk weights
+    take site, name w
+
+    case is-above(w, 11)
+      refuse-zstd at, 'a Huffman weight is too large', halt kink
+
+    case is-above(w, 0)
+      save sum, add(sum, power-of-two(subtract(w, 1)))
+
+  case is-equal(sum, 0)
+    refuse-zstd at, 'a Huffman tree has no weights', halt kink
+
+  firm max-bits, add(high-bit(sum), 1)
+
+  case is-above(max-bits, 11)
+    refuse-zstd at, 'a Huffman tree is too deep', halt kink
+
+  flex rest, subtract(power-of-two(max-bits), sum)
+  firm rest-bit, high-bit(read rest)
+
+  case is-unequal(power-of-two(rest-bit), read rest)
+    refuse-zstd at, 'a Huffman tree does not add up', halt kink
+
+  weights.push(add(rest-bit, 1))
+
+  flex size, power-of-two(max-bits)
+  firm counts, filled(add(max-bits, 1), 0)
+
+  walk weights
+    take site, name w
+
+    case is-above(w, 0)
+      place(counts, w, add(item(counts, w), 1))
+
+  firm starts, filled(add(max-bits, 1), 0)
+
+  flex position, 0
+  flex w, 1
+
+  walk case, is-maximum(w, max-bits)
+    place(starts, w, position)
+
+    save position
+      add(position, multiply(item(counts, w), power-of-two(subtract(w, 1))))
+    save w, increment(w)
+
+  firm symbols, filled(read(size), 0)
+  firm bits, filled(read(size), 0)
+  flex s, 0
+
+  walk weights
+    take site, name weight
+
+    case is-above(weight, 0)
+      firm span, power-of-two(subtract(weight, 1))
+      firm from, item(starts, weight)
+      firm code-bits, subtract(add(max-bits, 1), weight)
+      flex k, 0
+
+      walk case, is-below(k, span)
+        place(symbols, add(from, k), s)
+        place(bits, add(from, k), code-bits)
+
+        save k, increment(k)
+
+      place(starts, weight, add(from, span))
+
+    save s, increment(s)
+
+  back
+    make huffman-table
+      bind max-bits, max-bits
+      bind symbols, symbols
+      bind bits, bits
+
+# `count` literals of one Huffman stream over [start, end), read
+# to its end exactly
+task huffman-stream, mark private
+  take data, like list, like number
+  take start, like number
+  take end, like number
+  take count, like number
+  take table, like huffman-table
+  take out, like list, like number
+  like number
+
+  firm reader, back-reader-of(data, start, end, halt kink)
+  firm max-bits, table.max-bits
+  firm symbols, table.symbols
+  firm bits, table.bits
+  flex i, 0
+
+  walk case, is-below(i, count)
+    flex v, peek-back(reader, max-bits)
+
+    out.push(item(symbols, v))
+
+    save reader.left, subtract(reader.left, item(bits, v))
+    save i, increment(i)
+
+  case is-unequal(reader.left, 0)
+    refuse-zstd start, 'a Huffman stream is not read to its end', halt kink
+
+  back count
+
+# the literals section at the cursor into `out`, the cursor
+# moved past it
+task read-literals, mark private
+  take data, like list, like number
+  take place-at, like cursor
+  take end, like number
+  take frame, like frame-state
+  take out, like list, like number
+  like number
+
+  flex at, place-at.at
+  firm b0, item(data, at)
+  firm kind, bitwise-and(b0, 3)
+  firm format, bitwise-and(shift-right(b0, 2), 3)
+
+  case is-below(kind, 2)
+    flex size, shift-right(b0, 3)
+    flex head, 1
+
+    fork
+      case is-equal(format, 1)
+        save size, add(shift-right(b0, 4), multiply(item(data, add(at, 1)), 16))
+        save head, 2
+      case is-equal(format, 3)
+        save size
+          add add(shift-right(b0, 4), multiply(item(data, add(at, 1)), 16))
+            multiply(item(data, add(at, 2)), 4096)
+        save head, 3
+
+    case is-above(add(at, read head), end)
+      refuse-zstd at, 'a literals header is cut short', halt kink
+
+    firm from, add(at, read head)
+
+    fork
+      case is-equal(kind, 0)
+        case is-above(add(from, read size), end)
+          refuse-zstd at, 'the literals are cut short', halt kink
+
+        flex k, 0
+
+        walk case, is-below(k, read size)
+          out.push(item(data, add(from, k)))
+
+          save k, increment(k)
+
+        save place-at.at, add(from, read size)
+      miss
+        case is-above(add(from, 1), end)
+          refuse-zstd at, 'the literals are cut short', halt kink
+
+        firm b, item(data, from)
+        flex k, 0
+
+        walk case, is-below(k, read size)
+          out.push(b)
+
+          save k, increment(k)
+
+        save place-at.at, add(from, 1)
+
+    back read size
+
+  flex streams, 4
+
+  case is-equal(format, 0)
+    save streams, 1
+
+  flex head, 3
+  flex width, 10
+
+  fork
+    case is-equal(format, 2)
+      save head, 4
+      save width, 14
+    case is-equal(format, 3)
+      save head, 5
+      save width, 18
+
+  case is-above(add(at, read head), end)
+    refuse-zstd at, 'a literals header is cut short', halt kink
+
+  # the header as one number past its first 4 bits: the two
+  # sizes, `width` bits each
+  flex v, shift-right(number-at(data, at, read head), 4)
+  firm sizes-high, shift-right(v, width)
+  firm regenerated, subtract(v, shift-left(sizes-high, width))
+
+  flex packed, bitwise-and(sizes-high, low-mask(width))
+  flex p, add(at, read head)
+  firm stop, add(p, packed)
+
+  case is-above(stop, end)
+    refuse-zstd at, 'the literals are cut short', halt kink
+
+  fork
+    case is-equal(kind, 2)
+      firm inner, make cursor, bind at, p
+      firm tree, read-huffman(data, inner, stop, halt kink)
+      save frame.huffman, read tree
+      save frame.has-huffman, true
+      save p, inner.at
+    miss
+      case is-equal(frame.has-huffman, false)
+        refuse-zstd at, 'literals repeat a Huffman tree there is none of', halt kink
+
+  firm table, frame.huffman
+
+  fork
+    case is-equal(streams, 1)
+      huffman-stream data, p, stop, regenerated, table, out, halt kink
+    miss
+      case is-above(add(p, 6), stop)
+        refuse-zstd p, 'a jump table is cut short', halt kink
+
+      firm s1, number-at(data, p, 2)
+      firm s2, number-at(data, add(p, 2), 2)
+      firm s3, number-at(data, add(p, 4), 2)
+      firm q1, add(p, 6)
+      firm q2, add(q1, s1)
+      firm q3, add(q2, s2)
+      firm q4, add(q3, s3)
+
+      case is-above(q4, stop)
+        refuse-zstd p, 'a jump table points past the literals', halt kink
+
+      firm segment, shift-right(add(regenerated, 3), 2)
+      flex last, subtract(regenerated, multiply(segment, 3))
+
+      case is-below(last, 0)
+        refuse-zstd p, 'four literal streams are too few bytes', halt kink
+
+      huffman-stream data, q1, q2, segment, table, out, halt kink
+      huffman-stream data, q2, q3, segment, table, out, halt kink
+      huffman-stream data, q3, q4, segment, table, out, halt kink
+      huffman-stream data, q4, stop, last, table, out, halt kink
+
+  save place-at.at, stop
+  back regenerated
+
+# ---------------------------------------------------------------- blocks
+# the table of one kind (0 literal lengths, 1 offsets, 2 match
+# lengths) for `mode`, the cursor moved past what it took
+task sequence-table, mark private
+  take data, like list, like number
+  take place-at, like cursor
+  take end, like number
+  take mode, like number
+  take kind, like number
+  take previous, like fse-table
+  take has-previous, like boolean
+  like fse-table
+
+  flex at, place-at.at
+
+  fork
+    case is-equal(mode, 0)
+      back fixed-table(kind, halt kink)
+    case is-equal(mode, 1)
+      case is-minimum(at, end)
+        refuse-zstd at, 'an RLE symbol is cut short', halt kink
+
+      firm symbol, read data.{at}
+
+      case is-above(symbol, max-symbol-of(kind))
+        refuse-zstd at, 'an RLE symbol is out of range', halt kink
+
+      save place-at.at, add(at, 1)
+      back rle-table(symbol)
+    case is-equal(mode, 2)
+      back
+        read-fse(data, place-at, end, max-symbol-of(kind), max-log-of(kind), halt kink)
+
+  case is-equal(has-previous, false)
+    refuse-zstd at, 'a sequence table repeats one there is none of', halt kink
+
+  back previous
+
+# a compressed block over [at, end) onto `out`
+task compressed-block, mark private
+  take data, like list, like number
+  take at, like number
+  take end, like number
+  take frame, like frame-state
+  take out, like list, like number
+  take limit, like number
+  like number
+
+  flex literals, make list
+  firm place-at, make cursor, bind at, at
+
+  read-literals data, place-at, end, frame, literals, halt kink
+
+  flex p, place-at.at
+
+  case is-minimum(p, end)
+    refuse-zstd p, 'a block has no sequences section', halt kink
+
+  flex count, read data.{p}
+  save p, add(p, 1)
+
+  fork
+    case is-equal(count, 255)
+      case is-above(add(p, 2), end)
+        refuse-zstd p, 'a sequence count is cut short', halt kink
+
+      save count, add(number-at(data, p, 2), 32512)
+      save p, add(p, 2)
+    case is-minimum(count, 128)
+      case is-above(add(p, 1), end)
+        refuse-zstd p, 'a sequence count is cut short', halt kink
+
+      save count, add(multiply(subtract(count, 128), 256), item(data, p))
+      save p, add(p, 1)
+
+  firm block-start, out.length
+
+  case is-equal(count, 0)
+    case is-unequal(p, end)
+      refuse-zstd p
+        'a block with no sequences has bytes after its count'
+        halt kink
+
+    case passes-limit(add(out.length, literals.length), limit)
+      refuse-limit p, limit, halt kink
+
+    walk literals
+      take site, name b
+      out.push(b)
+
+    back count
+
+  case is-minimum(p, end)
+    refuse-zstd p, 'the sequence modes are cut short', halt kink
+
+  firm modes, read data.{p}
+
+  case is-unequal(bitwise-and(modes, 3), 0)
+    refuse-zstd p, 'the reserved bits of the sequence modes are set', halt kink
+
+  save place-at.at, add(p, 1)
+  firm literal-table
+    sequence-table data
+      place-at
+      end
+      shift-right(modes, 6)
+      0
+      frame.literal-table
+      frame.has-literal-table
+      halt kink
+
+  save frame.literal-table, literal-table
+  save frame.has-literal-table, true
+  firm offset-table
+    sequence-table data
+      place-at
+      end
+      bitwise-and(shift-right(modes, 4), 3)
+      1
+      frame.offset-table
+      frame.has-offset-table
+      halt kink
+
+  save frame.offset-table, offset-table
+  save frame.has-offset-table, true
+  firm match-table
+    sequence-table data
+      place-at
+      end
+      bitwise-and(shift-right(modes, 2), 3)
+      2
+      frame.match-table
+      frame.has-match-table
+      halt kink
+
+  save frame.match-table, match-table
+  save frame.has-match-table, true
+  save p, place-at.at
+  firm reader, back-reader-of(data, p, end, halt kink)
+
+  flex ll-state, read-back(reader, literal-table.log)
+  flex of-state, read-back(reader, offset-table.log)
+  flex ml-state, read-back(reader, match-table.log)
+  firm rep, frame.rep
+
+  flex rep0, item(rep, 0)
+  flex rep1, item(rep, 1)
+  flex rep2, item(rep, 2)
+  flex taken, 0
+  firm frame-start, frame.start
+  flex i, 0
+
+  walk case, is-below(i, count)
+    firm of-code, item(offset-table.symbols, of-state)
+    firm ll-code, item(literal-table.symbols, ll-state)
+    firm ml-code, item(match-table.symbols, ml-state)
+
+    case is-above(of-code, 31)
+      refuse-zstd p, 'an offset code is out of range', halt kink
+
+    flex offset, add(power-of-two(of-code), read-back-wide(reader, of-code))
+    firm match-length
+      add(item(match-base, ml-code), read-back(reader, item(match-extra, ml-code)))
+    firm literal-length
+      add item(literal-base, ll-code), read-back(reader, item(literal-extra, ll-code))
+
+    fork
+      case is-above(offset, 3)
+        save offset, subtract(offset, 3)
+        save rep2, rep1
+        save rep1, rep0
+        save rep0, offset
+      miss
+        flex index, subtract(offset, 1)
+
+        case is-equal(literal-length, 0)
+          save index, add(index, 1)
+
+        fork
+          case is-equal(index, 0)
+            save offset, rep0
+          case is-equal(index, 1)
+            save offset, rep1
+            save rep1, rep0
+            save rep0, offset
+          case is-equal(index, 2)
+            save offset, rep2
+            save rep2, rep1
+            save rep1, rep0
+            save rep0, offset
+          miss
+            save offset, subtract(rep0, 1)
+            save rep2, rep1
+            save rep1, rep0
+            save rep0, offset
+
+    case is-above(add(taken, literal-length), literals.length)
+      refuse-zstd p, 'a sequence takes more literals than there are', halt kink
+
+    case passes-limit(add(add(out.length, literal-length), match-length), limit)
+      refuse-limit p, limit, halt kink
+
+    flex k, 0
+
+    walk case, is-below(k, literal-length)
+      out.push(item(literals, add(taken, k)))
+
+      save k, increment(k)
+
+    save taken, add(taken, literal-length)
+
+    case
+      or
+        is-equal(offset, 0)
+        is-above(offset, subtract(out.length, frame-start))
+
+      refuse-zstd p, 'a match reaches before the frame', halt kink
+
+    firm from, subtract(out.length, offset)
+    save k, 0
+
+    walk case, is-below(k, match-length)
+      out.push(item(out, add(from, k)))
+
+      save k, increment(k)
+
+    case is-below(i, subtract(count, 1))
+      save ll-state
+        add item(literal-table.base, ll-state)
+          read-back(reader, item(literal-table.bits, ll-state))
+      save ml-state
+        add item(match-table.base, ml-state)
+          read-back(reader, item(match-table.bits, ml-state))
+      save of-state
+        add item(offset-table.base, of-state)
+          read-back(reader, item(offset-table.bits, of-state))
+
+    save i, increment(i)
+
+  rep.set(0, rep0)
+  rep.set(1, rep1)
+  rep.set(2, rep2)
+
+  case is-unequal(reader.left, 0)
+    refuse-zstd p, 'the sequences are not read to their end', halt kink
+
+  case passes-limit(subtract(add(out.length, literals.length), taken), limit)
+    refuse-limit p, limit, halt kink
+
+  flex k, taken
+
+  walk case, is-below(k, literals.length)
+    out.push(item(literals, k))
+
+    save k, increment(k)
+
+  case is-above(subtract(out.length, block-start), 131072)
+    refuse-zstd p, 'a block holds more than 128 KiB', halt kink
+
+  back count
+
+task empty-fse-table, mark private
+  like fse-table
+
+  back
+    make fse-table
+      bind log, 0
+      bind symbols, make list
+      bind bits, make list
+      bind base, make list
+
+# one frame at `at` onto `out`; answers the position past it
+task decode-frame, mark private
+  take data, like list, like number
+  take at, like number
+  take out, like list, like number
+  take limit, like number
+  like number
+
+  firm n, data.length
+
+  case is-above(add(at, 5), n)
+    refuse-zstd at, 'a frame header is cut short', halt kink
+
+  firm descriptor, item(data, add(at, 4))
+  firm size-flag, shift-right(descriptor, 6)
+  firm single, bitwise-and(shift-right(descriptor, 5), 1)
+  firm checksum, bitwise-and(shift-right(descriptor, 2), 1)
+  firm dictionary-flag, bitwise-and(descriptor, 3)
+
+  case is-unequal(bitwise-and(descriptor, 8), 0)
+    refuse-zstd add(at, 4), 'a reserved bit of the frame header is set', halt kink
+
+  flex p, add(at, 5)
+  flex window, 0
+
+  case is-equal(single, 0)
+    case is-minimum(p, n)
+      refuse-zstd p, 'a frame header is cut short', halt kink
+
+    firm window-byte, read data.{p}
+    firm window-base, power-of-two(add(10, shift-right(window-byte, 3)))
+    save window
+      add window-base
+        multiply(shift-right(window-base, 3), bitwise-and(window-byte, 7))
+    save p, add(p, 1)
+
+  flex dictionary-size, dictionary-flag
+
+  case is-equal(dictionary-flag, 3)
+    save dictionary-size, 4
+
+  case is-above(add(p, dictionary-size), n)
+    refuse-zstd p, 'a frame header is cut short', halt kink
+
+  case is-unequal(number-at(data, p, dictionary-size), 0)
+    refuse-zstd p, 'the frame needs a dictionary', halt kink
+
+  save p, add(p, dictionary-size)
+  flex size-bytes, single
+
+  fork
+    case is-equal(size-flag, 1)
+      save size-bytes, 2
+    case is-equal(size-flag, 2)
+      save size-bytes, 4
+    case is-equal(size-flag, 3)
+      save size-bytes, 8
+
+  case is-above(add(p, size-bytes), n)
+    refuse-zstd p, 'a frame header is cut short', halt kink
+
+  flex content-size, subtract(0, 1)
+
+  fork
+    case is-equal(size-bytes, 8)
+      save content-size
+        add(number-at(data, p, 4), multiply(number-at(data, add(p, 4), 4), 4294967296))
+    case is-above(size-bytes, 0)
+      save content-size, number-at(data, p, size-bytes)
+
+      case is-equal(size-bytes, 2)
+        save content-size, add(content-size, 256)
+
+  save p, add(p, size-bytes)
+
+  case is-equal(single, 1)
+    save window, content-size
+
+  case
+    and
+      is-minimum(content-size, 0)
+      passes-limit(add(out.length, content-size), limit)
+
+    refuse-limit at, limit, halt kink
+
+  flex block-most, window
+
+  case is-above(block-most, 131072)
+    save block-most, 131072
+
+  flex rep, make list
+
+  rep.push(1)
+  rep.push(4)
+  rep.push(8)
+
+  firm frame
+    make frame-state
+      bind start, out.length
+      bind rep, rep
+      bind literal-table, empty-fse-table()
+      bind offset-table, empty-fse-table()
+      bind match-table, empty-fse-table()
+      bind has-literal-table, false
+      bind has-offset-table, false
+      bind has-match-table, false
+      bind huffman
+        make huffman-table
+          bind max-bits, 0
+          bind symbols, make list
+          bind bits, make list
+      bind has-huffman, false
+  flex going, true
+
+  walk case, going
+    case is-above(add(p, 3), n)
+      refuse-zstd p, 'a block header is cut short', halt kink
+
+    firm header, number-at(data, p, 3)
+    flex last, bitwise-and(header, 1)
+    firm kind, bitwise-and(shift-right(header, 1), 3)
+    flex size, shift-right(header, 3)
+
+    case is-equal(kind, 3)
+      refuse-zstd p, 'a block type is reserved', halt kink
+
+    case is-above(read(size), block-most)
+      refuse-zstd p, 'a block is larger than the window allows', halt kink
+
+    save p, add(p, 3)
+
+    fork
+      case is-equal(kind, 1)
+        case is-above(add(p, 1), n)
+          refuse-zstd p, 'the data ends inside a block', halt kink
+
+        case passes-limit(add(out.length, read size), limit)
+          refuse-limit p, limit, halt kink
+
+        firm b, read data.{p}
+        flex k, 0
+
+        walk case, is-below(k, read size)
+          out.push(b)
+
+          save k, increment(k)
+
+        save p, add(p, 1)
+      miss
+        case is-above(add(p, read size), n)
+          refuse-zstd p, 'the data ends inside a block', halt kink
+
+        fork
+          case is-equal(kind, 0)
+            case passes-limit(add(out.length, read size), limit)
+              refuse-limit p, limit, halt kink
+
+            flex k, 0
+
+            walk case, is-below(k, read size)
+              out.push(item(data, add(p, k)))
+
+              save k, increment(k)
+          miss
+            compressed-block data, p, add(p, read size), frame, out, limit, halt kink
+
+        save p, add(p, read size)
+
+    case is-equal(last, 1)
+      save going, false
+
+  case
+    and
+      is-minimum(content-size, 0)
+      is-unequal(subtract(out.length, frame.start), content-size)
+
+    refuse-zstd p, 'the content size does not match the data', halt kink
+
+  case is-equal(checksum, 1)
+    case is-above(add(p, 4), n)
+      refuse-zstd p, 'the checksum is cut short', halt kink
+
+    flex h, xxh64(out, frame.start, out.length)
+
+    case is-unequal(word-32-at(data, p), h.low)
+      refuse-zstd p, 'the checksum does not match the data', halt kink
+
+    save p, add(p, 4)
+
+  back p
+
+# every frame's content, joined; skippable frames skipped. A
+# limit below 0 is no limit
+task decode-frames, mark private
+  take data, like bytes
+  take limit, like number
+  like bytes
+
+  firm input, to-byte-list(data)
+  firm n, input.length
+
+  case is-equal(n, 0)
+    refuse-zstd 0, 'there is no data', halt kink
+
+  flex out, make list
+  flex at, 0
+
+  walk case, is-below(at, n)
+    case is-above(add(at, 4), n)
+      refuse-zstd at, 'the magic number is cut short', halt kink
+
+    firm magic, word-32-at(input, at)
+    flex next, at
+
+    fork
+      case is-equal(magic, 4247762216)
+        save next, decode-frame(input, at, out, limit, halt kink)
+      case is-equal(shift-right(magic, 4), 25481893)
+        case is-above(add(at, 8), n)
+          refuse-zstd at, 'a skippable frame is cut short', halt kink
+
+        save next, add(add(at, 8), word-32-at(input, add(at, 4)))
+
+        case is-above(read(next), n)
+          refuse-zstd at, 'a skippable frame is cut short', halt kink
+      miss
+        refuse-zstd at, 'the zstd magic number is missing', halt kink
+
+    # every frame is at least 8 bytes, and the next one starts
+    # past this one
+    case is-maximum(read(next), at)
+      save next, add(at, 1)
+
+    save at, read next
+
+  back from-byte-list(out)
+
+# every frame's content, joined
+task unzstd
+  take data, like bytes
+  like bytes
+
+  back decode-frames(data, subtract(0, 1), halt kink)
+
+# every frame's content, joined, refused as soon as it would
+# pass `limit` bytes in all
+task unzstd-within
+  take data, like bytes
+  take limit, like number
+  like bytes
+
+  back decode-frames(data, limit, halt kink)
+
+# ---------------------------------------------------------------- the encoder
+# the encoding table of normalized counts (FSE_buildCTable)
+task encode-table, mark private
+  take counts, like list, like number
+  take log, like number
+  like fse-encoder
+
+  flex size, power-of-two(log)
+  firm symbols, spread-symbols(counts, log)
+  flex cumulative, make list
+
+  cumulative.push(0)
+
+  flex s, 0
+
+  walk counts
+    take site, name c
+    flex weight, c
+    case is-equal(c, -1)
+      save weight, 1
+
+    cumulative.push(add(item(cumulative, s), weight))
+
+    save s, increment(s)
+
+  firm state, filled(read(size), 0)
+  flex u, 0
+
+  walk case, is-below(u, read size)
+    firm symbol, item(symbols, u)
+    firm slot, item(cumulative, symbol)
+
+    place(state, read(slot), add(read(size), u))
+    place(cumulative, symbol, add(read(slot), 1))
+
+    save u, increment(u)
+
+  flex delta-bits, make list
+  flex delta-find, make list
+  flex total, 0
+
+  walk counts
+    take site, name c
+
+    fork
+      case is-equal(c, 0)
+        delta-bits.push(subtract(multiply(add(log, 1), 65536), read size))
+        delta-find.push(0)
+      case or(is-equal(c, -1), is-equal(c, 1))
+        delta-bits.push(subtract(multiply(log, 65536), read size))
+        delta-find.push(subtract(total, 1))
+
+        save total, increment(total)
+      miss
+        firm most-out, subtract(log, high-bit(subtract(c, 1)))
+
+        delta-bits.push subtract(multiply(most-out, 65536), shift-left(c, most-out))
+        delta-find.push(subtract(total, c))
+
+        save total, add(total, c)
+
+  back
+    make fse-encoder
+      bind log, log
+      bind state, state
+      bind delta-bits, delta-bits
+      bind delta-find, delta-find
+
+# the low `count` bits of `value` (at most 24) onto the writer
+task put-bits, mark private
+  take writer, like bit-writer
+  take value, like number
+  take count, like number
+  like number
+
+  case is-equal(count, 0)
+    back 0
+
+  flex buffer, add(writer.buffer, shift-left(value, writer.held))
+  flex held, add(writer.held, count)
+  firm out, writer.out
+
+  walk case, is-minimum(held, 8)
+    out.push(bitwise-and(buffer, 255))
+
+    save buffer, shift-right(buffer, 8)
+    save held, subtract(held, 8)
+
+  save writer.buffer, buffer
+  save writer.held, held
+
+  back held
+
+# up to 31 bits, the low 24 first
+task put-bits-wide, mark private
+  take writer, like bit-writer
+  take value, like number
+  take count, like number
+  like number
+
+  case is-maximum(count, 24)
+    back put-bits(writer, value, count)
+
+  firm top, shift-right(value, 24)
+
+  put-bits(writer, subtract(value, shift-left(top, 24)), 24)
+  back put-bits(writer, top, subtract(count, 24))
+
+# the first state of an encoder, for its first symbol
+# (FSE_initCState2)
+task fse-start, mark private
+  take table, like fse-encoder
+  take symbol, like number
+  like number
+
+  firm delta, item(table.delta-bits, symbol)
+
+  flex nb, shift-right(add(delta, 32768), 16)
+  flex v, subtract(shift-left(nb, 16), delta)
+
+  back item(table.state, add(shift-right(v, nb), item(table.delta-find, symbol)))
+
+# one symbol: the state's low bits out, then the next state
+# (FSE_encodeSymbol)
+task fse-encode, mark private
+  take writer, like bit-writer
+  take table, like fse-encoder
+  take state, like fse-state
+  take symbol, like number
+  like number
+
+  flex v, state.value
+  flex nb, shift-right(add(v, item(table.delta-bits, symbol)), 16)
+
+  put-bits(writer, bitwise-and(v, low-mask(nb)), nb)
+
+  save state.value
+    item(table.state, add(shift-right(v, nb), item(table.delta-find, symbol)))
+
+  back state.value
+
+# the code of a length: the last code whose base is at most it
+task code-of, mark private
+  take bases, like list, like number
+  take value, like number
+  like number
+
+  flex c, 0
+
+  walk case
+    and
+      is-below(add(c, 1), bases.length)
+      is-maximum(item(bases, add(c, 1)), value)
+
+    save c, increment(c)
+
+  back c
+
+# one sequence's extra bits: literal length, match length,
+# offset
+task put-extra, mark private
+  take writer, like bit-writer
+  take literal-length, like number
+  take match-length, like number
+  take offset-value, like number
+  take ll-code, like number
+  take ml-code, like number
+  take of-code, like number
+  like number
+
+  put-bits writer
+    subtract(literal-length, item(literal-base, ll-code))
+    item(literal-extra, ll-code)
+  put-bits writer
+    subtract(match-length, item(match-base, ml-code))
+    item(match-extra, ml-code)
+
+  back put-bits-wide(writer, subtract(offset-value, power-of-two(of-code)), of-code)
+
+# a compressed block's content: raw literals, then the sequences
+# (literal length, match length, offset value, three numbers
+# each) with the predefined tables
+task encode-block, mark private
+  take literals, like list, like number
+  take sequences, like list, like number
+  take count, like number
+  like list, like number
+
+  flex out, make list
+  flex size, literals.length
+
+  fork
+    case is-below(read(size), 32)
+      out.push(multiply(read(size), 8))
+    case is-below(read(size), 4096)
+      out.push(add(multiply(bitwise-and(read(size), 15), 16), 4))
+      out.push(shift-right(read(size), 4))
+    miss
+      out.push(add(multiply(bitwise-and(read(size), 15), 16), 12))
+      out.push(bitwise-and(shift-right(read(size), 4), 255))
+      out.push(shift-right(read(size), 12))
+
+  walk literals
+    take site, name b
+    out.push(b)
+
+  fork
+    case is-below(count, 128)
+      out.push(count)
+    case is-below(count, 32512)
+      out.push(add(shift-right(count, 8), 128))
+      out.push(bitwise-and(count, 255))
+    miss
+      out.push(255)
+      out.push(bitwise-and(subtract(count, 32512), 255))
+      out.push(shift-right(subtract(count, 32512), 8))
+
+  case is-equal(count, 0)
+    back out
+
+  out.push(0)
+
+  firm literal-table, encode-table(fixed-counts(0), 6)
+  firm offset-table, encode-table(fixed-counts(1), 5)
+  firm match-table, encode-table(fixed-counts(2), 6)
+
+  flex ll-codes, make list
+  flex of-codes, make list
+  flex ml-codes, make list
+  flex i, 0
+
+  walk case, is-below(i, count)
+    flex base, multiply(i, 3)
+
+    ll-codes.push(code-of(literal-base, item(sequences, read base)))
+    ml-codes.push(code-of(match-base, item(sequences, add(read(base), 1))))
+    of-codes.push(high-bit(item(sequences, add(read(base), 2))))
+
+    save i, increment(i)
+
+  firm writer
+    make bit-writer
+      bind out, make list
+      bind buffer, 0
+      bind held, 0
+
+  flex last, subtract(count, 1)
+  flex ml-state
+    make fse-state, bind value, fse-start(match-table, item(ml-codes, last))
+  flex of-state
+    make fse-state, bind value, fse-start(offset-table, item(of-codes, last))
+  flex ll-state
+    make fse-state, bind value, fse-start(literal-table, item(ll-codes, last))
+  flex base, multiply(last, 3)
+
+  put-extra writer
+    item(sequences, read base)
+    item(sequences, add(read(base), 1))
+    item(sequences, add(read(base), 2))
+    item(ll-codes, last)
+    item(ml-codes, last)
+    item(of-codes, last)
+
+  save i, subtract(count, 2)
+
+  walk case, is-minimum(i, 0)
+    fse-encode(writer, offset-table, of-state, item(of-codes, i))
+    fse-encode(writer, match-table, ml-state, item(ml-codes, i))
+    fse-encode(writer, literal-table, ll-state, item(ll-codes, i))
+
+    save base, multiply(i, 3)
+
+    put-extra writer
+      item(sequences, read base)
+      item(sequences, add(read(base), 1))
+      item(sequences, add(read(base), 2))
+      item(ll-codes, i)
+      item(ml-codes, i)
+      item(of-codes, i)
+
+    save i, subtract(i, 1)
+
+  put-bits(writer, subtract(ml-state.value, 64), 6)
+  put-bits(writer, subtract(of-state.value, 32), 5)
+  put-bits(writer, subtract(ll-state.value, 64), 6)
+  put-bits(writer, 1, 1)
+
+  case is-above(writer.held, 0)
+    put-bits(writer, 0, subtract(8, writer.held))
+
+  walk writer.out
+    take site, name b
+    out.push(b)
+
+  back out
+
+# a 16-bit hash of the 4 bytes at `at`: their number times
+# 2654435761, the top half of the low 32 bits
+task hash-4, mark private
+  take data, like list, like number
+  take at, like number
+  like number
+
+  firm key, word-32-at(data, at)
+  back shift-right(multiply-low-32(key, 2654435761), 16)
+
+# every place in [from, to) enters the chains: `head` holds the
+# last place of each hash, `previous` the one before
+task learn-places, mark private
+  take data, like list, like number
+  take from, like number
+  take to, like number
+  take head, like list, like number
+  take previous, like list, like number
+  like number
+
+  flex k, from
+
+  walk case, is-below(k, to)
+    case is-maximum(add(k, 4), data.length)
+      flex h, hash-4(data, k)
+
+      place(previous, k, item(read(head), h))
+      place(read(head), h, k)
+
+    save k, increment(k)
+
+  back k
+
+# one block [from, to) as a compressed block's content: greedy
+# matches of 4 bytes or more, found among the last 16 places of
+# the same hash within 1 MiB, never past the block's end
+task compress-block, mark private
+  take data, like list, like number
+  take from, like number
+  take to, like number
+  take head, like list, like number
+  take previous, like list, like number
+  like list, like number
+
+  flex sequences, make list
+  flex count, 0
+  flex literals, make list
+  flex i, from
+  flex anchor, from
+
+  walk case, is-below(i, to)
+    flex best, 0
+    flex best-from, 0
+
+    case is-maximum(add(i, 4), to)
+      flex candidate, item(read(head), hash-4(data, i))
+      flex tries, 0
+
+      walk case
+        and
+          is-below(tries, 16)
+          is-minimum(candidate, 0)
+          is-maximum(subtract(i, candidate), 1048576)
+
+        flex k, 0
+
+        walk case
+          and
+            is-below(add(i, k), to)
+            is-equal(item(data, add(candidate, k)), item(data, add(i, k)))
+
+          save k, increment(k)
+
+        case is-above(k, best)
+          save best, k
+          save best-from, candidate
+
+        save candidate, item(previous, candidate)
+        save tries, increment(tries)
+
+    flex step, 1
+
+    case is-minimum(best, 4)
+      save step, best
+
+    learn-places(data, i, add(i, read step), read(head), previous)
+
+    fork
+      case is-minimum(best, 4)
+        flex k, anchor
+
+        walk case, is-below(k, i)
+          literals.push(item(data, k))
+
+          save k, increment(k)
+
+        sequences.push(subtract(i, anchor))
+        sequences.push(best)
+        sequences.push(add(subtract(i, best-from), 3))
+
+        save count, increment(count)
+        save i, add(i, best)
+        save anchor, i
+      miss
+        save i, increment(i)
+
+  flex k, anchor
+
+  walk case, is-below(k, to)
+    literals.push(item(data, k))
+
+    save k, increment(k)
+
+  back encode-block(literals, sequences, count)
+
+# `value` as `count` little-endian bytes
+task put-little, mark private
+  take out, like list, like number
+  take value, like number
+  take count, like number
+  like number
+
+  flex rest, value
+  flex k, 0
+
+  walk case, is-below(k, count)
+    firm top, shift-right(read(rest), 8)
+
+    out.push(subtract(read(rest), shift-left(top, 8)))
+
+    save rest, top
+    save k, increment(k)
+
+  back value
+
+# the data as one Zstandard frame
+task zstd
+  take data, like bytes
+  like bytes
+
+  firm input, to-byte-list(data)
+  firm n, input.length
+  flex out, make list
+
+  put-little(out, 4247762216, 4)
+
+  # single segment, the content size, a checksum
+  fork
+    case is-below(n, 256)
+      out.push(36)
+      out.push(n)
+    case is-below(n, 65792)
+      out.push(100)
+      put-little(out, subtract(n, 256), 2)
+    miss
+      out.push(164)
+      put-little(out, n, 4)
+
+  flex head, filled(65536, -1)
+  firm previous, filled(n, -1)
+
+  flex at, 0
+  flex going, true
+
+  walk case, going
+    flex end, add(at, 131072)
+
+    case is-above(end, n)
+      save end, n
+
+    flex size, subtract(end, at)
+    flex last, 0
+
+    case is-equal(end, n)
+      save last, 1
+
+    flex same, is-above(read(size), 1)
+    flex first, item(input, at)
+    flex k, add(at, 1)
+
+    walk case, and(same, is-below(k, end))
+      case is-unequal(item(input, k), first)
+        save same, false
+
+      save k, increment(k)
+
+    fork
+      case same
+        put-little(out, add(add(multiply(read(size), 8), 2), last), 3)
+        out.push(first)
+        learn-places(input, at, end, read(head), previous)
+      miss
+        flex packed, make list
+
+        case is-above(read(size), 0)
+          save packed, compress-block(input, at, end, read(head), previous)
+
+        fork
+          case
+            and
+              is-above(read(size), 0)
+              is-below(packed.length, read size)
+
+            put-little(out, add(add(multiply(packed.length, 8), 4), last), 3)
+
+            walk packed
+              take site, name b
+              out.push(b)
+          miss
+            put-little(out, add(multiply(read(size), 8), last), 3)
+
+            save k, at
+
+            walk case, is-below(k, end)
+              out.push(item(input, k))
+
+              save k, increment(k)
+
+    save at, end
+
+    case is-minimum(at, n)
+      save going, false
+
+  flex h, xxh64(input, 0, n)
+
+  put-little(out, h.low, 4)
+  back from-byte-list(out)

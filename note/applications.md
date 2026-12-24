@@ -1,15 +1,15 @@
 # Term Applications and Build Targets
 
-Always use Term's declarative DSLs first: `hook`/`slot`/`take` for CLIs (never manual `argv` loops), `@term/application` `view` and `hook /path` for web pages and UI (never raw HTML string concatenation), Term's `style` DSL for styling (never raw `<style>` CSS strings), and `tree`/`fuse` templates whenever definitions repeat.
+Always use Term's declarative DSLs first: `hook`/`slot`/`take` for CLIs (never manual `argv` loops), `@fate/application` `view` and `hook /path` for web pages and UI (never raw HTML string concatenation), Term's `style` DSL for styling (never raw `<style>` CSS strings), and `tree`/`fuse` templates whenever definitions repeat.
 
-Choose `@term/base/network/server` for portable low-level HTTP across Node, Rust, Swift, and Kotlin, or `@term/application` for full-stack SSR web apps, trie-routed APIs, WebView casks, and native OS UI views.
+Choose `@fate/base/network/server` for portable low-level HTTP across Node, Rust, Swift, and Kotlin, or `@fate/application` for full-stack SSR web apps, trie-routed APIs, WebView casks, and native OS UI views.
 
 ## CLI Applications (`hook`, `slot`, `take`)
 
 Declare commands with `hook`, positional arguments with `slot`, and named flags with `take`. Above any `hook`, `slot`, or `take`, `#` comments become `--help` output. Arguments arrive at `task <fn>` in the exact declaration order of `slot` and `take` lines.
 
 ```term
-load @term/base/console
+load @fate/base/console
   find log
 
 # Say hello
@@ -43,16 +43,16 @@ Modifier reference for `slot` and `take`:
 
 Wrap subcommands inside a root `hook <app>` whose `take` declarations act as global flags before or after any subcommand. Run with `term run code/line.term -- greet ada -l`. Emit standalone Node (`run.mjs`, `app.mjs`, `dock.mjs`) via `term run code/line.term --output host/line`, or compile a native binary via `term build --emit rust --compile code/line.term`. `hook` CLI lowering supports Node and Rust only (not Swift or Kotlin).
 
-## Low-Level Portable HTTP Server (`@term/base/network/server`)
+## Low-Level Portable HTTP Server (`@fate/base/network/server`)
 
-`@term/base/network/server` abstracts Node `http`, Rust `hyper`, Swift `Hummingbird`, and Kotlin `Ktor` behind one API (`mark stable`), with server-sent events via `open-stream`, `send-event`, `end-stream`, and `stream-ended`.
+`@fate/base/network/server` abstracts Node `http`, Rust `hyper`, Swift `Hummingbird`, and Kotlin `Ktor` behind one API (`mark stable`), with server-sent events via `open-stream`, `send-event`, `end-stream`, and `stream-ended`.
 
 ```term
-load @term/base/network/server
+load @fate/base/network/server
   find serve
-load @term/base/network/server/request
+load @fate/base/network/server/request
   find request
-load @term/base/network/server/response
+load @fate/base/network/server/response
   find response
   find make-ok
   find make-status
@@ -71,18 +71,18 @@ task boot
   serve 4901, '0.0.0.0', handle
 ```
 
-Whereas `@term/application/http/http` uses `hash text text`, `@term/base/network/server/response` stores ordered `list header` records (preserving duplicate headers such as `set-cookie`) via `make-ok`, `make-bytes`, `make-stream`, `make-status`, `with-header`, and `with-content-type`. Use `start(port, host?, handler, secure?, cert?, key?)` and `stop(server)` for non-blocking test lifecycles on port `0`.
+Whereas `@fate/application/http/http` uses `hash text text`, `@fate/base/network/server/response` stores ordered `list header` records (preserving duplicate headers such as `set-cookie`) via `make-ok`, `make-bytes`, `make-stream`, `make-status`, `with-header`, and `with-content-type`. Use `start(port, host?, handler, secure?, cert?, key?)` and `stop(server)` for non-blocking test lifecycles on port `0`.
 
-## Full-Stack SSR Web Apps and REST APIs (`@term/application`)
+## Full-Stack SSR Web Apps and REST APIs (`@fate/application`)
 
 Declarative `hook /path` tables compile into a unified `route(host, request)` and `boot(url, port)` shared between Node SSR (`term run`), browser client routing (`term run --environment browser`), and Cloudflare Workers (`term bundle`). Write route paths bare (never `'/about'`), using `:param` for segments and `**` for catch-all tails (literal > `:param` > `**`).
 
 ```term
-load @term/application/dom/dom
+load @fate/application/dom/dom
   find view
-load @term/application/view/native/{platform}/host
+load @fate/application/view/native/{platform}/host
   find host
-load @term/application/http/body
+load @fate/application/http/body
   find read-body
   find redirect
 
@@ -116,10 +116,10 @@ Route directives inside `hook`:
 - `seed load, read <task>` runs a loader with matched params and passes `data` into the route `view`.
 - `seed layout, <name>` wraps the view inside a slotted layout using `site`.
 - Same-URL HTTP handlers `task post`, `task put`, `task patch`, `task delete` take `(request, params)` and return `response` (`task get` is refused since `GET`/`HEAD` always render `view`). Missing methods return `405` with an `allow` header.
-- Inside manual `task route(host, request) -> maybe response`, call `set-status(404)` (`@term/application/dom/page`) and end with `back answer-nothing()` (`@term/application/view/route-answer`) after rendering into `host`.
-- `read-body` + `fill ... like <form>` (`@term/application/http/body`) automatically converts `snake_case` JSON or form keys into `kebab-case` fields. Guard parsing with `mark unsafe` and return `expose(problem)` (`@term/application/http/tell`) for `400` (`data-mismatch`, `json-mismatch`) or `415` (`body-exclusion`). Always sanitize raw HTML strings with `escape-html` (`@term/application/http/escape`).
+- Inside manual `task route(host, request) -> maybe response`, call `set-status(404)` (`@fate/application/dom/page`) and end with `back answer-nothing()` (`@fate/application/view/route-answer`) after rendering into `host`.
+- `read-body` + `fill ... like <form>` (`@fate/application/http/body`) automatically converts `snake_case` JSON or form keys into `kebab-case` fields. Guard parsing with `mark unsafe` and return `expose(problem)` (`@fate/application/http/tell`) for `400` (`data-mismatch`, `json-mismatch`) or `415` (`body-exclusion`). Always sanitize raw HTML strings with `escape-html` (`@fate/application/http/escape`).
 
-For pure JSON or binary `application/tree+code` APIs without HTML views, assemble `make route` (`method`, `path`, `handle`) and pass to `serve route-server(routes), port` (`@term/application/http/http` + `http/serve`), using `code-response(data)` and `code-of-request(request)` from `@term/application/http/code` (64 MiB Zstandard decompression cap).
+For pure JSON or binary `application/tree+code` APIs without HTML views, assemble `make route` (`method`, `path`, `handle`) and pass to `serve route-server(routes), port` (`@fate/application/http/http` + `http/serve`), using `code-response(data)` and `code-of-request(request)` from `@fate/application/http/code` (64 MiB Zstandard decompression cap).
 
 ### Node, Browser Dev, and Cloudflare Workers (`term bundle`)
 
@@ -146,20 +146,20 @@ Cloudflare Workers return `415` on `Content-Encoding: zstd` request bodies becau
 
 ## Reactive State, Native Views, and Device Capabilities
 
-`@term/application/view/reactive` implements fine-grained signals without a virtual DOM (`make-signal`, `read-signal`, `write-signal`, `make-effect`, `make-memo` with `bind fallback`, `batch`, `open-scope`, `close-scope`, `make-root`, `dispose-scope`, `on-cleanup`, `untrack`, `on-mount`). Records use `mark shared` for reference semantics across value-type targets such as Swift.
+`@fate/application/view/reactive` implements fine-grained signals without a virtual DOM (`make-signal`, `read-signal`, `write-signal`, `make-effect`, `make-memo` with `bind fallback`, `batch`, `open-scope`, `close-scope`, `make-root`, `dispose-scope`, `on-cleanup`, `untrack`, `on-mount`). Records use `mark shared` for reference semantics across value-type targets such as Swift.
 
 Inside `view <name>` (`take host, like view`), create raw HTML tags via `view <tag>` (or `node <tag>` if shadowed by a component), reactive text via `read <expr>`, attributes and component props via `bind <attr>, <val>`, event handlers via `hook <event>`, element refs via `name <ref>`, child slots via `site`, conditionals via `fork test`, and loops via `walk list` (`hook next / take site, name x`). Note that `walk list` rebuilds rows rather than keying (`renderEach`), and component list items wrap in `<seed-fragment>`.
 
-One `view` definition renders natively with no WebView or JS engine by replacing `page-body()` with `open-root(title, width, height)` and `run-app()` from `@term/application/dom/native/toolkit/dom`:
+One `view` definition renders natively with no WebView or JS engine by replacing `page-body()` with `open-root(title, width, height)` and `run-app()` from `@fate/application/dom/native/toolkit/dom`:
 
 ```term
-load @term/application/view/reactive
+load @fate/application/view/reactive
   find make-signal
   find read-signal
   find write-signal
-load @term/application/dom/dom
+load @fate/application/dom/dom
   find view
-load @term/application/dom/native/toolkit/dom
+load @fate/application/dom/native/toolkit/dom
   find open-root
   find run-app
 
@@ -182,10 +182,10 @@ Native and WebView packaging targets:
 - `--target compose-android` produces a debug Jetpack Compose APK under `host/compose-android/`.
 - `--target uikit` generates an Xcode project under `host/uikit/` (supports embedded `view swiftui` slots), and `term package --target uikit [--team <id>] [--link <https-url>]` builds signed `.xcarchive` / `.ipa` + OTA install HTML.
 - `--environment macos --compile` builds an AppKit binary, while `--environment android` targets Android Views.
-- `@term/application/dom/native/terminal/app` exposes `run-terminal(root)` and screen-reader `run-terminal-lines(root)` for raw-mode diffed Terminal TUIs on Node or Rust (`--emit rust --compile`).
-- WebView casks (`cask.term` + `face/base.term`, `@term/native/cask`) build with `--target macos|ios|android|linux|windows`, live-reload with `--url http://127.0.0.1:4100`, bundle installers with `term package --target macos --dmg [--sign <id>]`, sign OTA web updates via `term release <dir>`, and isolate host capabilities (`file`, `environment`, `process`, `network`, `db`) via `scope.term` and generated `dispatch.term` allowlists (`serve`).
+- `@fate/application/dom/native/terminal/app` exposes `run-terminal(root)` and screen-reader `run-terminal-lines(root)` for raw-mode diffed Terminal TUIs on Node or Rust (`--emit rust --compile`).
+- WebView casks (`cask.term` + `face/base.term`, `@fate/native/cask`) build with `--target macos|ios|android|linux|windows`, live-reload with `--url http://127.0.0.1:4100`, bundle installers with `term package --target macos --dmg [--sign <id>]`, sign OTA web updates via `term release <dir>`, and isolate host capabilities (`file`, `environment`, `process`, `network`, `db`) via `scope.term` and generated `dispatch.term` allowlists (`serve`).
 
-Database access on `@tool/database/postgres` (`connect`, `query`, `run`, `field`, `with-transaction`, `with-transaction-decision`, `release`, all `mark async`) connects to real PostgreSQL via `pg.Pool` on Node and `tokio-postgres` on Rust (with fail-closed error propagation and result-aware rollback via `with-transaction-decision`). Swift and Kotlin fail closed with `halt failure` rather than silently substituting SQLite: import `@tool/database/sqlite` explicitly for embedded local SQLite storage, or `@tool/database/postgres/base` for explicit non-global PostgreSQL connection pools. Twenty cross-platform device modules live under `@term/application/view/*` (`permission`, `camera`, `microphone`, `audio`, `download`, `files`, `contacts`, `calendar`, `photos`, `torch`, `location`, `clipboard`, `vibration`, `notification`, `open`, `battery`, `network`, `motion`, `secret`, `biometric`) plus reactive `device-trait(name)` in `@term/application/view/device`, returning closed plain-text statuses (`unavailable` where unsupported) and auto-generating manifest grants.
+Database access on `@tool/database/postgres` (`connect`, `query`, `run`, `field`, `with-transaction`, `with-transaction-decision`, `release`, all `mark async`) connects to real PostgreSQL via `pg.Pool` on Node and `tokio-postgres` on Rust (with fail-closed error propagation and result-aware rollback via `with-transaction-decision`). Swift and Kotlin fail closed with `halt failure` rather than silently substituting SQLite: import `@tool/database/sqlite` explicitly for embedded local SQLite storage, or `@tool/database/postgres/base` for explicit non-global PostgreSQL connection pools. Twenty cross-platform device modules live under `@fate/application/view/*` (`permission`, `camera`, `microphone`, `audio`, `download`, `files`, `contacts`, `calendar`, `photos`, `torch`, `location`, `clipboard`, `vibration`, `notification`, `open`, `battery`, `network`, `motion`, `secret`, `biometric`) plus reactive `device-trait(name)` in `@fate/application/view/device`, returning closed plain-text statuses (`unavailable` where unsupported) and auto-generating manifest grants.
 
 ## Multi-Target Builds, `{platform}` Resolution, and Arithmetic Semantics
 

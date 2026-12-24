@@ -1,5 +1,5 @@
 // ECDSA over RustCrypto p256, p384, p521, and k256 crates.
-// Reached only through @term/base/cryptography/ecdsa.
+// Reached only through @fate/base/cryptography/ecdsa.
 mod ecdsa {
     pub fn generate_private_pem(curve_name: String) -> String {
         match curve_name.as_str() {

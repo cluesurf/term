@@ -1,0 +1,904 @@
+# The native app cask's decisions that are not its file system or
+# its toolchain: which compilers a target needs, the app's name
+# and bundle identifier, the crate name and cargo manifest of a
+# Rust cask, the driver line that calls a Swift program's `boot`
+# with its labels, the device a list of them offers, and the
+# manifests an app declares itself in (Info.plist,
+# AndroidManifest.xml, the simulator's entitlements, the page's
+# index.html).
+#
+# Ported from deck/command/code/cask.ts (self-hosting, 2026-10-06),
+# which stays as the face: it compiles, bundles, writes the
+# bundle, runs each tool and prints each step. Positions are
+# code points, which agree with the original's UTF-16 units
+# wherever it compared one with ASCII alone.
+load @fate/base/list
+  find list
+  find get
+  find join
+  find contains
+
+load @fate/base/text
+  find split
+  find rune-code-at
+  find to-upper-case
+  find to-lower-case
+  find starts-with
+  find replace
+  find replace-all
+  find contains, name text-contains
+
+load ./draft-mark
+  find is-space
+
+load ./output-plan
+  find trimmed
+
+# ---- helpers over a text's code points ----
+# `[A-Za-z0-9_]`, what `\b` in a JavaScript pattern takes as a
+# word
+task is-word-code, mark private
+  take code, like number
+  like boolean
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back true
+  case and(is-minimum(code, 65), is-maximum(code, 90))
+    back true
+  case and(is-minimum(code, 97), is-maximum(code, 122))
+    back true
+
+  back is-equal(code, 95)
+
+task code-of, mark private
+  take points, like list, like text
+  take at, like number
+  like number
+
+  case or(is-below(at, 0), not(is-below(at, points.length)))
+    back -1
+
+  back rune-code-at(get(points, at), 0)
+
+# the code points from `start` up to, not including, `end`,
+# joined
+task piece, mark private
+  take points, like list, like text
+  take start, like number
+  take end, like number
+  like text
+
+  flex kept, make list
+  flex at, start
+
+  walk case, is-below(at, end)
+    kept.push(get(points, at))
+
+    save at, add(at, 1)
+
+  back join(kept, '')
+
+# does `points` hold `wanted` starting at `at`
+task holds-at, mark private
+  take points, like list, like text
+  take at, like number
+  take wanted, like text
+  like boolean
+
+  firm needle, split(wanted, '')
+
+  case is-above(add(at, needle.length), points.length)
+    back false
+
+  flex step, 0
+
+  walk needle
+    take one
+
+    case is-unequal(get(points, add(at, step)), one)
+      back false
+
+    save step, add(step, 1)
+
+  back true
+
+# where `wanted` starts at a word boundary (`\bwanted`) on or
+# after `from`, or -1: what follows the start is the wanted
+# text's own first point, a word one, so the boundary asks only
+# that the point before is not one
+task word-start, mark private
+  take points, like list, like text
+  take wanted, like text
+  take from, like number
+  like number
+
+  flex lead, get(split(wanted, ''), 0)
+  flex at, from
+
+  walk case, is-below(at, points.length)
+    case is-equal(get(points, at), lead)
+      case
+        and
+          holds-at(points, at, wanted)
+          not(is-word-code(code-of(points, subtract(at, 1))))
+
+        back at
+
+    save at, add(at, 1)
+
+  back -1
+
+# ---- the toolchain ----
+# the host platform each Rust target builds on, as Node names
+# it, or the empty text for a target Rust does not serve
+task rust-platform
+  take target, like text
+  like text
+
+  case is-equal(target, 'linux')
+    back 'linux'
+  case is-equal(target, 'windows')
+    back 'win32'
+
+  back ''
+
+# the compilers a target's build cannot do without, checked
+# before the build starts. The Android SDK's own tools are found
+# inside the SDK, not on the PATH. A Linux or Windows cask built
+# on another platform only writes its source, so `cargo` is
+# needed only on the platform itself
+task cask-tools
+  take target, like text
+  take platform, like text
+  like list, like text
+
+  flex tools, make list
+
+  case or(is-equal(target, 'macos'), is-equal(target, 'ios'))
+    tools.push('swiftc')
+    back tools
+
+  case is-equal(target, 'android')
+    tools.push('kotlinc')
+    tools.push('java')
+
+    back tools
+
+  case or(is-equal(target, 'linux'), is-equal(target, 'windows'))
+    case is-equal(rust-platform(target), platform)
+      tools.push('cargo')
+
+  back tools
+
+# what a build that lacks some of them is refused with
+task missing-tools-message
+  take target, like text
+  take missing, like list, like text
+  like text
+
+  firm named, join(missing, ' and ')
+  flex verb, 'they are'
+
+  case is-equal(missing.length, 1)
+    save verb, 'it is'
+
+  back 'a {target} cask needs {named}, and {verb} not on the PATH. term show tools lists each toolchain'
+
+# the lowest OS a target runs on, which the runtime version
+# hashes: the iOS and macOS releases, the Android API level, and
+# the target's own name where there is none
+task minimum-of
+  take target, like text
+  like text
+
+  case is-equal(target, 'ios')
+    back '17.0'
+  case is-equal(target, 'macos')
+    back '14.0'
+  case is-equal(target, 'android')
+    back '26'
+
+  back target
+
+# ---- the app's names ----
+form app-words
+  link name, like text
+  link identifier, like text
+
+# the app's name and bundle identifier from the name its
+# manifest declares, or its directory's when it declares none:
+# `@fate/blog` is `Blog` and `surf.term.blog`. The last segment,
+# kept to ASCII letters and digits
+task app-words-of
+  take source, like text
+  like app-words
+
+  firm parts, split(source, '/')
+
+  flex last, get(parts, subtract(parts.length, 1))
+  flex kept, make list
+
+  walk split(last, '')
+    take point
+    firm code, rune-code-at(point, 0)
+    case and(is-word-code(code), is-unequal(code, 95))
+      kept.push(point)
+
+  flex word, join(kept, '')
+  flex name, word
+
+  case is-above(kept.length, 0)
+    firm head, to-upper-case(get(kept, 0))
+    firm tail, piece(kept, 1, kept.length)
+    save name, '{head}{tail}'
+
+  firm lower, to-lower-case(word)
+
+  back
+    make app-words
+      bind name, name
+      bind identifier, 'surf.term.{lower}'
+
+# the crate name of an app: `blog` for `@fate/blog`.
+# Lower-cased, and every UTF-16 unit not a lower-case ASCII
+# letter or a digit an underscore, so a code point past U+FFFF
+# is two
+task crate-of
+  take name, like text
+  like text
+
+  flex kept, make list
+
+  walk split(to-lower-case(name), '')
+    take point
+    firm code, rune-code-at(point, 0)
+    fork
+      case
+        or
+          and is-minimum(code, 97), is-maximum(code, 122)
+          and is-minimum(code, 48), is-maximum(code, 57)
+
+        kept.push(point)
+      miss
+        kept.push('_')
+
+        case is-above(code, 65535)
+          kept.push('_')
+
+  back join(kept, '')
+
+# ---- the Rust cask's cargo project ----
+# the name a cargo dependency line declares (`name = ...` with
+# the name in `[A-Za-z0-9_-]`), or the empty text
+task dependency-name, mark private
+  take line, like text
+  like text
+
+  firm points, split(line, '')
+  flex end, 0
+
+  walk case
+    and
+      is-below(end, points.length)
+      or(is-word-code(code-of(points, end)), is-equal(code-of(points, end), 45))
+
+    save end, add(end, 1)
+
+  case is-equal(end, 0)
+    back ''
+
+  flex at, end
+
+  walk case, and(is-below(at, points.length), is-space(code-of(points, at)))
+    save at, add(at, 1)
+
+  case is-equal(code-of(points, at), 61)
+    back piece(points, 0, end)
+
+  back ''
+
+# The crates of the stdlib's own manifest an app's project
+# keeps: the `[dependencies]` table up to the next table, and of
+# it only what the emitted program and its shims reach
+# (`hyper::`, `tokio_rustls::`) and tokio, serde_json and serde,
+# which the runtime and the cask reach under other spellings. A
+# crate nothing names is compiled for nothing, and one of them
+# does not build on Windows on ARM at all. A line that names no
+# crate stays unless it is blank or a comment
+task cargo-dependencies
+  take manifest, like text
+  take source, like text
+  like text
+
+  firm tables, split(manifest, '[dependencies]')
+  flex table, ''
+
+  case is-above(tables.length, 1)
+    save table, get(split(get(tables, 1), '\n['), 0)
+
+  flex always, make list
+
+  always.push('tokio')
+  always.push('serde_json')
+  always.push('serde')
+
+  flex kept, make list
+
+  walk split(table, '\n')
+    take line
+    flex name, dependency-name(line)
+    fork
+      case is-absent(name)
+        firm bare, trimmed(line)
+
+        case and(not(starts-with(bare, '#')), is-present(bare))
+          kept.push(line)
+      miss
+        firm spelled, replace-all(name, '-', '_')
+
+        case or(contains(always, name), text-contains(source, '{spelled}::'))
+          kept.push(line)
+
+  back join(kept, '\n')
+
+# the manifest of the app's cargo project: the stdlib's crates it
+# reaches, SQLite for the database native, and each platform's
+# toolkit under its own `cfg`, so a project written on one
+# platform checks on any other. A Term raise is a Result and never
+# a panic, so a panic is a stop: aborting drops the unwinding
+# tables, and fat LTO runs across every crate (Build profile)
+task cargo-manifest
+  take crate, like text
+  take stdlib-manifest, like text
+  take source, like text
+  like text
+
+  firm dependencies, trimmed(cargo-dependencies(stdlib-manifest, source))
+  flex lines, make list
+
+  lines.push
+    '# GENERATED by term make. The app as a cargo project: the stdlib\'s crates, SQLite for the database native, and'
+  lines.push
+    '# the cask toolkit of each platform under its own cfg (deck/native/code/cask/rust/runtime/cask.rs).'
+  lines.push('[package]')
+  lines.push('name = "{crate}"')
+  lines.push('version = "0.1.0"')
+  lines.push('edition = "2021"')
+  lines.push('')
+  lines.push('[dependencies]')
+  lines.push(dependencies)
+  lines.push('rusqlite = \{ version = "0.44", features = ["bundled"] \}')
+  lines.push('')
+  lines.push('[target.\'cfg(target_os = "linux")\'.dependencies]')
+  lines.push('gtk4 = "0.9"')
+  lines.push('webkit6 = "0.4"')
+  lines.push('')
+  lines.push('[target.\'cfg(windows)\'.dependencies]')
+  lines.push
+    'windows = \{ version = "0.58", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi", "Win32_System_WinRT"] \}'
+  lines.push('webview2-com = "0.33"')
+  lines.push('')
+  lines.push('[profile.release]')
+  lines.push('opt-level = 3')
+  lines.push('lto = "fat"')
+  lines.push('codegen-units = 1')
+
+  # unwind, never abort: the job runtime carries a raise out of a
+  # job by unwinding (runtime/job.rs)
+  lines.push('panic = "unwind"')
+  lines.push('strip = true')
+  lines.push('')
+
+  back join(lines, '\n')
+
+# ---- the Swift program's driver line ----
+# the first word of each of the parameters `func boot(...)`
+# declares, its label: what comes before a space or a colon
+task boot-labels, mark private
+  take params, like text
+  like list, like text
+
+  flex labels, make list
+
+  walk split(params, ',')
+    take param
+    firm points, split(trimmed(param), '')
+    flex end, 0
+
+    walk case
+      and
+        is-below(end, points.length)
+        not(is-space(code-of(points, end)))
+        is-unequal(code-of(points, end), 58)
+
+      save end, add(end, 1)
+
+    case is-above(end, 0)
+      labels.push(piece(points, 0, end))
+
+  back labels
+
+# a driver's arguments, split at each comma outside quotes,
+# parentheses and brackets, each trimmed
+task boot-arguments, mark private
+  take text, like text
+  like list, like text
+
+  firm points, split(text, '')
+
+  flex found, make list
+  flex depth, 0
+  flex quoted, false
+  flex start, 0
+  flex at, 0
+
+  walk points
+    take one
+    firm code, rune-code-at(one, 0)
+    fork
+      case and(is-equal(code, 34), is-unequal(code-of(points, subtract(at, 1)), 92))
+        save quoted, not(quoted)
+      miss
+        fork
+          case and(not(quoted), or(is-equal(code, 40), is-equal(code, 91)))
+            save depth, add(depth, 1)
+          miss
+            fork
+              case and(not(quoted), or(is-equal(code, 41), is-equal(code, 93)))
+                save depth, subtract(depth, 1)
+              miss
+                case
+                  and
+                    not(quoted)
+                    is-equal(depth, 0)
+                    is-equal(code, 44)
+
+                  found.push(trimmed(piece(points, start, at)))
+
+                  save start, add(at, 1)
+
+    save at, add(at, 1)
+
+  case is-unequal(trimmed(text), '')
+    found.push(trimmed(piece(points, start, points.length)))
+
+  back found
+
+# Every argument of the line calling `boot` named by its label.
+# A Swift task's inputs are labeled by name, so the driver must
+# name each one, and the labels are read off the emitted `func
+# boot(...)`, so a driver written by position gets the entry's
+# own. A driver that already labels, a `boot` with none, or a
+# line that is not one call of `boot` is left as it is
+task label-boot
+  take driver, like text
+  take swift, like text
+  like text
+
+  # `\bfunc boot\(([^)]*)\)`: the parameters up to the first
+  # closing parenthesis
+  firm code, split(swift, '')
+  flex opened, word-start(code, 'func boot(', 0)
+
+  case is-below(opened, 0)
+    back driver
+
+  firm params-start, add(opened, 10)
+  flex params-end, params-start
+
+  walk case
+    and(is-below(params-end, code.length), is-unequal(code-of(code, params-end), 41))
+
+    save params-end, add(params-end, 1)
+
+  case not(is-below(params-end, code.length))
+    back driver
+
+  # `^(\s*)boot\((.*)\)\s*$`: white space, the call, its
+  # arguments on one line, and white space to the end
+  firm line, split(driver, '')
+  flex lead, 0
+
+  walk case, and(is-below(lead, line.length), is-space(code-of(line, lead)))
+    save lead, add(lead, 1)
+
+  case not(holds-at(line, lead, 'boot('))
+    back driver
+
+  firm inside, add(lead, 5)
+  flex last, subtract(line.length, 1)
+
+  walk case, and(is-minimum(last, inside), is-space(code-of(line, last)))
+    save last, subtract(last, 1)
+
+  case or(is-below(last, inside), is-unequal(code-of(line, last), 41))
+    back driver
+
+  flex at, inside
+
+  walk case, is-below(at, last)
+    firm point, code-of(line, at)
+
+    case
+      or
+        is-equal(point, 10)
+        is-equal(point, 13)
+        is-equal(point, 8232)
+        is-equal(point, 8233)
+
+      back driver
+
+    save at, add(at, 1)
+
+  # `^\s*[a-z][A-Za-z0-9]*\s*:`: the first argument already
+  # carries a label
+  firm given, piece(line, inside, last)
+  firm words, split(given, '')
+  flex step, 0
+
+  walk case, and(is-below(step, words.length), is-space(code-of(words, step)))
+    save step, add(step, 1)
+
+  firm first-code, code-of(words, step)
+
+  case and(is-minimum(first-code, 97), is-maximum(first-code, 122))
+    save step, add(step, 1)
+
+    walk case
+      and
+        is-below(step, words.length)
+        is-word-code(code-of(words, step))
+        is-unequal(code-of(words, step), 95)
+
+      save step, add(step, 1)
+
+    walk case, and(is-below(step, words.length), is-space(code-of(words, step)))
+      save step, add(step, 1)
+
+    case is-equal(code-of(words, step), 58)
+      back driver
+
+  firm labels, boot-labels(piece(code, params-start, params-end))
+
+  flex named, make list
+  flex index, 0
+
+  walk boot-arguments(given)
+    take argument
+    flex label, ''
+    case is-below(index, labels.length)
+      save label, get(labels, index)
+
+    fork
+      case and(is-present(label), is-unequal(label, '_'))
+        named.push('{label}: {argument}')
+      miss
+        named.push(argument)
+
+    save index, add(index, 1)
+
+  firm prefix, piece(line, 0, lead)
+  firm joined, join(named, ', ')
+
+  back '{prefix}boot({joined})'
+
+# `\bfunc boot\([^{]*\bthrows\b`: does a `func boot(` declare
+# `throws` before its body opens
+task boot-throws
+  take swift, like text
+  like boolean
+
+  firm code, split(swift, '')
+  flex opened, word-start(code, 'func boot(', 0)
+
+  walk case, is-minimum(opened, 0)
+    flex at, add(opened, 10)
+
+    walk case, and(is-below(at, code.length), is-unequal(code-of(code, at), 123))
+      case
+        and
+          holds-at(code, at, 'throws')
+          not(is-word-code(code-of(code, subtract(at, 1))))
+          not(is-word-code(code-of(code, add(at, 6))))
+
+        back true
+
+      save at, add(at, 1)
+
+    save opened, word-start(code, 'func boot(', add(opened, 1))
+
+  back false
+
+# The top-level Swift line calling the program's `boot`, its
+# arguments labeled. A `boot` that can raise is `throws` in
+# Swift, and the line calling it must say `try`: an error
+# reaching the top level ends the program with its message,
+# which is what a raise nothing caught means
+task driver-line
+  take driver, like text
+  take swift, like text
+  like text
+
+  firm labeled, label-boot(driver, swift)
+
+  case not(boot-throws(swift))
+    back labeled
+
+  # `^\s*try\b`
+  firm points, split(labeled, '')
+  flex at, 0
+
+  walk case, and(is-below(at, points.length), is-space(code-of(points, at)))
+    save at, add(at, 1)
+
+  case and(holds-at(points, at, 'try'), not(is-word-code(code-of(points, add(at, 3)))))
+    back labeled
+
+  back 'try {labeled}'
+
+# ---- devices ----
+# the first device `adb devices` lists as ready, a line of two
+# words the second of which is `device`, after the heading line,
+# or the empty text
+task ready-serial
+  take listed, like text
+  like text
+
+  flex index, 0
+
+  walk split(listed, '\n')
+    take line
+
+    case is-above(index, 0)
+      firm points, split(trimmed(line), '')
+      flex words, make list
+      flex word, make list
+
+      walk points
+        take point
+
+        fork
+          case is-space(rune-code-at(point, 0))
+            case is-above(word.length, 0)
+              words.push(join(word, ''))
+
+              save word, make list
+          miss
+            word.push(point)
+
+      case is-above(word.length, 0)
+        words.push(join(word, ''))
+
+      case and(is-equal(words.length, 2), is-equal(get(words, 1), 'device'))
+        back get(words, 0)
+
+    save index, add(index, 1)
+
+  back ''
+
+# the iPhone a cask runs on, of the simulators listed: the one
+# booted, else the first, else -1
+task phone-of
+  take names, like list, like text
+  take states, like list, like text
+  like number
+
+  flex first, -1
+  flex index, 0
+
+  walk names
+    take name
+
+    case starts-with(name, 'iPhone')
+      case is-equal(get(states, index), 'Booted')
+        back index
+
+      case is-below(first, 0)
+        save first, index
+
+    save index, add(index, 1)
+
+  back first
+
+# ---- the manifests ----
+form usage-text
+  link key, like text
+  link said, like text
+
+form usage-update
+  link missing, like number
+  link text, like text
+
+task usage-lines, mark private
+  take usage, like list, like usage-text
+  like text
+
+  flex lines, make list
+
+  walk usage
+    take one
+    firm key, one.key
+    firm said, one.said
+
+    lines.push('\<key>{key}\</key><string>{said}\</string>')
+
+  back join(lines, '')
+
+# the usage strings an Info.plist written before its program was
+# compiled still lacks, added before its end. A key the plist
+# already carries is left as it is
+task usage-added
+  take plist, like text
+  take usage, like list, like usage-text
+  like usage-update
+
+  flex missing, make list
+
+  walk usage
+    take one
+    firm key, one.key
+    case not(text-contains(plist, '\<key>{key}\</key>'))
+      missing.push(one)
+
+  flex text, plist
+
+  case is-above(missing.length, 0)
+    firm added, usage-lines(missing)
+    save text, replace(plist, '\</dict></plist>', '{added}\</dict></plist>')
+
+  back
+    make usage-update
+      bind missing, missing.length
+      bind text, text
+
+task plist-head, mark private
+  take name, like text
+  take identifier, like text
+  take version, like text
+  like list, like text
+
+  flex lines, make list
+
+  lines.push('\<?xml version="1.0" encoding="UTF-8"?>')
+  lines.push
+    '\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+  lines.push('\<plist version="1.0"><dict>')
+  lines.push('\<key>CFBundleName</key><string>{name}\</string>')
+  lines.push('\<key>CFBundleDisplayName</key><string>{name}\</string>')
+  lines.push('\<key>CFBundleExecutable</key><string>{name}\</string>')
+  lines.push('\<key>CFBundleIdentifier</key><string>{identifier}\</string>')
+  lines.push('\<key>CFBundlePackageType</key><string>APPL</string>')
+  lines.push('\<key>CFBundleShortVersionString</key><string>{version}\</string>')
+  lines.push('\<key>CFBundleVersion</key><string>{version}\</string>')
+
+  back lines
+
+# the Info.plist of the `.app` layout AppKit expects, so the
+# process gets a Dock icon and a menu bar of its own
+task macos-plist
+  take name, like text
+  take identifier, like text
+  take version, like text
+  like text
+
+  firm lines, plist-head(name, identifier, version)
+  firm minimum, minimum-of('macos')
+
+  lines.push('\<key>LSMinimumSystemVersion</key><string>{minimum}\</string>')
+  lines.push('\<key>NSHighResolutionCapable</key><true/>')
+  lines.push('\</dict></plist>')
+  lines.push('')
+
+  back join(lines, '\n')
+
+# The Info.plist of the flat `.app` iOS expects. Portrait and
+# both landscapes, as an iPhone app is by default: a Term app
+# reads its width as a signal and adapts. An empty launch screen
+# dictionary is what tells iOS the app is built for the full
+# display. The usage strings its device capabilities need, since
+# iOS ends an app that asks for a privacy grant without one
+task ios-plist
+  take name, like text
+  take identifier, like text
+  take version, like text
+  take usage, like list, like usage-text
+  like text
+
+  firm lines, plist-head(name, identifier, version)
+  firm minimum, minimum-of('ios')
+
+  lines.push('\<key>MinimumOSVersion</key><string>{minimum}\</string>')
+  lines.push('\<key>LSRequiresIPhoneOS</key><true/>')
+  lines.push
+    '\<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>'
+  lines.push
+    '\<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>'
+  lines.push('\<key>UIRequiresFullScreen</key><true/>')
+  lines.push('\<key>UILaunchScreen</key><dict/>')
+
+  walk usage
+    take one
+    firm key, one.key
+    firm said, one.said
+
+    lines.push('\<key>{key}\</key><string>{said}\</string>')
+
+  lines.push('\</dict></plist>')
+  lines.push('')
+
+  back join(lines, '\n')
+
+# The simulator's entitlements, as a simulator build Xcode makes
+# with no team carries them: the app's identifier and its own
+# keychain group under a placeholder team prefix. Without them
+# the simulator's Keychain refuses every secret
+task simulator-entitlements
+  take identifier, like text
+  like text
+
+  firm prefixed, 'SIMULATOR0.{identifier}'
+  firm head
+    '\<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+  firm body
+    '\<key>application-identifier</key><string>{prefixed}\</string><key>keychain-access-groups</key><array><string>{prefixed}\</string></array></dict></plist>\n'
+
+  back '{head}{body}'
+
+# The AndroidManifest.xml of the APK, the permissions its device
+# capabilities need among it. No action bar: the page owns the
+# whole screen, the way it does on every other platform. Every
+# device trait change is handled in place, since Android
+# otherwise destroys the Activity, and the running program with
+# it, to apply a dark mode or a font size
+task android-manifest
+  take name, like text
+  take identifier, like text
+  take version, like text
+  take permissions, like list, like text
+  like text
+
+  firm minimum, minimum-of('android')
+  flex lines, make list
+
+  lines.push('\<?xml version="1.0" encoding="utf-8"?>')
+  lines.push
+    '\<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{identifier}" android:versionCode="1" android:versionName="{version}">'
+  lines.push
+    '  <uses-sdk android:minSdkVersion="{minimum}" android:targetSdkVersion="36" />'
+  lines.push('  <uses-permission android:name="android.permission.INTERNET" />')
+
+  walk permissions
+    take one
+    lines.push(one)
+
+  lines.push
+    '  <application android:label="{name}" android:usesCleartextTraffic="true" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">'
+  lines.push
+    '    <activity android:name=".TermActivity" android:exported="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode|fontScale|density">'
+  lines.push('      <intent-filter>')
+  lines.push('        <action android:name="android.intent.action.MAIN" />')
+  lines.push('        <category android:name="android.intent.category.LAUNCHER" />')
+  lines.push('      </intent-filter>')
+  lines.push('    </activity>')
+  lines.push('  </application>')
+  lines.push('\</manifest>')
+  lines.push('')
+
+  back join(lines, '\n')
+
+# the page's index.html, which loads its bundle as a module
+task page-html
+  take title, like text
+  like text
+
+  flex lines, make list
+
+  lines.push('\<!doctype html>')
+  lines.push
+    '\<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title}\</title>'
+  lines.push
+    '\<style>body\{font:16px system-ui;margin:24px\}input,textarea,button\{font:inherit;display:block;margin:8px 0\}</style>'
+  lines.push
+    '\</head><body><script type="module" src="./app.js"></script></body></html>'
+
+  back join(lines, '\n')

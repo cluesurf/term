@@ -1,6 +1,6 @@
 // Cryptography runtime over javax.crypto and java.security (built into the JDK).
 // Fully qualified (no top-level imports) so the file can be prepended as a runtime prelude.
-// Reached only through @term/base/cryptography/*.
+// Reached only through @fate/base/cryptography/*.
 object cryptography {
     private fun standardName(algorithm: String): String = when (algorithm) {
         "sha256" -> "SHA-256"

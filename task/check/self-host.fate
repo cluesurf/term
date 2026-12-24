@@ -1,0 +1,402 @@
+# Self-host parity gate: collects every identifier in the real
+# repository corpus through the compiler's own parser (never a regex
+# on Term syntax) and verifies exact agreement between the TypeScript
+# emitter's name helpers (`@fate/compiler/compile/typescript/names`) and the
+# standalone Term name helpers (`@fate/compiler/term/name`), plus
+# runtime shim availability (`@/task/pair/load`).
+#
+# Pure Term port of task/fate/self-host.ts.
+#
+# Run:
+#   term run task/check/self-host.term -- self-host [--verbose] [--limit 200]
+
+load @fate/base/console
+  find log
+
+load @fate/base/file/blocking
+  find entry-kind
+  find exists, name path-exists
+  find list, name list-directory
+  find read, name read-file
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort, name sort-list
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/pattern
+  find matches
+  find pattern
+
+load @fate/base/process
+  find exit
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find pad-right
+  find split
+
+load @fate/compiler/compile/typescript/names
+  find to-camel, name ts-to-camel
+  find to-constant, name ts-to-constant
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find node
+  find parse
+  find render-head
+
+load @fate/compiler/term/name
+  find to-camel, name term-to-camel
+  find to-constant, name term-to-constant
+
+load @/task/lib/root
+  find term-root
+
+load @/task/pair/load
+  find available-shims
+
+form pair-tally
+  mark shared
+  link checked, like number
+  link differed, like number
+
+task is-skipped-folder
+  mark private
+  take folder-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(folder-name, 'host')
+      is-equal(folder-name, 'link')
+      is-equal(folder-name, 'node_modules')
+      is-equal(folder-name, '.base')
+
+task walk-corpus-files
+  mark private
+  take directory-path, like text
+  take output-files, like list, like text
+
+  firm draft-term, path-join(directory-path, 'draft.term')
+  firm draft-tree, path-join(directory-path, 'draft.tree')
+
+  case or(path-exists(draft-term), path-exists(draft-tree))
+    back
+
+  flex entries, like list, like text
+    make list
+  flex folder-flags
+    like hash
+      like text
+      like boolean
+    make hash
+
+  fork
+    mark unsafe
+
+    walk list-directory(directory-path)
+      take entry
+
+      sift entry.kind
+        case link
+          firm skip-symlink, 0
+        case directory
+          case not(is-skipped-folder(entry.name))
+            entries.push(entry.name)
+            folder-flags.set(entry.name, true)
+        case file
+          firm is-source, or(ends-with(entry.name, '.term'), ends-with(entry.name, '.tree'))
+
+          case is-source
+            entries.push(entry.name)
+            folder-flags.set(entry.name, false)
+        case other
+          firm skip-other, 0
+
+  halt take
+    take ignored
+    back
+
+  firm sorted-entries, sort-list(entries, from-texts)
+
+  walk sorted-entries
+    take entry-name
+
+    firm full-path, path-join(directory-path, entry-name)
+
+    fork
+      case folder-flags.get-or(entry-name, false)
+        walk-corpus-files(full-path, output-files)
+      miss
+        output-files.push(full-path)
+
+task collect-tree-files
+  mark private
+  take repository-root, like text
+  like list, like text
+
+  firm deck-directory, path-join(repository-root, 'deck')
+  flex found-files, like list, like text
+    make list
+
+  case not(path-exists(deck-directory))
+    back found-files
+
+  flex package-names, like list, like text
+    make list
+
+  walk list-directory(deck-directory)
+    take entry
+
+    sift entry.kind
+      case directory
+        package-names.push(entry.name)
+      miss
+        firm ignored, 0
+
+  firm sorted-packages, sort-list(package-names, from-texts)
+
+  walk sorted-packages
+    take package-name
+
+    firm code-directory, path-join(path-join(deck-directory, package-name), 'code')
+
+    case path-exists(code-directory)
+      walk-corpus-files(code-directory, found-files)
+
+  back found-files
+
+task collect-node-names
+  mark private
+  take current, like node
+  take kebab-pattern, like pattern
+  take snake-pattern, like pattern
+  take seen
+    like hash
+      like text
+      like boolean
+
+  sift current
+    case name
+      firm rendered, render-head(current)
+
+      case and(is-present(rendered), not(text-contains(rendered, '{')))
+        walk split(rendered, '/')
+          take part
+
+          firm matches-identifier
+            or
+              matches(kebab-pattern, part)
+              matches(snake-pattern, part)
+
+          case matches-identifier
+            seen.set(part, true)
+
+    case group
+      take nodes
+
+      walk nodes
+        take child
+
+        collect-node-names
+          bind current, child
+          bind kebab-pattern, kebab-pattern
+          bind snake-pattern, snake-pattern
+          bind seen, seen
+
+    miss
+      firm ignored, 0
+
+task collect-corpus-names
+  mark private
+  take repository-root, like text
+  like list, like text
+
+  firm kebab-pattern
+    make pattern
+      bind text, '^[a-z][a-z0-9-]*$'
+  firm snake-pattern
+    make pattern
+      bind text, '^[a-z][a-z0-9_]*$'
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk collect-tree-files(repository-root)
+    take file-path
+
+    fork
+      mark unsafe
+
+      firm source-text, read-file(file-path)
+      firm parsed
+        parse
+          make token-source
+            bind file, file-path
+            bind text, source-text
+
+      case parsed.ok
+        sift parsed.tree
+          case root
+            take nodes
+
+            walk nodes
+              take top-node
+
+              collect-node-names
+                bind current, top-node
+                bind kebab-pattern, kebab-pattern
+                bind snake-pattern, snake-pattern
+                bind seen, seen
+
+    halt take
+      take ignored
+      firm parse-skipped, 0
+
+  back sort-list(seen.keys(), from-texts)
+
+task compare-pairing
+  mark private
+  take tally, like pair-tally
+  take pair-name, like text
+  take inputs, like list, like text
+  take first-function
+    like task
+      take input, like text
+      like text
+  take second-function
+    like task
+      take input, like text
+      like text
+  take verbose, like boolean
+
+  flex mismatch-count, 0
+  flex shown, like list, like text
+    make list
+  flex max-shown, 10
+
+  case verbose
+    save max-shown, 10000
+
+  walk inputs
+    take word
+
+    firm left-value, first-function(word)
+    firm right-value, second-function(word)
+
+    save tally.checked, add(tally.checked, 1)
+
+    case is-unequal(left-value, right-value)
+      save mismatch-count, add(mismatch-count, 1)
+      save tally.differed, add(tally.differed, 1)
+
+      case is-below(shown.length, max-shown)
+        shown.push('      {word}\n        ts-names:   {left-value}\n        term-names: {right-value}')
+
+  flex status-badge, 'ok  '
+
+  case is-above(mismatch-count, 0)
+    save status-badge, 'FAIL'
+
+  firm padded-name
+    pad-right
+      bind value, pair-name
+      bind length, 14
+      bind fill, ' '
+
+  log '  {status-badge} {padded-name} {inputs.length} inputs, {mismatch-count} differ'
+
+  walk shown
+    take detail
+
+    log detail
+
+task run-self-host
+  take verbose, like boolean
+  take limit, like number
+
+  firm repository-root, term-root()
+  firm node-shims, available-shims('node')
+  firm tally
+    make pair-tally
+      bind checked, 0
+      bind differed, 0
+
+  save tally.checked, add(tally.checked, 1)
+
+  fork
+    case is-above(node-shims.length, 0)
+      log '  ok   runtime-shims  {node-shims.length} node shims present'
+    miss
+      save tally.differed, add(tally.differed, 1)
+      log '  FAIL runtime-shims  no node runtime shims found'
+
+  firm all-names, collect-corpus-names(repository-root)
+  flex selected, like list, like text
+    make list
+
+  fork
+    case is-above(limit, 0)
+      flex index, 0
+
+      walk all-names
+        take word
+
+        case is-minimum(index, limit)
+          halt
+
+        selected.push(word)
+        save index, add(index, 1)
+    miss
+      save selected, all-names
+
+  compare-pairing
+    bind tally, tally
+    bind pair-name, 'to-camel'
+    bind inputs, selected
+    bind first-function, ts-to-camel
+    bind second-function, term-to-camel
+    bind verbose, verbose
+  compare-pairing
+    bind tally, tally
+    bind pair-name, 'to-constant'
+    bind inputs, selected
+    bind first-function, ts-to-constant
+    bind second-function, term-to-constant
+    bind verbose, verbose
+
+  firm passed-count, subtract(tally.checked, tally.differed)
+
+  log ''
+  log 'term self-host: {passed-count} pass, {tally.differed} fail  (3 paired over the real corpus)'
+
+  case is-above(tally.differed, 0)
+    exit 1
+
+# Verify compiler self-hosting identifier parity across the real corpus
+hook self-host
+  # Print every mismatch rather than the first ten
+  take verbose
+    like boolean
+    bind code false
+
+  # Cap corpus input count for faster local iterations (0 runs all)
+  take limit
+    like number
+    bind 0
+
+  task run-self-host

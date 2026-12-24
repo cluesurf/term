@@ -1,4 +1,4 @@
-// The whole-folder remove of @term/base/file/remove for the rust target, over `std::fs`, never awaiting. It answers a
+// The whole-folder remove of @fate/base/file/remove for the rust target, over `std::fs`, never awaiting. It answers a
 // list of text, the refusal (refusal.rs: the code name, empty when carried out, the step and the host text) and the
 // path the step named, which the public module raises as `failure` worded in Term (term/compiler decision 021 points
 // 2, 4 and 1b).

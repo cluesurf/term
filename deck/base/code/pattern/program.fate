@@ -1,0 +1,741 @@
+# A parsed pattern compiled to a program both fast tiers run:
+# ./pike.term (linear time) and ./back.term (backtracking with a
+# budget). One program, so the two cannot disagree about what
+# was compiled.
+#
+# A program is PARTS: the pattern itself, and one more for each
+# lookaround body (once forwards, once backwards) and each
+# atomic group. Each part is a run of instructions ending in
+# MATCH. An instruction is three numbers, `op`, `a` and `b`:
+#
+#   0 MATCH                 the part matched
+#   1 CHAR   a=code point   consume exactly it
+#   2 SET    a=set          consume one code point of sets[a]
+# 3 SPLIT a, b go on at a, and failing that at b (the order is
+# the priority)
+#   4 JUMP   a              go on at a
+#   5 SAVE   a=slot         the slot takes the position
+#   6 EDGE   a=kind         the position passes the edge test (./node.term's kinds)
+# 7 LOOK a=look, b=slot the lookaround holds here; b, when not
+# -1, takes the position, so the groups inside a positive
+# lookaround can be filled in once the match is known
+#   8 REFER  a=group, b=1 for `i`   consume the text the group holds
+# 9 ATOM a=atom the atomic group's part, its first match taken
+# and never revisited 10 CLEAR a, b slots a to b, both included,
+# are unset (-1): the groups of a repetition's body 11 MARK
+# a=slot the slot takes the position, at the start of an
+# iteration 12 CHECK a=slot fail when the position is where the
+# iteration started: an empty iteration is not taken
+#
+# A part runs forwards, or backwards (a lookbehind body, read
+# right to left). Slots: two per group, group 0 the whole match,
+# then the registers MARK and LOOK write.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/pattern/node
+  find piece
+  find refuse-pattern
+
+load @fate/base/pattern/set
+  find put-number
+  find number-at
+  find set-size
+  find range-set
+  find merge-sets
+  find last-code-point
+
+load @fate/base/pattern/syntax
+  find parsed
+
+form program
+  link ops, like list, like number
+  link a, like list, like number
+  link b, like list, like number
+  # each part's first instruction, and whether it runs backwards
+  # (1) or forwards (0)
+  link part-entry, like list, like number
+  link part-backward, like list, like number
+  link sets, like list, like list, like number
+  # per lookaround, seven numbers: its forward part, its
+  # backward part, behind (1/0), negate (1/0), the slot its LOOK
+  # writes (-1 for none), and the lowest and highest group
+  # inside it (0 and -1 for none)
+  link looks, like list, like number
+  # per atomic group, its part
+  link atoms, like list, like number
+  link groups, like number
+  # every code point a match of the pattern can begin with, when
+  # the pattern cannot match the empty text: a search starts no
+  # thread at a position whose code point is outside it. Empty
+  # when nothing can be skipped
+  link starts, like list, like number
+  # the next free slot; the program's slot count when compiling
+  # is done
+  link slots, like list, like number
+
+firm op-match, 0
+
+firm op-char, 1
+
+firm op-set, 2
+
+firm op-split, 3
+
+firm op-jump, 4
+
+firm op-save, 5
+
+firm op-edge, 6
+
+firm op-look, 7
+
+firm op-refer, 8
+
+firm op-atom, 9
+
+firm op-clear, 10
+
+firm op-mark, 11
+
+firm op-check, 12
+
+# the largest program a pattern may compile to; a counted
+# repetition is written out, so {1000}{1000} would not fit
+firm most-instructions, 200000
+
+task emit
+  take g, like program
+  take op, like number
+  take a, like number
+  take b, like number
+  like number
+
+  firm at, g.ops.length
+
+  case is-minimum(at, most-instructions)
+    refuse-pattern(0, 'the pattern compiles to more than 200000 instructions')
+
+  firm ops, g.ops
+  firm as, g.a
+  firm bs, g.b
+
+  ops.push(op)
+  as.push(a)
+  bs.push(b)
+
+  back at
+
+task patch-a
+  take g, like program
+  take at, like number
+  take value, like number
+  like number
+
+  firm as, g.a
+
+  case and(is-minimum(at, 0), is-below(at, as.length))
+    put-number(as, at, value)
+
+  back at
+
+task patch-b
+  take g, like program
+  take at, like number
+  take value, like number
+  like number
+
+  firm bs, g.b
+
+  case and(is-minimum(at, 0), is-below(at, bs.length))
+    put-number(bs, at, value)
+
+  back at
+
+task here
+  take g, like program
+  like number
+
+  back g.ops.length
+
+task new-slot
+  take g, like program
+  like number
+
+  firm slots, g.slots
+  firm at, number-at(slots, 0, 0)
+
+  put-number(slots, 0, add(at, 1))
+  back at
+
+task slot-count
+  take g, like program
+  like number
+
+  back number-at(g.slots, 0, 0)
+
+# whether a piece can match the empty text
+task can-be-empty
+  take p, like piece
+  like boolean
+
+  sift p
+    case blank
+      back true
+    case letter
+      back false
+    case ranges
+      back false
+    case edge
+      back true
+
+    case chain
+      walk parts
+        take site, name part
+
+        case not(can-be-empty(part))
+          back false
+
+      back true
+
+    case choice
+      walk parts
+        take site, name part
+
+        case can-be-empty(part)
+          back true
+
+      back false
+
+    case loop
+      case is-equal(least, 0)
+        back true
+
+      back can-be-empty(body)
+    case group
+      back can-be-empty(body)
+    case atom
+      back can-be-empty(body)
+    case look
+      back true
+    case refer
+      back true
+
+# the code points a piece can begin with. A lookaround, an edge
+# or a back reference begins with nothing it consumes, so they
+# add nothing (the callers that need certainty also refuse those
+# pieces)
+task first-set
+  take p, like piece
+  like list, like number
+
+  flex none, make list
+
+  sift p
+    case blank
+      back none
+    case letter
+      back range-set(point, point)
+    case ranges
+      back set
+    case edge
+      back none
+
+    case chain
+      flex out, make list
+
+      walk parts
+        take site, name part
+        save out, merge-sets(out, first-set(part))
+        case not(can-be-empty(part))
+          back out
+
+      back out
+
+    case choice
+      flex out, make list
+
+      walk parts
+        take site, name part
+        save out, merge-sets(out, first-set(part))
+
+      back out
+
+    case loop
+      back first-set(body)
+    case group
+      back first-set(body)
+    case atom
+      back first-set(body)
+    case look
+      back none
+    case refer
+      back range-set(0, last-code-point)
+
+# the code points a match can begin with, for the search to skip
+# every other start: `first-set` when the pattern cannot match
+# the empty text, since a match then consumes its first code
+# point at its start, and a lookaround or an edge before it
+# consumes nothing. Empty (skip nothing) when the pattern can
+# match the empty text, which can begin anywhere, or when the
+# set is every code point, which skips nothing and costs a
+# lookup
+task start-set
+  take p, like piece
+  like list, like number
+
+  flex none, make list
+
+  case can-be-empty(p)
+    back none
+
+  firm starts, first-set(p)
+
+  case is-equal(set-size(starts), add(last-code-point, 1))
+    back none
+
+  back starts
+
+# the lowest and highest group index inside a piece, (0, -1) for
+# none
+task group-range
+  take p, like piece
+  like list, like number
+
+  flex out, make list
+
+  out.push(0)
+  out.push(-1)
+  widen-group-range(p, out)
+
+  back out
+
+task widen-group-range
+  take p, like piece
+  take out, like list, like number
+  like number
+
+  sift p
+    case group
+      firm low, number-at(out, 0, 0)
+      firm high, number-at(out, 1, -1)
+
+      case or(is-below(high, 0), is-below(index, low))
+        put-number(out, 0, index)
+
+      case is-above(index, high)
+        put-number(out, 1, index)
+
+      widen-group-range(body, out)
+
+    case chain
+      walk parts
+        take site, name part
+        widen-group-range(part, out)
+    case choice
+      walk parts
+        take site, name part
+        widen-group-range(part, out)
+    case loop
+      widen-group-range(body, out)
+    case atom
+      widen-group-range(body, out)
+    case look
+      widen-group-range(body, out)
+    case blank
+      back 0
+    case letter
+      back 0
+    case ranges
+      back 0
+    case edge
+      back 0
+    case refer
+      back 0
+
+  back 0
+
+# whether the program tests a word boundary anywhere, so a
+# matcher needs the word characters
+task uses-word-edge
+  take g, like program
+  like boolean
+
+  flex k, 0
+
+  walk case, is-below(k, g.ops.length)
+    case
+      and
+        is-equal(number-at(g.ops, k, -1), op-edge)
+        is-minimum(number-at(g.a, k, 0), 4)
+
+      back true
+    save k, add(k, 1)
+
+  back false
+
+# compile a parsed pattern
+task compile-pattern
+  take source, like parsed
+  like program
+
+  flex slots, make list
+
+  # group 0 and every group the pattern opens take two slots
+  # each; registers come after
+  slots.push(multiply(add(source.groups, 1), 2))
+
+  firm g
+    make program
+      bind ops, make list
+      bind a, make list
+      bind b, make list
+      bind part-entry, make list
+      bind part-backward, make list
+      bind sets, make list
+      bind looks, make list
+      bind atoms, make list
+      bind groups, source.groups
+      bind starts, start-set(source.root)
+      bind slots, slots
+
+  # part 0, the pattern: group 0 around it
+  firm entries, g.part-entry
+  firm ways, g.part-backward
+
+  entries.push(0)
+  ways.push(0)
+  emit(g, op-save, 0, 0)
+  compile-piece(g, source.root, false)
+  emit(g, op-save, 1, 0)
+  emit(g, op-match, 0, 0)
+
+  back g
+
+# a piece compiled as a part of its own, in the direction given;
+# answers the part's index
+task compile-part
+  take g, like program
+  take p, like piece
+  take backward, like boolean
+  like number
+
+  # a part is compiled after the instructions that jump into it,
+  # so it goes at the end and is reached only by index
+  firm index, g.part-entry.length
+  firm entries, g.part-entry
+  firm ways, g.part-backward
+
+  entries.push(here(g))
+
+  fork
+    case backward
+      ways.push(1)
+    miss
+      ways.push(0)
+
+  compile-piece(g, p, backward)
+  emit(g, op-match, 0, 0)
+
+  back index
+
+# compile a piece into the current part. Parts referred to by a
+# LOOK or ATOM cannot be compiled in the middle of the current
+# one, so they are compiled into a list of their own first and
+# appended: see `compile-nested`
+task compile-piece
+  take g, like program
+  take p, like piece
+  take backward, like boolean
+  like number
+
+  sift p
+    case blank
+      back 0
+    case letter
+      emit(g, op-char, point, 0)
+    case ranges
+      firm sets, g.sets
+      firm at, sets.length
+
+      sets.push(set)
+      emit(g, op-set, at, 0)
+    case edge
+      emit(g, op-edge, kind, 0)
+
+    case chain
+      firm count, parts.length
+      flex k, 0
+
+      walk case, is-below(k, count)
+        fall call subtract(read(count), read k)
+        flex which, k
+        case backward
+          save which, subtract(subtract(count, 1), k)
+        compile-piece(g, piece-at(parts, which), backward)
+        save k, add(k, 1)
+
+    case choice
+      # SPLIT to each alternative in turn; each jumps past the
+      # rest when it is done
+      flex jumps, make list
+      firm count, parts.length
+      flex k, 0
+
+      walk case, is-below(k, count)
+        fall call subtract(read(count), read k)
+        firm part, piece-at(parts, k)
+        fork
+          case is-below(k, subtract(count, 1))
+            firm split, emit(g, op-split, 0, 0)
+
+            patch-a(g, split, here(g))
+            compile-piece(g, part, backward)
+            jumps.push(emit(g, op-jump, 0, 0))
+            patch-b(g, split, here(g))
+          miss
+            compile-piece(g, part, backward)
+        save k, add(k, 1)
+
+      firm end, here(g)
+
+      walk jumps
+        take site, name at
+        patch-a(g, at, end)
+
+    case group
+      firm first, multiply(index, 2)
+      firm last, add(first, 1)
+
+      fork
+        case backward
+          emit(g, op-save, last, 0)
+          compile-piece(g, body, backward)
+          emit(g, op-save, first, 0)
+        miss
+          emit(g, op-save, first, 0)
+          compile-piece(g, body, backward)
+          emit(g, op-save, last, 0)
+
+    case loop
+      case possessive
+        # possessive is an atomic group around the greedy
+        # repetition
+        back
+          compile-piece g
+            make atom
+              bind body
+                make loop
+                  bind body, body
+                  bind least, least
+                  bind most, most
+                  bind greedy, true
+                  bind possessive, false
+            backward
+
+      compile-loop(g, body, least, most, greedy, backward)
+
+    case atom
+      firm part, compile-nested(g, body, backward)
+      firm atoms, g.atoms
+      firm at, atoms.length
+
+      atoms.push(part)
+      emit(g, op-atom, at, 0)
+
+    case look
+      firm forward, compile-nested(g, body, false)
+      firm reverse, compile-nested(g, body, true)
+      firm range, group-range(body)
+      flex stamp, -1
+
+      case
+        and
+          not(negate)
+          is-minimum(number-at(range, 1, -1), 1)
+
+        save stamp, new-slot(g)
+
+      firm looks, g.looks
+      firm at, divide(looks.length, 7)
+
+      looks.push(forward)
+      looks.push(reverse)
+
+      fork
+        case behind
+          looks.push(1)
+        miss
+          looks.push(0)
+
+      fork
+        case negate
+          looks.push(1)
+        miss
+          looks.push(0)
+
+      looks.push(stamp)
+      looks.push(number-at(range, 0, 0))
+      looks.push(number-at(range, 1, -1))
+      emit(g, op-look, at, stamp)
+
+    case refer
+      flex folded, 0
+
+      case read fold
+        save folded, 1
+
+      emit(g, op-refer, index, folded)
+
+  back 0
+
+task piece-at
+  take parts, like list, like piece
+  take k, like number
+  like piece
+
+  case and(is-minimum(k, 0), is-below(k, parts.length))
+    back read parts.{k}
+
+  back make blank
+
+# a body compiled as a part of its own, while the current part
+# is in the middle of being written. The current part's
+# instructions continue after it, so it is jumped over: JUMP
+# past, the part, then the current part goes on
+task compile-nested
+  take g, like program
+  take body, like piece
+  take backward, like boolean
+  like number
+
+  firm over, emit(g, op-jump, 0, 0)
+  firm part, compile-part(g, body, backward)
+
+  patch-a(g, over, here(g))
+  back part
+
+# one iteration of a repetition: its groups cleared, and (when
+# it may match empty and is not mandatory) the empty iteration
+# refused
+task compile-iteration
+  take g, like program
+  take body, like piece
+  take backward, like boolean
+  take optional, like boolean
+  take range, like list, like number
+  like number
+
+  firm low, number-at(range, 0, 0)
+  firm high, number-at(range, 1, -1)
+
+  case is-minimum(high, 1)
+    emit(g, op-clear, multiply(low, 2), add(multiply(high, 2), 1))
+
+  firm guard, and(optional, can-be-empty(body))
+  flex mark, -1
+
+  case guard
+    save mark, new-slot(g)
+
+    emit(g, op-mark, read(mark), 0)
+
+  # the registers the body allocates are cleared too, so a
+  # lookaround's position from an earlier iteration is not taken
+  # for this one's
+  firm registers-from, slot-count(g)
+  firm clear-at, emit(g, op-jump, 0, 0)
+
+  compile-piece(g, body, backward)
+
+  firm registers-to, slot-count(g)
+
+  fork
+    case is-above(registers-to, registers-from)
+      # the JUMP placeholder becomes the CLEAR of the body's
+      # registers
+      firm ops, g.ops
+
+      put-number(ops, clear-at, op-clear)
+      patch-a(g, clear-at, registers-from)
+      patch-b(g, clear-at, subtract(registers-to, 1))
+    miss
+      patch-a(g, clear-at, add(clear-at, 1))
+
+  case guard
+    emit(g, op-check, read(mark), 0)
+
+  back 0
+
+task compile-loop
+  take g, like program
+  take body, like piece
+  take least, like number
+  take most, like number
+  take greedy, like boolean
+  take backward, like boolean
+  like number
+
+  firm range, group-range(body)
+  flex k, 0
+
+  walk case, is-below(k, least)
+    fall call subtract(read(least), read k)
+    compile-iteration(g, body, backward, false, range)
+    save k, add(k, 1)
+
+  case is-below(most, 0)
+    # unbounded: L: SPLIT body, exit / body / JUMP L
+    firm top, emit(g, op-split, 0, 0)
+    firm inside, here(g)
+
+    compile-iteration(g, body, backward, true, range)
+    emit(g, op-jump, top, 0)
+
+    firm exit, here(g)
+
+    fork
+      case greedy
+        patch-a(g, top, inside)
+        patch-b(g, top, exit)
+      miss
+        patch-a(g, top, exit)
+        patch-b(g, top, inside)
+
+    back 0
+
+  # bounded: each optional iteration is a SPLIT to it or to the
+  # common exit
+  flex splits, make list
+  save k, least
+
+  walk case, is-below(k, most)
+    fall call subtract(read(most), read k)
+    firm split, emit(g, op-split, 0, 0)
+    splits.push(split)
+    firm inside, here(g)
+    fork
+      case greedy
+        patch-a(g, split, inside)
+      miss
+        patch-b(g, split, inside)
+    compile-iteration(g, body, backward, true, range)
+    save k, add(k, 1)
+
+  firm exit, here(g)
+
+  walk splits
+    take site, name split
+
+    fork
+      case greedy
+        patch-b(g, split, exit)
+      miss
+        patch-a(g, split, exit)
+
+  back 0

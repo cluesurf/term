@@ -1,0 +1,536 @@
+# Linker Safe Identical Code Folding (Safe ICF) for `@fate/machine`.
+#
+# Clean-room implementation following Tallam et al. (GCC Summit 2010):
+#
+#   1. Detects address-taken functions (any function referenced by a
+#      non-call relocation such as `adrp21`, `rip32`, `abs64`,
+#      `aarch64-adr-21`, `x86-64-absolute-64`, or explicitly marked
+#      `address-taken` / `pinned`) and excludes them from merging so
+#      function pointer identity (`fn_a == fn_b`) is never violated.
+#   2. Normalizes each eligible function's machine bytes (masking
+#      relocation operand fields) together with its relocation table
+#      (normalizing self-recursive calls to `<self>` and already-folded
+#      targets through the equivalence map) and computes a deterministic
+#      SHA-256 fingerprint via `@fate/base/cryptography/digest`.
+#   3. Verifies exact masked-byte and normalized-relocation equality on
+#      fingerprint matches (zero hash-collision risk) and iterates to a
+#      fixed point so mutually equivalent call chains fold transitively.
+#   4. Redirects all call relocations in kept units to their canonical
+#      folded symbol and reports exact `folded-count` and `bytes-saved`.
+
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/cryptography/digest
+  find sha256-sync
+
+load @fate/base/hash
+  find get-or
+  find hash
+
+load @fate/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u32-le
+  find write-u8
+  find write-utf8
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-text
+
+load @fate/base/list
+  find list
+
+# One relocation entry inside an `icf-function-unit`.
+form icf-relocation
+  link offset, like number
+  link kind-tag, like text
+  link target-symbol, like text
+  link addend, like number
+    fall 0
+
+# One compiled function unit presented to Safe ICF.
+form icf-function-unit
+  link symbol-name, like text
+  link code, like bytes
+  link relocations, like list, like icf-relocation
+  link pinned, like boolean
+    fall false
+  link address-taken, like boolean
+    fall false
+
+# One folded duplicate mapped onto its canonical kept symbol.
+form icf-fold-entry
+  link folded-symbol, like text
+  link canonical-symbol, like text
+  link bytes-saved, like number
+
+# Complete output of `fold-identical-code`.
+form icf-fold-result
+  link kept-units, like list, like icf-function-unit
+  link alias-map
+    like hash
+      like text
+      like text
+  link fold-entries, like list, like icf-fold-entry
+  link folded-count, like number
+  link bytes-saved, like number
+  link address-taken-skipped, like number
+  link iterations, like number
+
+# Return true when `kind-tag` represents a direct call relocation
+# that does NOT observe the callee's numeric address identity.
+task icf-is-direct-call-kind, mark private
+  take kind-tag, like text
+  like boolean
+
+  sift kind-tag
+    case 'b26'
+      back true
+    case 'rel32'
+      back true
+    case 'aarch64-call-26'
+      back true
+    case 'x86-64-call-32'
+      back true
+    case 'call'
+      back true
+    miss back false
+
+# Return the byte width of the relocated operand field masked
+# during canonical code fingerprinting.
+task icf-relocation-field-width, mark private
+  take kind-tag, like text
+  like number
+
+  sift kind-tag
+    case 'abs64'
+      back 8
+    case 'x86-64-absolute-64'
+      back 8
+    miss back 4
+
+# Resolve `symbol-name` transitively through `alias-map`.
+task icf-resolve-canonical, mark private
+  take symbol-name, like text
+  take alias-map
+    like hash
+      like text
+      like text
+  like text
+
+  flex current, symbol-name
+  flex steps, 0
+
+  walk case, and(alias-map.has(current), is-below(steps, 16))
+    firm next-name, get-or(alias-map, current, current)
+
+    case is-equal(next-name, current)
+      back current
+
+    save current, next-name
+    save steps, add(steps, 1)
+
+  back current
+
+# Normalize a relocation target for congruence hashing: self-calls
+# become `<self>` and folded targets resolve to their canonical symbol.
+task icf-normalize-target, mark private
+  take owner-symbol, like text
+  take target-symbol, like text
+  take alias-map
+    like hash
+      like text
+      like text
+  like text
+
+  firm canonical-owner, icf-resolve-canonical(owner-symbol, alias-map)
+  firm canonical-target, icf-resolve-canonical(target-symbol, alias-map)
+
+  case is-equal(canonical-target, canonical-owner)
+    back '<self>'
+
+  back canonical-target
+
+# Produce a copy of `code` with every relocation operand field
+# zeroed so placeholder offsets never inhibit identical folding.
+task icf-mask-code-bytes, mark private
+  take code, like bytes
+  take relocations, like list, like icf-relocation
+  like bytes
+
+  firm total, bytes-length(code)
+
+  case is-equal(relocations.length, 0)
+    back code
+
+  flex masked-positions
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk relocations
+    take rel
+
+    firm width, icf-relocation-field-width(rel.kind-tag)
+    flex byte-idx, 0
+
+    walk case, is-below(byte-idx, width)
+      masked-positions.set(add(rel.offset, byte-idx), true)
+      save byte-idx, add(byte-idx, 1)
+
+  firm sink, make-byte-sink()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    fork
+      case masked-positions.has(index)
+        write-u8(sink, 0)
+      miss
+        write-u8(sink, byte-at-or(code, index, 0))
+    save index, add(index, 1)
+
+  back finish-bytes(sink)
+
+# Convert a 4-bit nibble into a lowercase hex digit.
+task icf-hex-nibble, mark private
+  take nibble, like number
+  like text
+
+  sift nibble
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'a'
+    case 11
+      back 'b'
+    case 12
+      back 'c'
+    case 13
+      back 'd'
+    case 14
+      back 'e'
+    miss back 'f'
+
+# Compute the deterministic SHA-256 hex signature of `unit` under
+# the current `alias-map`.
+task icf-compute-unit-digest, mark private
+  take unit, like icf-function-unit
+  take alias-map
+    like hash
+      like text
+      like text
+  like text
+
+  firm masked, icf-mask-code-bytes(unit.code, unit.relocations)
+  firm sink, make-byte-sink()
+
+  write-u32-le(sink, bytes-length(masked))
+  write-bytes(sink, masked)
+  write-u8(sink, 255)
+  write-u32-le(sink, unit.relocations.length)
+
+  walk unit.relocations
+    take rel
+
+    firm norm-target
+      icf-normalize-target(unit.symbol-name, rel.target-symbol, alias-map)
+
+    write-u32-le(sink, rel.offset)
+    write-u32-le(sink, rel.addend)
+    write-utf8(sink, rel.kind-tag)
+    write-u8(sink, 0)
+    write-utf8(sink, norm-target)
+    write-u8(sink, 0)
+
+  firm digest, sha256-sync(finish-bytes(sink))
+  firm text-sink, make-text-sink()
+  firm digest-len, bytes-length(digest)
+  flex idx, 0
+
+  walk case, is-below(idx, digest-len)
+    firm octet, byte-at-or(digest, idx, 0)
+    firm hi, bitwise-and(unsigned-shift-right(octet, 4), 15)
+    firm lo, bitwise-and(octet, 15)
+
+    write-text(text-sink, icf-hex-nibble(hi))
+    write-text(text-sink, icf-hex-nibble(lo))
+    save idx, add(idx, 1)
+
+  back finish-text(text-sink)
+
+# Exact byte-for-byte and normalized-relocation equivalence check
+# eliminating any possibility of hash collisions.
+task icf-units-exact-match, mark private
+  take left, like icf-function-unit
+  take right, like icf-function-unit
+  take alias-map
+    like hash
+      like text
+      like text
+  like boolean
+
+  case is-unequal(bytes-length(left.code), bytes-length(right.code))
+    back false
+
+  case is-unequal(left.relocations.length, right.relocations.length)
+    back false
+
+  firm left-masked, icf-mask-code-bytes(left.code, left.relocations)
+  firm right-masked, icf-mask-code-bytes(right.code, right.relocations)
+  firm code-len, bytes-length(left-masked)
+  flex byte-idx, 0
+
+  walk case, is-below(byte-idx, code-len)
+    firm lb, byte-at-or(left-masked, byte-idx, -1)
+    firm rb, byte-at-or(right-masked, byte-idx, -2)
+
+    case is-unequal(lb, rb)
+      back false
+
+    save byte-idx, add(byte-idx, 1)
+
+  flex rel-idx, 0
+  firm rel-total, left.relocations.length
+
+  walk case, is-below(rel-idx, rel-total)
+    firm lr, left.relocations.get(rel-idx)
+    firm rr, right.relocations.get(rel-idx)
+
+    firm rel-mismatch
+      or
+        is-unequal(lr.offset, rr.offset)
+        is-unequal(lr.addend, rr.addend)
+        is-unequal(lr.kind-tag, rr.kind-tag)
+
+    case rel-mismatch
+      back false
+
+    firm lt, icf-normalize-target(left.symbol-name, lr.target-symbol, alias-map)
+    firm rt, icf-normalize-target(right.symbol-name, rr.target-symbol, alias-map)
+
+    case is-unequal(lt, rt)
+      back false
+
+    save rel-idx, add(rel-idx, 1)
+
+  back true
+
+# Detect every symbol whose address is taken via a non-call
+# relocation or explicit unit flag.
+task detect-address-taken-symbols
+  take units, like list, like icf-function-unit
+  like hash
+    like text
+    like boolean
+
+  flex address-taken
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk units
+    take unit
+
+    case unit.address-taken
+      address-taken.set(unit.symbol-name, true)
+
+    walk unit.relocations
+      take rel
+
+      case not(icf-is-direct-call-kind(rel.kind-tag))
+        address-taken.set(rel.target-symbol, true)
+
+  back address-taken
+
+# Redirect all relocations in `unit` through `alias-map`.
+task icf-redirect-unit-relocations, mark private
+  take unit, like icf-function-unit
+  take alias-map
+    like hash
+      like text
+      like text
+  like icf-function-unit
+
+  flex rewritten, like list, like icf-relocation
+    make list
+
+  walk unit.relocations
+    take rel
+
+    firm resolved, icf-resolve-canonical(rel.target-symbol, alias-map)
+
+    rewritten.push
+      make icf-relocation
+        bind offset, rel.offset
+        bind kind-tag, rel.kind-tag
+        bind target-symbol, resolved
+        bind addend, rel.addend
+
+  back
+    make icf-function-unit
+      bind symbol-name, unit.symbol-name
+      bind code, unit.code
+      bind relocations, rewritten
+      bind pinned, unit.pinned
+      bind address-taken, unit.address-taken
+
+# Run Safe Identical Code Folding to a fixed point over `units`,
+# folding identical non-address-taken, non-pinned functions onto one
+# canonical body and redirecting all call relocations.
+task fold-identical-code
+  take units, like list, like icf-function-unit
+  like icf-fold-result
+
+  firm address-taken-map, detect-address-taken-symbols(units)
+
+  flex alias-map
+    like hash
+      like text
+      like text
+    make hash
+
+  flex fold-entries, like list, like icf-fold-entry
+    make list
+
+  flex folded-count, 0
+  flex bytes-saved, 0
+  flex address-taken-skipped, 0
+
+  walk units
+    take unit
+
+    firm skipped-addr
+      and
+        not(unit.pinned)
+        address-taken-map.has(unit.symbol-name)
+
+    case skipped-addr
+      save address-taken-skipped, add(address-taken-skipped, 1)
+
+  flex active-units, units
+  flex iterations, 0
+  flex changed, true
+  firm max-iterations, 8
+
+  walk case, and(changed, is-below(iterations, max-iterations))
+    save changed, false
+    save iterations, add(iterations, 1)
+
+    flex digest-buckets
+      like hash
+        like text
+        like list, like icf-function-unit
+      make hash
+
+    flex next-active, like list, like icf-function-unit
+      make list
+
+    walk active-units
+      take unit
+
+      firm is-protected
+        or
+          unit.pinned
+          address-taken-map.has(unit.symbol-name)
+
+      fork
+        case is-protected
+          next-active.push(unit)
+        miss
+          firm digest, icf-compute-unit-digest(unit, alias-map)
+
+          flex matched-canonical, ''
+
+          case digest-buckets.has(digest)
+            firm candidates, digest-buckets.get(digest)
+
+            walk candidates
+              take candidate
+
+              firm is-exact-match
+                and
+                  is-absent(matched-canonical)
+                  icf-units-exact-match(candidate, unit, alias-map)
+
+              case is-exact-match
+                save matched-canonical, candidate.symbol-name
+
+          fork
+            case is-present(matched-canonical)
+              firm saved, bytes-length(unit.code)
+
+              alias-map.set(unit.symbol-name, matched-canonical)
+              fold-entries.push
+                make icf-fold-entry
+                  bind folded-symbol, unit.symbol-name
+                  bind canonical-symbol, matched-canonical
+                  bind bytes-saved, saved
+
+              save folded-count, add(folded-count, 1)
+              save bytes-saved, add(bytes-saved, saved)
+              save changed, true
+            miss
+              next-active.push(unit)
+
+              fork
+                case digest-buckets.has(digest)
+                  firm existing-list, digest-buckets.get(digest)
+                  existing-list.push(unit)
+                miss
+                  flex fresh-list, like list, like icf-function-unit
+                    make list
+
+                  fresh-list.push(unit)
+                  digest-buckets.set(digest, fresh-list)
+
+    save active-units, next-active
+
+  flex redirected-units, like list, like icf-function-unit
+    make list
+
+  walk active-units
+    take kept
+
+    redirected-units.push(icf-redirect-unit-relocations(kept, alias-map))
+
+  back
+    make icf-fold-result
+      bind kept-units, redirected-units
+      bind alias-map, alias-map
+      bind fold-entries, fold-entries
+      bind folded-count, folded-count
+      bind bytes-saved, bytes-saved
+      bind address-taken-skipped, address-taken-skipped
+      bind iterations, iterations

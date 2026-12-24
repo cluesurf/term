@@ -1,6 +1,6 @@
 // Minimal single-level asynchronous directory wrapper for Node over `node:fs/promises`.
 // Recursive traversal, relative path joining, and depth limits live once in pure Term
-// (`@term/base/file/asynchronous/walk`).
+// (`@fate/base/file/asynchronous/walk`).
 import * as walkFileFs from 'node:fs/promises'
 
 const walkFile = {

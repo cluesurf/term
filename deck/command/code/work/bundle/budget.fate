@@ -1,0 +1,1013 @@
+# Bundle Size Analyzer and `deck.term` Budget Gate (`@fate/command`).
+#
+# Analyzes bundler `metafile` JSON outputs, measures exact raw and
+# RFC 1952 gzip byte sizes (via `@fate/base/gzip`) plus clearly
+# labeled deterministic brotli size estimates, classifies emitted
+# chunks (`initial-js`, `chunk-js`, `initial-css`, `wasm`, `map`,
+# `asset`), parses `budget <target>, <size>` declarations from
+# `deck.term`, evaluates fail-closed size budgets, writes
+# `bundle-report.json`, and formats a declarative `lace` summary.
+mark stable
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/bytes
+  find length, name budget-bytes-length
+
+load @fate/base/file/blocking
+  find exists, name budget-path-exists
+  find read-bytes, name budget-read-bytes
+  find try-read, name budget-try-read
+  find write-path, name budget-write-path
+
+load @fate/base/file/directory
+  find make, name budget-make-directory
+
+load @fate/base/float
+  find round, name budget-float-round
+  find to-decimal, name budget-to-decimal
+  find to-number, name budget-to-number
+
+load @fate/base/gzip
+  find gzip, name budget-gzip-bytes
+
+load @fate/base/json
+  find as-number, name budget-json-as-number
+  find as-text, name budget-json-as-text
+  find encode, name budget-json__encode
+  find get-field, name budget-json-get
+  find is-object, name budget-json-is-object
+  find is-text, name budget-json-is-text
+  find json-kind, name budget-json-kind
+  find object-keys, name budget-json-keys
+  find parse, name budget-json-parse
+
+load @fate/base/json/indent
+  find stringify-indented, name budget-stringify-indented
+
+load @fate/base/list
+  find list
+  find sort, name budget-sort-list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-numbers, name budget-order-numbers
+  find from-texts, name budget-order-texts
+  find ordering
+
+load @fate/base/path
+  find file-name, name budget-file-name
+  find join, name budget-path-join
+
+load @fate/base/text
+  find contains, name budget-text-contains
+  find rune-count, name budget-rune-count
+
+load @fate/base/text/number
+  find read-number, name budget-read-number
+
+load @fate/base/text/unicode
+  find from-runes, name budget-from-runes
+  find to-runes, name budget-to-runes
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find node
+  find parse, name budget-parse-tree
+  find root-node
+
+# ---- Public strictly typed forms ----
+
+# One contributing source module inside an emitted output chunk.
+form chunk-input-entry
+  link path, like text
+  link bytes, like number
+
+# One size budget rule declared in `deck.term` (for example
+# `budget initial-js, 45kb` or `budget initial-css, 15kb, metric brotli`).
+form bundle-budget-rule
+  link target, like text
+  link maximum-bytes, like number
+  link metric, like text
+
+# Measured size and input breakdown for a single emitted bundle file.
+form chunk-size-entry
+  link path, like text
+  link kind, like text
+  link entry-point, like text
+  link raw-bytes, like number
+  link gzip-bytes, like number
+  link brotli-bytes, like number
+  link brotli-estimated, like boolean
+  link input-count, like number
+  link top-inputs, like list chunk-input-entry
+
+# One fail-closed budget breach produced when a target exceeds its limit.
+form budget-violation
+  link target, like text
+  link metric, like text
+  link actual-bytes, like number
+  link limit-bytes, like number
+  link excess-bytes, like number
+  link offending-path, like text
+  link message, like text
+
+# Complete bundle size analysis and budget evaluation report.
+form bundle-size-report
+  link total-raw-bytes, like number
+  link total-gzip-bytes, like number
+  link total-brotli-bytes, like number
+  link initial-js-gzip-bytes, like number
+  link initial-css-gzip-bytes, like number
+  link brotli-estimated, like boolean
+  link chunks, like list chunk-size-entry
+  link budgets, like list bundle-budget-rule
+  link violations, like list budget-violation
+  link passed, like boolean
+
+# ---- Internal view forms and declarative `lace` summary ----
+
+form bundle-chunk-row-view, mark hide
+  link path-column, like text
+  link kind-column, like text
+  link raw-column, like text
+  link gzip-column, like text
+  link brotli-column, like text
+  link inputs-column, like text
+  link top-input-note, like text
+  link has-top-input, like boolean
+
+form bundle-budget-row-view, mark hide
+  link target-label, like text
+  link metric-label, like text
+  link limit-label, like text
+
+form bundle-summary-view, mark hide
+  link status-label, like text
+  link total-raw-label, like text
+  link total-gzip-label, like text
+  link total-brotli-label, like text
+  link brotli-note, like text
+  link initial-js-label, like text
+  link initial-css-label, like text
+  link chunk-rows, like list bundle-chunk-row-view
+  link budget-rows, like list bundle-budget-row-view
+  link violation-messages, like list text
+
+lace bundle-size-summary, mark private
+  take view, like bundle-summary-view
+
+  'Bundle Size Report: {view.status-label}'
+  line
+  'Totals: raw {view.total-raw-label} | gzip {view.total-gzip-label} | brotli{view.brotli-note} {view.total-brotli-label}'
+  line
+  'Initial: js {view.initial-js-label} (gzip) | css {view.initial-css-label} (gzip) | chunks {view.chunk-rows.length} | violations {view.violation-messages.length}'
+  line
+  case is-above(view.chunk-rows.length, 0)
+    line
+    'CHUNK                               KIND          RAW         GZIP        BROTLI      INPUTS'
+    line
+    '----------------------------------  ------------  ----------  ----------  ----------  ------'
+    line
+    walk view.chunk-rows
+      take row
+      '{row.path-column}  {row.kind-column}  {row.raw-column}  {row.gzip-column}  {row.brotli-column}  {row.inputs-column}'
+      line
+      case row.has-top-input
+        '  top input: {row.top-input-note}'
+        line
+  case is-above(view.budget-rows.length, 0)
+    line
+    'Budgets:'
+    line
+    walk view.budget-rows
+      take rule-row
+      '  - {rule-row.target-label} ({rule-row.metric-label}) <= {rule-row.limit-label}'
+      line
+  case is-above(view.violation-messages.length, 0)
+    line
+    'Budget Violations:'
+    line
+    walk view.violation-messages
+      take message-text
+      '  FAIL: {message-text}'
+      line
+
+# ---- Size literal parsing ----
+
+# Parse a human byte-size literal such as `'45kb'`, `'15kb'`,
+# `'1.5mb'`, `'512b'`, or `'45000'` into an exact non-negative
+# integer byte count, returning `none` for invalid literals.
+task parse-size-literal
+  take raw, like text
+  like maybe number
+
+  firm trimmed, raw.trim().to-lower-case()
+
+  case is-absent(trimmed)
+    back make none
+
+  firm runes, budget-to-runes(trimmed)
+  flex number-runes, like list number
+    make list
+  flex unit-runes, like list number
+    make list
+  flex in-unit, false
+  flex saw-digit, false
+  flex saw-dot, false
+
+  walk runes
+    take code
+
+    firm is-digit
+      and
+        is-minimum(code, 48)
+        is-maximum(code, 57)
+
+    fork
+      case and(not(in-unit), is-digit)
+        save saw-digit, true
+        number-runes.push(code)
+      case and(not(in-unit), is-equal(code, 46), not(saw-dot))
+        save saw-dot, true
+        number-runes.push(code)
+      miss
+        save in-unit, true
+        unit-runes.push(code)
+
+  case not(saw-digit)
+    back make none
+
+  firm number-text, budget-from-runes(number-runes)
+  firm unit-text, budget-from-runes(unit-runes).trim()
+  flex multiplier, 0.0
+
+  sift unit-text
+    case ''
+    case 'b'
+      save multiplier, 1.0
+    case 'kb'
+    case 'kib'
+      save multiplier, 1024.0
+    case 'mb'
+    case 'mib'
+      save multiplier, 1048576.0
+    case 'gb'
+    case 'gib'
+      save multiplier, 1073741824.0
+    miss
+      back make none
+
+  sift budget-read-number(number-text)
+    case some
+      take numeric-value
+
+      case is-below(numeric-value, 0.0)
+        back make none
+
+      firm scaled, budget-float-round(multiply(numeric-value, multiplier))
+      firm byte-count, budget-to-number(scaled)
+      back make some, byte-count
+    case none
+      back make none
+
+# ---- `deck.term` budget parsing via official Term tree parser ----
+
+task is-valid-budget-target, mark private
+  take target, like text
+  like boolean
+
+  sift target
+    case 'initial-js'
+    case 'initial-css'
+    case 'chunk-js'
+    case 'total-js'
+    case 'total-css'
+    case 'total-wasm'
+    case 'asset'
+      back true
+    miss
+      back false
+
+task is-valid-budget-metric, mark private
+  take metric, like text
+  like boolean
+
+  back or(is-equal(metric, 'gzip'), is-equal(metric, 'brotli'), is-equal(metric, 'raw'))
+
+task join-chunk-parts, mark private
+  take parts, like list node
+  like text
+
+  flex pieces, like list text
+    make list
+
+  walk parts
+    take part
+
+    sift part
+      case chunk
+        take text, name chunk-text
+        pieces.push(chunk-text)
+      miss
+        firm skipped, 0
+
+  back pieces.join('')
+
+task node-scalar-text, mark private
+  take item, like node
+  like text
+
+  sift item
+    case name
+      take parts, name name-parts
+      back join-chunk-parts(name-parts)
+    case text
+      take parts, name text-parts
+      back join-chunk-parts(text-parts)
+    case integer
+      take text, name literal-text
+      back literal-text
+    case decimal
+      take text, name literal-text
+      back literal-text
+    miss
+      back ''
+
+task first-scalar-from-node, mark private
+  take item, like node
+  like text
+
+  firm direct, node-scalar-text(item)
+
+  case is-present(direct)
+    back direct
+
+  sift item
+    case group
+      take nodes, name sub-nodes
+
+      case is-above(sub-nodes.length, 0)
+        back node-scalar-text(sub-nodes.get(0))
+      back ''
+    miss
+      back ''
+
+task extract-metric-from-nodes, mark private
+  take nodes, like list node
+  like text
+
+  flex found-metric, ''
+
+  walk nodes
+    take item
+
+    sift item
+      case group
+        take nodes, name sub-nodes
+
+        case is-above(sub-nodes.length, 0)
+          firm head-word, node-scalar-text(sub-nodes.get(0)).trim().to-lower-case()
+
+          fork
+            case and(is-equal(head-word, 'metric'), is-above(sub-nodes.length, 1))
+              save found-metric, first-scalar-from-node(sub-nodes.get(1)).trim().to-lower-case()
+            miss
+              firm nested-metric, extract-metric-from-nodes(sub-nodes)
+
+              case is-present(nested-metric)
+                save found-metric, nested-metric
+      miss
+        firm skipped, 0
+
+  back found-metric
+
+task parse-budget-group, mark private
+  take group-nodes, like list node
+  like maybe bundle-budget-rule
+
+  flex target-text, ''
+  flex size-text, ''
+  flex metric-text, 'gzip'
+  flex index, 1
+
+  walk case, is-below(index, group-nodes.length)
+    firm child, group-nodes.get(index)
+    firm scalar, node-scalar-text(child)
+
+    fork
+      case is-present(scalar)
+        fork
+          case is-absent(target-text)
+            save target-text, scalar.trim().to-lower-case()
+          case is-absent(size-text)
+            save size-text, scalar.trim()
+          miss
+            firm ignored, 0
+      miss
+        sift child
+          case group
+            take nodes, name sub-nodes
+
+            case is-above(sub-nodes.length, 0)
+              firm first-word, node-scalar-text(sub-nodes.get(0)).trim().to-lower-case()
+
+              fork
+                case and(is-equal(first-word, 'metric'), is-above(sub-nodes.length, 1))
+                  save metric-text, first-scalar-from-node(sub-nodes.get(1)).trim().to-lower-case()
+                case and(or(is-equal(first-word, 'size'), is-equal(first-word, 'maximum')), is-above(sub-nodes.length, 1))
+                  save size-text, first-scalar-from-node(sub-nodes.get(1)).trim()
+                  firm nested-metric, extract-metric-from-nodes(sub-nodes)
+                  case is-present(nested-metric)
+                    save metric-text, nested-metric
+                miss
+                  case is-absent(size-text)
+                    save size-text, node-scalar-text(sub-nodes.get(0)).trim()
+                  firm chained-metric, extract-metric-from-nodes(sub-nodes)
+                  case is-present(chained-metric)
+                    save metric-text, chained-metric
+          miss
+            firm ignored, 0
+
+    save index, add(index, 1)
+
+  case or(not(is-valid-budget-target(target-text)), not(is-valid-budget-metric(metric-text)))
+    back make none
+
+  sift parse-size-literal(size-text)
+    case some
+      take maximum-bytes
+
+      back
+        make some
+          make bundle-budget-rule
+            bind target, target-text
+            bind maximum-bytes
+            bind metric, metric-text
+    case none
+      back make none
+
+task collect-budget-rules, mark private
+  take nodes, like list node
+  take rules, like list bundle-budget-rule
+
+  walk nodes
+    take item
+
+    sift item
+      case group
+        take nodes, name group-nodes
+
+        case is-above(group-nodes.length, 0)
+          firm head-word, node-scalar-text(group-nodes.get(0)).trim().to-lower-case()
+
+          fork
+            case is-equal(head-word, 'budget')
+              sift parse-budget-group(group-nodes)
+                case some
+                  take rule
+                  rules.push(rule)
+                case none
+                  firm skipped, 0
+            miss
+              collect-budget-rules(group-nodes, rules)
+      miss
+        firm skipped, 0
+
+# Parse `budget <target>, <size>` (and optional `metric <gzip|brotli|raw>`)
+# declarations directly from `deck.term` source text.
+task parse-deck-budgets
+  take deck-source, like text
+  like list bundle-budget-rule
+
+  flex rules, like list bundle-budget-rule
+    make list
+
+  case is-absent(deck-source.trim())
+    back rules
+
+  firm parsed
+    budget-parse-tree
+      make token-source
+        bind file, 'deck.term'
+        bind text, deck-source
+
+  case not(parsed.ok)
+    back rules
+
+  sift parsed.tree
+    case root
+      take nodes, name root-nodes
+      collect-budget-rules(root-nodes, rules)
+
+  back rules
+
+# ---- Chunk classification and compression measurement ----
+
+# Classify an emitted bundle output path into its budget bucket:
+# `'initial-js'`, `'chunk-js'`, `'initial-css'`, `'wasm'`, `'map'`,
+# or `'asset'`.
+task classify-chunk-kind
+  take path, like text
+  take entry-point, like text
+  like text
+
+  firm lowered, path.trim().replace-all('\\', '/').to-lower-case()
+
+  case lowered.ends-with('.map')
+    back 'map'
+  case lowered.ends-with('.wasm')
+    back 'wasm'
+  case lowered.ends-with('.css')
+    back 'initial-css'
+
+  firm is-script
+    or
+      lowered.ends-with('.js')
+      lowered.ends-with('.mjs')
+      lowered.ends-with('.cjs')
+
+  case not(is-script)
+    back 'asset'
+
+  firm is-split-chunk
+    or
+      lowered.starts-with('routes/')
+      lowered.starts-with('islands/')
+      lowered.starts-with('chunks/')
+      budget-text-contains(lowered, '/routes/')
+      budget-text-contains(lowered, '/islands/')
+      budget-text-contains(lowered, '/chunks/')
+
+  case is-split-chunk
+    back 'chunk-js'
+
+  firm base-name, budget-file-name(lowered)
+  firm is-boot-entry
+    or
+      is-equal(base-name, 'boot.js')
+      is-equal(base-name, 'boot.mjs')
+      is-equal(base-name, 'entry.js')
+      is-equal(base-name, 'main.js')
+      is-equal(base-name, 'index.js')
+      is-equal(base-name, 'client.js')
+
+  case or(is-boot-entry, is-present(entry-point.trim()))
+    back 'initial-js'
+
+  back 'chunk-js'
+
+# Deterministic brotli compressed-size estimate derived from exact
+# RFC 1952 gzip byte size when no pure-Term brotli encoder is linked.
+# Always paired with `brotli-estimated = true` so reports label it
+# transparently.
+task estimate-brotli-bytes, mark private
+  take raw-bytes, like number
+  take gzip-bytes, like number
+  like number
+
+  case or(is-maximum(raw-bytes, 0), is-maximum(gzip-bytes, 0))
+    back 0
+
+  firm scaled, budget-float-round(multiply(budget-to-decimal(gzip-bytes), 0.86))
+  flex estimated, budget-to-number(scaled)
+
+  case is-below(estimated, 1)
+    save estimated, 1
+  case is-above(estimated, raw-bytes)
+    save estimated, raw-bytes
+
+  back estimated
+
+task sort-text-list, mark private
+  take items, like list text
+  like list text
+
+  flex copied, like list text
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back budget-sort-list(copied, budget-order-texts)
+
+task compare-chunk-inputs, mark private
+  take left, like chunk-input-entry
+  take right, like chunk-input-entry
+  like ordering
+
+  case is-unequal(left.bytes, right.bytes)
+    back budget-order-numbers(right.bytes, left.bytes)
+
+  back budget-order-texts(left.path, right.path)
+
+task resolve-output-file-path, mark private
+  take base-directory, like text
+  take output-path, like text
+  like text
+
+  case is-absent(base-directory.trim())
+    back ''
+  case output-path.starts-with('/')
+    back output-path
+
+  back budget-path-join(base-directory, output-path)
+
+# ---- Budget evaluation ----
+
+task chunk-metric-bytes, mark private
+  take chunk, like chunk-size-entry
+  take metric, like text
+  like number
+
+  sift metric
+    case 'raw'
+      back chunk.raw-bytes
+    case 'brotli'
+      back chunk.brotli-bytes
+    miss
+      back chunk.gzip-bytes
+
+task format-byte-size, mark private
+  take byte-count, like number
+  like text
+
+  case is-below(byte-count, 1024)
+    back '{byte-count} B'
+
+  flex divisor, 1048576
+  flex unit-suffix, 'MiB'
+
+  case is-below(byte-count, 1048576)
+    save divisor, 1024
+    save unit-suffix, 'KiB'
+
+  firm scaled, divide(add(multiply(byte-count, 100), divide(divisor, 2)), divisor)
+  firm whole, divide(scaled, 100)
+  firm fraction, modulo(scaled, 100)
+
+  case is-below(fraction, 10)
+    back '{whole}.0{fraction} {unit-suffix}'
+
+  back '{whole}.{fraction} {unit-suffix}'
+
+task make-violation, mark private
+  take target, like text
+  take metric, like text
+  take actual-bytes, like number
+  take limit-bytes, like number
+  take offending-path, like text
+  like budget-violation
+
+  firm excess-bytes, subtract(actual-bytes, limit-bytes)
+  firm actual-label, format-byte-size(actual-bytes)
+  firm limit-label, format-byte-size(limit-bytes)
+  firm excess-label, format-byte-size(excess-bytes)
+  flex suffix, ''
+
+  case is-present(offending-path)
+    save suffix, ' [{offending-path}]'
+
+  firm message
+    'Bundle budget exceeded for {target} ({metric}): {actual-label} ({actual-bytes} B) > {limit-label} ({limit-bytes} B), +{excess-label}{suffix}'
+
+  back
+    make budget-violation
+      bind target
+      bind metric
+      bind actual-bytes
+      bind limit-bytes
+      bind excess-bytes
+      bind offending-path
+      bind message
+
+task chunk-matches-aggregate-target, mark private
+  take chunk-kind, like text
+  take target, like text
+  like boolean
+
+  sift target
+    case 'initial-js'
+      back is-equal(chunk-kind, 'initial-js')
+    case 'initial-css'
+    case 'total-css'
+      back is-equal(chunk-kind, 'initial-css')
+    case 'total-js'
+      back or(is-equal(chunk-kind, 'initial-js'), is-equal(chunk-kind, 'chunk-js'))
+    case 'total-wasm'
+      back is-equal(chunk-kind, 'wasm')
+    miss
+      back false
+
+# Evaluate all declared `bundle-budget-rule` limits against measured chunks.
+task evaluate-bundle-budgets
+  take chunks, like list chunk-size-entry
+  take budgets, like list bundle-budget-rule
+  like list budget-violation
+
+  flex violations, like list budget-violation
+    make list
+
+  walk budgets
+    take rule
+
+    sift rule.target
+      case 'chunk-js'
+      case 'asset'
+        walk chunks
+          take chunk
+
+          case is-equal(chunk.kind, rule.target)
+            firm measured, chunk-metric-bytes(chunk, rule.metric)
+
+            case is-above(measured, rule.maximum-bytes)
+              violations.push
+                make-violation
+                  bind target, rule.target
+                  bind metric, rule.metric
+                  bind actual-bytes, measured
+                  bind limit-bytes, rule.maximum-bytes
+                  bind offending-path, chunk.path
+      case 'initial-js'
+      case 'initial-css'
+      case 'total-js'
+      case 'total-css'
+      case 'total-wasm'
+        flex total-bytes, 0
+        flex largest-bytes, -1
+        flex largest-path, ''
+
+        walk chunks
+          take chunk
+
+          case chunk-matches-aggregate-target(chunk.kind, rule.target)
+            firm measured, chunk-metric-bytes(chunk, rule.metric)
+            save total-bytes, add(total-bytes, measured)
+
+            case is-above(measured, largest-bytes)
+              save largest-bytes, measured
+              save largest-path, chunk.path
+
+        case is-above(total-bytes, rule.maximum-bytes)
+          violations.push
+            make-violation
+              bind target, rule.target
+              bind metric, rule.metric
+              bind actual-bytes, total-bytes
+              bind limit-bytes, rule.maximum-bytes
+              bind offending-path, largest-path
+      miss
+        firm ignored, 0
+
+  back violations
+
+# ---- Metafile analysis ----
+
+# Analyze a bundler `metafile` JSON string against `base-directory` and
+# `budgets`, computing exact raw and RFC 1952 gzip sizes for files on
+# disk (falling back fail-closed to metafile `bytes` when an output file
+# is absent in synthetic tests).
+task analyze-bundle-metafile
+  take metafile-json, like text
+  take base-directory, like text
+  take budgets, like list bundle-budget-rule
+  like bundle-size-report
+
+  flex chunks, like list chunk-size-entry
+    make list
+  flex total-raw-bytes, 0
+  flex total-gzip-bytes, 0
+  flex total-brotli-bytes, 0
+  flex initial-js-gzip-bytes, 0
+  flex initial-css-gzip-bytes, 0
+  flex any-brotli-estimated, false
+
+  case is-present(metafile-json.trim())
+    firm parsed-root, budget-json-parse(metafile-json)
+    case budget-json-is-object(parsed-root)
+      firm outputs-node, budget-json-get(parsed-root, 'outputs')
+      case budget-json-is-object(outputs-node)
+        walk sort-text-list(budget-json-keys(outputs-node))
+          take output-path
+
+          firm output-node, budget-json-get(outputs-node, output-path)
+          case budget-json-is-object(output-node)
+            flex metafile-bytes, 0
+            firm bytes-node, budget-json-get(output-node, 'bytes')
+            case is-equal(budget-json-kind(bytes-node), 'number')
+              save metafile-bytes, budget-to-number(budget-float-round(budget-json-as-number(bytes-node)))
+            flex entry-point, ''
+            firm entry-node, budget-json-get(output-node, 'entryPoint')
+            case budget-json-is-text(entry-node)
+              save entry-point, budget-json-as-text(entry-node)
+            flex all-inputs, like list chunk-input-entry
+              make list
+            firm inputs-node, budget-json-get(output-node, 'inputs')
+            case budget-json-is-object(inputs-node)
+              walk sort-text-list(budget-json-keys(inputs-node))
+                take input-path
+
+                firm input-node, budget-json-get(inputs-node, input-path)
+                flex input-bytes, 0
+                case budget-json-is-object(input-node)
+                  firm input-bytes-node, budget-json-get(input-node, 'bytesInOutput')
+                  case is-equal(budget-json-kind(input-bytes-node), 'number')
+                    save input-bytes, budget-to-number(budget-float-round(budget-json-as-number(input-bytes-node)))
+                all-inputs.push
+                  make chunk-input-entry
+                    bind path, input-path
+                    bind bytes, input-bytes
+            firm sorted-inputs, budget-sort-list(all-inputs, compare-chunk-inputs)
+            flex top-inputs, like list chunk-input-entry
+              make list
+            flex top-index, 0
+            walk case, and(is-below(top-index, sorted-inputs.length), is-below(top-index, 5))
+              top-inputs.push(sorted-inputs.get(top-index))
+              save top-index, add(top-index, 1)
+            flex raw-bytes, metafile-bytes
+            flex gzip-bytes, metafile-bytes
+            flex brotli-bytes, metafile-bytes
+            flex brotli-estimated, true
+            firm resolved-file, resolve-output-file-path(base-directory, output-path)
+            case and(is-present(resolved-file), budget-path-exists(resolved-file))
+              firm disk-bytes, budget-read-bytes(resolved-file)
+              firm compressed-gzip, budget-gzip-bytes(disk-bytes)
+              save raw-bytes, budget-bytes-length(disk-bytes)
+              save gzip-bytes, budget-bytes-length(compressed-gzip)
+              save brotli-bytes, estimate-brotli-bytes(raw-bytes, gzip-bytes)
+              save brotli-estimated, true
+            case brotli-estimated
+              save any-brotli-estimated, true
+            firm chunk-kind, classify-chunk-kind(output-path, entry-point)
+            save total-raw-bytes, add(total-raw-bytes, raw-bytes)
+            save total-gzip-bytes, add(total-gzip-bytes, gzip-bytes)
+            save total-brotli-bytes, add(total-brotli-bytes, brotli-bytes)
+            case is-equal(chunk-kind, 'initial-js')
+              save initial-js-gzip-bytes, add(initial-js-gzip-bytes, gzip-bytes)
+            case is-equal(chunk-kind, 'initial-css')
+              save initial-css-gzip-bytes, add(initial-css-gzip-bytes, gzip-bytes)
+            chunks.push
+              make chunk-size-entry
+                bind path, output-path
+                bind kind, chunk-kind
+                bind entry-point
+                bind raw-bytes
+                bind gzip-bytes
+                bind brotli-bytes
+                bind brotli-estimated
+                bind input-count, all-inputs.length
+                bind top-inputs
+
+  firm violations, evaluate-bundle-budgets(chunks, budgets)
+
+  back
+    make bundle-size-report
+      bind total-raw-bytes
+      bind total-gzip-bytes
+      bind total-brotli-bytes
+      bind initial-js-gzip-bytes
+      bind initial-css-gzip-bytes
+      bind brotli-estimated, any-brotli-estimated
+      bind chunks
+      bind budgets
+      bind violations
+      bind passed, is-equal(violations.length, 0)
+
+# ---- JSON and declarative `lace` report formatters ----
+
+# Serialize a `bundle-size-report` into deterministic indented JSON
+# using compile-time monomorphized `@fate/base/json` `encode`.
+task format-bundle-report-json
+  take report, like bundle-size-report
+  like text
+
+  firm compact-json, budget-json__encode(report, 'snake')
+  back budget-stringify-indented(budget-json-parse(compact-json), 2)
+
+task pad-column, mark private
+  take value, like text
+  take width, like number
+  like text
+
+  case is-minimum(budget-rune-count(value), width)
+    back value
+
+  back value.pad-end(width, ' ')
+
+# Format a `bundle-size-report` as a human-readable table and budget
+# summary using the declarative `lace` emitter.
+task format-bundle-report-summary
+  take report, like bundle-size-report
+  like text
+
+  flex status-label, 'PASS'
+  flex brotli-note, ''
+
+  case not(report.passed)
+    save status-label, 'FAIL'
+  case report.brotli-estimated
+    save brotli-note, ' (estimated)'
+
+  flex chunk-rows, like list bundle-chunk-row-view
+    make list
+
+  walk report.chunks
+    take chunk
+
+    flex top-input-note, ''
+    flex has-top-input, false
+
+    case is-above(chunk.top-inputs.length, 0)
+      firm primary-input, chunk.top-inputs.get(0)
+      save top-input-note, '{primary-input.path} ({format-byte-size(primary-input.bytes)})'
+      save has-top-input, true
+
+    chunk-rows.push
+      make bundle-chunk-row-view
+        bind path-column, pad-column(chunk.path, 34)
+        bind kind-column, pad-column(chunk.kind, 12)
+        bind raw-column, pad-column(format-byte-size(chunk.raw-bytes), 10)
+        bind gzip-column, pad-column(format-byte-size(chunk.gzip-bytes), 10)
+        bind brotli-column, pad-column(format-byte-size(chunk.brotli-bytes), 10)
+        bind inputs-column, '{chunk.input-count}'
+        bind top-input-note
+        bind has-top-input
+
+  flex budget-rows, like list bundle-budget-row-view
+    make list
+
+  walk report.budgets
+    take rule
+
+    budget-rows.push
+      make bundle-budget-row-view
+        bind target-label, rule.target
+        bind metric-label, rule.metric
+        bind limit-label, '{format-byte-size(rule.maximum-bytes)} ({rule.maximum-bytes} B)'
+
+  flex violation-messages, like list text
+    make list
+
+  walk report.violations
+    take violation
+
+    violation-messages.push(violation.message)
+
+  firm summary-view
+    make bundle-summary-view
+      bind status-label
+      bind total-raw-label, format-byte-size(report.total-raw-bytes)
+      bind total-gzip-label, format-byte-size(report.total-gzip-bytes)
+      bind total-brotli-label, format-byte-size(report.total-brotli-bytes)
+      bind brotli-note
+      bind initial-js-label, format-byte-size(report.initial-js-gzip-bytes)
+      bind initial-css-label, format-byte-size(report.initial-css-gzip-bytes)
+      bind chunk-rows
+      bind budget-rows
+      bind violation-messages
+
+  firm rendered, lace bundle-size-summary(summary-view)
+  back rendered
+
+# ---- End-to-end report writer and gate ----
+
+# Read `deck.term` budgets (when present), analyze `metafile-json`
+# against `output-directory`, write `<output-directory>/bundle-report.json`,
+# and return the evaluated `bundle-size-report`.
+task write-and-check-bundle-budgets
+  take metafile-json, like text
+  take output-directory, like text
+  take deck-path, like text
+  like bundle-size-report
+
+  flex budgets, like list bundle-budget-rule
+    make list
+
+  case and(is-present(deck-path.trim()), budget-path-exists(deck-path))
+    sift budget-try-read(deck-path)
+      case some
+        take source-text
+        save budgets, parse-deck-budgets(source-text)
+      case none
+        firm skipped, 0
+
+  firm report
+    analyze-bundle-metafile
+      bind metafile-json
+      bind base-directory, output-directory
+      bind budgets
+
+  case is-present(output-directory.trim())
+    case not(budget-path-exists(output-directory))
+      budget-make-directory(output-directory)
+
+    firm report-path, budget-path-join(output-directory, 'bundle-report.json')
+    budget-write-path(report-path, format-bundle-report-json(report))
+
+  back report

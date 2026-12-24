@@ -1,0 +1,3814 @@
+# The runtime a TypeScript module carries in front of its code:
+# the exception class, the integer check, structural equality,
+# the maybe-field helpers, the host-value check, the form walk,
+# the checked list helpers, and the text runtime shaken to the
+# methods a module's code names.
+#
+# Ported from compile/typescript.ts (self-hosting, 2026-10-06),
+# which stays as the face and says why each helper is shaped as
+# it is. The decisions:
+#
+# - each prelude is emitted directly by a task in this module, which is the
+# canonical source of truth for the TypeScript runtime helpers
+#
+# - the integer check and the list helpers are written twice, for a module that
+# carries the exception class and one
+#     that does not, as the original's two branches were
+# - the text runtime is the object as written (`text-prelude-source`), read into its
+# helpers and methods ONCE (`text-table`), as the original read
+# it at load. A method is a function of its own, and a module
+# carries the methods its code names, those they name in turn,
+# and the helpers any of them mention
+#
+# - `/__termText_(\w+)/g` and its kin are written out by character: a name is the
+# run of `[A-Za-z0-9_]` after the prefix, and a search that
+# finds the prefix with no name after it goes on from the next
+# character. `\b<name>\b`
+#     is the name with no word character on either side
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @fate/base/list
+  find list
+  find get
+  find set
+  find join
+
+load @fate/base/text
+  find rune-code-at
+  find substring
+  find starts-with
+  find index-of
+  find split
+  find contains
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/compile/frames
+  find frame-limit
+
+load ./names
+  find acronyms
+
+load @fate/compiler/compile/code-format
+  find format-emitted-code
+
+load @fate/base/maybe
+  find maybe
+
+# the class every raise throws on TypeScript
+task exception-class
+  like text
+
+  back 'TermException'
+
+# ---- characters ----
+# `\w`
+task word-code
+  take code, like number
+  like boolean
+  mark private
+
+  back
+    or
+      or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
+      or(and(is-minimum(code, 48), is-maximum(code, 57)), is-equal(code, 95))
+
+# where the run of word characters from `at` ends
+task word-end
+  take value, like text
+  take at, like number
+  like number
+  mark private
+
+  flex end, at
+
+  walk case
+    and
+      is-below(end, value.length)
+      word-code(rune-code-at(value, end))
+
+    save end, add(end, 1)
+
+  back end
+
+# whether the character before `at` is a word character, false
+# at the start
+task word-before
+  take value, like text
+  take at, like number
+  like boolean
+  mark private
+
+  case is-maximum(at, 0)
+    back false
+
+  back word-code(rune-code-at(value, subtract(at, 1)))
+
+# `/<prefix>(\w+)/g`: every name after the prefix, in order.
+# Uses `split` so `word-end` always scans from index 0 of each
+# small slice rather than calling `char-code-at` at
+# multi-megabyte offsets of a full emitted file.
+task names-after
+  take value, like text
+  take prefix, like text
+  like list, like text
+  mark private
+
+  flex out, make list
+  flex parts, split(value, prefix)
+  flex index, 1
+
+  walk case, is-below(index, parts.length)
+    flex part, get(parts, index)
+    flex end, word-end(part, 0)
+
+    case is-above(end, 0)
+      out.push(substring(part, 0, end))
+
+    save index, add(index, 1)
+
+  back out
+
+# O(1) first/last ASCII byte or UTF-16 code unit for fast
+# word-boundary checks. All ASCII word characters
+# (`[A-Za-z0-9_]`) have codes < 128, so neither UTF-8
+# continuation bytes nor UTF-16 surrogates can ever collide with
+# them.
+bind first-ascii-code
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt(0) : 0)
+  case browser
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt(0) : 0)
+  case rust
+    role rust
+      ({value}.as_bytes().first().copied().unwrap_or(0) as i64)
+  case swift
+    role swift
+      ({value}.utf8.first.map { byte in Int(byte) } ?? 0)
+  case kotlin
+    role kotlin
+      (if ({value}.isEmpty()) 0L else {value}[0].code.toLong())
+
+bind last-ascii-code
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt({value}.length - 1) : 0)
+  case browser
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt({value}.length - 1) : 0)
+  case rust
+    role rust
+      ({value}.as_bytes().last().copied().unwrap_or(0) as i64)
+  case swift
+    role swift
+      ({value}.utf8.last.map { byte in Int(byte) } ?? 0)
+  case kotlin
+    role kotlin
+      (if ({value}.isEmpty()) 0L else {value}[{value}.length - 1].code.toLong())
+
+task text-has-any-word-code
+  take value, like text
+  like boolean
+  mark private
+
+  flex at, 0
+  flex size, value.length
+
+  walk case, is-below(at, size)
+    case word-code(rune-code-at(value, at))
+      back true
+
+    save at, add(at, 1)
+
+  back false
+
+task all-word-codes
+  take value, like text
+  like boolean
+  mark private
+
+  flex at, 0
+  flex size, value.length
+
+  walk case, is-below(at, size)
+    case not(word-code(rune-code-at(value, at)))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+task has-self-overlap
+  take value, like text
+  like boolean
+  mark private
+
+  flex size, value.length
+  flex shift, 1
+
+  walk case, is-below(shift, size)
+    case starts-with(value, substring(value, shift, size))
+      back true
+
+    save shift, add(shift, 1)
+
+  back false
+
+task scan-word-window
+  take window, like text
+  take name, like text
+  like boolean
+  mark private
+
+  flex from, 0
+  flex window-size, window.length
+  flex name-size, name.length
+  flex start-is-word, word-code(first-ascii-code(name))
+  flex end-is-word, word-code(last-ascii-code(name))
+
+  walk case, is-maximum(from, window-size)
+    flex at, index-of(window, name, from)
+
+    case is-below(at, 0)
+      back false
+
+    flex before-is-word, word-before(window, at)
+    flex end, add(at, name-size)
+    flex after-is-word, false
+
+    case is-below(end, window-size)
+      save after-is-word, word-code(rune-code-at(window, end))
+
+    case
+      and
+        is-unequal(before-is-word, start-is-word)
+        is-unequal(end-is-word, after-is-word)
+
+      back true
+
+    save from, add(at, 1)
+
+  back false
+
+# `/\b<name>\b/.test(value)` in linear O(N) time using `split` +
+# O(1) slice endpoint checks, avoiding multi-megabyte indexed
+# `char-code-at` scans.
+task ts-prelude-has-word
+  take value, like text
+  take name, like text
+  like boolean
+
+  case is-absent(name)
+    back text-has-any-word-code(value)
+  case not(contains(value, name))
+    back false
+
+  flex parts, split(value, name)
+
+  case is-maximum(parts.length, 1)
+    back false
+
+  flex start-is-word, word-code(first-ascii-code(name))
+  flex end-is-word, word-code(last-ascii-code(name))
+  flex last-index, subtract(parts.length, 1)
+  flex index, 1
+
+  walk case, is-below(index, parts.length)
+    flex left-piece, get(parts, subtract(index, 1))
+    flex right-piece, get(parts, index)
+    flex before-is-word, false
+
+    fork
+      case is-present(left-piece)
+        save before-is-word, word-code(last-ascii-code(left-piece))
+      miss
+        case is-above(index, 1)
+          save before-is-word, end-is-word
+
+    flex after-is-word, false
+
+    fork
+      case is-present(right-piece)
+        save after-is-word, word-code(first-ascii-code(right-piece))
+      miss
+        case is-below(index, last-index)
+          save after-is-word, start-is-word
+
+    case
+      and
+        is-unequal(before-is-word, start-is-word)
+        is-unequal(end-is-word, after-is-word)
+
+      back true
+
+    save index, add(index, 1)
+
+  case
+    or
+      all-word-codes(name)
+      not(has-self-overlap(name))
+
+    back false
+
+  # Rare fallback: needle contains non-word characters and can
+  # overlap itself (e.g. `a-a` in `xa-a-a`). Scan bounded local
+  # clusters in O(N) total time.
+  flex name-size, name.length
+  flex cluster-parts, make list
+  flex cursor, 1
+
+  walk case, is-below(cursor, parts.length)
+    flex left-piece, get(parts, subtract(cursor, 1))
+    flex right-piece, get(parts, cursor)
+
+    case is-equal(cluster-parts.length, 0)
+      case is-present(left-piece)
+        fork
+          case word-code(last-ascii-code(left-piece))
+            cluster-parts.push('a')
+          miss
+            cluster-parts.push(' ')
+
+    cluster-parts.push(name)
+
+    flex right-short, is-below(right-piece.length, name-size)
+
+    fork
+      case and(right-short, is-below(cursor, last-index))
+        cluster-parts.push(right-piece)
+      miss
+        fork
+          case is-above(right-piece.length, add(name-size, 1))
+            cluster-parts.push(substring(right-piece, 0, add(name-size, 1)))
+          miss
+            cluster-parts.push(right-piece)
+
+        case scan-word-window(join(cluster-parts, ''), name)
+          back true
+
+        save cluster-parts, make list
+
+    save cursor, add(cursor, 1)
+
+  back false
+
+# `/\b<name>\b/.test(value)` for a name of word characters
+task has-word
+  take value, like text
+  take name, like text
+  like boolean
+  mark private
+
+  back ts-prelude-has-word(value, name)
+
+# ---- the text runtime, shaken by method ----
+# one declaration of the text runtime: a helper before the
+# object, or one of its methods
+form text-part
+  link name, like text
+  link code, like text
+
+form text-parts
+  link head, like list, like text-part
+  link methods, like list, like text-part
+
+task text-part-of
+  take name, like text
+  take code, like text
+  like text-part
+  mark private
+
+  back
+    make text-part
+      bind name, name
+      bind code, code
+
+# `/^ {2}(\w+)\(/`: the method a line of the object opens, or
+# none
+task method-name
+  take line, like text
+  like maybe, like text
+  mark private
+
+  case is-equal(starts-with(line, '  '), false)
+    back make none
+
+  flex end, word-end(line, 2)
+
+  case
+    or
+      is-equal(end, 2)
+      is-minimum(end, line.length)
+
+    back make none
+  case is-unequal(substring(line, end, add(end, 1)), '(')
+    back make none
+
+  flex name, substring(line, 2, end)
+  back make some, name
+
+# the text runtime read into its parts: the helpers before the
+# object (each top-level `const <name> = ...` declaration,
+# single-line or multi-line), and the methods, each from its
+# comment or its first line to the `},` that closes it at the
+# object's indent
+task text-parts-of
+  take source, like text
+  like text-parts
+  mark private
+
+  flex object, 'const __termText = \{\n'
+  flex at, index-of(source, object)
+  flex head, make list
+  flex helper-name, ''
+  flex helper-lines, make list
+
+  walk split(substring(source, 0, at), '\n')
+    take line
+
+    case is-equal(line.length, 0)
+      turn next
+
+    fork
+      case starts-with(line, 'const ')
+        case is-above(helper-lines.length, 0)
+          head.push(text-part-of(helper-name, join(helper-lines, '\n')))
+
+        save helper-name, substring(line, 6, word-end(line, 6))
+        save helper-lines, make list
+
+        helper-lines.push(line)
+      miss
+        case is-above(helper-lines.length, 0)
+          helper-lines.push(line)
+
+  case is-above(helper-lines.length, 0)
+    head.push(text-part-of(helper-name, join(helper-lines, '\n')))
+
+  flex methods, make list
+  flex lines, make list
+
+  walk split(substring(source, add(at, object.length), source.length), '\n')
+    take line
+
+    case is-equal(line, '\}')
+      halt
+
+    lines.push(line)
+
+    case is-equal(line, '  \},')
+      flex name, ''
+      flex found, false
+
+      walk lines
+        take one
+
+        case is-equal(found, false)
+          sift method-name(one)
+            case some
+              take named
+              save name, named
+              save found, true
+            case none
+              save found, false
+
+      methods.push(text-part-of(name, join(lines, '\n')))
+
+      save lines, make list
+
+  back
+    make text-parts
+      bind head, head
+      bind methods, methods
+
+# read once, as the original read it when the module loaded
+firm text-table, text-parts-of(text-prelude-source())
+
+# a method of the object as a function of its own:
+# `trim(s: string): string {` at the object's indent is
+# `function __termText_trim(s: string): string {`, its body one
+# level out, and every `__termText.x` it calls `__termText_x`
+task text-function
+  take method, like text-part
+  like text
+  mark private
+
+  flex opening, '  {method.name}('
+  flex out, make list
+
+  walk split(method.code, '\n')
+    take line
+
+    fork
+      case is-equal(line, '  \},')
+        out.push('\}')
+      miss
+        fork
+          case starts-with(line, opening)
+            out.push('function __termText_{substring(line, 2, line.length)}')
+          miss
+            out.push(substring(line, 2, line.length))
+
+  back dotted-to-flat(join(out, '\n'))
+
+# `/__termText\.(\w+)/g` replaced by `__termText_$1`: the dot
+# after the prefix becomes an underscore where a name follows
+task dotted-to-flat
+  take value, like text
+  like text
+  mark private
+
+  flex prefix, '__termText.'
+  flex pieces, make list
+  flex copied, 0
+  flex from, 0
+
+  walk case, is-maximum(from, value.length)
+    flex at, index-of(value, prefix, from)
+
+    case is-below(at, 0)
+      halt
+
+    flex start, add(at, prefix.length)
+    flex end, word-end(value, start)
+
+    fork
+      case is-above(end, start)
+        pieces.push(substring(value, copied, at))
+        pieces.push('__termText_')
+
+        save copied, start
+        save from, end
+      miss
+        save from, add(at, 1)
+
+  pieces.push(substring(value, copied, value.length))
+  back join(pieces, '')
+
+# a helper whose value is computed (`new RegExp(...)`, a
+# `.map(...).join(...)`) is marked pure, so a bundle that
+# dropped every function reading it drops it too:
+# `/^const (\w+) = (.*)$/s`, the value starting `new ` or `[`
+task pure-helper
+  take helper, like text-part
+  like text
+  mark private
+
+  flex code, helper.code
+
+  case is-equal(starts-with(code, 'const '), false)
+    back code
+
+  flex end, word-end(code, 6)
+
+  case
+    or
+      is-equal(end, 6)
+      is-equal(starts-with(substring(code, end, code.length), ' = '), false)
+
+    back code
+
+  flex rest, substring(code, add(end, 3), code.length)
+
+  case
+    or
+      starts-with(rest, 'new ')
+      starts-with(rest, '[')
+
+    back 'const {substring(code, 6, end)} = /* @__PURE__ */ (() => {rest})()'
+
+  back code
+
+# the text runtime a module's code needs: the methods it names,
+# what they name in turn, and the helpers they mention, the
+# methods in the object's own order
+task text-prelude
+  take code, like text
+  like text
+
+  case not(contains(code, '__termText_'))
+    back ''
+
+  flex bitset, empty-runtime-bitset()
+  flex stripped, strip-ts-literals-and-comments(code)
+
+  walk names-after(stripped, '__termText_')
+    take name
+    mark-text-method(bitset, name)
+
+  back text-prelude-from-bitset(bitset)
+
+# ---- the prelude texts, each the original's line for line ----
+# the helpers a maybe field's read and write call (D10). A read
+# whose none a sift tests by identity hands in the form's frozen
+# constant as `none` (item 1123), so an absent field is that
+# constant and never a second object of the case
+task maybe-field-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push
+    'function __termMaybe<T>(value: T | undefined | null, none: \{ form: "none" \} = \{ form: "none" \}): \{ form: "some"; value: T \} | \{ form: "none" \} \{'
+  lines.push('  return value === undefined || value === null ? none : \{ form: "some", value \}')
+  lines.push('\}')
+  lines.push
+    'function __termSome<T>(maybe: \{ form: "some"; value: T \} | \{ form: "none" \}): T | undefined \{'
+  lines.push('  return maybe.form === "some" ? maybe.value : undefined')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# the read of a caught value's link by a key,
+# `problem/link/{key}` (compiler decision 015). The key is the
+# prop's written name, and the raise stored the prop as
+# ts-names.tree `to-member` spells it, so the key is spelled the
+# same way here: split at every `-` and `_`, each later part
+# capitalized, or upper case when it is one of `acronyms`. A key
+# holding a capital is no written name. Only an own property is
+# a prop, so `constructor` reads absent, and an absent prop
+# reads null, as the natives read the loose empty value and
+# `set-field` writes it
+task link-key-prelude
+  take acronyms, like list, like text
+  like text
+
+  flex quoted, make list
+  walk acronyms
+    take one
+    quoted.push('"{one}"')
+
+  flex lines, make list
+
+  lines.push('const __termLinkAcronyms = new Set([{join(quoted, ', ')}])')
+  lines.push('function __termLinkKey(link: any, key: string): any \{')
+  lines.push
+    '  if (link == null || typeof key !== "string" || /[A-Z]/.test(key)) return null'
+  lines.push('  const parts = key.split(/[-_]/)')
+  lines.push('  let name = parts[0]')
+  lines.push('  for (let at = 1; at < parts.length; at++) \{')
+  lines.push('    const part = parts[at]')
+  lines.push
+    '    name += __termLinkAcronyms.has(part) ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1)'
+  lines.push('  \}')
+  lines.push('  if (!Object.prototype.hasOwnProperty.call(link, name)) return null')
+  lines.push('  const value = link[name]')
+  lines.push('  return value === undefined ? null : value')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# structural equality and key interning
+task equal-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push('const __termShared = /* @__PURE__ */ Symbol.for(\'term.shared\')')
+  lines.push('function __termShare<T extends object>(value: T): T \{')
+  lines.push('  Object.defineProperty(value, __termShared, \{ value: true \})')
+  lines.push('  return value')
+  lines.push('\}')
+  lines.push
+    'function __termEqual(a: unknown, b: unknown, seen?: WeakMap<object, Set<object>>): boolean \{'
+  lines.push('  if (a === b) return true')
+  lines.push('  if (a == null || b == null) return a == b')
+  lines.push('  if (typeof a !== \'object\' || typeof b !== \'object\') return false')
+  lines.push
+    '  if (__termShared in (a as object) || __termShared in (b as object)) return false'
+  lines.push('  const active = seen ?? new WeakMap<object, Set<object>>()')
+  lines.push('  const prior = active.get(a as object)')
+  lines.push('  if (prior !== undefined && prior.has(b as object)) return true')
+  lines.push('  if (prior !== undefined) prior.add(b as object)')
+  lines.push('  else active.set(a as object, new Set([b as object]))')
+  lines.push('  if (Array.isArray(a)) \{')
+  lines.push('    if (!Array.isArray(b) || a.length !== b.length) return false')
+  lines.push
+    '    for (let i = 0; i < a.length; i++) if (!__termEqual(a[i], b[i], active)) return false'
+  lines.push('    return true')
+  lines.push('  \}')
+  lines.push('  if (a instanceof Map) \{')
+  lines.push('    if (!(b instanceof Map) || a.size !== b.size) return false')
+  lines.push('    let fallback = false')
+  lines.push('    for (const [k, v] of a) \{')
+  lines.push('      if (b.has(k)) \{')
+  lines.push('        if (!__termEqual(v, b.get(k), active)) return false')
+  lines.push('      \} else \{')
+  lines.push('        fallback = true')
+  lines.push('        break')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    if (!fallback) return true')
+  lines.push('    const buckets = new Map<string, unknown[]>()')
+  lines.push('    for (const [kb, vb] of b) \{')
+  lines.push('      const kt = __termKeyText(kb)')
+  lines.push('      let bucket = buckets.get(kt)')
+  lines.push
+    '      if (bucket === undefined) \{ bucket = []; buckets.set(kt, bucket) \}'
+  lines.push('      bucket.push(vb)')
+  lines.push('    \}')
+  lines.push('    for (const [ka, va] of a) \{')
+  lines.push('      const bucket = buckets.get(__termKeyText(ka))')
+  lines.push('      if (bucket === undefined || bucket.length === 0) return false')
+  lines.push('      let matched = -1')
+  lines.push('      for (let i = 0; i < bucket.length; i++) \{')
+  lines.push('        if (__termEqual(va, bucket[i], active)) \{ matched = i; break \}')
+  lines.push('      \}')
+  lines.push('      if (matched < 0) return false')
+  lines.push('      bucket.splice(matched, 1)')
+  lines.push('    \}')
+  lines.push('    return true')
+  lines.push('  \}')
+  lines.push('  if (a instanceof Uint8Array) \{')
+  lines.push
+    '    if (!(b instanceof Uint8Array) || a.length !== b.length) return false'
+  lines.push('    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false')
+  lines.push('    return true')
+  lines.push('  \}')
+  lines.push
+    '  if (Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false'
+  lines.push('  const oa = a as Record<string, unknown>')
+  lines.push('  const ob = b as Record<string, unknown>')
+  lines.push('  const ka = Object.keys(oa)')
+  lines.push('  const kb = Object.keys(ob)')
+  lines.push('  for (const k of ka) \{')
+  lines.push('    const va = oa[k]')
+  lines.push
+    '    if (!Object.prototype.hasOwnProperty.call(ob, k)) \{ if (va !== undefined) return false; continue \}'
+  lines.push('    if (!__termEqual(va, ob[k], active)) return false')
+  lines.push('  \}')
+  lines.push('  for (const k of kb) \{')
+  lines.push
+    '    if (!Object.prototype.hasOwnProperty.call(oa, k) && ob[k] !== undefined) return false'
+  lines.push('  \}')
+  lines.push('  return true')
+  lines.push('\}')
+  lines.push('function __termKeyText(v: unknown, seen?: WeakSet<object>): string \{')
+  lines.push('  if (v === undefined || v === null) return \'u\'')
+  lines.push('  switch (typeof v) \{')
+  lines.push
+    '    case \'number\': return \'n\' + (Object.is(v, -0) ? \'0\' : String(v))'
+  lines.push('    case \'string\': return \'s\' + JSON.stringify(v)')
+  lines.push('    case \'boolean\': return v ? \'t\' : \'f\'')
+  lines.push('    case \'bigint\': return \'b\' + String(v)')
+  lines.push
+    '    case \'symbol\': \{ const reg = Symbol.keyFor(v); return reg !== undefined ? \'g\' + JSON.stringify(reg) : \'i\' + __termIdentity(v) \}'
+  lines.push('    case \'object\': break')
+  lines.push('    default: return \'i\' + __termIdentity(v)')
+  lines.push('  \}')
+  lines.push('  if (__termShared in (v as object)) return \'i\' + __termIdentity(v)')
+  lines.push('  const active = seen ?? new WeakSet<object>()')
+  lines.push('  if (active.has(v as object)) return \'c\'')
+  lines.push('  active.add(v as object)')
+  lines.push('  let out: string')
+  lines.push
+    '  if (Array.isArray(v)) out = \'[\' + v.map(x => __termKeyText(x, active)).join(\',\') + \']\''
+  lines.push
+    '  else if (v instanceof Map) out = \'\{\' + Array.from(v, ([k, x]) => __termKeyText(k, active) + \':\' + __termKeyText(x, active)).sort().join(\',\') + \'\}\''
+  lines.push
+    '  else if (v instanceof Uint8Array) out = \'y\' + Array.from(v).join(\'.\')'
+  lines.push
+    '  else if (Object.getPrototypeOf(v) !== Object.prototype) out = \'i\' + __termIdentity(v)'
+  lines.push('  else \{')
+  lines.push('    const o = v as Record<string, unknown>')
+  lines.push
+    '    out = \'(\' + Object.keys(o).sort().map(k => JSON.stringify(k) + \':\' + __termKeyText(o[k], active)).join(\',\') + \')\''
+  lines.push('  \}')
+  lines.push('  active.delete(v as object)')
+  lines.push('  return out')
+  lines.push('\}')
+  lines.push('const __termIdentities = new WeakMap<any, number>()')
+  lines.push('const __termSymbolIdentities = new Map<string, number>()')
+  lines.push('let __termIdentityNext = 0')
+  lines.push('function __termIdentity(v: unknown): number \{')
+  lines.push('  if (typeof v === \'symbol\') \{')
+  lines.push('    const reg = Symbol.keyFor(v)')
+  lines.push('    if (reg !== undefined) \{')
+  lines.push('      let sid = __termSymbolIdentities.get(reg)')
+  lines.push
+    '      if (sid === undefined) \{ sid = ++__termIdentityNext; __termSymbolIdentities.set(reg, sid) \}'
+  lines.push('      return sid')
+  lines.push('    \}')
+  lines.push('  \}')
+  lines.push('  let id = __termIdentities.get(v)')
+  lines.push
+    '  if (id === undefined) \{ id = ++__termIdentityNext; __termIdentities.set(v, id) \}'
+  lines.push('  return id')
+  lines.push('\}')
+  lines.push('const __termKeys = new Map<string, WeakRef<object>>()')
+  lines.push
+    'const __termKeysGone = typeof FinalizationRegistry === \'function\' ? new FinalizationRegistry<string>(text => \{ if (__termKeys.get(text)?.deref() === undefined) __termKeys.delete(text) \}) : null'
+  lines.push
+    'function __termFreezeKey(v: unknown, seen?: WeakMap<object, unknown>): unknown \{'
+  lines.push('  if (typeof v !== \'object\' || v === null) return v')
+  lines.push('  if (__termShared in (v as object)) return v')
+  lines.push('  const active = seen ?? new WeakMap<object, unknown>()')
+  lines.push('  if (active.has(v as object)) return active.get(v as object)')
+  lines.push('  if (Array.isArray(v)) \{')
+  lines.push('    const copy: unknown[] = []')
+  lines.push('    active.set(v as object, copy)')
+  lines.push
+    '    for (let i = 0; i < v.length; i++) copy.push(__termFreezeKey(v[i], active))'
+  lines.push('    return Object.freeze(copy)')
+  lines.push('  \}')
+  lines.push('  if (v instanceof Uint8Array) \{')
+  lines.push('    const copy = new Uint8Array(v)')
+  lines.push
+    '    const deny = () => \{ throw new TypeError(\'cannot mutate an interned map key\') \}'
+  lines.push('    Object.defineProperty(copy, \'set\', \{ value: deny \})')
+  lines.push('    Object.defineProperty(copy, \'fill\', \{ value: deny \})')
+  lines.push('    Object.defineProperty(copy, \'copyWithin\', \{ value: deny \})')
+  lines.push('    Object.defineProperty(copy, \'reverse\', \{ value: deny \})')
+  lines.push('    Object.defineProperty(copy, \'sort\', \{ value: deny \})')
+  lines.push('    return copy')
+  lines.push('  \}')
+  lines.push('  if (v instanceof Map) \{')
+  lines.push('    const copy = new Map<unknown, unknown>()')
+  lines.push('    active.set(v as object, copy)')
+  lines.push
+    '    for (const [mk, mv] of v) copy.set(__termFreezeKey(mk, active), __termFreezeKey(mv, active))'
+  lines.push
+    '    const deny = () => \{ throw new TypeError(\'cannot mutate an interned map key\') \}'
+  lines.push('    Object.defineProperty(copy, \'set\', \{ value: deny \})')
+  lines.push('    Object.defineProperty(copy, \'delete\', \{ value: deny \})')
+  lines.push('    Object.defineProperty(copy, \'clear\', \{ value: deny \})')
+  lines.push('    return Object.freeze(copy)')
+  lines.push('  \}')
+  lines.push('  if (Object.getPrototypeOf(v) !== Object.prototype) return v')
+  lines.push('  const o = v as Record<string, unknown>')
+  lines.push('  const copy: Record<string, unknown> = \{\}')
+  lines.push('  active.set(v as object, copy)')
+  lines.push
+    '  for (const k of Object.keys(o)) Object.defineProperty(copy, k, \{ value: __termFreezeKey(o[k], active), enumerable: true, writable: true, configurable: true \})'
+  lines.push('  return Object.freeze(copy)')
+  lines.push('\}')
+  lines.push('function __termKey<T>(k: T): T \{')
+  lines.push('  if (typeof k !== \'object\' || k === null) return k')
+  lines.push('  if (__termShared in (k as object)) return k')
+  lines.push
+    '  if (!Array.isArray(k) && !(k instanceof Map) && !(k instanceof Uint8Array) && Object.getPrototypeOf(k) !== Object.prototype) return k'
+  lines.push('  const text = __termKeyText(k)')
+  lines.push('  const seen = __termKeys.get(text)?.deref()')
+  lines.push('  if (seen !== undefined) return seen as T')
+  lines.push('  const snap = __termFreezeKey(k) as object')
+  lines.push('  if (typeof WeakRef === \'function\') \{')
+  lines.push('    __termKeys.set(text, new WeakRef(snap))')
+  lines.push('    __termKeysGone?.register(snap, text)')
+  lines.push('  \}')
+  lines.push('  return snap as T')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# the class every raise throws
+task exception-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push('export class TermException extends Error \{')
+  lines.push('  host!: string')
+  lines.push('  form!: string')
+  lines.push('  note!: string')
+  lines.push('  code!: string')
+  lines.push('  time!: number')
+  lines.push('  mark?: number')
+  lines.push('  link!: unknown')
+  lines.push('  base?: unknown')
+  lines.push
+    '  // the raised form\'s identity, its declaring file\'s portable name and its written name, never enumerated, so no'
+  lines.push
+    '  // printer or json face sees it: what a fork case\'s arm compares beside form ("" for a raise of no declared form)'
+  lines.push('  declare kind: string')
+  lines.push
+    '  // the whole record a raise builds (host, form, code, time, note, link, base, site, flow), every field copied onto'
+  lines.push
+    '  // the exception; typed as that record so code checked with tsc takes the fields a raise passes (TS2353 otherwise)'
+  lines.push
+    '  constructor(base: \{ note: string; form: string; [field: string]: unknown \}, kind?: string) \{'
+  lines.push('    const noteDescriptor = Object.getOwnPropertyDescriptor(base, "note")')
+  lines.push('    super(noteDescriptor?.get ? "" : base.note)')
+  lines.push('    Object.defineProperties(this, Object.getOwnPropertyDescriptors(base))')
+  lines.push
+    '    if (noteDescriptor?.get) Object.defineProperty(this, "message", \{ get() \{ return this.note \}, enumerable: false, configurable: true \})'
+  lines.push
+    '    Object.defineProperty(this, "kind", \{ value: kind ?? "", enumerable: false, writable: true, configurable: true \})'
+
+  # the name as a literal, as __TermStop's: a bundle renames the
+  # class (`var TermException = class _TermException`), so
+  # `TermException.name` read `_TermException` and
+  # __termUnhandled, which tells the raise by name, printed
+  # nothing (1373)
+  lines.push('    this.name = "TermException"')
+  lines.push
+    '    // the Term frames the raise passes, innermost first, which the raise and every call it leaves through append'
+  lines.push('    // Never the platform stack: `capture-trace` gives that, on request')
+  lines.push
+    '    if (!Array.isArray((this as \{ flow?: unknown \}).flow)) (this as \{ flow?: unknown \}).flow = []'
+  lines.push('    // the hive hears every raise, once wakeHive has hooked it in')
+  lines.push
+    '    const hive = (globalThis as \{ __termRaise?: (e: unknown) => void \}).__termRaise'
+  lines.push('    if (hive) hive(this)')
+  lines.push('  \}')
+  lines.push('\}')
+
+  # THE FRAMES: a frame text holds one frame, or several a line
+  # apart where a task was inlined into its caller
+  # (compile/frames.tree); past the limit a frame adds nothing A
+  # host value a guard decorated (__termCaught) keeps its frames
+  # waiting until its flow is first read: they go on the list
+  # its `term.caught.sites` symbol holds, never through its
+  # flow, whose first read formats the host's stack
+  lines.push('export function __termFrame(raised: unknown, site: string): void \{')
+  lines.push('  if (site === "") return')
+  lines.push
+    '  const sites = typeof raised === "object" && raised !== null ? Reflect.get(raised, Symbol.for("term.caught.sites")) : undefined'
+  lines.push
+    '  if (Array.isArray(sites)) \{ for (const frame of site.split(String.fromCharCode(10))) if (sites.length < {frame-limit()}) sites.push(frame); return \}'
+  lines.push('  const flow = (raised as \{ flow?: unknown \} | null)?.flow')
+  lines.push('  if (site === "" || !Array.isArray(flow)) return')
+  lines.push
+    '  if (site.indexOf(String.fromCharCode(10)) < 0) \{ if (flow.length < {frame-limit()}) flow.push(site); return \}'
+  lines.push
+    '  for (const frame of site.split(String.fromCharCode(10))) if (flow.length < {frame-limit()}) flow.push(frame)'
+  lines.push('\}')
+
+  # `cleared`: the task's `__site` emptied as the raise is
+  # thrown, read by nothing here
+  lines.push
+    'export function __termRaised<T>(raised: T, site: string, _cleared?: string): T \{'
+  lines.push('  __termFrame(raised, site)')
+  lines.push('  return raised')
+  lines.push('\}')
+
+  # a call outside every task that passes a raise out, which no
+  # task's catch frames
+  lines.push('export function __termTop<T>(site: string, call: () => T): T \{')
+  lines.push
+    '  try \{ return call() \} catch (raised) \{ __termFrame(raised, site); throw raised \}'
+  lines.push('\}')
+
+  # A GUARD'S CAUGHT VALUE (term/compiler decision 021 point 10a
+  # as amended by 1486): what a guard's handler reads, a value
+  # with `form`, `note` and `flow` as on Kotlin and Swift. A
+  # Term raise passes as it is: this unit's class, or another
+  # unit's, told by its own text `form` and `note` (each unit
+  # has its own class, trap T-1467), or a value this helper
+  # already decorated (its marker). A host object that can take
+  # them is decorated in place, every property non-enumerable so
+  # `console.error`, inspect, JSON and every reader of its host
+  # fields see it as before. Anything else (a primitive, a
+  # frozen object, one with a `form`, `note` or `flow` of its
+  # own) is wrapped, `base` the raw value. `defect` is exactly
+  # printer-input.tree is-bug-kind's host set. Neither arm tells
+  # the hive: no raise was made
+  lines.push('export function __termCaught(raised: unknown): unknown \{')
+  lines.push('  if (raised instanceof TermException) return raised')
+  lines.push('  const mark = Symbol.for("term.caught")')
+  lines.push
+    '  const held = (typeof raised === "object" && raised !== null) || typeof raised === "function"'
+  lines.push('  if (held) \{')
+  lines.push('    const seen = raised as object')
+  lines.push('    if (Reflect.get(seen, mark) === true) return raised')
+  lines.push
+    '    if (typeof Object.getOwnPropertyDescriptor(seen, "form")?.value === "string" && typeof Object.getOwnPropertyDescriptor(seen, "note")?.value === "string") return raised'
+  lines.push('  \}')
+  lines.push('  const box = held ? (raised as object) : undefined')
+  lines.push
+    '  const kinds = [TypeError, ReferenceError, RangeError, SyntaxError, EvalError, URIError]'
+  lines.push
+    '  const form = box !== undefined && Reflect.get(box, "expected") !== true && kinds.some(kind => raised instanceof kind) ? "defect" : "failure"'
+  lines.push
+    '  const message = box !== undefined ? Reflect.get(box, "message") : undefined'
+  lines.push('  let note = ""')
+  lines.push
+    '  try \{ note = typeof message === "string" ? message : String(raised) \} catch \{ note = Object.prototype.toString.call(raised) \}'
+
+  # the frames of its `stack`, one per ` at <frame>` line. Read
+  # only when asked: reading a host Error's stack formats it
+  # (time on every catch) and fixes it before node records the
+  # line it shows over an uncaught error, so a decorated Error
+  # thrown on unhandled printed `node:internal/modules/run_main`
+  # where node printed the throwing call (1484 try2)
+  lines.push('  const frames = (): string[] => \{')
+  lines.push('    const found: string[] = []')
+  lines.push
+    '    const stack = box !== undefined ? Reflect.get(box, "stack") : undefined'
+  lines.push
+    '    if (typeof stack === "string") for (const line of stack.split(String.fromCharCode(10))) if (line.startsWith("    at ") && found.length < {frame-limit()}) found.push(line.slice(7))'
+  lines.push('    return found')
+  lines.push('  \}')
+  lines.push
+    '  if (box !== undefined && Object.isExtensible(box) && !("form" in box) && !("note" in box) && !("flow" in box)) \{'
+  lines.push('    try \{')
+  lines.push
+    '      // flow is a real list once read: the stack\'s frames, then the frames the raise gained since (__termFrame)'
+  lines.push('      const sitesKey = Symbol.for("term.caught.sites")')
+  lines.push('      const sites: string[] = []')
+  lines.push
+    '      const settle = (flow: unknown): void => \{ Object.defineProperty(box, "flow", \{ value: flow, writable: true, configurable: true, enumerable: false \}); Object.defineProperty(box, sitesKey, \{ value: undefined, writable: true, configurable: true, enumerable: false \}) \}'
+  lines.push
+    '      Object.defineProperty(box, "form", \{ value: form, writable: true, configurable: true, enumerable: false \})'
+  lines.push
+    '      Object.defineProperty(box, "note", \{ value: note, writable: true, configurable: true, enumerable: false \})'
+  lines.push
+    '      Object.defineProperty(box, sitesKey, \{ value: sites, writable: true, configurable: true, enumerable: false \})'
+  lines.push
+    '      Object.defineProperty(box, "flow", \{ get: (): string[] => \{ const flow = frames(); for (const site of sites) if (flow.length < {frame-limit()}) flow.push(site); settle(flow); return flow \}, set: (flow: unknown): void => settle(flow), configurable: true, enumerable: false \})'
+  lines.push
+    '      Object.defineProperty(box, mark, \{ value: true, writable: false, configurable: true, enumerable: false \})'
+  lines.push('      return raised')
+  lines.push('    \} catch \{')
+  lines.push
+    '      // an exotic object (a proxy) that refused a property: wrapped below'
+  lines.push('    \}')
+  lines.push('  \}')
+  lines.push
+    '  const code = box !== undefined && typeof Reflect.get(box, "code") === "string" ? String(Reflect.get(box, "code")) : ""'
+  lines.push
+    '  const wrapped = Object.create(TermException.prototype) as TermException'
+  lines.push
+    '  Object.assign(wrapped, \{ host: "", form, note, code, time: Date.now(), link: \{\}, base: raised, flow: frames(), name: "TermException" \})'
+  lines.push
+    '  Object.defineProperty(wrapped, "message", \{ value: note, writable: true, configurable: true, enumerable: false \})'
+  lines.push
+    '  Object.defineProperty(wrapped, mark, \{ value: true, writable: false, configurable: true, enumerable: false \})'
+  lines.push('  return wrapped')
+  lines.push('\}')
+
+  # a raise nothing caught, as every backend prints it: its form
+  # and note, a frame a line, on standard error, exit 1
+  lines.push('export function __termUnhandled(raised: unknown): void \{')
+  lines.push
+    '  const e = raised as \{ name?: unknown; form?: unknown; note?: unknown; flow?: unknown \} | null'
+  lines.push
+    '  const host = (globalThis as \{ process?: \{ stderr: \{ write(text: string): unknown \}; exit(code: number): never \} \}).process'
+  lines.push('  if (!host || !e || e.name !== "TermException") return')
+  lines.push
+    '  let text = String(e.form) + ": " + String(e.note) + String.fromCharCode(10)'
+  lines.push
+    '  for (const frame of Array.isArray(e.flow) ? e.flow : []) text += "  at " + String(frame) + String.fromCharCode(10)'
+  lines.push('  host.stderr.write(text)')
+  lines.push('  host.exit(1)')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# the range check on an integer sum, difference, product,
+# quotient or remainder
+task int-prelude
+  take with-class, like boolean
+  like text
+
+  flex lines, make list
+
+  lines.push('function __termInt(x: number): number \{')
+  lines.push('  if (!Number.isSafeInteger(x)) __termIntStop(x)')
+  lines.push('  return x === 0 ? 0 : x')
+  lines.push('\}')
+  lines.push('function __termDiv(a: number, b: number): number \{')
+  lines.push('  if (b === 0) __termIntStop(0, true)')
+  lines.push('  const r = Math.trunc(a / b)')
+  lines.push('  if (!Number.isSafeInteger(r)) __termIntStop(r)')
+  lines.push('  return r === 0 ? 0 : r')
+  lines.push('\}')
+  lines.push('function __termMod(a: number, b: number): number \{')
+  lines.push('  if (b === 0) __termIntStop(0, true)')
+  lines.push('  const r = a % b')
+  lines.push('  if (!Number.isSafeInteger(r)) __termIntStop(r)')
+  lines.push('  return r === 0 ? 0 : r')
+  lines.push('\}')
+
+  # an integer overflow is a stop (D15): not a Term exception,
+  # never told to the hive, rethrown by every guard
+  lines.push('class __TermStop extends Error \{')
+  lines.push('  constructor(note: string) \{')
+  lines.push('    super(note)')
+  lines.push('    this.name = "__TermStop"')
+  lines.push('  \}')
+  lines.push('\}')
+  lines.push('function __termIntStop(x: number, divByZero = false): never \{')
+  lines.push
+    '  if (!divByZero && typeof x === "number" && !Number.isNaN(x) && (!Number.isFinite(x) || Number.isInteger(x))) throw new __TermStop(x > 0 ? "excess: a number past 9007199254740991" : "shortage: a number past -9007199254740991")'
+  lines.push('  const base = divByZero')
+  lines.push
+    '    ? \{ host: "@fate/base", form: "defect", note: "Invalid", code: "", time: Date.now(), link: \{ thing: "a division or remainder by zero" \} \}'
+  lines.push('    : typeof x !== "number"')
+  lines.push
+    '    ? \{ host: "@fate/base", form: "mismatch", note: "Mismatch", code: "", time: Date.now(), link: \{ thing: "an arithmetic operand", expected: "number", actual: typeof x === "string" ? "text" : typeof x \} \}'
+  lines.push('    : Number.isNaN(x)')
+  lines.push
+    '    ? \{ host: "@fate/base", form: "defect", note: "Invalid", code: "", time: Date.now(), link: \{ thing: "a non-numeric arithmetic result (NaN)" \} \}'
+  lines.push
+    '    : \{ host: "@fate/base", form: "mismatch", note: "Mismatch", code: "", time: Date.now(), link: \{ thing: "an arithmetic operand", expected: "integer", actual: "float" \} \}'
+
+  fork
+    case with-class
+      lines.push('  throw new TermException(base)')
+    miss
+      lines.push
+        '  throw Object.assign(new Error(base.note), base, \{ name: "TermException" \})'
+
+  lines.push('\}')
+  back join(lines, '\n')
+
+# the text runtime as one object, which `text-table` reads into
+# its parts
+#
+# `__termSurrogate` keeps, for the last 4 texts of 64 units or
+# more it was asked about, whether the text holds a surrogate
+# and its count of code points once one was asked for (item
+# 1211, traps T-0680b and T-1205). A loop whose test reads
+# `text/length` read it again on every pass, a walk of the whole
+# text once it held one astral character, so the loop was
+# quadratic. A shorter text is scanned each time and never kept,
+# so the tokens a loop makes never push its text out. The keys
+# are the texts themselves (a string cannot key a WeakMap), so 4
+# texts at most stay alive per module's runtime. `count` walks a
+# text it is handed once (a slice `indexOf` makes) without
+# keeping it
+task text-prelude-source
+  like text
+
+  flex lines, make list
+
+  lines.push('const __termSurrogate = \{')
+  lines.push('  keys: ["", "", "", ""],')
+  lines.push('  has: [false, false, false, false],')
+  lines.push('  sizes: [0, 0, 0, 0],')
+  lines.push('  cursors: [[0, 0], [0, 0], [0, 0], [0, 0]],')
+  lines.push('  next: 0,')
+  lines.push('  last: 0,')
+  lines.push('  slot(s: string): number \{')
+  lines.push('    const m = this.last')
+  lines.push('    if (this.keys[m] === s) \{')
+  lines.push('      this.keys[m] = s')
+  lines.push('      return m')
+  lines.push('    \}')
+  lines.push('    for (let k = 0; k < 4; k++) \{')
+  lines.push('      if (k !== m && this.keys[k] === s) \{')
+  lines.push('        this.keys[k] = s')
+  lines.push('        this.last = k')
+  lines.push('        return k')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    let has = false')
+  lines.push('    for (let i = 0; i < s.length; i++) \{')
+  lines.push('      const c = s.charCodeAt(i)')
+  lines.push('      if (c >= 55296 && c <= 57343) \{')
+  lines.push('        has = true')
+  lines.push('        break')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    const at = this.next')
+  lines.push('    this.next = (at + 1) & 3')
+  lines.push('    this.keys[at] = s')
+  lines.push('    this.has[at] = has')
+  lines.push('    this.sizes[at] = has ? -1 : s.length')
+  lines.push('    this.cursors[at] = [0, 0]')
+  lines.push('    this.last = at')
+  lines.push('    return at')
+  lines.push('  \},')
+  lines.push('  test(s: string): boolean \{')
+  lines.push('    if (s.length < 64) \{')
+  lines.push('      for (let i = 0; i < s.length; i++) \{')
+  lines.push('        const c = s.charCodeAt(i)')
+  lines.push('        if (c >= 55296 && c <= 57343) return true')
+  lines.push('      \}')
+  lines.push('      return false')
+  lines.push('    \}')
+  lines.push('    return this.has[this.slot(s)]!')
+  lines.push('  \},')
+  lines.push('  size(s: string): number \{')
+  lines.push('    const at = this.slot(s)')
+  lines.push('    if (this.sizes[at]! < 0) \{')
+  lines.push('      let n = 0')
+  lines.push('      for (const _ of s) n++')
+  lines.push('      this.sizes[at] = n')
+  lines.push('    \}')
+  lines.push('    return this.sizes[at]!')
+  lines.push('  \},')
+  lines.push('\}')
+  lines.push
+    'const __termWhite = [9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288].map(c => String.fromCharCode(c)).join(\'\')'
+  lines.push('const __termWhiteStart = new RegExp(\'^[\' + __termWhite + \']+\')')
+  lines.push('const __termWhiteEnd = new RegExp(\'[\' + __termWhite + \']+$\')')
+  lines.push('const __termText = \{')
+  lines.push('  length(s: string): number \{')
+  lines.push('    if (!__termSurrogate.test(s)) return s.length')
+  lines.push
+    '    return s.length < 64 ? __termText.count(s, s.length) : __termSurrogate.size(s)'
+  lines.push('  \},')
+  lines.push('  byteCount(s: string): number \{')
+  lines.push('    let n = 0')
+  lines.push('    for (let i = 0; i < s.length; i++) \{')
+  lines.push('      const c = s.charCodeAt(i)')
+  lines.push('      if (c < 128) n += 1')
+  lines.push('      else if (c < 2048) n += 2')
+  lines.push
+    '      else if (c >= 55296 && c <= 56319 && i + 1 < s.length && s.charCodeAt(i + 1) >= 56320 && s.charCodeAt(i + 1) <= 57343) \{'
+  lines.push('        n += 4')
+  lines.push('        i++')
+  lines.push('      \} else n += 3')
+  lines.push('    \}')
+  lines.push('    return n')
+  lines.push('  \},')
+  lines.push('  graphemes(s: string): string[] \{')
+  lines.push('    if (s.length === 0) return []')
+  lines.push
+    '    const Seg = (Intl as \{ Segmenter?: new (l?: string, o?: \{ granularity: string \}) => \{ segment(x: string): Iterable<\{ segment: string \}> \} \}).Segmenter'
+  lines.push('    if (!Seg) return Array.from(s)')
+  lines.push('    const seg = new Seg(undefined, \{ granularity: \'grapheme\' \})')
+  lines.push('    const out: string[] = []')
+  lines.push('    for (const part of seg.segment(s)) out.push(part.segment)')
+  lines.push('    return out')
+  lines.push('  \},')
+  lines.push('  graphemeCount(s: string): number \{')
+  lines.push('    if (s.length === 0) return 0')
+  lines.push
+    '    const Seg = (Intl as \{ Segmenter?: new (l?: string, o?: \{ granularity: string \}) => \{ segment(x: string): Iterable<\{ segment: string \}> \} \}).Segmenter'
+  lines.push('    if (!Seg) return __termText.length(s)')
+  lines.push('    const seg = new Seg(undefined, \{ granularity: \'grapheme\' \})')
+  lines.push('    let n = 0')
+  lines.push('    for (const _ of seg.segment(s)) n++')
+  lines.push('    return n')
+  lines.push('  \},')
+  lines.push
+    '  // the code points in the first `to` units of a text: each unit but the low half of a pair'
+  lines.push('  count(s: string, to: number): number \{')
+  lines.push('    let n = to')
+  lines.push('    for (let i = 1; i < to; i++) \{')
+  lines.push('      const c = s.charCodeAt(i)')
+  lines.push('      if (c >= 56320 && c <= 57343) \{')
+  lines.push('        const p = s.charCodeAt(i - 1)')
+  lines.push('        if (p >= 55296 && p <= 56319) n--')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    return n')
+  lines.push('  \},')
+  lines.push('  // the UTF-16 offset of code point i, for a text with surrogates')
+  lines.push('  offset(s: string, i: number): number \{')
+  lines.push
+    '    if (s.length >= 64) return __termText.cursorTo(s, i, __termSurrogate.cursors[__termSurrogate.slot(s)]!)'
+  lines.push('    let at = 0')
+  lines.push('    let n = 0')
+  lines.push('    for (const c of s) \{')
+  lines.push('      if (n === i) return at')
+  lines.push('      at += c.length')
+  lines.push('      n++')
+  lines.push('    \}')
+  lines.push('    return s.length')
+  lines.push('  \},')
+  lines.push('  charAt(s: string, i: number): string \{')
+  lines.push('    if (!(i >= 0)) return \'\'')
+  lines.push('    if (!__termSurrogate.test(s)) return i < s.length ? s[i]! : \'\'')
+  lines.push('    if (s.length >= 64) \{')
+  lines.push('      const c = __termSurrogate.cursors[__termSurrogate.slot(s)]!')
+  lines.push('      const u = __termText.cursorTo(s, i, c)')
+  lines.push('      if (c[0] !== i || u >= s.length) return \'\'')
+  lines.push('      return s.codePointAt(u)! > 65535 ? s.slice(u, u + 2) : s[u]!')
+  lines.push('    \}')
+  lines.push('    let n = 0')
+  lines.push('    for (const c of s) \{')
+  lines.push('      if (n === i) return c')
+  lines.push('      n++')
+  lines.push('    \}')
+  lines.push('    return \'\'')
+  lines.push('  \},')
+  lines.push('  at(s: string, i: number): string \{')
+  lines.push('    return __termText.charAt(s, i)')
+  lines.push('  \},')
+  lines.push('  charCodeAt(s: string, i: number): number \{')
+  lines.push('    const c = __termText.charAt(s, i)')
+  lines.push('    return c === \'\' ? -1 : c.codePointAt(0)!')
+  lines.push('  \},')
+  lines.push
+    '  // a code point read through a cursor, [code-point index, unit offset] of the last read, stepped forward or back'
+  lines.push
+    '  // from, or restarted at the start when that is nearer. A text with no surrogates is read by unit'
+  lines.push
+    '  // the unit offset of code point i, the end past the last, for a text with surrogates'
+  lines.push('  cursorTo(s: string, i: number, c: number[]): number \{')
+  lines.push('    let k = c[0]!')
+  lines.push('    let u = c[1]!')
+  lines.push('    if (i < k) \{')
+  lines.push('      if (i <= k - i) \{')
+  lines.push('        k = 0')
+  lines.push('        u = 0')
+  lines.push('      \} else \{')
+  lines.push('        while (k > i) \{')
+  lines.push('          u--')
+  lines.push('          const x = s.charCodeAt(u)')
+  lines.push
+    '          if (u > 0 && x >= 56320 && x <= 57343 && s.charCodeAt(u - 1) >= 55296 && s.charCodeAt(u - 1) <= 56319) u--'
+  lines.push('          k--')
+  lines.push('        \}')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    while (k < i && u < s.length) \{')
+  lines.push('      u += s.codePointAt(u)! > 65535 ? 2 : 1')
+  lines.push('      k++')
+  lines.push('    \}')
+  lines.push('    c[0] = k')
+  lines.push('    c[1] = u')
+  lines.push('    return u')
+  lines.push('  \},')
+  lines.push('  cursorAt(s: string, i: number, c: number[]): number \{')
+  lines.push('    if (!(i >= 0)) return -1')
+  lines.push
+    '    if (!__termSurrogate.test(s)) return i < s.length ? s.charCodeAt(i) : -1'
+  lines.push('    const u = __termText.cursorTo(s, i, c)')
+  lines.push('    return c[0] === i && u < s.length ? s.codePointAt(u)! : -1')
+  lines.push('  \},')
+  lines.push
+    '  // the code points from a to e, both clamped and swapped when reversed: JavaScript\'s own substring on a text with no'
+  lines.push
+    '  // surrogates, the cursor moved to the start and the end counted on from it otherwise'
+  lines.push('  cursorSlice(s: string, a: number, e: number, c: number[]): string \{')
+  lines.push('    if (!__termSurrogate.test(s)) return s.substring(a, e)')
+  lines.push('    const x = Math.max(Math.min(a, e), 0)')
+  lines.push('    const y = Math.max(Math.max(a, e), 0)')
+  lines.push('    const from = __termText.cursorTo(s, x, c)')
+  lines.push('    let to = from')
+  lines.push('    let k = c[0]!')
+  lines.push('    while (k < y && to < s.length) \{')
+  lines.push('      to += s.codePointAt(to)! > 65535 ? 2 : 1')
+  lines.push('      k++')
+  lines.push('    \}')
+  lines.push('    return s.slice(from, to)')
+  lines.push('  \},')
+  lines.push('  cursorCodeAt(s: string, i: number, c: number[]): number \{')
+  lines.push('    return __termText.cursorAt(s, i, c)')
+  lines.push('  \},')
+  lines.push('  cursorCharAt(s: string, i: number, c: number[]): string \{')
+  lines.push('    const x = __termText.cursorAt(s, i, c)')
+  lines.push('    return x < 0 ? \'\' : String.fromCodePoint(x)')
+  lines.push('  \},')
+  lines.push('  indexOf(s: string, n: string, from: number = 0): number \{')
+  lines.push('    const size = __termText.length(s)')
+  lines.push('    const f = Math.min(Math.max(from, 0), size)')
+  lines.push('    if (n === \'\') return f')
+  lines.push('    const plain = !__termSurrogate.test(s)')
+  lines.push('    const found = s.indexOf(n, plain ? f : __termText.offset(s, f))')
+  lines.push('    if (found < 0) return -1')
+  lines.push('    return plain ? found : __termText.count(s, found)')
+  lines.push('  \},')
+  lines.push('  lastIndexOf(s: string, n: string): number \{')
+  lines.push('    const found = s.lastIndexOf(n)')
+  lines.push('    if (found < 0) return -1')
+  lines.push('    return __termSurrogate.test(s) ? __termText.count(s, found) : found')
+  lines.push('  \},')
+  lines.push('  split(s: string, d: string): string[] \{')
+  lines.push('    return d === \'\' ? Array.from(s) : s.split(d)')
+  lines.push('  \},')
+  lines.push('  substring(s: string, a: number, b?: number): string \{')
+  lines.push('    const plain = !__termSurrogate.test(s)')
+  lines.push('    const size = plain ? s.length : __termText.length(s)')
+  lines.push('    let x = Math.min(Math.max(a, 0), size)')
+  lines.push('    let y = Math.min(Math.max(b === undefined ? size : b, 0), size)')
+  lines.push('    if (x > y) [x, y] = [y, x]')
+  lines.push('    if (plain) return s.slice(x, y)')
+  lines.push('    const from = __termText.offset(s, x)')
+  lines.push('    return s.slice(from, from + __termText.offset(s.slice(from), y - x))')
+  lines.push('  \},')
+  lines.push('  slice(s: string, a: number, b?: number): string \{')
+  lines.push('    return __termText.substring(s, a, b)')
+  lines.push('  \},')
+  lines.push('  toLowerCase(s: string): string \{')
+  lines.push('    return s.toLowerCase()')
+  lines.push('  \},')
+  lines.push('  toUpperCase(s: string): string \{')
+  lines.push('    return s.toUpperCase()')
+  lines.push('  \},')
+  lines.push('  trim(s: string): string \{')
+  lines.push
+    '    return s.replace(__termWhiteStart, \'\').replace(__termWhiteEnd, \'\')'
+  lines.push('  \},')
+  lines.push('  trimStart(s: string): string \{')
+  lines.push('    return s.replace(__termWhiteStart, \'\')')
+  lines.push('  \},')
+  lines.push('  trimEnd(s: string): string \{')
+  lines.push('    return s.replace(__termWhiteEnd, \'\')')
+  lines.push('  \},')
+  lines.push('  pad(s: string, w: number, f: string, front: boolean): string \{')
+  lines.push('    const size = __termText.length(s)')
+  lines.push('    if (size >= w || f === \'\') return s')
+  lines.push('    const fill = Array.from(f)')
+  lines.push('    let out = \'\'')
+  lines.push('    for (let i = 0; i < w - size; i++) out += fill[i % fill.length]')
+  lines.push('    return front ? out + s : s + out')
+  lines.push('  \},')
+  lines.push('  padStart(s: string, w: number, f: string): string \{')
+  lines.push('    return __termText.pad(s, w, f, true)')
+  lines.push('  \},')
+  lines.push('  padEnd(s: string, w: number, f: string): string \{')
+  lines.push('    return __termText.pad(s, w, f, false)')
+  lines.push('  \},')
+  lines.push('  replace(s: string, a: string, b: string): string \{')
+  lines.push('    const at = s.indexOf(a)')
+  lines.push('    return at < 0 ? s : s.slice(0, at) + b + s.slice(at + a.length)')
+  lines.push('  \},')
+  lines.push('  replaceAll(s: string, a: string, b: string): string \{')
+  lines.push
+    '    if (a === \'\') return b + Array.from(s).join(b) + (s === \'\' ? \'\' : b)'
+  lines.push('    return s.split(a).join(b)')
+  lines.push('  \},')
+  lines.push('  includes(s: string, n: string): boolean \{')
+  lines.push('    return s.includes(n)')
+  lines.push('  \},')
+  lines.push('  startsWith(s: string, n: string): boolean \{')
+  lines.push('    return s.startsWith(n)')
+  lines.push('  \},')
+  lines.push('  endsWith(s: string, n: string): boolean \{')
+  lines.push('    return s.endsWith(n)')
+  lines.push('  \},')
+  lines.push('  repeat(s: string, n: number): string \{')
+  lines.push('    return n > 0 ? s.repeat(n) : \'\'')
+  lines.push('  \},')
+  lines.push('  concat(s: string, b: string): string \{')
+  lines.push('    return s + b')
+  lines.push('  \},')
+  lines.push
+    '  // code point order, which is UTF-8 byte order: JavaScript\'s < orders by UTF-16 unit, and the two disagree above'
+  lines.push('  // the basic plane')
+  lines.push
+    '  // read in place: up to the first unit that differs the two agree, so that position is a code point boundary in both'
+  lines.push
+    '  // (or the low half of one shared high surrogate), two units outside the surrogate range order as their code points,'
+  lines.push
+    '  // and only a surrogate needs the whole code point read. It built two arrays of code points per comparison, so a sort'
+  lines.push('  // of texts allocated on every comparison')
+  lines.push('  compare(a: string, b: string): number \{')
+  lines.push('    const n = Math.min(a.length, b.length)')
+  lines.push('    for (let i = 0; i < n; i++) \{')
+  lines.push('      const x = a.charCodeAt(i)')
+  lines.push('      const y = b.charCodeAt(i)')
+  lines.push('      if (x !== y) \{')
+  lines.push
+    '        if ((x < 55296 || x > 57343) && (y < 55296 || y > 57343)) return x < y ? -1 : 1'
+  lines.push('        const p = a.codePointAt(i)!')
+  lines.push('        const q = b.codePointAt(i)!')
+  lines.push('        return p < q ? -1 : p > q ? 1 : 0')
+  lines.push('      \}')
+  lines.push('    \}')
+  lines.push('    return a.length === b.length ? 0 : a.length < b.length ? -1 : 1')
+  lines.push('  \},')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# Deduplicated 64-bit bitwise AND helper: signed 32-bit fast
+# path, single-operand unsigned 32-bit fast path (`||`, matching
+# `mask32.smt2`), and exact BigInt fallback preserving
+# `-9007199254740991 & -2 === -9007199254740992`.
+task bit-and-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push('function __termBitAnd(left: number, right: number): number \{')
+  lines.push('  if ((left | 0) === left && (right | 0) === right) \{')
+  lines.push('    return left & right')
+  lines.push('  \}')
+  lines.push('  if (!Number.isFinite(left) || !Number.isFinite(right)) \{')
+  lines.push('    return 0')
+  lines.push('  \}')
+  lines.push('  if (')
+  lines.push('    (left >>> 0) === left || (right >>> 0) === right')
+  lines.push('  ) \{')
+  lines.push('    return (left & right) >>> 0')
+  lines.push('  \}')
+  lines.push('  const out = Number(')
+  lines.push
+    '    BigInt.asIntN(64, BigInt(Math.trunc(left)) & BigInt(Math.trunc(right))),'
+  lines.push('  )')
+  lines.push('  return out === 0 ? 0 : out')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# a list read past the end stops, and so do a write out of range
+# and a pop of an empty list
+task list-prelude
+  take with-class, like boolean
+  like text
+
+  flex lines, make list
+
+  lines.push('function __termStop(thing: string): never \{')
+  lines.push
+    '  const base = \{ host: "@fate/base", form: "defect", note: "Invalid", code: "", time: Date.now(), link: \{ thing \} \}'
+
+  fork
+    case with-class
+      lines.push('  throw new TermException(base)')
+    miss
+      lines.push
+        '  throw Object.assign(new Error(base.note), base, \{ name: "TermException" \})'
+
+  lines.push('\}')
+  lines.push('function __termAt<T>(a: T[], i: number): T \{')
+  lines.push
+    '  if (!(Number.isInteger(i) && i >= 0 && i < a.length)) __termStop("a list read at " + i + " of " + a.length)'
+  lines.push('  return a[i]!')
+  lines.push('\}')
+  lines.push('function __termReadPast(a: unknown[], i: number): never \{')
+  lines.push('  return __termStop("a list read at " + i + " of " + a.length)')
+  lines.push('\}')
+  lines.push('function __termWritePast(a: unknown[], i: number): never \{')
+  lines.push('  return __termStop("a list write at " + i + " of " + a.length)')
+  lines.push('\}')
+  lines.push('function __termPut<T>(a: T[], i: number, v: T): T \{')
+  lines.push
+    '  if (!(Number.isInteger(i) && i >= 0 && i < a.length)) __termStop("a list write at " + i + " of " + a.length)'
+  lines.push('  return (a[i] = v)')
+  lines.push('\}')
+  lines.push('function __termPop<T>(a: T[]): T \{')
+  lines.push('  if (a.length === 0) __termStop("a pop of an empty list")')
+  lines.push('  return a.pop()!')
+  lines.push('\}')
+  lines.push('function __termShift<T>(a: T[]): T \{')
+  lines.push('  if (a.length === 0) __termStop("a shift of an empty list")')
+  lines.push('  return a.shift()!')
+  lines.push('\}')
+  lines.push('function __termSlice<T>(a: T[], s: number, e?: number): T[] \{')
+  lines.push('  const n = a.length')
+  lines.push('  const x = Math.min(Math.max(s, 0), n)')
+  lines.push('  const y = Math.min(Math.max(e === undefined ? n : e, 0), n)')
+  lines.push('  return x < y ? a.slice(x, y) : []')
+  lines.push('\}')
+  lines.push
+    'function __termSplice<T>(a: T[], s: number, d: number, ...items: T[]): T[] \{'
+  lines.push('  const x = Math.min(Math.max(s, 0), a.length)')
+  lines.push('  return a.splice(x, Math.min(Math.max(d, 0), a.length - x), ...items)')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# a host value checked where the program names a type for it
+task host-value-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push
+    'function __termHost<T>(value: unknown, kind: "string" | "number" | "float" | "boolean", name: string): T \{'
+  lines.push('  if (kind === "number") \{')
+  lines.push
+    '    if (typeof value === "number" && Number.isSafeInteger(value)) return (value === 0 ? 0 : value) as T'
+  lines.push('  \} else if (kind === "float") \{')
+  lines.push
+    '    if (typeof value === "number" && Number.isFinite(value)) return value as T'
+  lines.push('  \} else if (typeof value === kind) \{')
+  lines.push('    return value as T')
+  lines.push('  \}')
+
+  # a promise here is a host call no `wait` awaited
+  # (term/compiler decision 004): say so, not "an object"
+  lines.push
+    '  const found = value instanceof Promise ? "a promise (nothing waits for the call)" : value === null ? "null" : Array.isArray(value) ? "a list" : typeof value === "object" ? "an object" : typeof value === "string" ? "a text" : typeof value === "number" ? (!Number.isFinite(value) ? String(value) : !Number.isInteger(value) ? "a float" : "an out-of-range integer") : typeof value'
+  lines.push
+    '  const wanted = kind === "string" ? "a text" : kind === "number" ? "a number" : kind === "float" ? "a float" : "a boolean"'
+  lines.push
+    '  throw new TermException(\{ host: "@fate/data", form: "data-mismatch", code: "", time: Date.now(), note: "Data does not fit the shape", link: \{ thing: "host value", path: name, reason: "is " + found + " where " + wanted + " belongs" \} \} as never)'
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# the set every coverage probe adds its key to: one per process,
+# on `globalThis`, so a reader (the test report) finds the same
+# set whichever module made it (ir/cover.tree,
+# `term test --cover`)
+task cover-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push
+    'const __termCover: Set<string> = ((globalThis as \{ __termCover?: Set<string> \}).__termCover ??= new Set<string>())'
+  lines.push('function __termCoverHit(key: string): void \{')
+  lines.push('  __termCover.add(key)')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# Lean growable byte buffer emitted whenever `lace` `bytes` mode
+# references `ByteSink` in TypeScript.
+task byte-sink-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push('class ByteSink \{')
+  lines.push('  private buffer: Uint8Array = new Uint8Array(64)')
+  lines.push('  private length: number = 0')
+  lines.push('  private spans: number[] = []')
+  lines.push('  private static encoder: TextEncoder = new TextEncoder()')
+  lines.push('  get offset(): number \{ return this.length \}')
+  lines.push('  private grow(extra: number): void \{')
+  lines.push('    const needed = this.length + extra')
+  lines.push('    if (needed <= this.buffer.length) return')
+  lines.push('    let capacity = this.buffer.length')
+  lines.push('    while (capacity < needed) capacity *= 2')
+  lines.push('    const next = new Uint8Array(capacity)')
+  lines.push('    next.set(this.buffer.subarray(0, this.length))')
+  lines.push('    this.buffer = next')
+  lines.push('  \}')
+  lines.push('  pushByte(value: number): void \{')
+  lines.push('    this.grow(1)')
+  lines.push('    this.buffer[this.length++] = value & 0xff')
+  lines.push('  \}')
+  lines.push('  pushBytes(bytes: Uint8Array): void \{')
+  lines.push('    this.grow(bytes.length)')
+  lines.push('    this.buffer.set(bytes, this.length)')
+  lines.push('    this.length += bytes.length')
+  lines.push('  \}')
+  lines.push('  pushUtf8(value: string): void \{')
+  lines.push('    this.pushBytes(ByteSink.encoder.encode(value))')
+  lines.push('  \}')
+  lines.push('  writeU8(value: number): void \{ this.pushByte(value) \}')
+  lines.push('  writeBytes(bytes: Uint8Array): void \{ this.pushBytes(bytes) \}')
+  lines.push('  writeUtf8(value: string): void \{ this.pushUtf8(value) \}')
+  lines.push('  writeU16Le(value: number): void \{')
+  lines.push('    this.pushByte(value & 0xff)')
+  lines.push('    this.pushByte((value >>> 8) & 0xff)')
+  lines.push('  \}')
+  lines.push('  writeU16Be(value: number): void \{')
+  lines.push('    this.pushByte((value >>> 8) & 0xff)')
+  lines.push('    this.pushByte(value & 0xff)')
+  lines.push('  \}')
+  lines.push('  writeU32Le(value: number): void \{')
+  lines.push('    this.pushByte(value & 0xff)')
+  lines.push('    this.pushByte((value >>> 8) & 0xff)')
+  lines.push('    this.pushByte((value >>> 16) & 0xff)')
+  lines.push('    this.pushByte((value >>> 24) & 0xff)')
+  lines.push('  \}')
+  lines.push('  writeU32Be(value: number): void \{')
+  lines.push('    this.pushByte((value >>> 24) & 0xff)')
+  lines.push('    this.pushByte((value >>> 16) & 0xff)')
+  lines.push('    this.pushByte((value >>> 8) & 0xff)')
+  lines.push('    this.pushByte(value & 0xff)')
+  lines.push('  \}')
+  lines.push('  writeU64Le(value: number | bigint): void \{')
+  lines.push('    let current = BigInt(value)')
+  lines.push('    for (let i = 0; i < 8; i++) \{ this.pushByte(Number(current & 0xffn)); current >>= 8n \}')
+  lines.push('  \}')
+  lines.push('  writeU64Be(value: number | bigint): void \{')
+  lines.push('    const current = BigInt(value)')
+  lines.push('    for (let shift = 56n; shift >= 0n; shift -= 8n) this.pushByte(Number((current >> shift) & 0xffn))')
+  lines.push('  \}')
+  lines.push('  writeVarint(value: number | bigint): void \{')
+  lines.push('    let current = BigInt(value)')
+  lines.push('    while (current >= 0x80n) \{ this.pushByte(Number((current & 0x7fn) | 0x80n)); current >>= 7n \}')
+  lines.push('    this.pushByte(Number(current & 0x7fn))')
+  lines.push('  \}')
+  lines.push('  beginSpan(): void \{')
+  lines.push('    this.spans.push(this.length)')
+  lines.push('  \}')
+  lines.push('  endSpanU32Le(): void \{')
+  lines.push('    const start = this.spans.pop() ?? this.length')
+  lines.push('    const payload = this.buffer.slice(start, this.length)')
+  lines.push('    this.length = start')
+  lines.push('    this.writeU32Le(payload.length)')
+  lines.push('    this.pushBytes(payload)')
+  lines.push('  \}')
+  lines.push('  endSpanU32Be(): void \{')
+  lines.push('    const start = this.spans.pop() ?? this.length')
+  lines.push('    const payload = this.buffer.slice(start, this.length)')
+  lines.push('    this.length = start')
+  lines.push('    this.writeU32Be(payload.length)')
+  lines.push('    this.pushBytes(payload)')
+  lines.push('  \}')
+  lines.push('  endSpanVarint(): void \{')
+  lines.push('    const start = this.spans.pop() ?? this.length')
+  lines.push('    const payload = this.buffer.slice(start, this.length)')
+  lines.push('    this.length = start')
+  lines.push('    this.writeVarint(payload.length)')
+  lines.push('    this.pushBytes(payload)')
+  lines.push('  \}')
+  lines.push('  toUint8Array(): Uint8Array \{ return this.buffer.slice(0, this.length) \}')
+  lines.push('  finish(): Uint8Array \{ return this.toUint8Array() \}')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# the walk a module that lowers a `fill` or `melt` with a form
+# carries
+task form-walk-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push('function __termMismatch(path: string, reason: string): never \{')
+  lines.push
+    '  throw new TermException(\{ host: "@fate/data", form: "data-mismatch", code: "", time: Date.now(), note: "Data does not fit the shape", link: \{ thing: "data", path: path || ".", reason \} \} as never)'
+  lines.push('\}')
+  lines.push('')
+
+  # A spec's kinds are compile/backend-shapes.tree `form-kind`'s
+  # (decision 076), the ones Rust's walkers read. `open` holds
+  # the spec of every form the walk is inside, by name, which a
+  # form met again (`again`) is walked by. A union's value names
+  # its case in its tag member, and its data in the tag entry,
+  # written first
+  lines.push
+    'function __termFill(value: any, spec: any, path = "", open: any = \{\}): any \{'
+  lines.push('  const at = (key: string) => (path ? path + "/" + key : key)')
+  lines.push
+    '  if (value.form !== "hash") __termMismatch(path, "is " + (value.form === "array" ? "a list" : value.form === "blank" ? "void" : "a scalar") + " where a map belongs")'
+  lines.push('  const inner = \{ ...open, [spec.form]: spec \}')
+  lines.push('  const out: Record<string, unknown> = \{\}')
+  lines.push
+    '  const present = new Map<string, any>(value.list.map((e: any) => [e.name, e.base]))'
+  lines.push('  let fields = spec.fields')
+  lines.push('  let tag: string | undefined = undefined')
+  lines.push('  if (spec.union) \{')
+  lines.push('    tag = spec.union.tag as string')
+  lines.push('    const named = present.get(tag)')
+  lines.push
+    '    if (named === undefined || named.form === "blank") __termMismatch(at(tag), "is missing")'
+  lines.push
+    '    if (named.form !== "text") __termMismatch(at(tag), "is " + (named.form === "hash" ? "a map" : named.form === "array" ? "a list" : named.form === "graft" ? "a fuse" : named.form) + " where text belongs")'
+  lines.push
+    '    const chosen = spec.union.cases.find((c: any) => c.form === named.value)'
+  lines.push
+    '    if (chosen === undefined) __termMismatch(at(tag), "is \\"" + named.value + "\\", not a case of the form")'
+  lines.push('    out[spec.union.member] = named.value')
+  lines.push('    fields = chosen.fields')
+  lines.push('  \}')
+  lines.push('  for (const field of fields) \{')
+  lines.push('    const found = present.get(field.name)')
+  lines.push('    if (found === undefined || found.form === "blank") \{')
+  lines.push
+    '      if (field.kind.kind === "boxed") \{ out[field.member] = \{ form: "none" \}; continue \}'
+  lines.push('      if (!field.optional) __termMismatch(at(field.name), "is missing")')
+  lines.push('      continue')
+  lines.push('    \}')
+  lines.push
+    '    out[field.member] = __termFillKind(found, field.kind, at(field.name), inner)'
+  lines.push('  \}')
+  lines.push('  for (const entry of value.list) \{')
+  lines.push
+    '    if (entry.name !== tag && !fields.some((f: any) => f.name === entry.name)) __termMismatch(at(entry.name), "is not in the form")'
+  lines.push('  \}')
+  lines.push('  return out')
+  lines.push('\}')
+  lines.push('')
+  lines.push
+    'function __termFillKind(value: any, kind: any, path: string, open: any = \{\}): any \{'
+  lines.push
+    '  const have = value.form === "hash" ? "map" : value.form === "array" ? "list" : value.form === "blank" ? "void" : value.form'
+  lines.push('  switch (kind.kind) \{')
+  lines.push('    case "any":')
+  lines.push('      return __termMeltless(value)')
+  lines.push('    case "data":')
+  lines.push('      return value')
+  lines.push('    case "form":')
+  lines.push('      return __termFill(value, kind.spec, path, open)')
+  lines.push('    case "again":')
+  lines.push('      return __termFill(value, open[kind.form], path, open)')
+  lines.push('    case "optional":')
+  lines.push('      return __termFillKind(value, kind.item, path, open)')
+  lines.push('    case "boxed":')
+  lines.push
+    '      return value.form === "blank" ? \{ form: "none" \} : \{ form: "some", value: __termFillKind(value, kind.item, path, open) \}'
+  lines.push('    case "map":')
+  lines.push
+    '      if (value.form !== "hash") __termMismatch(path, "is " + (have === "list" ? "a list" : have === "void" ? "void" : "a scalar") + " where a map belongs")'
+  lines.push
+    '      return new Map(value.list.map((e: any) => [e.name, __termFillKind(e.base, kind.item, path ? path + "/" + e.name : e.name, open)]))'
+  lines.push('    case "list":')
+  lines.push
+    '      if (value.form !== "array") __termMismatch(path, "is " + (have === "map" ? "a map" : have === "void" ? "void" : "a scalar") + " where a list belongs")'
+  lines.push
+    '      return value.list.map((item: any, index: number) => __termFillKind(item, kind.item, path + "/" + index, open))'
+  lines.push('    case "decimal":')
+  lines.push
+    '      if (value.form === "decimal" || value.form === "number") return value.value'
+  lines.push('      __termMismatch(path, "is " + have + " where decimal belongs")')
+  lines.push('    default:')
+  lines.push('      if (value.form === kind.kind) return value.value')
+  lines.push
+    '      __termMismatch(path, "is " + have + " where " + kind.kind + " belongs")'
+  lines.push('  \}')
+  lines.push('\}')
+  lines.push('')
+  lines.push('function __termMeltless(value: any): any \{')
+  lines.push('  switch (value.form) \{')
+  lines.push
+    '    case "hash": return Object.fromEntries(value.list.map((e: any) => [e.name, __termMeltless(e.base)]))'
+  lines.push('    case "array": return value.list.map(__termMeltless)')
+  lines.push('    case "blank": return null')
+  lines.push('    default: return value.value')
+  lines.push('  \}')
+  lines.push('\}')
+  lines.push('')
+  lines.push('function __termMelt(value: any, spec: any, open: any = \{\}): any \{')
+  lines.push('  const inner = \{ ...open, [spec.form]: spec \}')
+  lines.push('  let fields = spec.fields')
+  lines.push('  const head: any[] = []')
+  lines.push('  if (spec.union) \{')
+  lines.push('    const named = value[spec.union.member]')
+  lines.push
+    '    head.push(\{ name: spec.union.tag, base: \{ form: "text", value: String(named) \} \})'
+  lines.push
+    '    fields = (spec.union.cases.find((c: any) => c.form === named) ?? \{ fields: [] \}).fields'
+  lines.push('  \}')
+  lines.push
+    '  return \{ form: "hash", list: head.concat(fields.flatMap((field: any) => \{'
+  lines.push('    const held = value == null ? undefined : value[field.member]')
+  lines.push
+    '    if (held === undefined || held === null) return field.optional ? [] : [\{ name: field.name, base: \{ form: "blank" \} \}]'
+  lines.push('    if (field.optional && __termMeltEmpty(held, field.kind)) return []')
+  lines.push
+    '    return [\{ name: field.name, base: __termMeltKind(held, field.kind, inner) \}]'
+  lines.push('  \})) \}')
+  lines.push('\}')
+  lines.push('')
+
+  # a plain `need false` field has no absent state, so its empty
+  # value is left out as absence is; a `need false` maybe field
+  # (`optional`) is written whenever it is present
+  lines.push('function __termMeltEmpty(value: any, kind: any): boolean \{')
+  lines.push('  switch (kind.kind) \{')
+  lines.push('    case "text": return value === ""')
+  lines.push('    case "number": case "decimal": return value === 0')
+  lines.push('    case "flag": return value === false')
+  lines.push('    case "list": return Array.isArray(value) && value.length === 0')
+  lines.push('    case "map": return value instanceof Map && value.size === 0')
+  lines.push('    case "data": return value.form === "blank"')
+  lines.push('    default: return false')
+  lines.push('  \}')
+  lines.push('\}')
+  lines.push('')
+  lines.push('function __termMeltKind(value: any, kind: any, open: any = \{\}): any \{')
+  lines.push('  switch (kind.kind) \{')
+  lines.push('    case "form": return __termMelt(value, kind.spec, open)')
+  lines.push('    case "again": return __termMelt(value, open[kind.form], open)')
+  lines.push('    case "data": return value')
+  lines.push('    case "optional": return __termMeltKind(value, kind.item, open)')
+  lines.push
+    '    case "boxed": return value.form === "some" ? __termMeltKind(value.value, kind.item, open) : \{ form: "blank" \}'
+  lines.push
+    '    case "map": return \{ form: "hash", list: [...(value as Map<unknown, unknown>)].map(([name, base]) => (\{ name: String(name), base: __termMeltKind(base, kind.item, open) \})) \}'
+  lines.push
+    '    case "list": return \{ form: "array", list: (value as unknown[]).map(item => __termMeltKind(item, kind.item, open)) \}'
+  lines.push('    case "text": return \{ form: "text", value: String(value) \}')
+  lines.push('    case "number": return \{ form: "number", value: Number(value) \}')
+  lines.push('    case "decimal": return \{ form: "decimal", value: Number(value) \}')
+  lines.push('    case "flag": return \{ form: "flag", value: Boolean(value) \}')
+  lines.push('    default: return __termMeltAny(value)')
+  lines.push('  \}')
+  lines.push('\}')
+  lines.push('')
+  lines.push('function __termMeltAny(value: any): any \{')
+  lines.push('  if (value === null || value === undefined) return \{ form: "blank" \}')
+  lines.push
+    '  if (Array.isArray(value)) return \{ form: "array", list: value.map(__termMeltAny) \}'
+  lines.push('  if (typeof value === "string") return \{ form: "text", value \}')
+  lines.push('  if (typeof value === "boolean") return \{ form: "flag", value \}')
+  lines.push
+    '  if (typeof value === "number") return \{ form: Number.isInteger(value) ? "number" : "decimal", value \}'
+
+  # a hash is a `Map`, whose entries `Object.entries` does not
+  # read: until item 0400 one melted as an empty map
+  lines.push
+    '  if (value instanceof Map) return \{ form: "hash", list: [...value].map(([name, base]) => (\{ name: String(name), base: __termMeltAny(base) \})) \}'
+  lines.push
+    '  return \{ form: "hash", list: Object.entries(value as object).map(([name, base]) => (\{ name, base: __termMeltAny(base) \})) \}'
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# THE EXCEPTION CODEC (decision 078 section 4 of
+# term/self-host/change/001): a raise as one tree/code shape,
+# written to the same bytes as the Rust prelude's
+# `term_melt_raise`. The envelope by name (host, form, note,
+# code, time), `link` by the declaring form's own props spec
+# when the raise holds its props record (a `halt
+# <text>` holds none), `base` (the cause) by the codec again,
+# `site` when it is a text, and `flow`, the Term frames. Fill
+# dispatches on the form text over `specs`, the props spec of
+# each form check/parallel.tree `raise-crossing` answers, and
+# answers the raise as a `halt` of that form builds it. It rides
+# with the form walk, which it fills and melts the props through
+task raise-codec-prelude
+  take specs, like text
+  like text
+
+  flex lines, make list
+
+  lines.push
+    'const __termRaiseSpecs: Record<string, any> = Object.assign(Object.create(null), {specs})'
+  lines.push
+    'const __termRaiseNames = ["host", "form", "note", "code", "time", "mark", "link", "base", "site", "flow"]'
+  lines.push('function __termRaiseText(value: unknown): any \{')
+  lines.push('  return \{ form: "text", value: String(value ?? "") \}')
+  lines.push('\}')
+  lines.push('export function __termMeltRaise(raised: any): any \{')
+  lines.push('  const list: any[] = []')
+  lines.push('  list.push(\{ name: "host", base: __termRaiseText(raised.host) \})')
+  lines.push('  list.push(\{ name: "form", base: __termRaiseText(raised.form) \})')
+  lines.push('  list.push(\{ name: "note", base: __termRaiseText(raised.note) \})')
+  lines.push('  list.push(\{ name: "code", base: __termRaiseText(raised.code) \})')
+  lines.push
+    '  list.push(\{ name: "time", base: \{ form: "number", value: Number(raised.time ?? 0) \} \})'
+  lines.push
+    '  if (typeof raised.mark === "number" && raised.mark > 0) list.push(\{ name: "mark", base: \{ form: "number", value: raised.mark \} \})'
+  lines.push
+    '  const spec = typeof raised.form === "string" && Object.hasOwn(__termRaiseSpecs, raised.form) ? __termRaiseSpecs[raised.form] : undefined'
+  lines.push('  const link = raised.link')
+  lines.push
+    '  if (spec !== undefined && link !== null && typeof link === "object" && spec.fields.every((f: any) => f.optional || link[f.member] !== undefined)) list.push(\{ name: "link", base: __termRaiseMeltLink(link, spec) \})'
+  lines.push('  const cause = raised.base')
+  lines.push
+    '  if (cause !== null && typeof cause === "object" && cause.form === "some") list.push(\{ name: "base", base: __termMeltRaise(cause.value) \})'
+  lines.push('  const site = raised.site')
+  lines.push
+    '  if (site !== null && typeof site === "object" && site.form === "some" && typeof site.value === "string") list.push(\{ name: "site", base: __termRaiseText(site.value) \})'
+  lines.push
+    '  list.push(\{ name: "flow", base: \{ form: "array", list: (Array.isArray(raised.flow) ? raised.flow : []).map(__termRaiseText) \} \})'
+  lines.push('  return \{ form: "hash", list \}')
+  lines.push('\}')
+  lines.push('export function __termFillRaise(value: any, path = ""): any \{')
+  lines.push('  const at = (key: string) => (path ? path + "/" + key : key)')
+  lines.push
+    '  if (value?.form !== "hash") __termMismatch(path, "is " + (value?.form === "array" ? "a list" : value?.form === "blank" ? "void" : "a scalar") + " where a map belongs")'
+  lines.push
+    '  for (const entry of value.list) if (!__termRaiseNames.includes(entry.name)) __termMismatch(at(entry.name), "is not in the form")'
+  lines.push
+    '  const present = new Map<string, any>(value.list.map((e: any) => [e.name, e.base]))'
+  lines.push('  const need = (name: string, kind: any): any => \{')
+  lines.push('    const found = present.get(name)')
+  lines.push
+    '    if (found === undefined || found.form === "blank") __termMismatch(at(name), "is missing")'
+  lines.push('    return __termFillKind(found, kind, at(name))')
+  lines.push('  \}')
+  lines.push('  const host = need("host", \{ kind: "text" \})')
+  lines.push('  const form = need("form", \{ kind: "text" \})')
+  lines.push('  const note = need("note", \{ kind: "text" \})')
+  lines.push('  const code = need("code", \{ kind: "text" \})')
+  lines.push('  const time = need("time", \{ kind: "number" \})')
+  lines.push('  const marked = present.get("mark")')
+  lines.push
+    '  const mark = marked === undefined ? undefined : __termFillKind(marked, \{ kind: "number" \}, at("mark"))'
+  lines.push('  const linked = present.get("link")')
+  lines.push('  let link: any = \{\}')
+  lines.push('  if (linked !== undefined) \{')
+  lines.push
+    '    const spec = typeof form === "string" && Object.hasOwn(__termRaiseSpecs, form) ? __termRaiseSpecs[form] : undefined'
+  lines.push
+    '    if (spec === undefined) __termMismatch(at("link"), "is not in the form")'
+  lines.push('    link = __termRaiseFillLink(linked, spec, at("link"))')
+  lines.push('  \}')
+  lines.push('  const cause = present.get("base")')
+  lines.push
+    '  if (cause !== undefined && linked === undefined) __termMismatch(at("base"), "is a cause where no props record is")'
+  lines.push
+    '  const base = cause === undefined ? undefined : \{ form: "some", value: __termFillRaise(cause, at("base")) \}'
+  lines.push('  const sited = present.get("site")')
+  lines.push
+    '  const site = sited === undefined ? undefined : \{ form: "some", value: __termFillKind(sited, \{ kind: "text" \}, at("site")) \}'
+  lines.push('  const flowed = present.get("flow")')
+  lines.push
+    '  const flow = flowed === undefined ? [] : __termFillKind(flowed, \{ kind: "list", item: \{ kind: "text" \} \}, at("flow"))'
+  lines.push
+    '  return new TermException(\{ host, form, note, code, time, mark, link, base, site, flow \} as never)'
+  lines.push('\}')
+
+  # a props field typed as an exception, or a list of them,
+  # crosses by the codec again (decision 078 section 2): its
+  # kind in `specs` is `raise`, which only these walks of the
+  # props record read. Every other field is the form walk's
+  lines.push('function __termRaiseHas(kind: any): boolean \{')
+  lines.push
+    '  return kind.kind === "raise" || (kind.kind === "list" && __termRaiseHas(kind.item))'
+  lines.push('\}')
+  lines.push('function __termRaiseMeltKind(held: any, kind: any): any \{')
+  lines.push('  if (kind.kind === "raise") return __termMeltRaise(held)')
+  lines.push
+    '  if (kind.kind === "list" && __termRaiseHas(kind.item)) return \{ form: "array", list: (held as unknown[]).map(item => __termRaiseMeltKind(item, kind.item)) \}'
+  lines.push('  return __termMeltKind(held, kind)')
+  lines.push('\}')
+  lines.push('function __termRaiseMeltLink(value: any, spec: any): any \{')
+  lines.push('  return \{ form: "hash", list: spec.fields.flatMap((field: any) => \{')
+  lines.push('    const held = value == null ? undefined : value[field.member]')
+  lines.push
+    '    if (held === undefined || held === null) return field.optional ? [] : [\{ name: field.name, base: \{ form: "blank" \} \}]'
+  lines.push('    if (field.optional && __termMeltEmpty(held, field.kind)) return []')
+  lines.push
+    '    return [\{ name: field.name, base: __termRaiseMeltKind(held, field.kind) \}]'
+  lines.push('  \}) \}')
+  lines.push('\}')
+  lines.push
+    'function __termRaiseFillKind(value: any, kind: any, path: string): any \{'
+  lines.push('  if (kind.kind === "raise") return __termFillRaise(value, path)')
+  lines.push('  if (kind.kind === "list" && __termRaiseHas(kind.item)) \{')
+  lines.push
+    '    if (value.form !== "array") __termMismatch(path, "is " + (value.form === "hash" ? "a map" : value.form === "blank" ? "void" : "a scalar") + " where a list belongs")'
+  lines.push
+    '    return value.list.map((item: any, index: number) => __termRaiseFillKind(item, kind.item, path + "/" + index))'
+  lines.push('  \}')
+  lines.push('  return __termFillKind(value, kind, path)')
+  lines.push('\}')
+  lines.push
+    'function __termRaiseFillLink(value: any, spec: any, path: string): any \{'
+  lines.push('  const at = (key: string) => (path ? path + "/" + key : key)')
+  lines.push
+    '  if (value.form !== "hash") __termMismatch(path, "is " + (value.form === "array" ? "a list" : value.form === "blank" ? "void" : "a scalar") + " where a map belongs")'
+  lines.push('  const out: Record<string, unknown> = \{\}')
+  lines.push
+    '  const present = new Map<string, any>(value.list.map((e: any) => [e.name, e.base]))'
+  lines.push('  for (const field of spec.fields) \{')
+  lines.push('    const found = present.get(field.name)')
+  lines.push('    if (found === undefined || found.form === "blank") \{')
+  lines.push('      if (!field.optional) __termMismatch(at(field.name), "is missing")')
+  lines.push('      continue')
+  lines.push('    \}')
+  lines.push
+    '    out[field.member] = __termRaiseFillKind(found, field.kind, at(field.name))'
+  lines.push('  \}')
+  lines.push('  for (const entry of value.list) \{')
+  lines.push
+    '    if (!spec.fields.some((f: any) => f.name === entry.name)) __termMismatch(at(entry.name), "is not in the form")'
+  lines.push('  \}')
+  lines.push('  return out')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# the walk a module that lowers an `inspect` carries: it
+# dispatches on the kind the call site wrote
+# (backend-shapes.tree `inspect-kind`) and writes structure
+# only. Every scalar's text is debug.tree's own task
+# (`show-text` ...), so the bytes are those of every backend. A
+# record or a union is kept by its key while it is walked, so an
+# `again` inside it reaches it
+task inspect-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push
+    'function __termInspect(value: any, kind: any, open: Map<string, any> = new Map()): string \{'
+  lines.push('  switch (kind.kind) \{')
+  lines.push('    case "text": return showText(value)')
+  lines.push('    case "number": return showInteger(value)')
+  lines.push('    case "decimal": return showDecimal(value)')
+  lines.push('    case "flag": return showFlag(value)')
+  lines.push('    case "blank": return "void"')
+  lines.push
+    '    case "list": return "list(" + (value as unknown[]).map(item => __termInspect(item, kind.item, open)).join(", ") + ")"'
+  lines.push
+    '    case "map": return "hash(" + [...(value as Map<unknown, unknown>)].map(([k, v]) => __termInspect(k, kind.keys, open) + " " + __termInspect(v, kind.values, open)).join(", ") + ")"'
+  lines.push
+    '    case "record": open.set(kind.key, kind); return __termInspectFields(kind.name, kind.fields, value, open)'
+  lines.push('    case "union": \{')
+  lines.push('      open.set(kind.key, kind)')
+  lines.push
+    '      const one = kind.text ? kind.cases.find((c: any) => c.text === value) : kind.cases.find((c: any) => c.name === value?.[kind.tag])'
+  lines.push
+    '      return one ? __termInspectFields(one.name, one.fields, value, open) : "opaque(" + kind.name + ")"'
+  lines.push('    \}')
+  lines.push('    case "again": return __termInspect(value, open.get(kind.key), open)')
+  lines.push
+    '    case "raised": return value.form + "(note " + showText(value.note) + ", flow list(" + (Array.isArray(value.flow) ? value.flow : []).map((line: string) => showText(line)).join(", ") + "))"'
+  lines.push('    default: return "opaque(" + kind.name + ")"')
+  lines.push('  \}')
+  lines.push('\}')
+  lines.push('')
+  lines.push
+    'function __termInspectFields(name: string, fields: any[], value: any, open: Map<string, any>): string \{'
+  lines.push('  if (fields.length === 0) return name')
+  lines.push
+    '  return name + "(" + fields.map((f: any) => f.name + " " + __termInspect(value[f.member], f.kind, open)).join(", ") + ")"'
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# THE PARALLEL WALK ON NODE (decision 021 sections 6 to 9 of
+# term/self-host/change/001): canonical tree/code bytes
+# (__termToCode / __termFromCode) for crossing items, captures,
+# slot writes and raises, plus __termParallelWidth and
+# __termParallelWalk (eval worker_threads, MessageChannel ports,
+# SharedArrayBuffer Atomics.wait, lowest-index raise
+# cancellation, slot writes applied in index order). Emitted
+# only for node programs holding a parallel walk.
+task parallel-prelude
+  like text
+
+  flex lines, make list
+
+  lines.push('const __termTextEnc = new TextEncoder()')
+  lines.push('const __termTextDec = new TextDecoder("utf-8")')
+  lines.push('function __termPutVarint(out: number[], n: number): void \{')
+  lines.push('  let v = n')
+  lines.push
+    '  while (v >= 128) \{ out.push((v & 127) | 128); v = Math.floor(v / 128) \}'
+  lines.push('  out.push(v)')
+  lines.push('\}')
+  lines.push('function __termPutHead(out: number[], major: number, n: number): void \{')
+  lines.push('  if (n < 28) \{ out.push((major << 5) | n); return \}')
+  lines.push('  out.push((major << 5) | 28)')
+  lines.push('  __termPutVarint(out, n - 28)')
+  lines.push('\}')
+  lines.push('function __termPutInt(out: number[], n: number): void \{')
+  lines.push('  if (n >= 0) __termPutHead(out, 0, n)')
+  lines.push('  else __termPutHead(out, 1, -1 - n)')
+  lines.push('\}')
+  lines.push
+    'function __termPutText(out: number[], s: string, texts: Map<string, number>): void \{'
+  lines.push
+    '  if (s.length > 0 && texts.has(s)) \{ __termPutHead(out, 3, texts.get(s)!); return \}'
+  lines.push('  const raw = __termTextEnc.encode(s)')
+  lines.push('  __termPutHead(out, 2, raw.length)')
+  lines.push('  for (let i = 0; i < raw.length; i++) out.push(raw[i]!)')
+  lines.push('  if (s.length > 0) texts.set(s, texts.size)')
+  lines.push('\}')
+  lines.push
+    'function __termPutData(out: number[], val: any, texts: Map<string, number>, shapes: Map<string, number>): void \{'
+  lines.push('  switch (val.form) \{')
+  lines.push('    case "number": __termPutInt(out, Number(val.value)); break')
+  lines.push('    case "decimal": \{')
+  lines.push('      const d = Number(val.value)')
+  lines.push('      const negZero = Object.is(d, -0)')
+  lines.push
+    '      if (!negZero && Number.isFinite(d) && Math.trunc(d) === d && Math.abs(d) < 9007199254740992) \{'
+  lines.push('        out.push(229); __termPutInt(out, d)')
+  lines.push
+    '      \} else if (!negZero && Number.isFinite(d) && Math.fround(d) === d) \{'
+  lines.push('        out.push(228)')
+  lines.push
+    '        const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, d, false)'
+  lines.push
+    '        const u = new Uint8Array(b); out.push(u[0]!, u[1]!, u[2]!, u[3]!)'
+  lines.push('      \} else \{')
+  lines.push('        out.push(227)')
+  lines.push
+    '        const b = new ArrayBuffer(8); new DataView(b).setFloat64(0, d, false)'
+  lines.push
+    '        const u = new Uint8Array(b); for (let i = 0; i < 8; i++) out.push(u[i]!)'
+  lines.push('      \}')
+  lines.push('      break')
+  lines.push('    \}')
+  lines.push('    case "text": __termPutText(out, String(val.value), texts); break')
+  lines.push('    case "flag": out.push(val.value ? 225 : 224); break')
+  lines.push('    case "blank": out.push(226); break')
+  lines.push('    case "array": \{')
+  lines.push('      __termPutHead(out, 4, val.list.length)')
+  lines.push('      for (const one of val.list) __termPutData(out, one, texts, shapes)')
+  lines.push('      break')
+  lines.push('    \}')
+  lines.push('    case "hash": \{')
+  lines.push('      let key = String(val.list.length)')
+  lines.push
+    '      for (const e of val.list) key += "|" + __termTextEnc.encode(e.name).length + ":" + e.name'
+  lines.push('      if (shapes.has(key)) \{')
+  lines.push('        __termPutHead(out, 6, shapes.get(key)!)')
+  lines.push('      \} else \{')
+  lines.push('        __termPutHead(out, 5, val.list.length)')
+  lines.push('        for (const e of val.list) __termPutText(out, e.name, texts)')
+  lines.push('        shapes.set(key, shapes.size)')
+  lines.push('      \}')
+  lines.push
+    '      for (const e of val.list) __termPutData(out, e.base, texts, shapes)'
+  lines.push('      break')
+  lines.push('    \}')
+  lines.push('    default: out.push(226); break')
+  lines.push('  \}')
+  lines.push('\}')
+  lines.push('function __termToCode(val: any): Uint8Array \{')
+  lines.push('  const body: number[] = []')
+  lines.push('  __termPutData(body, val, new Map(), new Map())')
+  lines.push('  const out: number[] = [211, 84, 82, 1, 1]')
+  lines.push('  __termPutVarint(out, body.length)')
+  lines.push('  for (let i = 0; i < body.length; i++) out.push(body[i]!)')
+  lines.push('  return Uint8Array.from(out)')
+  lines.push('\}')
+  lines.push('function __termFromCode(bytes: Uint8Array): any \{')
+  lines.push('  if (bytes.length < 5) throw new Error("truncated code buffer")')
+  lines.push('  let at = 4')
+  lines.push('  const readVarint = (): number => \{')
+  lines.push('    let v = 0, shift = 1')
+  lines.push('    for (let step = 0; step < 9; step++) \{')
+  lines.push('      if (at >= bytes.length) throw new Error("truncated varint")')
+  lines.push('      const b = bytes[at++]!')
+  lines.push('      v += (b & 127) * shift')
+  lines.push('      if (b < 128) return v')
+  lines.push('      shift *= 128')
+  lines.push('    \}')
+  lines.push('    throw new Error("varint overflow")')
+  lines.push('  \}')
+  lines.push
+    '  const readHead = (minor: number): number => minor < 28 ? minor : 28 + readVarint()'
+  lines.push('  at++')
+  lines.push('  readVarint()')
+  lines.push('  const texts: string[] = []')
+  lines.push('  const shapes: string[][] = []')
+  lines.push('  const readText = (major: number, minor: number): string => \{')
+  lines.push('    const n = readHead(minor)')
+  lines.push('    if (major === 3) \{')
+  lines.push
+    '      if (n < 0 || n >= texts.length) throw new Error("invalid text table index")'
+  lines.push('      return texts[n]!')
+  lines.push('    \}')
+  lines.push
+    '    if (n < 0 || at + n > bytes.length) throw new Error("truncated text payload")'
+  lines.push('    const s = __termTextDec.decode(bytes.subarray(at, at + n))')
+  lines.push('    at += n')
+  lines.push('    if (s.length > 0) texts.push(s)')
+  lines.push('    return s')
+  lines.push('  \}')
+  lines.push('  const readVal = (): any => \{')
+  lines.push('    if (at >= bytes.length) throw new Error("truncated value tag")')
+  lines.push('    const tag = bytes[at++]!')
+  lines.push('    const major = tag >> 5, minor = tag & 31')
+  lines.push('    if (major === 0) return \{ form: "number", value: readHead(minor) \}')
+  lines.push
+    '    if (major === 1) return \{ form: "number", value: -1 - readHead(minor) \}'
+  lines.push
+    '    if (major === 2 || major === 3) return \{ form: "text", value: readText(major, minor) \}'
+  lines.push('    if (major === 4) \{')
+  lines.push('      const n = readHead(minor), list: any[] = []')
+  lines.push('      for (let i = 0; i < n; i++) list.push(readVal())')
+  lines.push('      return \{ form: "array", list \}')
+  lines.push('    \}')
+  lines.push('    if (major === 5 || major === 6) \{')
+  lines.push('      let keys: string[]')
+  lines.push('      if (major === 5) \{')
+  lines.push('        const n = readHead(minor); keys = []')
+  lines.push
+    '        for (let i = 0; i < n; i++) \{ if (at >= bytes.length) throw new Error("truncated shape key"); const kt = bytes[at++]!; keys.push(readText(kt >> 5, kt & 31)) \}'
+  lines.push('        shapes.push(keys)')
+  lines.push('      \} else \{')
+  lines.push('        const shapeIdx = readHead(minor)')
+  lines.push
+    '        if (shapeIdx < 0 || shapeIdx >= shapes.length) throw new Error("invalid shape table index")'
+  lines.push('        keys = shapes[shapeIdx]!')
+  lines.push('      \}')
+  lines.push('      const list: any[] = []')
+  lines.push
+    '      for (let i = 0; i < keys.length; i++) list.push(\{ name: keys[i]!, base: readVal() \})'
+  lines.push('      return \{ form: "hash", list \}')
+  lines.push('    \}')
+  lines.push('    if (minor === 0) return \{ form: "flag", value: false \}')
+  lines.push('    if (minor === 1) return \{ form: "flag", value: true \}')
+  lines.push('    if (minor === 2) return \{ form: "blank" \}')
+  lines.push
+    '    if (minor === 3) \{ if (at + 8 > bytes.length) throw new Error("truncated float64"); const dv = new DataView(bytes.buffer, bytes.byteOffset + at, 8); at += 8; return \{ form: "decimal", value: dv.getFloat64(0, false) \} \}'
+  lines.push
+    '    if (minor === 4) \{ if (at + 4 > bytes.length) throw new Error("truncated float32"); const dv = new DataView(bytes.buffer, bytes.byteOffset + at, 4); at += 4; return \{ form: "decimal", value: dv.getFloat32(0, false) \} \}'
+  lines.push
+    '    if (minor === 5) \{ const inner = readVal(); return \{ form: "decimal", value: inner.value \} \}'
+  lines.push('    return \{ form: "blank" \}')
+  lines.push('  \}')
+  lines.push('  return readVal()')
+  lines.push('\}')
+  lines.push('function __termParallelWidth(count: number): number \{')
+  lines.push('  if (count <= 1) return count')
+  lines.push('  const proc = (globalThis as any).process')
+  lines.push('  const raw = proc?.env?.TERM_THREADS')
+  lines.push('  let threads = 0')
+  lines.push('  if (typeof raw === "string" && /^\\d+$/.test(raw.trim())) \{')
+  lines.push('    const parsed = Number(raw.trim())')
+  lines.push('    if (parsed >= 1) threads = parsed')
+  lines.push('  \}')
+  lines.push('  if (threads < 1) \{')
+  lines.push
+    '    const os = typeof proc?.getBuiltinModule === "function" ? proc.getBuiltinModule("node:os") : null'
+  lines.push('    threads = Math.max(1, os ? os.cpus().length : 1)')
+  lines.push('  \}')
+  lines.push('  return Math.min(threads, count)')
+  lines.push('\}')
+  lines.push('const __termParallelWorkerCode = [')
+  lines.push('  "const wt = process.getBuiltinModule(\'node:worker_threads\');",')
+  lines.push('  "const fs = process.getBuiltinModule(\'node:fs\');",')
+  lines.push('  "globalThis.__termWorker = true;",')
+  lines.push('  "const wd = wt.workerData;",')
+  lines.push('  "let closing = false;",')
+  lines.push('  "let notifiedExit = false;",')
+  lines.push
+    '  "const notify = (msg) => \{ wd.port.postMessage(msg); Atomics.add(wd.signal, 0, 1); Atomics.notify(wd.signal, 0); \};",'
+  lines.push
+    '  "const markExit = (code) => \{ if (!closing && !notifiedExit) \{ notifiedExit = true; Atomics.store(wd.signal, wd.thread, code === 0 ? -2 : (code > 0 ? code : -1)); Atomics.add(wd.signal, 0, 1); Atomics.notify(wd.signal, 0); \} \};",'
+  lines.push('  "process.on(\'exit\', markExit);",')
+  lines.push
+    '  "process.on(\'uncaughtException\', (err) => \{ try \{ notify(\{ defect: err instanceof Error ? err.message : String(err) \}); \} catch \{\} markExit(1); process.exit(1); \});",'
+  lines.push
+    '  "process.on(\'unhandledRejection\', (err) => \{ try \{ notify(\{ defect: err instanceof Error ? err.message : String(err) \}); \} catch \{\} markExit(1); process.exit(1); \});",'
+  lines.push('  "(async () => \{",')
+  lines.push('  "  try \{",')
+  lines.push('  "    await import(wd.url);",')
+  lines.push
+    '  "    const turn = globalThis.__termTurns && (globalThis.__termTurns[wd.url + \'#\' + wd.key] || globalThis.__termTurns[wd.key]);",'
+  lines.push
+    '  "    if (typeof turn !== \'function\') \{ notify(\{ defect: \'missing parallel turn \' + wd.key \}); return; \}",'
+  lines.push('  "    wd.port.on(\'message\', (job) => \{",')
+  lines.push
+    '  "      if (job === null) \{ closing = true; wd.port.close(); return; \}",'
+  lines.push
+    '  "      if (wd.trace) fs.writeSync(2, \'parallel \' + wd.key + \' turn \' + job.index + \' thread \' + wd.thread + String.fromCharCode(10));",'
+  lines.push
+    '  "      try \{ notify(turn(job.item, job.index, wd.captures)); \} catch (err) \{ notify(\{ index: job.index, defect: err instanceof Error ? err.message : String(err) \}); \}",'
+  lines.push('  "    \});",')
+  lines.push('  "  \} catch (err) \{",')
+  lines.push
+    '  "    notify(\{ defect: err instanceof Error ? err.message : String(err) \});",'
+  lines.push('  "  \}",')
+  lines.push('  "\})();",')
+  lines.push('].join(String.fromCharCode(10))')
+  lines.push
+    'function __termParallelWalk(url: string, key: string, count: number, width: number, items: Uint8Array[], captures: Uint8Array, applySlot: (slot: number, at: number, bytes: Uint8Array) => void, onRaise: (bytes: Uint8Array) => void): void \{'
+  lines.push('  const runSequential = (): void => \{')
+  lines.push('    const turns = (globalThis as any).__termTurns')
+  lines.push('    const turn = turns && (turns[url + "#" + key] || turns[key])')
+  lines.push
+    '    if (typeof turn !== "function") throw Object.assign(new Error("missing parallel turn " + key), \{ name: "__TermStop" \})'
+  lines.push('    for (let i = 0; i < count; i++) \{')
+  lines.push('      let msg: any')
+  lines.push
+    '      try \{ msg = turn(items[i]!, i, captures) \} catch (err) \{ throw Object.assign(new Error(err instanceof Error ? err.message : String(err)), \{ name: "__TermStop" \}) \}'
+  lines.push
+    '      if (msg && msg.defect !== undefined) throw Object.assign(new Error(String(msg.defect)), \{ name: "__TermStop" \})'
+  lines.push
+    '      if (msg && msg.raise !== undefined) \{ onRaise(msg.raise as Uint8Array); return \}'
+  lines.push
+    '      if (msg && msg.writes !== undefined) for (const [slot, bytes] of msg.writes as Array<[number, Uint8Array]>) applySlot(slot, i, bytes)'
+  lines.push('    \}')
+  lines.push('  \}')
+  lines.push('  const proc = (globalThis as any).process')
+  lines.push
+    '  const wt = typeof proc?.getBuiltinModule === "function" ? proc.getBuiltinModule("node:worker_threads") : null'
+  lines.push('  let waitAllowed = false')
+  lines.push
+    '  if (wt && typeof SharedArrayBuffer === "function" && typeof Atomics === "object" && typeof Atomics.wait === "function") \{'
+  lines.push
+    '    try \{ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 0); waitAllowed = true \} catch \{ waitAllowed = false \}'
+  lines.push('  \}')
+  lines.push
+    '  if (!wt || !waitAllowed || width <= 1 || !url) \{ runSequential(); return \}'
+  lines.push('  const trace = Boolean(proc?.env?.TERM_THREADS_TRACE)')
+  lines.push('  const signal = new Int32Array(new SharedArrayBuffer((width + 2) * 4))')
+  lines.push
+    '  const workers: \{ worker: any; port: any; active: number; dead: boolean \}[] = []'
+  lines.push('  let next = 0')
+  lines.push('  let raiseIndex = count')
+  lines.push('  let raiseBytes: Uint8Array | null = null')
+  lines.push('  let defectMsg: string | null = null')
+  lines.push
+    '  const answers: (Array<[number, Uint8Array]> | null)[] = new Array(count).fill(null)'
+  lines.push
+    '  const dispatch = (w: \{ worker: any; port: any; active: number; dead: boolean \}): void => \{'
+  lines.push
+    '    if (!w.dead && w.active === -1 && defectMsg === null && next < count && next < raiseIndex) \{'
+  lines.push('      const idx = next++')
+  lines.push('      w.active = idx')
+  lines.push('      w.port.postMessage(\{ index: idx, item: items[idx]! \})')
+  lines.push('    \}')
+  lines.push('  \}')
+  lines.push('  let fallbackSequential = false')
+  lines.push('  try \{')
+  lines.push
+    '    const workerExec = url.endsWith(".ts") || url.endsWith(".mts") ? ["--experimental-strip-types", "--disable-warning=ExperimentalWarning"] : []'
+  lines.push('    for (let t = 1; t <= width; t++) \{')
+  lines.push('      const ch = new wt.MessageChannel()')
+  lines.push('      let worker: any')
+  lines.push('      try \{')
+  lines.push
+    '        worker = new wt.Worker(__termParallelWorkerCode, \{ eval: true, execArgv: workerExec, workerData: \{ __termWorker: true, url, key, captures, port: ch.port2, signal, thread: t, trace \}, transferList: [ch.port2] \})'
+  lines.push('      \} catch \{')
+  lines.push
+    '        ch.port1.close(); ch.port2.close(); fallbackSequential = true; break'
+  lines.push('      \}')
+  lines.push('      worker.on("error", () => \{\})')
+  lines.push
+    '      const entry = \{ worker, port: ch.port1, active: -1, dead: false \}'
+  lines.push('      workers.push(entry)')
+  lines.push('      dispatch(entry)')
+  lines.push('    \}')
+  lines.push('    while (!fallbackSequential && defectMsg === null) \{')
+  lines.push('      let inFlight = 0')
+  lines.push('      for (const w of workers) \{')
+  lines.push
+    '        if (!w.dead && w.active >= raiseIndex) \{ w.dead = true; w.active = -1; w.worker.terminate(); w.worker.unref(); w.port.close() \}'
+  lines.push('        if (!w.dead && w.active >= 0) inFlight++')
+  lines.push('      \}')
+  lines.push('      if (inFlight === 0) break')
+  lines.push('      const seen = Atomics.load(signal, 0)')
+  lines.push('      let gotAny = false')
+  lines.push('      for (const w of workers) \{')
+  lines.push('        if (w.dead) continue')
+  lines.push('        for (;;) \{')
+  lines.push('          const got = wt.receiveMessageOnPort(w.port)')
+  lines.push('          if (got === undefined) break')
+  lines.push('          gotAny = true')
+  lines.push('          const msg = got.message')
+  lines.push
+    '          if (msg && msg.defect !== undefined) \{ defectMsg = String(msg.defect); break \}'
+  lines.push('          const idx = msg.index as number')
+  lines.push('          w.active = -1')
+  lines.push('          if (msg.raise !== undefined) \{')
+  lines.push('            if (idx < raiseIndex) \{')
+  lines.push('              raiseIndex = idx')
+  lines.push('              raiseBytes = msg.raise as Uint8Array')
+  lines.push('              for (const u of workers) \{')
+  lines.push
+    '                if (!u.dead && u.active > raiseIndex) \{ u.dead = true; u.active = -1; u.worker.terminate(); u.worker.unref(); u.port.close() \}'
+  lines.push('              \}')
+  lines.push('            \}')
+  lines.push('          \} else if (msg.writes !== undefined && idx < raiseIndex) \{')
+  lines.push('            answers[idx] = msg.writes as Array<[number, Uint8Array]>')
+  lines.push('          \}')
+  lines.push('          dispatch(w)')
+  lines.push('        \}')
+  lines.push('        if (defectMsg !== null) break')
+  lines.push('      \}')
+  lines.push('      if (defectMsg === null) \{')
+  lines.push('        for (let t = 0; t < workers.length; t++) \{')
+  lines.push('          const w = workers[t]!')
+  lines.push('          if (w.dead) continue')
+  lines.push('          const exited = Atomics.load(signal, t + 1)')
+  lines.push('          if (exited !== 0) \{')
+  lines.push('            const last = wt.receiveMessageOnPort(w.port)')
+  lines.push
+    '            if (last && last.message && last.message.defect !== undefined) defectMsg = String(last.message.defect)'
+  lines.push
+    '            else defectMsg = "parallel worker exited unexpectedly (code " + (exited === -2 ? 0 : exited) + ")"'
+  lines.push('            break')
+  lines.push('          \}')
+  lines.push('        \}')
+  lines.push('      \}')
+  lines.push
+    '      if (!gotAny && defectMsg === null) Atomics.wait(signal, 0, seen, 100)'
+  lines.push('    \}')
+  lines.push('  \} finally \{')
+  lines.push('    for (const w of workers) \{')
+  lines.push
+    '      if (!w.dead) \{ w.dead = true; w.worker.terminate(); w.worker.unref(); w.port.close() \}'
+  lines.push('    \}')
+  lines.push('  \}')
+  lines.push('  if (fallbackSequential) \{ runSequential(); return \}')
+  lines.push
+    '  if (defectMsg !== null) throw Object.assign(new Error(defectMsg), \{ name: "__TermStop" \})'
+  lines.push('  const limit = raiseIndex < count ? raiseIndex : count')
+  lines.push('  for (let i = 0; i < limit; i++) \{')
+  lines.push('    const writes = answers[i]')
+  lines.push
+    '    if (writes) for (const [slot, bytes] of writes) applySlot(slot, i, bytes)'
+  lines.push('  \}')
+  lines.push('  if (raiseBytes !== null) onRaise(raiseBytes)')
+  lines.push('\}')
+
+  back join(lines, '\n')
+
+# ---- DRY shared runtime (host/deck/term/runtime.ts) ----
+# the canonical path of the shared TypeScript runtime under
+# host/
+task shared-runtime-path
+  like text
+
+  back 'deck/term/runtime'
+
+# prefix `export ` onto top-level declarations whose declared
+# name is in `exported`
+task export-prelude-lines
+  take source, like text
+  take exported
+    like hash
+      like text
+      like boolean
+  like text
+  mark private
+
+  flex out, make list
+
+  walk split(source, '\n')
+    take line
+    flex next, line
+    fork
+      case starts-with(line, 'function ')
+        flex name, substring(line, 9, word-end(line, 9))
+
+        case exported.has(name)
+          save next, 'export {line}'
+      miss
+        fork
+          case starts-with(line, 'class ')
+            flex name, substring(line, 6, word-end(line, 6))
+
+            case exported.has(name)
+              save next, 'export {line}'
+          miss
+            case starts-with(line, 'const ')
+              flex name, substring(line, 6, word-end(line, 6))
+
+              case exported.has(name)
+                save next, 'export {line}'
+
+    out.push(next)
+
+  back join(out, '\n')
+
+# Whether a TypeScript keyword may immediately precede a regex
+# literal `/.../`.
+task is-ts-regex-keyword
+  take word, like text
+  like boolean
+  mark private
+
+  case
+    or
+      or(is-equal(word, 'return'), is-equal(word, 'case'))
+      or(is-equal(word, 'throw'), is-equal(word, 'typeof'))
+
+    back true
+  case
+    or
+      or(is-equal(word, 'void'), is-equal(word, 'delete'))
+      or(is-equal(word, 'in'), is-equal(word, 'of'))
+
+    back true
+
+  back
+    or
+      or(is-equal(word, 'new'), is-equal(word, 'else'))
+      or(is-equal(word, 'yield'), is-equal(word, 'await'))
+
+# Scan a single-line JS/TS regex literal starting at `start` (at
+# `/`). Returns the index right after the closing `/` on the
+# same line, or -1 if no closing `/` exists before a newline.
+task scan-ts-regex-end
+  take runes, like list, like number
+  take start, like number
+  like number
+  mark private
+
+  flex size, runes.length
+  flex index, add(start, 1)
+  flex in-class, false
+
+  walk case, is-below(index, size)
+    flex code, get(runes, index)
+
+    case or(is-equal(code, 10), is-equal(code, 13))
+      back -1
+
+    case is-equal(code, 92)
+      save index, add(index, 2)
+      turn next
+
+    case in-class
+      case is-equal(code, 93)
+        save in-class, false
+
+      save index, add(index, 1)
+      turn next
+
+    case is-equal(code, 91)
+      save in-class, true
+      save index, add(index, 1)
+
+      turn next
+
+    case is-equal(code, 47)
+      back add(index, 1)
+
+    save index, add(index, 1)
+
+  back -1
+
+# Strip TypeScript string literals, template literal text (while
+# preserving `${...}` expressions), regex literals, and
+# line/block comments in one linear O(N) pass so runtime helper
+# detection never triggers on names inside strings or comments.
+task strip-ts-literals-and-comments
+  take code, like text
+  like text
+
+  case
+    and
+      and is-below(index-of(code, '"'), 0), is-below(index-of(code, '\''), 0)
+      and is-below(index-of(code, '`'), 0), is-below(index-of(code, '/'), 0)
+
+    back code
+
+  flex runes, to-runes(code)
+  flex size, runes.length
+  flex pieces, like list, like text
+    make list
+  flex chunk-start, 0
+  flex index, 0
+  flex template-braces, like list, like number
+    make list
+  flex in-template-text, false
+
+  # 0 = start / operator / keyword (can precede regex), 1 =
+  # value / identifier
+  flex last-token-kind, 0
+
+  walk case, is-below(index, size)
+    case in-template-text
+      flex code-point, get(runes, index)
+
+      case is-equal(code-point, 92)
+        save index, add(index, 2)
+        turn next
+
+      case is-equal(code-point, 96)
+        save index, add(index, 1)
+        save chunk-start, index
+        save in-template-text, false
+        save last-token-kind, 1
+
+        turn next
+
+      case
+        and
+          is-equal(code-point, 36)
+          and is-below(add(index, 1), size), is-equal(get(runes, add(index, 1)), 123)
+
+        template-braces.push(0)
+
+        save index, add(index, 2)
+        save chunk-start, index
+        save in-template-text, false
+        save last-token-kind, 0
+
+        turn next
+
+      save index, add(index, 1)
+      turn next
+
+    flex code-point, get(runes, index)
+
+    # Double-quoted or single-quoted string literal
+    case
+      or
+        is-equal(code-point, 34)
+        is-equal(code-point, 39)
+
+      case is-above(index, chunk-start)
+        pieces.push(substring(code, chunk-start, index))
+
+      pieces.push(' ')
+
+      flex quote, code-point
+      save index, add(index, 1)
+
+      walk case, is-below(index, size)
+        flex inner, get(runes, index)
+
+        case is-equal(inner, 92)
+          save index, add(index, 2)
+          turn next
+
+        case is-equal(inner, quote)
+          save index, add(index, 1)
+
+          halt
+
+        save index, add(index, 1)
+
+      save chunk-start, index
+      save last-token-kind, 1
+
+      turn next
+
+    # Backtick template literal
+    case is-equal(code-point, 96)
+      case is-above(index, chunk-start)
+        pieces.push(substring(code, chunk-start, index))
+
+      pieces.push(' ')
+
+      save index, add(index, 1)
+      save in-template-text, true
+
+      turn next
+
+    # Line comment, block comment, regex literal, or division
+    case is-equal(code-point, 47)
+      case
+        and
+          is-below(add(index, 1), size)
+          is-equal(get(runes, add(index, 1)), 47)
+
+        case is-above(index, chunk-start)
+          pieces.push(substring(code, chunk-start, index))
+
+        save index, add(index, 2)
+
+        walk case
+          and
+            is-below(index, size)
+            is-unequal(get(runes, index), 10)
+
+          save index, add(index, 1)
+
+        save chunk-start, index
+        turn next
+
+      case
+        and
+          is-below(add(index, 1), size)
+          is-equal(get(runes, add(index, 1)), 42)
+
+        case is-above(index, chunk-start)
+          pieces.push(substring(code, chunk-start, index))
+
+        pieces.push(' ')
+
+        save index, add(index, 2)
+
+        walk case, is-below(index, size)
+          case
+            and
+              is-equal(get(runes, index), 42)
+              and is-below(add(index, 1), size), is-equal(get(runes, add(index, 1)), 47)
+
+            save index, add(index, 2)
+
+            halt
+
+          save index, add(index, 1)
+
+        save chunk-start, index
+        turn next
+
+      case is-equal(last-token-kind, 0)
+        flex regex-end, scan-ts-regex-end(runes, index)
+
+        case is-above(regex-end, index)
+          case is-above(index, chunk-start)
+            pieces.push(substring(code, chunk-start, index))
+
+          pieces.push(' ')
+
+          save index, regex-end
+          save chunk-start, index
+          save last-token-kind, 1
+
+          turn next
+
+      save last-token-kind, 0
+      save index, add(index, 1)
+
+      turn next
+
+    # Brace tracking inside `${ ... }` template expressions
+    case is-equal(code-point, 123)
+      case is-above(template-braces.length, 0)
+        flex top, subtract(template-braces.length, 1)
+
+        set(template-braces, top, add(get(template-braces, top), 1))
+
+      save last-token-kind, 0
+      save index, add(index, 1)
+
+      turn next
+
+    case is-equal(code-point, 125)
+      case is-above(template-braces.length, 0)
+        flex top, subtract(template-braces.length, 1)
+        flex depth, get(template-braces, top)
+
+        case is-equal(depth, 0)
+          flex popped-depth, template-braces.pop()
+
+          case is-above(index, chunk-start)
+            pieces.push(substring(code, chunk-start, index))
+
+          pieces.push(' ')
+
+          save index, add(index, 1)
+          save in-template-text, true
+
+          turn next
+
+        set(template-braces, top, subtract(depth, 1))
+
+      save last-token-kind, 0
+      save index, add(index, 1)
+
+      turn next
+
+    # Whitespace leaves `last-token-kind` unchanged
+    case
+      or
+        or(is-equal(code-point, 32), is-equal(code-point, 9))
+        or(is-equal(code-point, 10), is-equal(code-point, 13))
+
+      save index, add(index, 1)
+      turn next
+
+    # Identifier or keyword
+    case
+      or
+        word-code(code-point)
+        is-equal(code-point, 36)
+
+      flex start, index
+      save index, add(index, 1)
+
+      walk case
+        and
+          is-below(index, size)
+          or(word-code(get(runes, index)), is-equal(get(runes, index), 36))
+
+        save index, add(index, 1)
+
+      flex word, substring(code, start, index)
+
+      fork
+        case is-ts-regex-keyword(word)
+          save last-token-kind, 0
+        miss
+          save last-token-kind, 1
+
+      turn next
+
+    fork
+      case
+        or
+          is-equal(code-point, 41)
+          is-equal(code-point, 93)
+
+        save last-token-kind, 1
+      miss
+        save last-token-kind, 0
+
+    save index, add(index, 1)
+
+  case
+    and
+      not(in-template-text)
+      is-below(chunk-start, size)
+
+    pieces.push(substring(code, chunk-start, size))
+
+  back join(pieces, '')
+
+# every non-text runtime helper symbol exported by
+# `host/deck/term/runtime.ts`, in stable order
+task base-runtime-symbols
+  like list, like text
+  mark private
+
+  flex names, make list
+
+  names.push('TermException')
+  names.push('__termFrame')
+  names.push('__termRaised')
+  names.push('__termTop')
+  names.push('__termCaught')
+  names.push('__termUnhandled')
+  names.push('__termInt')
+  names.push('__termDiv')
+  names.push('__termMod')
+  names.push('__TermStop')
+  names.push('__termIntStop')
+  names.push('__termBitAnd')
+  names.push('__termStop')
+  names.push('__termAt')
+  names.push('__termReadPast')
+  names.push('__termWritePast')
+  names.push('__termPut')
+  names.push('__termPop')
+  names.push('__termShift')
+  names.push('__termSlice')
+  names.push('__termSplice')
+  names.push('__termHost')
+  names.push('__termMaybe')
+  names.push('__termSome')
+  names.push('__termLinkKey')
+  names.push('__termShare')
+  names.push('__termEqual')
+  names.push('__termKeyText')
+  names.push('__termIdentity')
+  names.push('__termKey')
+  names.push('__termMismatch')
+  names.push('__termFill')
+  names.push('__termFillKind')
+  names.push('__termMeltless')
+  names.push('__termMelt')
+  names.push('__termMeltEmpty')
+  names.push('__termMeltKind')
+  names.push('__termMeltAny')
+  names.push('__termToCode')
+  names.push('__termFromCode')
+  names.push('__termParallelWidth')
+  names.push('__termParallelWalk')
+  names.push('__termCover')
+  names.push('__termCoverHit')
+  names.push('ByteSink')
+
+  back names
+
+# ---- integer-flag bitset runtime tracking ----
+# Four 30-bit integer words (up to 60 base helpers + 60 text
+# runtime methods) fit strictly inside signed 31-bit safe
+# integers on every backend with zero BigInt overhead and zero
+# hash allocations during emission.
+form runtime-symbol-bitset, mark shared
+  link base-low, like number
+  link base-high, like number
+  link text-low, like number
+  link text-high, like number
+  link needs-fallback-scan, like boolean
+
+form runtime-catalog
+  link base-symbols, like list, like text
+  link base-index
+    like hash
+      like text
+      like number
+  link base-closure-low, like list, like number
+  link base-closure-high, like list, like number
+  link text-method-names, like list, like text
+  link text-method-symbols, like list, like text
+  link text-method-index
+    like hash
+      like text
+      like number
+  link text-symbol-index
+    like hash
+      like text
+      like number
+  link text-method-functions, like list, like text
+  link text-method-closure-low, like list, like number
+  link text-method-closure-high, like list, like number
+  link text-method-head-masks, like list, like number
+  link text-head-pure, like list, like text
+
+task empty-runtime-bitset
+  like runtime-symbol-bitset
+
+  back
+    make runtime-symbol-bitset
+      bind base-low, 0
+      bind base-high, 0
+      bind text-low, 0
+      bind text-high, 0
+      bind needs-fallback-scan, false
+
+task set-word-bit
+  take word, like number
+  take bit, like number
+  like number
+  mark private
+
+  back bitwise-or(word, shift-left(1, bit))
+
+task has-word-bit
+  take word, like number
+  take bit, like number
+  like boolean
+  mark private
+
+  back is-unequal(bitwise-and(word, shift-left(1, bit)), 0)
+
+task set-base-bit-in-lists
+  take lows, like list, like number
+  take highs, like list, like number
+  take owner, like number
+  take dependency, like number
+  mark private
+
+  fork
+    case is-below(dependency, 30)
+      set(lows, owner, set-word-bit(get(lows, owner), dependency))
+    miss
+      set(highs, owner, set-word-bit(get(highs, owner), subtract(dependency, 30)))
+
+task add-base-dependency-edge
+  take base-index
+    like hash
+      like text
+      like number
+  take lows, like list, like number
+  take highs, like list, like number
+  take owner-name, like text
+  take dependency-name, like text
+  mark private
+
+  case
+    and
+      base-index.has(owner-name)
+      base-index.has(dependency-name)
+
+    set-base-bit-in-lists lows
+      highs
+      base-index.get(owner-name)
+      base-index.get(dependency-name)
+
+task close-pair-masks
+  take direct-low, like list, like number
+  take direct-high, like list, like number
+  take count, like number
+  like list, like list, like number
+  mark private
+
+  flex closed-low, like list, like number
+    make list
+  flex closed-high, like list, like number
+    make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    flex own-low, get(direct-low, index)
+    flex own-high, get(direct-high, index)
+
+    fork
+      case is-below(index, 30)
+        save own-low, set-word-bit(own-low, index)
+      miss
+        save own-high, set-word-bit(own-high, subtract(index, 30))
+
+    closed-low.push(own-low)
+    closed-high.push(own-high)
+
+    save index, add(index, 1)
+
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+    flex row, 0
+
+    walk case, is-below(row, count)
+      flex current-low, get(closed-low, row)
+      flex current-high, get(closed-high, row)
+      flex next-low, current-low
+      flex next-high, current-high
+      flex column, 0
+
+      walk case, is-below(column, count)
+        flex reached, false
+
+        fork
+          case is-below(column, 30)
+            save reached, has-word-bit(current-low, column)
+          miss
+            save reached, has-word-bit(current-high, subtract(column, 30))
+
+        case reached
+          save next-low, bitwise-or(next-low, get(closed-low, column))
+          save next-high, bitwise-or(next-high, get(closed-high, column))
+
+        save column, add(column, 1)
+
+      case
+        or
+          is-unequal(next-low, current-low)
+          is-unequal(next-high, current-high)
+
+        set(closed-low, row, next-low)
+        set(closed-high, row, next-high)
+
+        save changed, true
+
+      save row, add(row, 1)
+
+  flex packed, like list, like list, like number
+    make list
+
+  packed.push(closed-low)
+  packed.push(closed-high)
+
+  back packed
+
+task build-runtime-catalog
+  like runtime-catalog
+  mark private
+
+  flex base-symbols, base-runtime-symbols()
+  flex base-index
+    like hash
+      like text
+      like number
+    make hash
+  flex base-direct-low, like list, like number
+    make list
+  flex base-direct-high, like list, like number
+    make list
+  flex base-at, 0
+
+  walk base-symbols
+    take symbol
+    base-index.set(symbol, base-at)
+    base-direct-low.push(0)
+    base-direct-high.push(0)
+
+    save base-at, add(base-at, 1)
+
+  # Transitive base helper dependencies matching the runtime
+  # implementations.
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termRaised'
+    '__termFrame'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termTop'
+    '__termFrame'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termCaught'
+    'TermException'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termInt'
+    '__termIntStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termDiv'
+    '__termIntStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termMod'
+    '__termIntStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termIntStop'
+    '__TermStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termIntStop'
+    'TermException'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termStop'
+    'TermException'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termAt'
+    '__termStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termReadPast'
+    '__termStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termWritePast'
+    '__termStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termPut'
+    '__termStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termPop'
+    '__termStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termShift'
+    '__termStop'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termHost'
+    'TermException'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termEqual'
+    '__termKeyText'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termKeyText'
+    '__termIdentity'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termKey'
+    '__termKeyText'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termMismatch'
+    'TermException'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termFill'
+    '__termMismatch'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termFill'
+    '__termFillKind'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termFillKind'
+    '__termMismatch'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termFillKind'
+    '__termMeltless'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termFillKind'
+    '__termFill'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termMelt'
+    '__termMeltEmpty'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termMelt'
+    '__termMeltKind'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termMeltKind'
+    '__termMelt'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termMeltKind'
+    '__termMeltAny'
+  add-base-dependency-edge base-index
+    base-direct-low
+    base-direct-high
+    '__termCoverHit'
+    '__termCover'
+
+  flex base-closed
+    close-pair-masks(base-direct-low, base-direct-high, base-symbols.length)
+  flex base-closure-low, get(base-closed, 0)
+  flex base-closure-high, get(base-closed, 1)
+
+  # Precompute text runtime method index, transformed functions,
+  # transitive method dependency masks, and required head helper
+  # masks once at module load.
+  flex text-method-names, like list, like text
+    make list
+  flex text-method-symbols, like list, like text
+    make list
+  flex text-method-index
+    like hash
+      like text
+      like number
+    make hash
+  flex text-symbol-index
+    like hash
+      like text
+      like number
+    make hash
+  flex text-method-functions, like list, like text
+    make list
+  flex method-at, 0
+
+  walk text-table.methods
+    take method
+    flex spelled, '__termText_{method.name}'
+
+    text-method-names.push(method.name)
+    text-method-symbols.push(spelled)
+    text-method-index.set(method.name, method-at)
+    text-symbol-index.set(spelled, method-at)
+    text-method-functions.push(text-function(method))
+
+    save method-at, add(method-at, 1)
+
+  flex text-direct-low, like list, like number
+    make list
+  flex text-direct-high, like list, like number
+    make list
+  flex text-head-pure, like list, like text
+    make list
+
+  walk text-table.head
+    take helper
+    text-head-pure.push(pure-helper(helper))
+
+  flex head-closure, like list, like number
+    make list
+  flex head-index, 0
+
+  walk text-table.head
+    take helper
+    flex mask, set-word-bit(0, head-index)
+    flex prior-index, 0
+
+    walk case, is-below(prior-index, head-index)
+      flex prior, get(text-table.head, prior-index)
+
+      case has-word(helper.code, prior.name)
+        save mask, bitwise-or(mask, get(head-closure, prior-index))
+
+      save prior-index, add(prior-index, 1)
+
+    head-closure.push(mask)
+
+    save head-index, add(head-index, 1)
+
+  flex text-method-head-masks, like list, like number
+    make list
+  flex scan-index, 0
+
+  walk text-table.methods
+    take method
+    flex low-mask, 0
+    flex high-mask, 0
+
+    walk names-after(method.code, '__termText.')
+      take dependency-name
+
+      case text-method-index.has(dependency-name)
+        flex dependency-index, text-method-index.get(dependency-name)
+
+        fork
+          case is-below(dependency-index, 30)
+            save low-mask, set-word-bit(low-mask, dependency-index)
+          miss
+            save high-mask, set-word-bit(high-mask, subtract(dependency-index, 30))
+
+    text-direct-low.push(low-mask)
+    text-direct-high.push(high-mask)
+
+    flex method-head-mask, 0
+    flex head-at, 0
+
+    walk text-table.head
+      take helper
+
+      case has-word(method.code, helper.name)
+        save method-head-mask
+          bitwise-or(method-head-mask, get(head-closure, head-at))
+
+      save head-at, add(head-at, 1)
+
+    text-method-head-masks.push(method-head-mask)
+
+    save scan-index, add(scan-index, 1)
+
+  flex text-closed
+    close-pair-masks(text-direct-low, text-direct-high, text-method-names.length)
+  flex text-method-closure-low, get(text-closed, 0)
+  flex text-method-closure-high, get(text-closed, 1)
+
+  back
+    make runtime-catalog
+      bind base-symbols, base-symbols
+      bind base-index, base-index
+      bind base-closure-low, base-closure-low
+      bind base-closure-high, base-closure-high
+      bind text-method-names, text-method-names
+      bind text-method-symbols, text-method-symbols
+      bind text-method-index, text-method-index
+      bind text-symbol-index, text-symbol-index
+      bind text-method-functions, text-method-functions
+      bind text-method-closure-low, text-method-closure-low
+      bind text-method-closure-high, text-method-closure-high
+      bind text-method-head-masks, text-method-head-masks
+      bind text-head-pure, text-head-pure
+
+firm runtime-catalog-table, build-runtime-catalog()
+
+# Record a text runtime method (e.g. `length`, `compare`) in
+# O(1) bitset space.
+task mark-text-method
+  take bitset, like runtime-symbol-bitset
+  take method-name, like text
+
+  case runtime-catalog-table.text-method-index.has(method-name)
+    flex index, runtime-catalog-table.text-method-index.get(method-name)
+
+    fork
+      case is-below(index, 30)
+        save bitset.text-low, set-word-bit(bitset.text-low, index)
+      miss
+        save bitset.text-high, set-word-bit(bitset.text-high, subtract(index, 30))
+
+# Record any base or `__termText_*` runtime symbol in O(1)
+# bitset space.
+task mark-runtime-symbol
+  take bitset, like runtime-symbol-bitset
+  take symbol-name, like text
+
+  case runtime-catalog-table.base-index.has(symbol-name)
+    flex index, runtime-catalog-table.base-index.get(symbol-name)
+
+    fork
+      case is-below(index, 30)
+        save bitset.base-low, set-word-bit(bitset.base-low, index)
+      miss
+        save bitset.base-high, set-word-bit(bitset.base-high, subtract(index, 30))
+
+    back
+
+  case runtime-catalog-table.text-symbol-index.has(symbol-name)
+    flex index, runtime-catalog-table.text-symbol-index.get(symbol-name)
+
+    fork
+      case is-below(index, 30)
+        save bitset.text-low, set-word-bit(bitset.text-low, index)
+      miss
+        save bitset.text-high, set-word-bit(bitset.text-high, subtract(index, 30))
+
+# Mark that an opaque native fragment was emitted so
+# shared-runtime assembly merges fallback scanning over emitted
+# text.
+task mark-runtime-fallback-scan
+  take bitset, like runtime-symbol-bitset
+
+  save bitset.needs-fallback-scan, true
+
+# Union two runtime symbol bitsets in O(1).
+task merge-runtime-bitsets
+  take target, like runtime-symbol-bitset
+  take source, like runtime-symbol-bitset
+
+  save target.base-low, bitwise-or(target.base-low, source.base-low)
+  save target.base-high, bitwise-or(target.base-high, source.base-high)
+  save target.text-low, bitwise-or(target.text-low, source.text-low)
+  save target.text-high, bitwise-or(target.text-high, source.text-high)
+
+  case source.needs-fallback-scan
+    save target.needs-fallback-scan, true
+
+# O(1) membership test against a runtime symbol bitset.
+task has-runtime-symbol
+  take bitset, like runtime-symbol-bitset
+  take symbol-name, like text
+  like boolean
+
+  case runtime-catalog-table.base-index.has(symbol-name)
+    flex index, runtime-catalog-table.base-index.get(symbol-name)
+
+    case is-below(index, 30)
+      back has-word-bit(bitset.base-low, index)
+
+    back has-word-bit(bitset.base-high, subtract(index, 30))
+
+  case runtime-catalog-table.text-symbol-index.has(symbol-name)
+    flex index, runtime-catalog-table.text-symbol-index.get(symbol-name)
+
+    case is-below(index, 30)
+      back has-word-bit(bitset.text-low, index)
+
+    back has-word-bit(bitset.text-high, subtract(index, 30))
+
+  back false
+
+# Close transitive base and text runtime helper dependencies in
+# O(popcount).
+task close-runtime-bitset
+  take bitset, like runtime-symbol-bitset
+  like runtime-symbol-bitset
+
+  flex closed-base-low, bitset.base-low
+  flex closed-base-high, bitset.base-high
+  flex base-count, runtime-catalog-table.base-symbols.length
+  flex index, 0
+
+  walk case, is-below(index, base-count)
+    flex active, false
+
+    fork
+      case is-below(index, 30)
+        save active, has-word-bit(bitset.base-low, index)
+      miss
+        save active, has-word-bit(bitset.base-high, subtract(index, 30))
+
+    case active
+      save closed-base-low
+        bitwise-or closed-base-low
+          get(runtime-catalog-table.base-closure-low, index)
+      save closed-base-high
+        bitwise-or closed-base-high
+          get(runtime-catalog-table.base-closure-high, index)
+
+    save index, add(index, 1)
+
+  flex closed-text-low, bitset.text-low
+  flex closed-text-high, bitset.text-high
+  flex text-count, runtime-catalog-table.text-method-names.length
+  flex method-index, 0
+
+  walk case, is-below(method-index, text-count)
+    flex active, false
+
+    fork
+      case is-below(method-index, 30)
+        save active, has-word-bit(bitset.text-low, method-index)
+      miss
+        save active, has-word-bit(bitset.text-high, subtract(method-index, 30))
+
+    case active
+      save closed-text-low
+        bitwise-or closed-text-low
+          get(runtime-catalog-table.text-method-closure-low, method-index)
+      save closed-text-high
+        bitwise-or closed-text-high
+          get(runtime-catalog-table.text-method-closure-high, method-index)
+
+    save method-index, add(method-index, 1)
+
+  back
+    make runtime-symbol-bitset
+      bind base-low, closed-base-low
+      bind base-high, closed-base-high
+      bind text-low, closed-text-low
+      bind text-high, closed-text-high
+      bind needs-fallback-scan, bitset.needs-fallback-scan
+
+# Render directly marked runtime symbols in exact catalog order.
+task direct-runtime-imports-from-bitset
+  take bitset, like runtime-symbol-bitset
+  like list, like text
+
+  flex out, like list, like text
+    make list
+  flex base-count, runtime-catalog-table.base-symbols.length
+
+  case
+    or
+      is-unequal(bitset.base-low, 0)
+      is-unequal(bitset.base-high, 0)
+
+    flex index, 0
+
+    walk case, is-below(index, base-count)
+      flex active, false
+
+      fork
+        case is-below(index, 30)
+          save active, has-word-bit(bitset.base-low, index)
+        miss
+          save active, has-word-bit(bitset.base-high, subtract(index, 30))
+
+      case active
+        out.push(get(runtime-catalog-table.base-symbols, index))
+
+      save index, add(index, 1)
+
+  flex text-count, runtime-catalog-table.text-method-symbols.length
+
+  case
+    or
+      is-unequal(bitset.text-low, 0)
+      is-unequal(bitset.text-high, 0)
+
+    flex method-index, 0
+
+    walk case, is-below(method-index, text-count)
+      flex active, false
+
+      fork
+        case is-below(method-index, 30)
+          save active, has-word-bit(bitset.text-low, method-index)
+        miss
+          save active, has-word-bit(bitset.text-high, subtract(method-index, 30))
+
+      case active
+        out.push(get(runtime-catalog-table.text-method-symbols, method-index))
+
+      save method-index, add(method-index, 1)
+
+  back out
+
+# Close transitive helper dependencies and render symbols in
+# exact catalog order.
+task closed-runtime-imports-from-bitset
+  take bitset, like runtime-symbol-bitset
+  like list, like text
+
+  back direct-runtime-imports-from-bitset(close-runtime-bitset(bitset))
+
+# Render the shaken text runtime directly from a runtime symbol
+# bitset using precomputed method closures and cached helper
+# declarations.
+task text-prelude-from-bitset
+  take bitset, like runtime-symbol-bitset
+  like text
+
+  case
+    and
+      is-equal(bitset.text-low, 0)
+      is-equal(bitset.text-high, 0)
+
+    back ''
+
+  flex closed, close-runtime-bitset(bitset)
+  flex head-mask, 0
+  flex bodies, like list, like text
+    make list
+  flex method-count, runtime-catalog-table.text-method-functions.length
+  flex method-index, 0
+
+  walk case, is-below(method-index, method-count)
+    flex active, false
+
+    fork
+      case is-below(method-index, 30)
+        save active, has-word-bit(closed.text-low, method-index)
+      miss
+        save active, has-word-bit(closed.text-high, subtract(method-index, 30))
+
+    case active
+      save head-mask
+        bitwise-or head-mask
+          get(runtime-catalog-table.text-method-head-masks, method-index)
+
+      bodies.push(get(runtime-catalog-table.text-method-functions, method-index))
+
+    save method-index, add(method-index, 1)
+
+  case is-equal(bodies.length, 0)
+    back ''
+
+  flex out, like list, like text
+    make list
+  flex head-count, runtime-catalog-table.text-head-pure.length
+  flex head-index, 0
+
+  walk case, is-below(head-index, head-count)
+    case has-word-bit(head-mask, head-index)
+      out.push(get(runtime-catalog-table.text-head-pure, head-index))
+
+    save head-index, add(head-index, 1)
+
+  out.push(join(bodies, '\n'))
+  back join(out, '\n')
+
+# Extract all referenced runtime symbols in one linear pass over
+# stripped TS code into a `runtime-symbol-bitset`, avoiding
+# repeated full-file `has-word` scans.
+task scan-runtime-bitset
+  take code, like text
+  like runtime-symbol-bitset
+
+  flex bitset, empty-runtime-bitset()
+
+  case
+    and
+      and not(contains(code, '__term')), not(contains(code, '__Term'))
+      and not(contains(code, 'TermException')), not(contains(code, 'ByteSink'))
+
+    back bitset
+
+  flex stripped, strip-ts-literals-and-comments(code)
+
+  case
+    and
+      and not(contains(stripped, '__term')), not(contains(stripped, '__Term'))
+      and not(contains(stripped, 'TermException')), not(contains(stripped, 'ByteSink'))
+
+    back bitset
+
+  case
+    and
+      contains(stripped, 'TermException')
+      has-word(stripped, 'TermException')
+
+    mark-runtime-symbol(bitset, 'TermException')
+
+  case
+    and
+      contains(stripped, 'ByteSink')
+      has-word(stripped, 'ByteSink')
+
+    mark-runtime-symbol(bitset, 'ByteSink')
+
+  case
+    and
+      contains(stripped, '__TermStop')
+      has-word(stripped, '__TermStop')
+
+    mark-runtime-symbol(bitset, '__TermStop')
+
+  case contains(stripped, '__term')
+    flex parts, split(stripped, '__term')
+    flex last-index, subtract(parts.length, 1)
+    flex index, 1
+
+    walk case, is-below(index, parts.length)
+      flex left-piece, get(parts, subtract(index, 1))
+      flex right-piece, get(parts, index)
+      flex before-is-word, false
+
+      fork
+        case is-present(left-piece)
+          save before-is-word, word-code(last-ascii-code(left-piece))
+        miss
+          case is-above(index, 1)
+            save before-is-word, true
+
+      case not(before-is-word)
+        flex end, word-end(right-piece, 0)
+        flex runs-into-next
+          and
+            is-equal(end, right-piece.length)
+            is-below(index, last-index)
+
+        case and(is-above(end, 0), not(runs-into-next))
+          mark-runtime-symbol(bitset, '__term{substring(right-piece, 0, end)}')
+
+      save index, add(index, 1)
+
+  back bitset
+
+# Resolve shared runtime imports from a tracked bitset with zero
+# bytes scanned when no opaque native fragments were emitted,
+# falling back to single-pass scan merge when
+# `needs-fallback-scan` is set.
+task shared-runtime-imports-with-bitset
+  take bitset, like runtime-symbol-bitset
+  take fallback-code, like text
+  like list, like text
+
+  case not(bitset.needs-fallback-scan)
+    back direct-runtime-imports-from-bitset(bitset)
+
+  flex combined, empty-runtime-bitset()
+
+  merge-runtime-bitsets(combined, bitset)
+  merge-runtime-bitsets(combined, scan-runtime-bitset(fallback-code))
+
+  back direct-runtime-imports-from-bitset(combined)
+
+# the exact set of shared runtime symbols referenced by a unit's
+# emitted code, in stable order (ignoring occurrences inside
+# string literals, template text, regexes, and comments)
+task shared-runtime-imports
+  take code, like text
+  like list, like text
+
+  back direct-runtime-imports-from-bitset(scan-runtime-bitset(code))
+
+# the complete shared runtime module written once to
+# `host/deck/term/runtime.ts`, formatted cleanly at 96 columns
+task emit-shared-runtime-ts
+  like text
+
+  flex exported, make hash
+
+  walk base-runtime-symbols()
+    take name
+    exported.set(name, true)
+
+  walk text-table.methods
+    take method
+    exported.set('__termText_{method.name}', true)
+
+  flex sections, make list
+
+  sections.push(exception-prelude())
+  sections.push(export-prelude-lines(int-prelude(true), exported))
+  sections.push(export-prelude-lines(bit-and-prelude(), exported))
+  sections.push(export-prelude-lines(list-prelude(true), exported))
+  sections.push(export-prelude-lines(host-value-prelude(), exported))
+  sections.push(export-prelude-lines(maybe-field-prelude(), exported))
+  sections.push(export-prelude-lines(link-key-prelude(acronyms()), exported))
+  sections.push(export-prelude-lines(equal-prelude(), exported))
+  sections.push(export-prelude-lines(form-walk-prelude(), exported))
+  sections.push(export-prelude-lines(parallel-prelude(), exported))
+  sections.push(export-prelude-lines(cover-prelude(), exported))
+  sections.push(export-prelude-lines(byte-sink-prelude(), exported))
+
+  flex text-lines, make list
+  walk text-table.head
+    take helper
+    text-lines.push(pure-helper(helper))
+
+  walk text-table.methods
+    take method
+    text-lines.push(text-function(method))
+
+  sections.push(export-prelude-lines(join(text-lines, '\n'), exported))
+  back '{format-emitted-code(join(sections, '\n\n'), 96, true, 2)}\n'

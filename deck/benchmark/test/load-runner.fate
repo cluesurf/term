@@ -1,0 +1,237 @@
+# Unit and integration tests for `@fate/benchmark/load/runner`
+# (synchronous deterministic scenarios, async concurrent clock-
+# timed scenarios, HDR percentile accuracy, pacing, and
+# threshold evaluation).
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @fate/benchmark/load/runner
+  find load-stage
+  find load-threshold
+  find load-scenario
+  find load-sample
+  find run-scenario
+  find run-scenario-async
+  find evaluate-thresholds
+
+task make-deterministic-scenario
+  take maximum-p95, like float
+  take maximum-error-rate, like float
+  take minimum-throughput, like float
+  like load-scenario
+
+  flex stages, like list, like load-stage
+    make list
+
+  stages.push
+    make load-stage
+      bind name, 'ramp'
+      bind duration-milliseconds, 500
+      bind target-concurrency, 2
+
+  stages.push
+    make load-stage
+      bind name, 'steady'
+      bind duration-milliseconds, 500
+      bind target-concurrency, 4
+
+  back
+    make load-scenario
+      bind name, 'sync-hdr-accuracy'
+      bind stages, stages
+      bind threshold
+        make load-threshold
+          bind maximum-p95-milliseconds, maximum-p95
+          bind maximum-error-rate, maximum-error-rate
+          bind minimum-throughput, minimum-throughput
+      bind samples-per-worker, 25
+
+test 'run-scenario computes exact totals, error rate, and HDR percentiles'
+  firm scenario
+    make-deterministic-scenario
+      bind maximum-p95, 30.0
+      bind maximum-error-rate, 0.2
+      bind minimum-throughput, 100.0
+  firm workload
+    task
+      take stage-index, like number
+      take worker-index, like number
+      take iteration, like number
+      like load-sample
+
+      firm latency, to-decimal(add(iteration, 1))
+      firm failed, is-equal(modulo(iteration, 10), 0)
+
+      back
+        make load-sample
+          bind latency-milliseconds, latency
+          bind failed, failed
+
+  firm report, run-scenario(scenario, workload)
+
+  want is-equal(report.scenario-name, 'sync-hdr-accuracy')
+  want is-equal(report.total-requests, 150)
+  want is-equal(report.total-errors, 18)
+  want is-equal(report.stage-outcomes.length, 2)
+  want is-equal(report.total-duration-milliseconds, 1000)
+  want is-minimum(report.throughput-per-second, 149.0)
+  want is-maximum(report.throughput-per-second, 151.0)
+  want is-minimum(report.p50-milliseconds, 12.0)
+  want is-maximum(report.p50-milliseconds, 14.0)
+  want is-minimum(report.p95-milliseconds, 23.0)
+  want is-maximum(report.p95-milliseconds, 25.0)
+  want is-minimum(report.p99-milliseconds, 24.0)
+  want is-maximum(report.p99-milliseconds, 25.5)
+  want is-minimum(report.p999-milliseconds, report.p99-milliseconds)
+
+test 'evaluate-thresholds passes within limits and reports all violations'
+  firm passing-scenario
+    make-deterministic-scenario
+      bind maximum-p95, 30.0
+      bind maximum-error-rate, 0.2
+      bind minimum-throughput, 100.0
+  firm workload
+    task
+      take stage-index, like number
+      take worker-index, like number
+      take iteration, like number
+      like load-sample
+
+      back
+        make load-sample
+          bind latency-milliseconds, to-decimal(add(iteration, 1))
+          bind failed, is-equal(modulo(iteration, 10), 0)
+
+  firm report, run-scenario(passing-scenario, workload)
+  firm pass-verdict, evaluate-thresholds(report, passing-scenario.threshold)
+
+  want pass-verdict.passed
+  want is-equal(pass-verdict.violations.length, 0)
+
+  firm strict-threshold
+    make load-threshold
+      bind maximum-p95-milliseconds, 5.0
+      bind maximum-error-rate, 0.01
+      bind minimum-throughput, 500.0
+  firm fail-verdict, evaluate-thresholds(report, strict-threshold)
+
+  want is-equal(fail-verdict.passed, false)
+  want is-equal(fail-verdict.violations.length, 3)
+
+test 'run-scenario-async measures real clock latency across concurrent workers'
+  flex stages, like list, like load-stage
+    make list
+
+  stages.push
+    make load-stage
+      bind name, 'warmup'
+      bind duration-milliseconds, 0
+      bind target-concurrency, 2
+
+  stages.push
+    make load-stage
+      bind name, 'concurrent-burst'
+      bind duration-milliseconds, 0
+      bind target-concurrency, 4
+
+  firm scenario
+    make load-scenario
+      bind name, 'async-clock-load'
+      bind stages, stages
+      bind threshold
+        make load-threshold
+          bind maximum-p95-milliseconds, 500.0
+          bind maximum-error-rate, 0.5
+          bind minimum-throughput, 1.0
+      bind samples-per-worker, 5
+
+  firm workload
+    task
+      mark async
+      take stage-index, like number
+      take worker-index, like number
+      take iteration, like number
+      like boolean
+
+      case is-equal(iteration, 4)
+        sleep(2)
+
+      firm is-soft-failure
+        and
+          is-equal(stage-index, 1)
+          is-equal(worker-index, 0)
+          is-equal(iteration, 0)
+
+      case is-soft-failure
+        back false
+
+      firm is-thrown-failure
+        and
+          is-equal(stage-index, 1)
+          is-equal(worker-index, 1)
+          is-equal(iteration, 1)
+
+      case is-thrown-failure
+        halt 'simulated-worker-failure'
+
+      back true
+
+  firm report, run-scenario-async(scenario, workload)
+  firm verdict, evaluate-thresholds(report, scenario.threshold)
+
+  want is-equal(report.scenario-name, 'async-clock-load')
+  want is-equal(report.total-requests, 30)
+  want is-equal(report.total-errors, 2)
+  want is-equal(report.stage-outcomes.length, 2)
+  want is-equal(report.latency.length(), 30)
+  want is-above(report.throughput-per-second, 0.0)
+  want is-minimum(report.p50-milliseconds, 0.0)
+  want is-minimum(report.p95-milliseconds, report.p50-milliseconds)
+  want is-minimum(report.p99-milliseconds, report.p95-milliseconds)
+  want is-minimum(report.p999-milliseconds, report.p99-milliseconds)
+  want verdict.passed
+
+test 'run-scenario-async paces stage duration when duration-milliseconds is set'
+  flex stages, like list, like load-stage
+    make list
+
+  stages.push
+    make load-stage
+      bind name, 'paced'
+      bind duration-milliseconds, 20
+      bind target-concurrency, 2
+
+  firm scenario
+    make load-scenario
+      bind name, 'async-paced-load'
+      bind stages, stages
+      bind threshold
+        make load-threshold
+          bind maximum-p95-milliseconds, 500.0
+          bind maximum-error-rate, 0.01
+          bind minimum-throughput, 1.0
+      bind samples-per-worker, 2
+
+  firm workload
+    task
+      mark async
+      take stage-index, like number
+      take worker-index, like number
+      take iteration, like number
+      like boolean
+
+      back true
+
+  firm report, run-scenario-async(scenario, workload)
+
+  want is-equal(report.total-requests, 4)
+  want is-equal(report.total-errors, 0)
+  want is-minimum(report.total-duration-milliseconds, 15)
+  want is-above(report.throughput-per-second, 0.0)

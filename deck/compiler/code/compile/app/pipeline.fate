@@ -1,0 +1,409 @@
+# Standalone reusable full-stack Application Build Pipeline for
+# Term.
+#
+# Composes the entire application graph, static safety, island
+# view lowering, multi-target typed client generation, OpenAPI
+# 3.1 emission, schema-evolution diffing, and capability ledger
+# enforcement into one callable entrypoint
+# (`run-application-pipeline`) without coupling to
+# `program-entry` or `program-emit`.
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/json
+  find format, name json-stringify
+  find from-text, name json-from-text
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/native-env
+  find native-env
+  find native-env-of
+
+load @fate/compiler/compile/view/lower
+  find runtime-bound
+  find island-chunk
+  find island-entry
+  find island-manifest
+  find classify-view-islands
+  find lower-views
+  find lower-views-islands
+
+load @fate/compiler/compile/capability-ledger
+  find capability-ledger
+  find capability-violation
+  find build-capability-ledger
+  find enforce-production-capabilities
+
+load ./graph
+  find application-graph
+  find extract-application-graph
+  find format-application-graph-json
+
+load ./safety
+  find safety-report
+  find check-application-safety
+  find format-safety-report-json
+  find select-client-reachable-program
+
+load @fate/compiler/compile/client-emit
+  find generated-clients
+  find emit-all-clients
+
+load @fate/compiler/compile/openapi-emit
+  find schema-evolution-diff
+  find emit-openapi-json
+  find emit-openapi-yaml
+  find diff-application-schema
+
+# Configuration for running `run-application-pipeline`.
+form application-pipeline-options
+  link application-name, like text
+  link api-version, like text
+  link target-environment, like native-env
+  link runtime-bindings, like list, like runtime-bound
+  link emit-islands, like boolean
+  link previous-graph, like maybe, like application-graph
+  link strict-safety, like boolean
+  link strict-capabilities, like boolean
+  link strict-schema-evolution, like boolean
+
+# Complete deterministic build artifacts and verification gates
+# from one run.
+form application-pipeline-result
+  link ok, like boolean
+  link graph, like application-graph
+  link graph-json, like text
+  link safety, like safety-report
+  link safety-json, like text
+  link lowered-program, like list, like statement
+  link islands, like island-manifest
+  link islands-json, like text
+  link clients, like generated-clients
+  link openapi-json, like text
+  link openapi-yaml, like text
+  link schema-diff, like maybe, like schema-evolution-diff
+  link capabilities, like capability-ledger
+  link capability-violations, like list, like capability-violation
+
+# ---- island manifest JSON formatting ----
+task quote-pipeline-json, mark private
+  take value, like text
+  like text
+
+  back json-stringify(json-from-text(value))
+
+task boolean-pipeline-json, mark private
+  take flag, like boolean
+  like text
+
+  case flag
+    back 'true'
+
+  back 'false'
+
+task text-list-pipeline-json, mark private
+  take items, like list, like text
+  like text
+
+  flex encoded, like list, like text
+    make list
+
+  walk items
+    take item
+    encoded.push(quote-pipeline-json(item))
+
+  back '[{join(encoded, ',')}]'
+
+task format-island-chunk-json, mark private
+  take chunk, like island-chunk
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  parts.push('"view_name":{quote-pipeline-json(chunk.view-name)}')
+  parts.push('"chunk_path":{quote-pipeline-json(chunk.chunk-path)}')
+  parts.push('"strategy":{quote-pipeline-json(chunk.strategy)}')
+  parts.push('"media_query":{quote-pipeline-json(chunk.media-query)}')
+  parts.push('"props":{text-list-pipeline-json(chunk.props)}')
+  parts.push('"export_name":{quote-pipeline-json(chunk.export-name)}')
+
+  back '\{{join(parts, ',')}\}'
+
+task format-island-entry-json, mark private
+  take entry, like island-entry
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  parts.push('"name":{quote-pipeline-json(entry.name)}')
+  parts.push('"interactive":{boolean-pipeline-json(entry.interactive)}')
+  parts.push('"has_events":{boolean-pipeline-json(entry.has-events)}')
+  parts.push('"has_signals":{boolean-pipeline-json(entry.has-signals)}')
+  parts.push('"has_calls":{boolean-pipeline-json(entry.has-calls)}')
+  parts.push('"props":{text-list-pipeline-json(entry.props)}')
+  parts.push('"reasons":{text-list-pipeline-json(entry.reasons)}')
+  parts.push('"strategy":{quote-pipeline-json(entry.strategy)}')
+  parts.push('"media_query":{quote-pipeline-json(entry.media-query)}')
+  parts.push('"chunk_path":{quote-pipeline-json(entry.chunk-path)}')
+
+  back '\{{join(parts, ',')}\}'
+
+# Serialize an `island-manifest` (including per-island hydration
+# strategies and chunk descriptors) to canonical `snake_case`
+# JSON.
+task format-island-manifest-json
+  take manifest, like island-manifest
+  like text
+
+  flex entry-items, like list, like text
+    make list
+
+  walk manifest.entries
+    take entry
+    entry-items.push(format-island-entry-json(entry))
+
+  flex chunk-items, like list, like text
+    make list
+
+  walk manifest.chunks
+    take chunk
+    chunk-items.push(format-island-chunk-json(chunk))
+
+  flex outer, like list, like text
+    make list
+
+  outer.push('"zero_client_js":{boolean-pipeline-json(manifest.zero-client-js)}')
+  outer.push('"islands":{text-list-pipeline-json(manifest.islands)}')
+  outer.push('"static_views":{text-list-pipeline-json(manifest.static-views)}')
+  outer.push('"entries":[{join(entry-items, ',')}]')
+  outer.push('"chunks":[{join(chunk-items, ',')}]')
+
+  back '\{{join(outer, ',')}\}'
+
+# Default options targeting the browser bundle with islands,
+# static safety, capability enforcement, and schema-evolution
+# checks enabled.
+task default-application-pipeline-options
+  take application-name, like text, fall 'application'
+  like application-pipeline-options
+
+  flex empty-bindings, like list, like runtime-bound
+    make list
+  firm no-previous, like maybe, like application-graph
+    make none
+
+  back
+    make application-pipeline-options
+      bind application-name, application-name
+      bind api-version, '1.0.0'
+      bind target-environment, make native-env.browser
+      bind runtime-bindings, empty-bindings
+      bind emit-islands, true
+      bind previous-graph, no-previous
+      bind strict-safety, true
+      bind strict-capabilities, true
+      bind strict-schema-evolution, true
+
+# Run the complete deterministic full-stack build pipeline on
+# `program`.
+task run-application-pipeline
+  take program, like list, like statement
+  take options, like application-pipeline-options
+  like application-pipeline-result
+
+  # 1. Extract canonical Application Graph + SHA-256 fingerprint.
+  firm graph, extract-application-graph(program, options.application-name)
+  firm graph-json, format-application-graph-json(graph)
+
+  # 2. Run all five static web-safety diagnostic families.
+  firm safety, check-application-safety(program, graph, options.target-environment)
+  firm safety-json, format-safety-report-json(safety)
+
+  # 3. Lower views with island classification and per-island chunk descriptors.
+  flex lowered-program, like list, like statement
+    make list
+  flex manifest, classify-view-islands(program)
+
+  fork
+    case options.emit-islands
+      firm lowered-islands, lower-views-islands(program, options.runtime-bindings)
+      save lowered-program, lowered-islands.program
+      save manifest, lowered-islands.manifest
+    miss
+      save lowered-program, lower-views(program, options.runtime-bindings)
+
+  firm islands-json, format-island-manifest-json(manifest)
+
+  # 4. Emit typed multi-target API clients (TypeScript, Rust, Swift, Kotlin).
+  firm clients, emit-all-clients(graph)
+
+  # 5. Emit deterministic OpenAPI 3.1 JSON + YAML and optional schema diff.
+  firm openapi-json
+    emit-openapi-json(graph, options.application-name, options.api-version)
+  firm openapi-yaml
+    emit-openapi-yaml(graph, options.application-name, options.api-version)
+
+  flex schema-diff, like maybe, like schema-evolution-diff
+    make none
+  flex schema-compatible, true
+
+  sift options.previous-graph
+    case some
+      take prior-graph
+      firm computed-diff, diff-application-schema(prior-graph, graph)
+      save schema-diff, make some, computed-diff
+      save schema-compatible, computed-diff.compatible
+    case none
+      firm ignored, 0
+
+  # 6. Build and enforce target capability ledger (scoped to client-reachable
+  #    statements on browser targets so server route handlers stay on server).
+  flex capability-program, program
+
+  sift options.target-environment
+    case browser
+      save capability-program, select-client-reachable-program(program, graph)
+    case webview
+      save capability-program, select-client-reachable-program(program, graph)
+    case browser-worker
+      save capability-program, select-client-reachable-program(program, graph)
+    case service-worker
+      save capability-program, select-client-reachable-program(program, graph)
+    miss firm server-target, 0
+
+  firm capabilities
+    build-capability-ledger(capability-program, options.target-environment)
+  firm capability-violations, enforce-production-capabilities(capabilities)
+  flex pipeline-ok, true
+
+  case and(options.strict-safety, not(safety.ok))
+    save pipeline-ok, false
+
+  case
+    and
+      options.strict-capabilities
+      is-above(capability-violations.length, 0)
+
+    save pipeline-ok, false
+
+  case
+    and
+      options.strict-schema-evolution
+      not(schema-compatible)
+
+    save pipeline-ok, false
+
+  back
+    make application-pipeline-result
+      bind ok, pipeline-ok
+      bind graph, graph
+      bind graph-json, graph-json
+      bind safety, safety
+      bind safety-json, safety-json
+      bind lowered-program, lowered-program
+      bind islands, manifest
+      bind islands-json, islands-json
+      bind clients, clients
+      bind openapi-json, openapi-json
+      bind openapi-yaml, openapi-yaml
+      bind schema-diff, schema-diff
+      bind capabilities, capabilities
+      bind capability-violations, capability-violations
+
+# One generated file produced by the full-stack application pipeline.
+form pipeline-artifact
+  link relative-path, like text
+  link content, like text
+
+# Convenience entrypoint running `run-application-pipeline` for a
+# named runtime target environment (`node`, `cloudflare`, `rust`,
+# `browser`, etc.).
+task run-application-pipeline-for-env
+  take program, like list, like statement
+  take application-name, like text
+  take environment-name, like text
+  like application-pipeline-result
+
+  flex resolved-env, make native-env.node
+
+  sift native-env-of(environment-name)
+    case some
+      take found-env
+      save resolved-env, found-env
+    case none
+      void
+
+  flex empty-bindings, like list, like runtime-bound
+    make list
+  firm no-previous, like maybe, like application-graph
+    make none
+  firm options
+    make application-pipeline-options
+      bind application-name, application-name
+      bind api-version, '1.0.0'
+      bind target-environment, resolved-env
+      bind runtime-bindings, empty-bindings
+      bind emit-islands, true
+      bind previous-graph, no-previous
+      bind strict-safety, true
+      bind strict-capabilities, false
+      bind strict-schema-evolution, false
+
+  back run-application-pipeline(program, options)
+
+# Collect deterministic full-stack build artifacts (application
+# graph, safety report, island manifest, OpenAPI 3.1 JSON/YAML,
+# and multi-target typed API clients) from `result`.
+task collect-pipeline-artifacts
+  take result, like application-pipeline-result
+  like list, like pipeline-artifact
+
+  flex artifacts, like list, like pipeline-artifact
+    make list
+
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'application-graph.json'
+      bind content, '{result.graph-json}\n'
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'safety-report.json'
+      bind content, '{result.safety-json}\n'
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'islands.json'
+      bind content, '{result.islands-json}\n'
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'openapi.json'
+      bind content, '{result.openapi-json}\n'
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'openapi.yaml'
+      bind content, '{result.openapi-yaml}\n'
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'clients/client.ts'
+      bind content, result.clients.typescript
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'clients/client.rs'
+      bind content, result.clients.rust
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'clients/client.swift'
+      bind content, result.clients.swift
+  artifacts.push
+    make pipeline-artifact
+      bind relative-path, 'clients/client.kt'
+      bind content, result.clients.kotlin
+
+  back artifacts

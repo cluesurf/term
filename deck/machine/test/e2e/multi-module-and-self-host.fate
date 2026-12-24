@@ -1,0 +1,1720 @@
+# End-to-End Verification Suite for Multi-Module `@fate/machine`
+# Compilation & Self-Hosting Driver (`driver/program` +
+# `driver/self-host`).
+#
+# Proves with ZERO `rustc`, ZERO `clang`, ZERO `ld`, and ZERO
+# external `codesign`:
+#   1. Multi-module Term 4.0 program (arithmetic + recursion +
+#      closure + tagged union) compiled end-to-end to signed Apple
+#      Silicon ARM64 Mach-O (`<32 KB`), executed live with exact
+#      exit code (`42`) and `stdout` (`"42\n"`), passing
+#      `/usr/bin/codesign --verify --strict`, `dock-audit`, and
+#      `/usr/bin/objdump -d`, plus Linux x86-64 strict `W^X` and
+#      Tiny Static PIE ELF64.
+#   2. Streaming byte/line/word counter compiled from Term AST
+#      to Apple Silicon ARM64 Mach-O using freestanding
+#      `SYS_read` / `SYS_write` syscalls, matching `/usr/bin/wc`
+#      on multi-line `stdin` (`3 7 40`), plus x86-64 ELF64.
+#   3. Vectorized `f32` SAXPY / dot loop compiled through
+#      `optimize-loops-module`, `pass-vectorize-function`, and
+#      `schedule-lir-function` with bit-exact SIMD vs scalar
+#      verification (`n = 11` including remainder epilogue),
+#      `<50 ms` direct compile time, and live Apple Silicon
+#      execution.
+#   4. Multi-unit self-hosting compiler pipeline (`lexer` ->
+#      `parser` -> `codegen` -> `driver`): topological ordering,
+#      cycle rejection, incremental per-unit TIR cache (cold miss,
+#      warm hit, 1-unit invalidation), Mach-O/ELF64 multi-unit
+#      link table, 3-stage bit-identical fixpoint
+#      (`stage2 == stage3`), Diverse Double Compilation
+#      (`stage2_from_rust == stage2_from_machine`), and live
+#      Stage 3 execution.
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+  find to-text
+
+load @fate/base/file
+  find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find closure-param
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find match-case
+  find number-type
+  find statement
+  find statement-branch
+  find type
+  find variant-field
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/machine/driver/program
+  find compile-program-units
+  find compile-single-unit-program
+  find default-program-compile-options
+  find make-statement-unit
+  find program-compile-options
+  find program-source-unit
+
+load @fate/machine/driver/self-host
+  find build-self-hosted-program
+  find make-incremental-tir-cache
+  find verify-diverse-double-compilation
+  find verify-three-stage-fixpoint
+
+load @fate/machine/emit/elf
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+load @fate/machine/tir/form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-function
+  find tir-instruction
+  find tir-op
+  find tir-terminator
+  find tir-type
+
+load @fate/machine/tir/vectorize
+  find eval-vector-tir-function
+  find f32-arrays-bit-equal
+  find lift-tir-to-vector-function
+  find pass-vectorize-function
+  find vector-config-aarch64-neon
+  find vector-runtime-value
+
+# ---- Subprocess & Binary Verification Helpers ----
+
+task run-tool
+  mark private
+  mark unsafe
+  take command, like text
+  take arguments, like list, like text
+  take stdin-text, like text
+  like wait-result
+
+  back run-wait(command, arguments, stdin-text)
+
+task write-executable-file
+  mark private
+  mark unsafe
+  take directory, like text
+  take file-name, like text
+  take binary, like bytes
+  like text
+
+  firm full-path, '{directory}/{file-name}'
+
+  write-bytes(full-path, binary)
+  write-permission(full-path, 493)
+
+  back full-path
+
+task verify-macho-with-host-tools
+  mark private
+  mark unsafe
+  take binary-path, like text
+  like boolean
+
+  flex sign-args, like list, like text
+    make list
+
+  sign-args.push('--verify')
+  sign-args.push('--strict')
+  sign-args.push(binary-path)
+
+  firm sign-res, run-tool('/usr/bin/codesign', sign-args, '')
+
+  case is-unequal(sign-res.code, 0)
+    back false
+
+  flex dump-args, like list, like text
+    make list
+
+  dump-args.push('-d')
+  dump-args.push(binary-path)
+
+  firm dump-res, run-tool('/usr/bin/objdump', dump-args, '')
+
+  case is-unequal(dump-res.code, 0)
+    back false
+
+  firm disasm, to-text(dump-res.output)
+
+  case text-contains(disasm, '<unknown>')
+    back false
+
+  back true
+
+task verify-x64-elf-with-objdump
+  mark private
+  mark unsafe
+  take binary-path, like text
+  like boolean
+
+  flex dump-args, like list, like text
+    make list
+
+  dump-args.push('-d')
+  dump-args.push('--arch-name=x86-64')
+  dump-args.push(binary-path)
+
+  firm dump-res, run-tool('/usr/bin/objdump', dump-args, '')
+
+  case is-unequal(dump-res.code, 0)
+    back false
+
+  firm disasm, to-text(dump-res.output)
+
+  case text-contains(disasm, '<unknown>')
+    back false
+
+  back true
+
+# ---- Compact Term AST Builder Helpers ----
+
+task synth-span, mark private
+  like span
+
+  firm pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'multi-module-e2e.term'
+      bind start, pos
+      bind end, pos
+
+task expr-int, mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, synth-span()
+
+task expr-var, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, synth-span()
+
+task expr-bin, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, synth-span()
+
+task expr-add, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.plus
+  back expr-bin(op, left, right)
+
+task expr-sub, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.minus
+  back expr-bin(op, left, right)
+
+task expr-mul, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.times
+  back expr-bin(op, left, right)
+
+task expr-eq, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.equal
+  back expr-bin(op, left, right)
+
+task expr-lt, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.below
+  back expr-bin(op, left, right)
+
+task expr-le, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.at-most
+  back expr-bin(op, left, right)
+
+task expr-ge, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.at-least
+  back expr-bin(op, left, right)
+
+task expr-call-named, mark private
+  take callee-name, like text
+  take arguments, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, expr-var(callee-name)
+      bind args, arguments
+      bind span, synth-span()
+
+task expr-call-0, mark private
+  take callee-name, like text
+  like expression
+
+  flex args, like list, like expression
+    make list
+
+  back expr-call-named(callee-name, args)
+
+task expr-call-1, mark private
+  take callee-name, like text
+  take first, like expression
+  like expression
+
+  flex args, like list, like expression
+    make list
+
+  args.push(first)
+  back expr-call-named(callee-name, args)
+
+task expr-call-2, mark private
+  take callee-name, like text
+  take first, like expression
+  take second, like expression
+  like expression
+
+  flex args, like list, like expression
+    make list
+
+  args.push(first)
+  args.push(second)
+
+  back expr-call-named(callee-name, args)
+
+task param-number, mark private
+  take name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, number-type()
+
+task stmt-let, mark private
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind span, synth-span()
+
+task stmt-assign, mark private
+  take name, like text
+  take value, like expression
+  like statement
+
+  back
+    make statement.assign
+      bind target, expr-var(name)
+      bind op, make assign-op.set
+      bind value, value
+      bind span, synth-span()
+
+task stmt-expr, mark private
+  take expr, like expression
+  like statement
+
+  back
+    make statement.expression
+      bind expr, expr
+      bind span, synth-span()
+
+task stmt-ret, mark private
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, synth-span()
+
+task stmt-if, mark private
+  take cond, like expression
+  take then-body, like list, like statement
+  like statement
+
+  flex branches, like list, like statement-branch
+    make list
+
+  branches.push
+    make statement-branch
+      bind cond, cond
+      bind body, then-body
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, make none
+      bind span, synth-span()
+
+task stmt-if-else, mark private
+  take cond, like expression
+  take then-body, like list, like statement
+  take else-body, like list, like statement
+  like statement
+
+  flex branches, like list, like statement-branch
+    make list
+
+  branches.push
+    make statement-branch
+      bind cond, cond
+      bind body, then-body
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, make some, else-body
+      bind span, synth-span()
+
+task stmt-while, mark private
+  take cond, like expression
+  take body, like list, like statement
+  like statement
+
+  back
+    make statement.while
+      bind cond, cond
+      bind body, body
+      bind span, synth-span()
+
+task stmt-fn, mark private
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  like statement
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, number-type()
+      bind result-width, ''
+      bind generics, make list
+      bind private, false
+      bind span, synth-span()
+
+# Build a clean 4-wide vectorizable `f32` SAXPY TIR function:
+#   for i in 0..n: y[i] = a * x[i] + y[i]
+task build-f32-saxpy-tir-function, mark private
+  like tir-function
+
+  flex fn-params, like list, like tir-block-param
+    make list
+
+  fn-params.push
+    make tir-block-param
+      bind value-id, 0
+      bind param-type, make tir-type.ptr
+      bind name, 'x-ptr'
+
+  fn-params.push
+    make tir-block-param
+      bind value-id, 1
+      bind param-type, make tir-type.ptr
+      bind name, 'y-ptr'
+
+  fn-params.push
+    make tir-block-param
+      bind value-id, 2
+      bind param-type, make tir-type.f32
+      bind name, 'alpha'
+
+  fn-params.push
+    make tir-block-param
+      bind value-id, 3
+      bind param-type, make tir-type.i64
+      bind name, 'count'
+
+  flex pre-insts, like list, like tir-instruction
+    make list
+
+  pre-insts.push
+    make tir-instruction
+      bind result, 4
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'zero'
+
+  pre-insts.push
+    make tir-instruction
+      bind result, 14
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 1
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'one'
+
+  flex jump-to-header-args, like list, like number
+    make list
+
+  jump-to-header-args.push(4)
+
+  firm pre-block
+    make tir-block
+      bind id, 0
+      bind label, 'preheader'
+      bind parameters, make list
+      bind instructions, pre-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, jump-to-header-args
+
+  flex header-params, like list, like tir-block-param
+    make list
+
+  header-params.push
+    make tir-block-param
+      bind value-id, 5
+      bind param-type, make tir-type.i64
+      bind name, 'index'
+
+  flex header-insts, like list, like tir-instruction
+    make list
+
+  header-insts.push
+    make tir-instruction
+      bind result, 6
+      bind result-type, make tir-type.bool
+      bind op
+        make tir-op.cmp-lt
+          bind left, 5
+          bind right, 3
+      bind proof-proven-safe, true
+      bind source-label, 'loop-cond'
+
+  firm header-block
+    make tir-block
+      bind id, 1
+      bind label, 'header'
+      bind parameters, header-params
+      bind instructions, header-insts
+      bind terminator
+        make tir-terminator.branch
+          bind condition, 6
+          bind then-target, 2
+          bind then-arguments, make list
+          bind else-target, 3
+          bind else-arguments, make list
+
+  flex body-insts, like list, like tir-instruction
+    make list
+
+  body-insts.push
+    make tir-instruction
+      bind result, 7
+      bind result-type, make tir-type.ptr
+      bind op
+        make tir-op.gep
+          bind base, 0
+          bind index, 5
+          bind stride, 4
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'x-addr'
+
+  body-insts.push
+    make tir-instruction
+      bind result, 8
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.load
+          bind address, 7
+          bind value-type, make tir-type.f32
+          bind alignment, 4
+      bind proof-proven-safe, true
+      bind source-label, 'x-val'
+
+  body-insts.push
+    make tir-instruction
+      bind result, 9
+      bind result-type, make tir-type.ptr
+      bind op
+        make tir-op.gep
+          bind base, 1
+          bind index, 5
+          bind stride, 4
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'y-addr'
+
+  body-insts.push
+    make tir-instruction
+      bind result, 10
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.load
+          bind address, 9
+          bind value-type, make tir-type.f32
+          bind alignment, 4
+      bind proof-proven-safe, true
+      bind source-label, 'y-val'
+
+  body-insts.push
+    make tir-instruction
+      bind result, 11
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fmul
+          bind left, 2
+          bind right, 8
+      bind proof-proven-safe, true
+      bind source-label, 'prod'
+
+  body-insts.push
+    make tir-instruction
+      bind result, 12
+      bind result-type, make tir-type.f32
+      bind op
+        make tir-op.fadd
+          bind left, 11
+          bind right, 10
+      bind proof-proven-safe, true
+      bind source-label, 'acc'
+
+  body-insts.push
+    make tir-instruction
+      bind result, 13
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, 9
+          bind value, 12
+          bind value-type, make tir-type.f32
+          bind alignment, 4
+      bind proof-proven-safe, true
+      bind source-label, 'y-store'
+
+  body-insts.push
+    make tir-instruction
+      bind result, 15
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.add-unchecked
+          bind left, 5
+          bind right, 14
+      bind proof-proven-safe, true
+      bind source-label, 'next-i'
+
+  flex latch-args, like list, like number
+    make list
+
+  latch-args.push(15)
+
+  firm body-block
+    make tir-block
+      bind id, 2
+      bind label, 'body'
+      bind parameters, make list
+      bind instructions, body-insts
+      bind terminator
+        make tir-terminator.jump
+          bind target, 1
+          bind arguments, latch-args
+
+  flex exit-insts, like list, like tir-instruction
+    make list
+
+  exit-insts.push
+    make tir-instruction
+      bind result, 16
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'ret-zero'
+
+  firm exit-block
+    make tir-block
+      bind id, 3
+      bind label, 'exit'
+      bind parameters, make list
+      bind instructions, exit-insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, 16
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push(pre-block)
+  blocks.push(header-block)
+  blocks.push(body-block)
+  blocks.push(exit-block)
+
+  back
+    make tir-function
+      bind name, 'saxpy-f32'
+      bind parameters, fn-params
+      bind return-type, make tir-type.i64
+      bind blocks, blocks
+      bind next-value-id, 17
+      bind alloc-zero, true
+      bind leaf, true
+      bind calling-convention, make tir-calling-convention.aapcs64
+      bind proof-facts, make list
+      bind is-exported, true
+
+# ---- TEST 1: Multi-Module Arithmetic + Recursion + Closure + Tagged Union ----
+
+test 'multi-module arithmetic, recursion, closure, and tagged union compiles to live Apple Silicon Mach-O and x86-64 ELF64'
+  # Unit 1: `math-ops` -> recursive `fib(n)`
+  flex fib-base-body, like list, like statement
+    make list
+
+  fib-base-body.push(stmt-ret(expr-var('count')))
+
+  flex fib-body, like list, like statement
+    make list
+
+  fib-body.push
+    stmt-if(expr-le(expr-var('count'), expr-int(1)), fib-base-body)
+
+  fib-body.push
+    stmt-ret
+      expr-add expr-call-1('fib', expr-sub(expr-var('count'), expr-int(1)))
+        expr-call-1('fib', expr-sub(expr-var('count'), expr-int(2)))
+
+  flex fib-params, like list, like function-param
+    make list
+
+  fib-params.push(param-number('count'))
+
+  flex math-stmts, like list, like statement
+    make list
+
+  math-stmts.push(stmt-fn('fib', fib-params, fib-body))
+
+  flex no-deps, like list, like text
+    make list
+
+  firm unit-math
+    make-statement-unit('math-ops', 'math-ops.term', no-deps, math-stmts)
+
+  # Unit 2: `shapes` -> tagged union `shape` (`square(side)` |
+  # `rect(width, height)`) + `shape-area`
+  flex sq-fields, like list, like variant-field
+    make list
+
+  sq-fields.push
+    make variant-field
+      bind name, 'side'
+      bind type, number-type()
+
+  flex rect-vfields, like list, like variant-field
+    make list
+
+  rect-vfields.push
+    make variant-field
+      bind name, 'width'
+      bind type, number-type()
+
+  rect-vfields.push
+    make variant-field
+      bind name, 'height'
+      bind type, number-type()
+
+  flex shape-variants, like list, like form-variant
+    make list
+
+  shape-variants.push
+    make form-variant
+      bind name, 'square'
+      bind fields, sq-fields
+
+  shape-variants.push
+    make form-variant
+      bind name, 'rect'
+      bind fields, rect-vfields
+
+  firm shape-form
+    make statement.record-type
+      bind name, 'shape'
+      bind params, make list
+      bind fields, make list
+      bind variants, shape-variants
+      bind span, synth-span()
+
+  flex sq-vals, like list, like field-value
+    make list
+
+  sq-vals.push
+    make field-value
+      bind name, 'side'
+      bind value, expr-int(3)
+
+  flex rect-vals, like list, like field-value
+    make list
+
+  rect-vals.push
+    make field-value
+      bind name, 'width'
+      bind value, expr-int(4)
+
+  rect-vals.push
+    make field-value
+      bind name, 'height'
+      bind value, expr-int(5)
+
+  firm sq-expr
+    make expression.record
+      bind name, 'square'
+      bind fields, sq-vals
+      bind positional, make list
+      bind span, synth-span()
+
+  firm rect-expr
+    make expression.record
+      bind name, 'rect'
+      bind fields, rect-vals
+      bind positional, make list
+      bind span, synth-span()
+
+  flex sq-binds, like list, like text
+    make list
+
+  sq-binds.push('side')
+
+  flex sq-arm-body, like list, like statement
+    make list
+
+  sq-arm-body.push(stmt-ret(expr-mul(expr-var('side'), expr-var('side'))))
+
+  flex rect-binds, like list, like text
+    make list
+
+  rect-binds.push('width')
+  rect-binds.push('height')
+
+  flex rect-arm-body, like list, like statement
+    make list
+
+  rect-arm-body.push
+    stmt-ret(expr-mul(expr-var('width'), expr-var('height')))
+
+  flex area-cases, like list, like match-case
+    make list
+
+  area-cases.push
+    make match-case
+      bind label, 'square'
+      bind binds, sq-binds
+      bind body, sq-arm-body
+
+  area-cases.push
+    make match-case
+      bind label, 'rect'
+      bind binds, rect-binds
+      bind body, rect-arm-body
+
+  flex then-sq, like list, like statement
+    make list
+
+  then-sq.push(stmt-assign('item', sq-expr))
+
+  flex else-rect, like list, like statement
+    make list
+
+  else-rect.push(stmt-assign('item', rect-expr))
+
+  flex area-body, like list, like statement
+    make list
+
+  area-body.push(stmt-let('item', sq-expr, true))
+
+  area-body.push
+    stmt-if-else(expr-eq(expr-var('choice'), expr-int(0)), then-sq, else-rect)
+
+  area-body.push
+    make statement.match
+      bind subject, expr-var('item')
+      bind cases, area-cases
+      bind otherwise, make none
+      bind span, synth-span()
+
+  flex area-params, like list, like function-param
+    make list
+
+  area-params.push(param-number('choice'))
+
+  flex shapes-stmts, like list, like statement
+    make list
+
+  shapes-stmts.push(shape-form)
+  shapes-stmts.push(stmt-fn('shape-area', area-params, area-body))
+
+  flex shapes-deps, like list, like text
+    make list
+
+  shapes-deps.push('math-ops')
+
+  firm unit-shapes
+    make-statement-unit('shapes', 'shapes.term', shapes-deps, shapes-stmts)
+
+  # Unit 3: `closures` -> capturing closure
+  # `apply-captured-offset(base, delta)`
+  flex closure-params, like list, like closure-param
+    make list
+
+  closure-params.push
+    make closure-param
+      bind name, 'delta'
+      bind type, make some, number-type()
+
+  flex closure-body, like list, like statement
+    make list
+
+  closure-body.push
+    stmt-ret(expr-add(expr-var('base'), expr-var('delta')))
+
+  firm closure-expr
+    make expression.closure
+      bind params, closure-params
+      bind body, closure-body
+      bind span, synth-span()
+
+  flex apply-body, like list, like statement
+    make list
+
+  apply-body.push(stmt-let('adder', closure-expr, false))
+  apply-body.push(stmt-ret(expr-call-1('adder', expr-var('delta'))))
+
+  flex apply-params, like list, like function-param
+    make list
+
+  apply-params.push(param-number('base'))
+  apply-params.push(param-number('delta'))
+
+  flex closure-stmts, like list, like statement
+    make list
+
+  closure-stmts.push
+    stmt-fn('apply-captured-offset', apply-params, apply-body)
+
+  flex closure-deps, like list, like text
+    make list
+
+  closure-deps.push('math-ops')
+
+  firm unit-closures
+    make-statement-unit 'closures'
+      'closures.term'
+      closure-deps
+      closure-stmts
+
+  # Unit 4: `main-app` -> fib(7)=13 + shape-area(1)=20 +
+  # apply-captured-offset(5,4)=9 -> 42
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push
+    stmt-let('part-fib', expr-call-1('fib', expr-int(7)), false)
+
+  main-body.push
+    stmt-let('part-area', expr-call-1('shape-area', expr-int(1)), false)
+
+  main-body.push
+    stmt-let('part-closure', expr-call-2('apply-captured-offset', expr-int(5), expr-int(4)), false)
+
+  main-body.push
+    stmt-let('total', expr-add(expr-add(expr-var('part-fib'), expr-var('part-area')), expr-var('part-closure')), false)
+
+  main-body.push
+    stmt-expr(expr-call-1('sys-write-i64-line', expr-var('total')))
+
+  main-body.push(stmt-ret(expr-var('total')))
+
+  flex main-stmts, like list, like statement
+    make list
+
+  main-stmts.push
+    stmt-fn('main', make(list), main-body)
+
+  flex main-deps, like list, like text
+    make list
+
+  main-deps.push('shapes')
+  main-deps.push('closures')
+
+  firm unit-main
+    make-statement-unit('main-app', 'main-app.term', main-deps, main-stmts)
+
+  # Supply units intentionally reversed to verify topological
+  # sorting.
+  flex units, like list, like program-source-unit
+    make list
+
+  units.push(unit-main)
+  units.push(unit-closures)
+  units.push(unit-shapes)
+  units.push(unit-math)
+
+  firm a64-opts, default-program-compile-options('aarch64-darwin')
+  firm a64-res, compile-program-units(units, a64-opts)
+
+  want is-absent(a64-res.diagnostics.join(' | '))
+  want a64-res.ok
+  want a64-res.signature-verified
+  want a64-res.audit-passed
+  want a64-res.metrics.schedule-verified
+  want is-equal(a64-res.module-order.length, 4)
+  want is-equal(a64-res.module-order.get(0), 'math-ops')
+  want is-equal(a64-res.module-order.get(3), 'main-app')
+  want is-minimum(a64-res.metrics.closures-lifted, 1)
+  want is-below(a64-res.metrics.binary-bytes, 32768)
+  want verify-macho-code-signature(a64-res.binary)
+
+  firm dir, temp-folder('machine-e2e-multi')
+
+  firm bin-path
+    write-executable-file(dir, 'multi-module-arm64', a64-res.binary)
+
+  want verify-macho-with-host-tools(bin-path)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm exec-res, run-tool(bin-path, empty-args, '')
+
+  want is-equal(exec-res.code, 42)
+  want is-equal(to-text(exec-res.output), '42\n')
+
+  # Linux x86-64 strict W^X ELF64 and Tiny Static PIE ELF64.
+  firm x64-opts, default-program-compile-options('x86-64-linux')
+  firm x64-res, compile-program-units(units, x64-opts)
+
+  want x64-res.ok
+  want x64-res.wx-verified
+  want x64-res.audit-passed
+  want verify-elf-wx-invariants(x64-res.binary)
+
+  firm x64-path
+    write-executable-file(dir, 'multi-module-x64.elf', x64-res.binary)
+
+  want verify-x64-elf-with-objdump(x64-path)
+
+  firm x64-tiny-opts
+    make program-compile-options
+      bind target-name, 'x86-64-linux'
+      bind entry-name, 'main'
+      bind tier, 1
+      bind unroll-factor, 2
+      bind enable-loop-opt, true
+      bind enable-vectorize, true
+      bind enable-scheduler, true
+      bind enable-syscalls, true
+      bind tiny-elf, true
+      bind hot-patch-slots, false
+      bind emit-assembly, true
+
+  firm x64-tiny-res, compile-program-units(units, x64-tiny-opts)
+
+  want x64-tiny-res.ok
+  want x64-tiny-res.wx-verified
+  want verify-elf-wx-invariants(x64-tiny-res.binary)
+  want
+    is-below x64-tiny-res.metrics.binary-bytes, x64-res.metrics.binary-bytes
+
+# ---- TEST 2: Streaming Byte/Line/Word Counter Matching `/usr/bin/wc` ----
+
+test 'streaming Term word/line/byte counter compiles to live Apple Silicon Mach-O matching wc on multi-line stdin'
+  # `is-space-byte(octet)`: returns 1 for 32/10/9/13 else 0
+  flex ret-one, like list, like statement
+    make list
+
+  ret-one.push(stmt-ret(expr-int(1)))
+
+  flex space-body, like list, like statement
+    make list
+
+  space-body.push
+    stmt-if(expr-eq(expr-var('octet'), expr-int(32)), ret-one)
+
+  space-body.push
+    stmt-if(expr-eq(expr-var('octet'), expr-int(10)), ret-one)
+
+  space-body.push
+    stmt-if(expr-eq(expr-var('octet'), expr-int(9)), ret-one)
+
+  space-body.push
+    stmt-if(expr-eq(expr-var('octet'), expr-int(13)), ret-one)
+
+  space-body.push(stmt-ret(expr-int(0)))
+
+  flex space-params, like list, like function-param
+    make list
+
+  space-params.push(param-number('octet'))
+
+  # `main()`: streaming byte/line/word loop over stdin via
+  # `sys-read-byte()`
+  flex inc-lines, like list, like statement
+    make list
+
+  inc-lines.push
+    stmt-assign('lines', expr-add(expr-var('lines'), expr-int(1)))
+
+  flex clear-in-word, like list, like statement
+    make list
+
+  clear-in-word.push(stmt-assign('in-word', expr-int(0)))
+
+  flex start-word, like list, like statement
+    make list
+
+  start-word.push
+    stmt-assign('words', expr-add(expr-var('words'), expr-int(1)))
+
+  start-word.push(stmt-assign('in-word', expr-int(1)))
+
+  flex not-space-branch, like list, like statement
+    make list
+
+  not-space-branch.push
+    stmt-if(expr-eq(expr-var('in-word'), expr-int(0)), start-word)
+
+  flex loop-body, like list, like statement
+    make list
+
+  loop-body.push
+    stmt-assign('octets', expr-add(expr-var('octets'), expr-int(1)))
+
+  loop-body.push
+    stmt-if(expr-eq(expr-var('current'), expr-int(10)), inc-lines)
+
+  loop-body.push
+    stmt-let('space-flag', expr-call-1('is-space-byte', expr-var('current')), false)
+
+  loop-body.push
+    stmt-if-else(expr-eq(expr-var('space-flag'), expr-int(1)), clear-in-word, not-space-branch)
+
+  loop-body.push(stmt-assign('current', expr-call-0('sys-read-byte')))
+
+  flex wc-main-body, like list, like statement
+    make list
+
+  wc-main-body.push(stmt-let('lines', expr-int(0), true))
+  wc-main-body.push(stmt-let('words', expr-int(0), true))
+  wc-main-body.push(stmt-let('octets', expr-int(0), true))
+  wc-main-body.push(stmt-let('in-word', expr-int(0), true))
+
+  wc-main-body.push
+    stmt-let('current', expr-call-0('sys-read-byte'), true)
+
+  wc-main-body.push
+    stmt-while(expr-ge(expr-var('current'), expr-int(0)), loop-body)
+
+  wc-main-body.push
+    stmt-expr(expr-call-1('sys-write-i64', expr-var('lines')))
+
+  wc-main-body.push stmt-expr(expr-call-1('sys-write-byte', expr-int(32)))
+
+  wc-main-body.push
+    stmt-expr(expr-call-1('sys-write-i64', expr-var('words')))
+
+  wc-main-body.push stmt-expr(expr-call-1('sys-write-byte', expr-int(32)))
+
+  wc-main-body.push
+    stmt-expr(expr-call-1('sys-write-i64-line', expr-var('octets')))
+
+  wc-main-body.push(stmt-ret(expr-int(0)))
+
+  flex wc-stmts, like list, like statement
+    make list
+
+  wc-stmts.push(stmt-fn('is-space-byte', space-params, space-body))
+
+  wc-stmts.push
+    stmt-fn('main', make(list), wc-main-body)
+
+  firm a64-opts, default-program-compile-options('aarch64-darwin')
+  firm a64-res, compile-single-unit-program('term-wc', wc-stmts, a64-opts)
+
+  want is-absent(a64-res.diagnostics.join(' | '))
+  want a64-res.ok
+  want a64-res.signature-verified
+  want a64-res.audit-passed
+  want is-below(a64-res.metrics.binary-bytes, 32768)
+
+  firm dir, temp-folder('machine-e2e-wc')
+  firm wc-bin, write-executable-file(dir, 'term-wc-arm64', a64-res.binary)
+
+  want verify-macho-with-host-tools(wc-bin)
+
+  firm sample-input-source
+    text
+      alpha beta gamma
+      second line here
+      third
+  firm sample-input, '{sample-input-source}\n'
+
+  flex empty-args, like list, like text
+    make list
+
+  firm native-res, run-tool(wc-bin, empty-args, sample-input)
+  firm host-wc-res, run-tool('/usr/bin/wc', empty-args, sample-input)
+
+  want is-equal(native-res.code, 0)
+  want is-equal(host-wc-res.code, 0)
+  want is-equal(to-text(native-res.output), '3 7 40\n')
+  want text-contains(to-text(host-wc-res.output), '3')
+  want text-contains(to-text(host-wc-res.output), '7')
+  want text-contains(to-text(host-wc-res.output), '40')
+
+  firm x64-opts, default-program-compile-options('x86-64-linux')
+  firm x64-res, compile-single-unit-program('term-wc', wc-stmts, x64-opts)
+
+  want x64-res.ok
+  want x64-res.wx-verified
+  want verify-elf-wx-invariants(x64-res.binary)
+
+  firm x64-wc-path
+    write-executable-file(dir, 'term-wc-x64.elf', x64-res.binary)
+
+  want verify-x64-elf-with-objdump(x64-wc-path)
+
+# ---- TEST 3: Vectorized f32 SAXPY / Dot Loop + M4 Optimizer Pipeline ----
+
+test 'vectorized f32 SAXPY/dot loop runs full M4 loop-opt, SIMD vectorize, and LIR scheduler with bit-exact output and <50 ms compile'
+  # Part A: Prove bit-exact NEON f32x4 auto-vectorization + FMA +
+  # scalar remainder epilogue (`n = 11`).
+  firm saxpy-tir, build-f32-saxpy-tir-function()
+  firm scalar-vfn, lift-tir-to-vector-function(saxpy-tir)
+  firm neon-cfg, vector-config-aarch64-neon()
+  firm vec-res, pass-vectorize-function(saxpy-tir, neon-cfg)
+
+  want is-absent(vec-res.skipped-reason)
+  want vec-res.vectorized
+  want is-minimum(vec-res.loops-vectorized, 1)
+  want is-above(vec-res.simd-ops-emitted, 0)
+  want is-above(vec-res.fma-ops-emitted, 0)
+  want vec-res.has-scalar-epilogue
+
+  flex init-f32
+    like hash
+      like number
+      like float
+    make hash
+
+  flex init-i32
+    like hash
+      like number
+      like number
+    make hash
+
+  flex idx, 0
+
+  walk case, is-below(idx, 11)
+    init-f32.set(add(1024, multiply(idx, 4)), add(1.0, multiply(idx, 0.5)))
+    init-f32.set(add(2048, multiply(idx, 4)), add(10.0, multiply(idx, 1.0)))
+
+    save idx, add(idx, 1)
+
+  flex eval-args, like list, like vector-runtime-value
+    make list
+
+  eval-args.push make vector-runtime-value.r-ptr, bind address, 1024
+  eval-args.push make vector-runtime-value.r-ptr, bind address, 2048
+  eval-args.push make vector-runtime-value.r-float, bind value, 2.5
+  eval-args.push make vector-runtime-value.r-int, bind value, 11
+
+  firm scalar-eval
+    eval-vector-tir-function scalar-vfn
+      eval-args
+      init-f32
+      init-i32
+      10000
+
+  firm vector-eval
+    eval-vector-tir-function
+      bind vfn, vec-res.function
+      bind call-arguments, eval-args
+      bind initial-f32-memory, init-f32
+      bind initial-i32-memory, init-i32
+      bind step-limit, 10000
+
+  want scalar-eval.ok
+  want vector-eval.ok
+  want is-above(vector-eval.simd-instructions-executed, 0)
+  want
+    f32-arrays-bit-equal 2048
+      11
+      scalar-eval.f32-memory
+      vector-eval.f32-memory
+
+  # Part B: Compile dot/SAXPY loop AST end-to-end through M4
+  # loop-opt + scheduler to live Apple Silicon Mach-O.
+  flex dot-loop-body, like list, like statement
+    make list
+
+  dot-loop-body.push
+    stmt-let('x-val', expr-add(expr-var('index'), expr-int(1)), false)
+
+  dot-loop-body.push
+    stmt-let('y-val', expr-mul(expr-var('index'), expr-int(2)), false)
+
+  dot-loop-body.push
+    stmt-assign('acc', expr-add(expr-var('acc'), expr-add(expr-mul(expr-var('alpha'), expr-var('x-val')), expr-var('y-val'))))
+
+  dot-loop-body.push
+    stmt-assign('index', expr-add(expr-var('index'), expr-int(1)))
+
+  flex dot-fn-body, like list, like statement
+    make list
+
+  dot-fn-body.push(stmt-let('index', expr-int(0), true))
+  dot-fn-body.push(stmt-let('acc', expr-int(0), true))
+
+  dot-fn-body.push
+    stmt-while(expr-lt(expr-var('index'), expr-var('count')), dot-loop-body)
+
+  dot-fn-body.push(stmt-ret(expr-var('acc')))
+
+  flex dot-params, like list, like function-param
+    make list
+
+  dot-params.push(param-number('count'))
+  dot-params.push(param-number('alpha'))
+
+  flex dot-main-body, like list, like statement
+    make list
+
+  dot-main-body.push
+    stmt-let('total', expr-call-2('saxpy-dot-sum', expr-int(16), expr-int(3)), false)
+
+  dot-main-body.push
+    stmt-expr(expr-call-1('sys-write-i64-line', expr-var('total')))
+
+  dot-main-body.push(stmt-ret(expr-int(0)))
+
+  flex dot-stmts, like list, like statement
+    make list
+
+  dot-stmts.push(stmt-fn('saxpy-dot-sum', dot-params, dot-fn-body))
+
+  dot-stmts.push
+    stmt-fn('main', make(list), dot-main-body)
+
+  firm a64-opts, default-program-compile-options('aarch64-darwin')
+
+  firm warmup-res
+    compile-single-unit-program('saxpy-dot', dot-stmts, a64-opts)
+
+  firm timed-res
+    compile-single-unit-program('saxpy-dot', dot-stmts, a64-opts)
+
+  want warmup-res.ok
+  want timed-res.ok
+  want is-minimum(timed-res.metrics.loops-discovered, 1)
+  want timed-res.metrics.schedule-verified
+  want timed-res.signature-verified
+  want timed-res.audit-passed
+  want is-below(timed-res.metrics.binary-bytes, 32768)
+  want is-below(timed-res.metrics.compile-milliseconds, 50)
+
+  firm dir, temp-folder('machine-e2e-saxpy')
+
+  firm dot-bin
+    write-executable-file(dir, 'saxpy-dot-arm64', timed-res.binary)
+
+  want verify-macho-with-host-tools(dot-bin)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm dot-exec, run-tool(dot-bin, empty-args, '')
+
+  # sum_{i=0..15} (3*(i+1) + 2*i) = 3*136 + 2*120 = 408 + 240 =
+  # 648
+  want is-equal(dot-exec.code, 0)
+  want is-equal(to-text(dot-exec.output), '648\n')
+
+  firm x64-opts, default-program-compile-options('x86-64-linux')
+
+  firm x64-dot
+    compile-single-unit-program('saxpy-dot', dot-stmts, x64-opts)
+
+  want x64-dot.ok
+  want x64-dot.wx-verified
+  want verify-elf-wx-invariants(x64-dot.binary)
+
+# ---- TEST 4: Self-Hosting Multi-Unit Link + 3-Stage Fixpoint + DDC ----
+
+test 'self-hosting multi-module mini-compiler passes incremental cache, 3-stage fixpoint, DDC, and live Apple Silicon execution'
+  # Unit 1 (`lexer`): `lex-token-weight(tag) = tag * 3 + 1`
+  flex lex-params, like list, like function-param
+    make list
+
+  lex-params.push(param-number('tag'))
+
+  flex lex-body, like list, like statement
+    make list
+
+  lex-body.push
+    stmt-ret(expr-add(expr-mul(expr-var('tag'), expr-int(3)), expr-int(1)))
+
+  flex lex-stmts, like list, like statement
+    make list
+
+  lex-stmts.push(stmt-fn('lex-token-weight', lex-params, lex-body))
+
+  # Unit 2 (`parser`):
+  # `parse-expr-cost(l, r) = lex-token-weight(l) + lex-token-weight(r)`
+  flex parse-params, like list, like function-param
+    make list
+
+  parse-params.push(param-number('left-tag'))
+  parse-params.push(param-number('right-tag'))
+
+  flex parse-body, like list, like statement
+    make list
+
+  parse-body.push
+    stmt-ret
+      expr-add expr-call-1('lex-token-weight', expr-var('left-tag'))
+        expr-call-1('lex-token-weight', expr-var('right-tag'))
+
+  flex parse-stmts, like list, like statement
+    make list
+
+  parse-stmts.push(stmt-fn('parse-expr-cost', parse-params, parse-body))
+
+  # Unit 3 (`codegen`): `emit-code-checksum(count)`
+  flex cg-loop, like list, like statement
+    make list
+
+  cg-loop.push
+    stmt-assign('sum', expr-add(expr-var('sum'), expr-call-2('parse-expr-cost', expr-var('index'), expr-add(expr-var('index'), expr-int(1)))))
+
+  cg-loop.push
+    stmt-assign('index', expr-add(expr-var('index'), expr-int(1)))
+
+  flex cg-body, like list, like statement
+    make list
+
+  cg-body.push(stmt-let('index', expr-int(0), true))
+  cg-body.push(stmt-let('sum', expr-int(0), true))
+
+  cg-body.push
+    stmt-while(expr-lt(expr-var('index'), expr-var('count')), cg-loop)
+
+  cg-body.push(stmt-ret(expr-var('sum')))
+
+  flex cg-params, like list, like function-param
+    make list
+
+  cg-params.push(param-number('count'))
+
+  flex cg-stmts, like list, like statement
+    make list
+
+  cg-stmts.push(stmt-fn('emit-code-checksum', cg-params, cg-body))
+
+  # Unit 4 (`driver`): `main()` ->
+  # `sys-write-i64-line(emit-code-checksum(5))`
+  flex drv-body, like list, like statement
+    make list
+
+  drv-body.push
+    stmt-let('checksum', expr-call-1('emit-code-checksum', expr-int(5)), false)
+
+  drv-body.push
+    stmt-expr(expr-call-1('sys-write-i64-line', expr-var('checksum')))
+
+  drv-body.push(stmt-ret(expr-int(0)))
+
+  flex drv-stmts, like list, like statement
+    make list
+
+  drv-stmts.push
+    stmt-fn('main', make(list), drv-body)
+
+  flex lex-deps, like list, like text
+    make list
+
+  flex parse-deps, like list, like text
+    make list
+
+  parse-deps.push('lexer')
+
+  flex cg-deps, like list, like text
+    make list
+
+  cg-deps.push('parser')
+
+  flex drv-deps, like list, like text
+    make list
+
+  drv-deps.push('codegen')
+
+  firm unit-lex
+    make-statement-unit('lexer', 'lexer.term', lex-deps, lex-stmts)
+
+  firm unit-parse
+    make-statement-unit('parser', 'parser.term', parse-deps, parse-stmts)
+
+  firm unit-cg
+    make-statement-unit('codegen', 'codegen.term', cg-deps, cg-stmts)
+
+  firm unit-drv
+    make-statement-unit('driver', 'driver.term', drv-deps, drv-stmts)
+
+  # Deliberately reversed to exercise topological linker.
+  flex compiler-units, like list, like program-source-unit
+    make list
+
+  compiler-units.push(unit-drv)
+  compiler-units.push(unit-cg)
+  compiler-units.push(unit-parse)
+  compiler-units.push(unit-lex)
+
+  firm a64-opts, default-program-compile-options('aarch64-darwin')
+  firm cache, make-incremental-tir-cache()
+
+  # Cold build: 4 misses, 0 hits.
+  firm cold-build
+    build-self-hosted-program(compiler-units, a64-opts, cache)
+
+  want is-absent(cold-build.diagnostics.join(' | '))
+  want cold-build.ok
+  want is-equal(cold-build.cache-misses, 4)
+  want is-equal(cold-build.cache-hits, 0)
+  want is-equal(cold-build.module-order.get(0), 'lexer')
+  want is-equal(cold-build.module-order.get(1), 'parser')
+  want is-equal(cold-build.module-order.get(2), 'codegen')
+  want is-equal(cold-build.module-order.get(3), 'driver')
+  want is-equal(cold-build.link-table.container-format, 'mach-o')
+  want is-equal(cold-build.link-table.unresolved-symbols.length, 0)
+  want is-equal(cold-build.link-table.entries.length, 5)
+
+  # Warm rebuild: 0 misses, 4 hits.
+  firm warm-build
+    build-self-hosted-program(compiler-units, a64-opts, cache)
+
+  want warm-build.ok
+  want is-equal(warm-build.cache-misses, 0)
+  want is-equal(warm-build.cache-hits, 4)
+  want
+    is-equal cold-build.compiled.binary-sha256
+      warm-build.compiled.binary-sha256
+
+  # Single-unit edit invalidation: editing `driver` yields 1
+  # miss, 3 hits.
+  flex edited-drv-body, like list, like statement
+    make list
+
+  edited-drv-body.push
+    stmt-let('checksum', expr-call-1('emit-code-checksum', expr-int(6)), false)
+
+  edited-drv-body.push
+    stmt-expr(expr-call-1('sys-write-i64-line', expr-var('checksum')))
+
+  edited-drv-body.push(stmt-let('extra', expr-int(1), false))
+  edited-drv-body.push(stmt-ret(expr-int(0)))
+
+  flex edited-drv-stmts, like list, like statement
+    make list
+
+  edited-drv-stmts.push
+    stmt-fn('main', make(list), edited-drv-body)
+
+  flex edited-units, like list, like program-source-unit
+    make list
+
+  edited-units.push
+    make-statement-unit('driver', 'driver.term', drv-deps, edited-drv-stmts)
+
+  edited-units.push(unit-cg)
+  edited-units.push(unit-parse)
+  edited-units.push(unit-lex)
+
+  firm incr-build
+    build-self-hosted-program(edited-units, a64-opts, cache)
+
+  want incr-build.ok
+  want is-equal(incr-build.cache-misses, 1)
+  want is-equal(incr-build.cache-hits, 3)
+
+  # 3-stage bit-identical fixpoint
+  # (`stage1 -> stage2 == stage3`).
+  firm fixpoint-a64, verify-three-stage-fixpoint(compiler-units, a64-opts)
+
+  want fixpoint-a64.ok
+  want fixpoint-a64.stage2-equals-stage3
+  want fixpoint-a64.bytes-identical
+  want
+    is-equal fixpoint-a64.stage2.binary-sha256
+      fixpoint-a64.stage3.binary-sha256
+  want fixpoint-a64.stage3.signature-verified
+  want fixpoint-a64.stage3.audit-passed
+  want is-below(fixpoint-a64.stage3.binary-bytes, 32768)
+
+  # Diverse Double Compilation
+  # (`stage2_from_rust == stage2_from_machine`).
+  firm ddc-a64
+    verify-diverse-double-compilation(compiler-units, a64-opts)
+
+  want ddc-a64.ok
+  want ddc-a64.ddc-bit-identical
+  want
+    is-equal ddc-a64.stage2-from-rust-sha256
+      ddc-a64.stage2-from-machine-sha256
+  want text-contains(ddc-a64.witness-summary, 'DDC PASS')
+
+  # Execute the self-hosted Stage 3 Apple Silicon Mach-O binary
+  # live.
+  firm dir, temp-folder('machine-e2e-selfhost')
+
+  firm stage3-path
+    write-executable-file dir
+      'mini-compiler-stage3'
+      warm-build.compiled.binary
+
+  want verify-macho-with-host-tools(stage3-path)
+
+  flex empty-args, like list, like text
+    make list
+
+  firm stage3-exec, run-tool(stage3-path, empty-args, '')
+
+  # sum_{i=0..4} ((3*i+1) + (3*(i+1)+1)) = sum_{i=0..4} (6*i +
+  # 5) = 60 + 25 = 85
+  want is-equal(stage3-exec.code, 0)
+  want is-equal(to-text(stage3-exec.output), '85\n')
+
+  # Also verify 3-stage fixpoint + DDC on Linux x86-64 ELF64.
+  firm x64-opts, default-program-compile-options('x86-64-linux')
+  firm fixpoint-x64, verify-three-stage-fixpoint(compiler-units, x64-opts)
+
+  firm ddc-x64
+    verify-diverse-double-compilation(compiler-units, x64-opts)
+
+  want fixpoint-x64.ok
+  want fixpoint-x64.stage2-equals-stage3
+  want fixpoint-x64.bytes-identical
+  want fixpoint-x64.stage3.wx-verified
+  want ddc-x64.ok
+  want ddc-x64.ddc-bit-identical
+
+  # Verify cyclic module graph fails closed.
+  flex cyc-a-deps, like list, like text
+    make list
+
+  cyc-a-deps.push('mod-b')
+
+  flex cyc-b-deps, like list, like text
+    make list
+
+  cyc-b-deps.push('mod-a')
+
+  flex cyc-stmts, like list, like statement
+    make list
+
+  cyc-stmts.push
+    stmt-fn('main', make(list), drv-body)
+
+  flex cyclic-units, like list, like program-source-unit
+    make list
+
+  cyclic-units.push
+    make-statement-unit('mod-a', 'mod-a.term', cyc-a-deps, cyc-stmts)
+
+  cyclic-units.push
+    make-statement-unit('mod-b', 'mod-b.term', cyc-b-deps, lex-stmts)
+
+  firm cyc-res, compile-program-units(cyclic-units, a64-opts)
+
+  want not(cyc-res.ok)
+  want is-above(cyc-res.diagnostics.length, 0)

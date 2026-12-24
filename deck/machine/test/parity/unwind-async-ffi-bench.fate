@@ -1,0 +1,1202 @@
+# End-to-end verification suite for `@fate/machine` Phase M3B &
+# M4:
+#
+# 1. Zero-cost `(x0, x1)` / `(rax, rdx)` `halt` / `fork` / `guard`
+#    unwinding ABI, compact binary unwind tables, LIFO guard
+#    cleanup propagation verifier, and LIVE Apple Silicon execution
+#    of `term-halt-demo`.
+# 2. Stackless `async` / `await` coroutine state-machine lowering,
+#    four OS event-loop reactors (`kqueue`, `epoll`, `io_uring`,
+#    `IOCP`), and deterministic single-threaded poll executor with
+#    out-of-order completion and cancellation.
+# 3. C-ABI `dock` FFI marshaling across `aarch64-darwin` (including
+#    Apple Silicon stack-only variadics), `x86-64-linux`,
+#    `x86-64-windows` (`llp64`, 32-byte shadow space, variadic float
+#    mirroring), and `riscv64`, plus import tables and encoded
+#    AArch64 / x86-64 trampoline stubs.
+# 4. LIVE Apple Silicon execution of zero-libc, zero-rustc
+#    `< 20 KB` ARM64 Mach-O `term-wc` and `term-checksum` binaries
+#    (passing pure-Term SHA-256 `LC_CODE_SIGNATURE`,
+#    `/usr/bin/codesign --verify --strict`, and `@fate/audit/dock-audit`
+#    with `0` findings) alongside `< 6 KB` strict `W^X` Linux x86-64
+#    ELF64 counterparts.
+
+load @fate/audit/dock-audit
+  find audit-native-binary
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find to-text
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/file
+  find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/list
+  find list
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/platform/ffi/abi
+  find c-type
+
+load @fate/machine/emit/elf
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+load @fate/machine/isa/aarch64/encode
+  find encode-a64-function
+
+load @fate/machine/isa/x86-64/encode
+  find encode-x64-function
+
+load @fate/machine/runtime/async
+  find async-function-spec
+  find async-local
+  find async-step-kind
+  find async-task-state
+  find await-point
+  find describe-event-reactor
+  find executor-event
+  find lower-async-to-state-machine
+  find run-deterministic-executor
+
+load @fate/machine/runtime/ffi
+  find build-ffi-import-table
+  find describe-ffi-abi
+  find emit-aarch64-ffi-trampoline
+  find emit-x86-64-ffi-trampoline
+  find ffi-argument-placement
+  find ffi-parameter
+  find ffi-signature
+  find marshal-ffi-call
+
+load @fate/machine/runtime/unwind
+  find build-unwind-table
+  find catch-clause
+  find describe-unwind-abi
+  find emit-aarch64-halt-check
+  find emit-aarch64-halt-return
+  find emit-aarch64-ok-return
+  find emit-compact-unwind-table
+  find emit-x86-64-halt-check
+  find emit-x86-64-halt-return
+  find emit-x86-64-ok-return
+  find guard-action
+  find simulate-unwind-stack
+  find unwind-call-frame
+  find unwind-frame
+  find verify-compact-unwind-table
+
+load ./cli-tools-fixture
+  find emit-checksum-arm64-macho
+  find emit-checksum-x86-64-elf
+  find emit-halt-demo-arm64-macho
+  find emit-halt-demo-x86-64-elf
+  find emit-wc-arm64-macho
+  find emit-wc-x86-64-elf
+  find reference-fnv1a-64-hex
+  find reference-word-count
+
+# Spawn an emitted native binary with exact `stdin` text.
+task run-native-with-stdin
+  mark private
+  mark unsafe
+  take executable-path, like text
+  take stdin-text, like text
+  like wait-result
+
+  flex arguments, like list, like text
+    make list
+
+  back
+    run-wait
+      bind command, executable-path
+      bind argument-list, arguments
+      bind input, stdin-text
+
+# Run `/usr/bin/codesign --verify --strict` on an emitted
+# Mach-O.
+task verify-macos-codesign
+  mark private
+  mark unsafe
+  take executable-path, like text
+  like wait-result
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('--verify')
+  arguments.push('--strict')
+  arguments.push(executable-path)
+
+  back run-wait('/usr/bin/codesign', arguments)
+
+# Construct a repeated multi-kilobyte text block spanning
+# multiple 4096-byte `SYS_read` chunks.
+task build-multi-chunk-corpus, mark private
+  like text
+
+  firm unit, 'alpha beta gamma delta epsilon zeta eta theta\n'
+
+  flex output, ''
+  flex count, 0
+
+  walk case, is-below(count, 120)
+    save output, '{output}{unit}'
+    save count, add(count, 1)
+
+  back output
+
+# Return a short string tag summarizing an
+# `ffi-argument-placement`.
+task placement-tag, mark private
+  take placement, like ffi-argument-placement
+  like text
+
+  sift placement
+    case in-gpr
+      take register-name
+      back 'gpr:{register-name}'
+    case in-fpr
+      take register-name
+      back 'fpr:{register-name}'
+
+    case in-gpr-and-fpr
+      take gpr-name
+      take fpr-name
+      back 'both:{gpr-name}+{fpr-name}'
+
+    case in-register-pair
+      take first-register
+      take second-register
+      back 'pair:{first-register}+{second-register}'
+
+    case on-stack
+      take stack-offset
+      back 'stack:{stack-offset}'
+    case indirect-by-pointer
+      take pointer-location
+      back 'indirect:{pointer-location}'
+
+# ---- 1. ZERO-COST UNWINDING ABI, COMPACT TABLES & LIFO VERIFIER ----
+
+test 'zero-cost unwind ABI, compact binary tables, and multi-frame LIFO guard cleanup'
+  firm a64-abi, describe-unwind-abi(make aarch64-darwin)
+  firm x64-abi, describe-unwind-abi(make x86-64-linux)
+  firm win-abi, describe-unwind-abi(make x86-64-windows)
+  firm rv64-abi, describe-unwind-abi(make riscv64)
+
+  want is-equal(a64-abi.value-register, 'x0')
+  want is-equal(a64-abi.error-tag-register, 'x1')
+  want is-equal(a64-abi.ok-tag-value, 0)
+  want is-equal(a64-abi.happy-path-table-lookups, 0)
+  want is-equal(x64-abi.value-register, 'rax')
+  want is-equal(x64-abi.error-tag-register, 'rdx')
+  want is-equal(win-abi.error-tag-register, 'rdx')
+  want is-equal(rv64-abi.value-register, 'a0')
+  want is-equal(rv64-abi.error-tag-register, 'a1')
+
+  # Verify AArch64 and x86-64 fast-path instruction helpers
+  # encode cleanly.
+  firm a64-ok-code, encode-a64-function(emit-aarch64-ok-return(152))
+  firm a64-halt-code, encode-a64-function(emit-aarch64-halt-return(73))
+
+  firm a64-check-code
+    encode-a64-function(emit-aarch64-halt-check('L_err'))
+
+  firm x64-ok-code, encode-x64-function(emit-x86-64-ok-return(152))
+  firm x64-halt-code, encode-x64-function(emit-x86-64-halt-return(73))
+
+  firm x64-check-code
+    encode-x64-function(emit-x86-64-halt-check('L_err'))
+
+  want is-equal(bytes-length(a64-ok-code.code), 12)
+  want is-equal(bytes-length(a64-halt-code.code), 12)
+  want is-equal(bytes-length(a64-check-code.code), 4)
+  want is-above(bytes-length(x64-ok-code.bytes), 0)
+  want is-above(bytes-length(x64-halt-code.bytes), 0)
+  want is-above(bytes-length(x64-check-code.bytes), 0)
+
+  # Build a 3-frame compact unwind table and verify binary
+  # round-trip.
+  flex outer-guards, like list, like guard-action
+    make list
+
+  outer-guards.push
+    make guard-action
+      bind action-id, 1
+      bind label, 'outer-scope'
+      bind scope-depth, 1
+      bind cleanup-tag, 'drop-arena'
+      bind runs-on-normal-exit, true
+      bind runs-on-halt, true
+
+  flex outer-catches, like list, like catch-clause
+    make list
+
+  outer-catches.push
+    make catch-clause
+      bind error-code, 73
+      bind catch-all, false
+      bind handler-label, 'L_outer_catch_73'
+      bind recovery-value, 999
+
+  flex middle-guards, like list, like guard-action
+    make list
+
+  middle-guards.push
+    make guard-action
+      bind action-id, 2
+      bind label, 'middle-tx'
+      bind scope-depth, 1
+      bind cleanup-tag, 'rollback-tx'
+      bind runs-on-normal-exit, false
+      bind runs-on-halt, true
+
+  flex middle-catches, like list, like catch-clause
+    make list
+
+  flex inner-guards, like list, like guard-action
+    make list
+
+  inner-guards.push
+    make guard-action
+      bind action-id, 3
+      bind label, 'inner-lock'
+      bind scope-depth, 1
+      bind cleanup-tag, 'unlock-mutex'
+      bind runs-on-normal-exit, true
+      bind runs-on-halt, true
+
+  inner-guards.push
+    make guard-action
+      bind action-id, 4
+      bind label, 'inner-buffer'
+      bind scope-depth, 2
+      bind cleanup-tag, 'free-scratch'
+      bind runs-on-normal-exit, true
+      bind runs-on-halt, true
+
+  flex inner-catches, like list, like catch-clause
+    make list
+
+  flex table-frames, like list, like unwind-frame
+    make list
+
+  table-frames.push
+    make unwind-frame
+      bind function-name, 'outer'
+      bind code-start-offset, 0
+      bind code-length, 64
+      bind frame-size, 32
+      bind saved-register-mask, 3
+      bind guards, outer-guards
+      bind catches, outer-catches
+      bind lsda-offset, 0
+
+  table-frames.push
+    make unwind-frame
+      bind function-name, 'middle'
+      bind code-start-offset, 64
+      bind code-length, 48
+      bind frame-size, 16
+      bind saved-register-mask, 1
+      bind guards, middle-guards
+      bind catches, middle-catches
+      bind lsda-offset, 0
+
+  table-frames.push
+    make unwind-frame
+      bind function-name, 'inner'
+      bind code-start-offset, 112
+      bind code-length, 40
+      bind frame-size, 16
+      bind saved-register-mask, 0
+      bind guards, inner-guards
+      bind catches, inner-catches
+      bind lsda-offset, 0
+
+  firm table
+    build-unwind-table
+      bind abi, make aarch64-darwin
+      bind frames, table-frames
+
+  firm compact-bin, emit-compact-unwind-table(table)
+
+  want is-equal(table.total-guards, 4)
+  want is-equal(table.total-catches, 1)
+  want is-equal(compact-bin.entry-count, 3)
+  want is-above(compact-bin.lsda-byte-length, 0)
+  want verify-compact-unwind-table(compact-bin.data)
+  want not(verify-compact-unwind-table(from-text('BAD!')))
+
+  # Scenario A: Happy path returns value cleanly with zero
+  # unwinds.
+  flex happy-stack, like list, like unwind-call-frame
+    make list
+
+  happy-stack.push
+    make unwind-call-frame
+      bind function-name, 'outer'
+      bind guards, outer-guards
+      bind catches, outer-catches
+      bind action, make invoke-child
+
+  happy-stack.push
+    make unwind-call-frame
+      bind function-name, 'middle'
+      bind guards, middle-guards
+      bind catches, middle-catches
+      bind action, make invoke-child
+
+  happy-stack.push
+    make unwind-call-frame
+      bind function-name, 'inner'
+      bind guards, inner-guards
+      bind catches, inner-catches
+      bind action, make normal-return, bind value, 152
+
+  firm happy-trace, simulate-unwind-stack(happy-stack)
+
+  want happy-trace.ok
+  want is-equal(happy-trace.value, 152)
+  want is-equal(happy-trace.error-code, 0)
+  want is-equal(happy-trace.unwound-frames.length, 0)
+  want happy-trace.lifo-verified
+  want is-equal(happy-trace.executed-guards.length, 3)
+  want is-equal(happy-trace.executed-guards.get(0), 'inner-buffer')
+  want is-equal(happy-trace.executed-guards.get(1), 'inner-lock')
+  want is-equal(happy-trace.executed-guards.get(2), 'outer-scope')
+
+  # Scenario B: Multi-frame `halt(73)` runs LIFO cleanups and
+  # catches in `outer`.
+  flex halt-stack, like list, like unwind-call-frame
+    make list
+
+  halt-stack.push
+    make unwind-call-frame
+      bind function-name, 'outer'
+      bind guards, outer-guards
+      bind catches, outer-catches
+      bind action, make invoke-child
+
+  halt-stack.push
+    make unwind-call-frame
+      bind function-name, 'middle'
+      bind guards, middle-guards
+      bind catches, middle-catches
+      bind action, make invoke-child
+
+  halt-stack.push
+    make unwind-call-frame
+      bind function-name, 'inner'
+      bind guards, inner-guards
+      bind catches, inner-catches
+      bind action, make raise-halt, bind error-code, 73
+
+  firm halt-trace, simulate-unwind-stack(halt-stack)
+
+  want halt-trace.ok
+  want is-equal(halt-trace.value, 999)
+  want is-equal(halt-trace.error-code, 73)
+  want is-equal(halt-trace.caught-in-frame, 'outer')
+  want halt-trace.lifo-verified
+  want is-equal(halt-trace.unwound-frames.length, 3)
+  want is-equal(halt-trace.unwound-frames.get(0), 'inner')
+  want is-equal(halt-trace.unwound-frames.get(1), 'middle')
+  want is-equal(halt-trace.unwound-frames.get(2), 'outer')
+  want is-equal(halt-trace.executed-guards.length, 4)
+  want is-equal(halt-trace.executed-guards.get(0), 'inner-buffer')
+  want is-equal(halt-trace.executed-guards.get(1), 'inner-lock')
+  want is-equal(halt-trace.executed-guards.get(2), 'middle-tx')
+  want is-equal(halt-trace.executed-guards.get(3), 'outer-scope')
+
+  # Scenario C: Uncaught `halt(404)` propagates cleanly to top
+  # frame.
+  flex uncaught-stack, like list, like unwind-call-frame
+    make list
+
+  uncaught-stack.push
+    make unwind-call-frame
+      bind function-name, 'outer'
+      bind guards, outer-guards
+      bind catches, outer-catches
+      bind action, make invoke-child
+
+  uncaught-stack.push
+    make unwind-call-frame
+      bind function-name, 'middle'
+      bind guards, middle-guards
+      bind catches, middle-catches
+      bind action, make invoke-child
+
+  uncaught-stack.push
+    make unwind-call-frame
+      bind function-name, 'inner'
+      bind guards, inner-guards
+      bind catches, inner-catches
+      bind action, make raise-halt, bind error-code, 404
+
+  firm uncaught-trace, simulate-unwind-stack(uncaught-stack)
+
+  want not(uncaught-trace.ok)
+  want is-equal(uncaught-trace.error-code, 404)
+  want is-absent(uncaught-trace.caught-in-frame)
+  want uncaught-trace.lifo-verified
+  want is-equal(uncaught-trace.executed-guards.length, 4)
+
+# ---- 2. STACKLESS ASYNC/AWAIT COROUTINE LOWERING & POLL EXECUTOR ----
+
+test 'async state-machine lowering, OS reactors, and concurrent poll executor with cancellation'
+  flex locals, like list, like async-local
+    make list
+
+  locals.push
+    make async-local
+      bind name, 'buffer-pointer'
+      bind byte-size, 8
+      bind alignment, 8
+      bind live-across-await, true
+      bind defined-before-await, 0
+      bind last-used-after-await, 2
+
+  locals.push
+    make async-local
+      bind name, 'scratch-temp'
+      bind byte-size, 8
+      bind alignment, 8
+      bind live-across-await, false
+      bind defined-before-await, 0
+      bind last-used-after-await, 0
+
+  locals.push
+    make async-local
+      bind name, 'status-flag'
+      bind byte-size, 1
+      bind alignment, 1
+      bind live-across-await, true
+      bind defined-before-await, 0
+      bind last-used-after-await, 1
+
+  locals.push
+    make async-local
+      bind name, 'accumulated-total'
+      bind byte-size, 8
+      bind alignment, 8
+      bind live-across-await, false
+      bind defined-before-await, 1
+      bind last-used-after-await, 3
+
+  locals.push
+    make async-local
+      bind name, 'local-counter'
+      bind byte-size, 4
+      bind alignment, 4
+      bind live-across-await, false
+      bind defined-before-await, 2
+      bind last-used-after-await, 2
+
+  flex awaits, like list, like await-point
+    make list
+
+  awaits.push
+    make await-point
+      bind suspend-index, 0
+      bind awaited-task, 'read-socket'
+      bind result-local, 'status-flag'
+      bind resume-label, 'L_resume_1'
+
+  awaits.push
+    make await-point
+      bind suspend-index, 1
+      bind awaited-task, 'decode-frame'
+      bind result-local, 'accumulated-total'
+      bind resume-label, 'L_resume_2'
+
+  awaits.push
+    make await-point
+      bind suspend-index, 2
+      bind awaited-task, 'flush-reply'
+      bind result-local, 'buffer-pointer'
+      bind resume-label, 'L_resume_3'
+
+  firm spec
+    make async-function-spec
+      bind name, 'fetch-and-combine'
+      bind return-byte-size, 8
+      bind return-alignment, 8
+      bind locals, locals
+      bind awaits, awaits
+
+  firm frame, lower-async-to-state-machine(spec)
+
+  want is-equal(frame.state-field-offset, 0)
+  want is-equal(frame.state-field-size, 4)
+  want is-equal(frame.captured-slots.length, 3)
+  want is-equal(frame.stack-only-locals.length, 2)
+  want is-equal(frame.captured-slots.get(0).local-name, 'buffer-pointer')
+  want is-equal(frame.captured-slots.get(0).byte-offset, 8)
+  want is-equal(frame.captured-slots.get(1).local-name, 'status-flag')
+  want is-equal(frame.captured-slots.get(1).byte-offset, 16)
+  want
+    is-equal(frame.captured-slots.get(2).local-name, 'accumulated-total')
+  want is-equal(frame.captured-slots.get(2).byte-offset, 24)
+  want is-equal(frame.result-offset, 32)
+  want is-equal(frame.total-frame-bytes, 40)
+  want is-equal(frame.alignment, 8)
+  want is-equal(frame.state-count, 5)
+  want is-equal(frame.completed-state, 4)
+  want is-equal(frame.cancelled-state, -1)
+  want is-equal(frame.transitions.length, 3)
+  want is-equal(frame.transitions.get(0).result-slot-offset, 16)
+  want is-equal(frame.transitions.get(1).result-slot-offset, 24)
+  want is-equal(frame.transitions.get(2).result-slot-offset, 8)
+
+  # Verify all four OS event-loop reactor descriptors.
+  firm kq, describe-event-reactor(make kqueue)
+  firm ep, describe-event-reactor(make epoll)
+  firm ur, describe-event-reactor(make io-uring)
+  firm io, describe-event-reactor(make iocp)
+
+  want is-equal(kq.wait-call, 'kevent')
+  want is-equal(kq.wakeup-mechanism, 'EVFILT_USER')
+  want is-equal(kq.event-struct-bytes, 32)
+  want is-equal(ep.wait-call, 'epoll_wait')
+  want is-equal(ep.wakeup-mechanism, 'eventfd')
+  want ur.submission-queue-based
+  want is-equal(ur.wait-call, 'io_uring_enter')
+  want is-equal(ur.event-struct-bytes, 64)
+  want is-equal(io.wait-call, 'GetQueuedCompletionStatusEx')
+  want is-equal(io.wakeup-mechanism, 'PostQueuedCompletionStatus')
+
+  # Deterministic single-threaded poll executor: 3 concurrent
+  # tasks, out-of-order waker resolution, and cancellation of
+  # task 3.
+  flex steps-1, like list, like async-step-kind
+    make list
+
+  steps-1.push make compute-add, bind delta, 10
+  steps-1.push make await-token, bind waker-token, 101
+  steps-1.push make compute-multiply, bind factor, 3
+  steps-1.push make compute-add, bind delta, 5
+
+  flex steps-2, like list, like async-step-kind
+    make list
+
+  steps-2.push make compute-add, bind delta, 7
+  steps-2.push(make yield-once)
+  steps-2.push make await-token, bind waker-token, 102
+  steps-2.push make compute-add, bind delta, 100
+
+  flex steps-3, like list, like async-step-kind
+    make list
+
+  steps-3.push make compute-add, bind delta, 1
+  steps-3.push make await-token, bind waker-token, 103
+  steps-3.push make compute-add, bind delta, 999
+
+  flex tasks, like list, like async-task-state
+    make list
+
+  tasks.push
+    make async-task-state
+      bind task-id, 1
+      bind name, 'alpha'
+      bind state-index, 0
+      bind accumulator, 0
+      bind steps, steps-1
+      bind waiting-on-token, 0
+      bind completed, false
+      bind cancelled, false
+      bind poll-count, 0
+
+  tasks.push
+    make async-task-state
+      bind task-id, 2
+      bind name, 'beta'
+      bind state-index, 0
+      bind accumulator, 0
+      bind steps, steps-2
+      bind waiting-on-token, 0
+      bind completed, false
+      bind cancelled, false
+      bind poll-count, 0
+
+  tasks.push
+    make async-task-state
+      bind task-id, 3
+      bind name, 'gamma'
+      bind state-index, 0
+      bind accumulator, 0
+      bind steps, steps-3
+      bind waiting-on-token, 0
+      bind completed, false
+      bind cancelled, false
+      bind poll-count, 0
+
+  flex events, like list, like executor-event
+    make list
+
+  # Tick 1: wake task 2 (token 102) and cancel task 3.
+  events.push
+    make executor-event
+      bind tick, 1
+      bind wake-token, 102
+      bind cancel-task-id, 3
+
+  # Tick 2: wake task 1 (token 101).
+  events.push
+    make executor-event
+      bind tick, 2
+      bind wake-token, 101
+      bind cancel-task-id, 0
+
+  firm run-res
+    run-deterministic-executor
+      bind initial-tasks, tasks
+      bind events, events
+      bind max-ticks, 10
+
+  want run-res.all-settled
+  want is-equal(run-res.completed-task-ids.length, 2)
+  want is-equal(run-res.completed-task-ids.get(0), 2)
+  want is-equal(run-res.completed-task-ids.get(1), 1)
+  want is-equal(run-res.cancelled-task-ids.length, 1)
+  want is-equal(run-res.cancelled-task-ids.get(0), 3)
+  want is-equal(run-res.final-values.get-or(1, -1), 35)
+  want is-equal(run-res.final-values.get-or(2, -1), 107)
+  want not(run-res.final-values.has(3))
+  want is-equal(run-res.poll-counts.get-or(3, -1), 1)
+
+# ---- 3. C-ABI DOCK FFI MARSHALING ACROSS ALL FOUR TARGET ABIS ----
+
+test 'C-ABI dock FFI marshals scalars, structs, variadics, import tables, and trampolines across 4 ABIs'
+  firm darwin-spec, describe-ffi-abi(make aarch64-darwin)
+  firm linux-spec, describe-ffi-abi(make x86-64-linux)
+  firm win64-spec, describe-ffi-abi(make x86-64-windows)
+  firm rv64-spec, describe-ffi-abi(make riscv64)
+
+  want darwin-spec.variadics-strictly-on-stack
+  want is-equal(darwin-spec.symbol-prefix, '_')
+  want
+    is-equal darwin-spec.default-system-library
+      '/usr/lib/libSystem.B.dylib'
+  want is-equal(linux-spec.variadic-fp-count-register, 'al')
+  want is-equal(linux-spec.default-system-library, 'libc.so.6')
+  want is-equal(win64-spec.shadow-space-bytes, 32)
+  want win64-spec.shared-positional-slots
+  want win64-spec.variadic-mirror-gpr-and-xmm
+  want is-equal(win64-spec.default-system-library, 'kernel32.dll')
+  want rv64-spec.variadic-floats-in-gpr
+
+  # Apple Silicon (`aarch64-darwin`) variadic rule: ALL variadic
+  # arguments MUST go on the stack even while `x3..x7` and
+  # `d0..d7` are free.
+  flex var-params, like list, like ffi-parameter
+    make list
+
+  var-params.push
+    make ffi-parameter
+      bind name, 'buffer'
+      bind parameter-type
+        make pointer
+          bind target-name, 'u8'
+          bind mutable, true
+      bind is-variadic, false
+
+  var-params.push
+    make ffi-parameter
+      bind name, 'capacity'
+      bind parameter-type, make size-type
+      bind is-variadic, false
+
+  var-params.push
+    make ffi-parameter
+      bind name, 'format'
+      bind parameter-type
+        make pointer
+          bind target-name, 'u8'
+          bind mutable, false
+      bind is-variadic, false
+
+  var-params.push
+    make ffi-parameter
+      bind name, 'count'
+      bind parameter-type, make int32
+      bind is-variadic, true
+
+  var-params.push
+    make ffi-parameter
+      bind name, 'ratio'
+      bind parameter-type, make float64
+      bind is-variadic, true
+
+  var-params.push
+    make ffi-parameter
+      bind name, 'total'
+      bind parameter-type, make c-long
+      bind is-variadic, true
+
+  firm snprintf-sig
+    make ffi-signature
+      bind symbol-name, 'snprintf'
+      bind library-name, ''
+      bind parameters, var-params
+      bind return-type, make int32
+      bind is-variadic, true
+
+  firm darwin-plan
+    marshal-ffi-call
+      bind abi, make aarch64-darwin
+      bind signature, snprintf-sig
+
+  firm linux-plan
+    marshal-ffi-call
+      bind abi, make x86-64-linux
+      bind signature, snprintf-sig
+
+  firm rv64-plan
+    marshal-ffi-call
+      bind abi, make riscv64
+      bind signature, snprintf-sig
+
+  want is-equal(darwin-plan.mangled-symbol, '_snprintf')
+  want is-equal(darwin-plan.library-name, '/usr/lib/libSystem.B.dylib')
+  want is-equal(placement-tag(darwin-plan.placements.get(0)), 'gpr:x0')
+  want is-equal(placement-tag(darwin-plan.placements.get(1)), 'gpr:x1')
+  want is-equal(placement-tag(darwin-plan.placements.get(2)), 'gpr:x2')
+  want is-equal(placement-tag(darwin-plan.placements.get(3)), 'stack:0')
+  want is-equal(placement-tag(darwin-plan.placements.get(4)), 'stack:8')
+  want is-equal(placement-tag(darwin-plan.placements.get(5)), 'stack:16')
+  want is-equal(darwin-plan.stack-argument-bytes, 24)
+  want is-equal(darwin-plan.total-frame-bytes, 32)
+
+  # System V AMD64 places variadic float in `xmm0` and sets
+  # `al = 1`.
+  want is-equal(linux-plan.mangled-symbol, 'snprintf')
+  want is-equal(placement-tag(linux-plan.placements.get(0)), 'gpr:rdi')
+  want is-equal(placement-tag(linux-plan.placements.get(3)), 'gpr:rcx')
+  want is-equal(placement-tag(linux-plan.placements.get(4)), 'fpr:xmm0')
+  want is-equal(placement-tag(linux-plan.placements.get(5)), 'gpr:r8')
+  want is-equal(linux-plan.al-xmm-count, 1)
+
+  # RISC-V LP64D routes variadic `float64` through integer
+  # register `a4`.
+  want is-equal(placement-tag(rv64-plan.placements.get(3)), 'gpr:a3')
+  want is-equal(placement-tag(rv64-plan.placements.get(4)), 'gpr:a4')
+  want is-equal(placement-tag(rv64-plan.placements.get(5)), 'gpr:a5')
+
+  # Win64: 4 shared positional slots, 32-byte shadow space,
+  # variadic float mirrored in BOTH `rdx` + `xmm1`, 5th arg at
+  # `[rsp + 32]`, and 12-byte struct passed indirectly by
+  # pointer.
+  flex win-params, like list, like ffi-parameter
+    make list
+
+  win-params.push
+    make ffi-parameter
+      bind name, 'fmt'
+      bind parameter-type
+        make pointer
+          bind target-name, 'u8'
+          bind mutable, false
+      bind is-variadic, false
+
+  win-params.push
+    make ffi-parameter
+      bind name, 'val-f64'
+      bind parameter-type, make float64
+      bind is-variadic, true
+
+  win-params.push
+    make ffi-parameter
+      bind name, 'vec3'
+      bind parameter-type
+        make struct-reference
+          bind struct-name, 'vec3f'
+          bind byte-size, 12
+          bind byte-alignment, 4
+      bind is-variadic, false
+
+  win-params.push
+    make ffi-parameter
+      bind name, 'flags'
+      bind parameter-type, make c-long
+      bind is-variadic, false
+
+  win-params.push
+    make ffi-parameter
+      bind name, 'overflow-fifth'
+      bind parameter-type, make int64
+      bind is-variadic, false
+
+  firm win-sig
+    make ffi-signature
+      bind symbol-name, 'FormatReport'
+      bind library-name, ''
+      bind parameters, win-params
+      bind return-type, make int64
+      bind is-variadic, true
+
+  firm win-plan
+    marshal-ffi-call
+      bind abi, make x86-64-windows
+      bind signature, win-sig
+
+  want is-equal(win-plan.shadow-space-bytes, 32)
+  want is-equal(placement-tag(win-plan.placements.get(0)), 'gpr:rcx')
+  want
+    is-equal(placement-tag(win-plan.placements.get(1)), 'both:rdx+xmm1')
+  want is-equal(placement-tag(win-plan.placements.get(2)), 'indirect:r8')
+  want is-equal(placement-tag(win-plan.placements.get(3)), 'gpr:r9')
+  want is-equal(placement-tag(win-plan.placements.get(4)), 'stack:32')
+  want is-equal(win-plan.total-frame-bytes, 48)
+
+  # Apple Silicon indirect >16B struct return uses dedicated
+  # `x8` and 16B struct argument packs into register pair
+  # `(x0, x1)`.
+  flex struct-params, like list, like ffi-parameter
+    make list
+
+  struct-params.push
+    make ffi-parameter
+      bind name, 'span-pair'
+      bind parameter-type
+        make struct-reference
+          bind struct-name, 'slice-header'
+          bind byte-size, 16
+          bind byte-alignment, 8
+      bind is-variadic, false
+
+  firm big-return-sig
+    make ffi-signature
+      bind symbol-name, 'make_matrix3'
+      bind library-name, ''
+      bind parameters, struct-params
+      bind return-type
+        make struct-reference
+          bind struct-name, 'mat3'
+          bind byte-size, 24
+          bind byte-alignment, 8
+      bind is-variadic, false
+
+  firm big-ret-plan
+    marshal-ffi-call
+      bind abi, make aarch64-darwin
+      bind signature, big-return-sig
+
+  want big-ret-plan.return-indirect
+  want is-equal(big-ret-plan.return-register, 'x8')
+  want
+    is-equal(placement-tag(big-ret-plan.placements.get(0)), 'pair:x0+x1')
+
+  # Import table generation & trampoline stub encoding.
+  flex sig-list, like list, like ffi-signature
+    make list
+
+  sig-list.push(snprintf-sig)
+  sig-list.push(big-return-sig)
+
+  firm darwin-imports
+    build-ffi-import-table
+      bind abi, make aarch64-darwin
+      bind signatures, sig-list
+
+  firm linux-imports
+    build-ffi-import-table
+      bind abi, make x86-64-linux
+      bind signatures, sig-list
+
+  firm win-imports
+    build-ffi-import-table
+      bind abi, make x86-64-windows
+      bind signatures, sig-list
+
+  want is-equal(darwin-imports.entries.length, 2)
+  want is-equal(darwin-imports.entries.get(0).mangled-symbol, '_snprintf')
+  want is-equal(linux-imports.entries.get(0).library-name, 'libc.so.6')
+  want is-equal(win-imports.entries.get(0).library-name, 'kernel32.dll')
+  want is-equal(darwin-imports.table-byte-size, 16)
+
+  firm a64-tramp, emit-aarch64-ffi-trampoline(darwin-plan)
+  firm linux-tramp, emit-x86-64-ffi-trampoline(linux-plan)
+  firm win-tramp, emit-x86-64-ffi-trampoline(win-plan)
+
+  want is-equal(a64-tramp.frame-bytes, 32)
+  want is-equal(a64-tramp.code-size, 28)
+  want text-contains(a64-tramp.assembly, 'blr x16')
+  want is-above(linux-tramp.code-size, 0)
+  want text-contains(linux-tramp.assembly, 'mov eax, 1')
+  want text-contains(linux-tramp.assembly, 'call r11')
+  want is-equal(win-tramp.shadow-space-bytes, 32)
+  want is-equal(win-tramp.frame-bytes, 48)
+  want text-contains(win-tramp.assembly, 'sub rsp, 48')
+  want text-contains(win-tramp.assembly, 'call r11')
+
+# ---- 4. LIVE APPLE SILICON EXECUTION OF `term-halt-demo` ----
+
+test 'emits signs audits and executes native term-halt-demo live on Apple Silicon'
+  firm macho-art, emit-halt-demo-arm64-macho()
+  firm elf-art, emit-halt-demo-x86-64-elf()
+
+  flex allowed-macho, like list, like text
+    make list
+
+  allowed-macho.push('main')
+
+  flex allowed-elf, like list, like text
+    make list
+
+  allowed-elf.push('_start')
+
+  firm macho-audit
+    audit-native-binary(macho-art.emitted.binary, allowed-macho)
+
+  firm elf-audit, audit-native-binary(elf-art.emitted.binary, allowed-elf)
+  firm folder, temp-folder('term-halt-demo-')
+  firm bin-path, '{folder}/term-halt-demo'
+
+  write-bytes(bin-path, macho-art.emitted.binary, wait true)
+  write-permission(bin-path, 493, wait true)
+
+  firm codesign-res, verify-macos-codesign(bin-path)
+  firm happy-run, run-native-with-stdin(bin-path, '0')
+  firm halt-run, run-native-with-stdin(bin-path, '1')
+
+  want is-below(macho-art.binary-bytes, 20480)
+  want is-below(elf-art.binary-bytes, 6144)
+  want verify-macho-code-signature(macho-art.emitted.binary)
+  want verify-elf-wx-invariants(elf-art.emitted.binary)
+  want macho-audit.passed
+  want is-equal(macho-audit.findings.length, 0)
+  want elf-audit.passed
+  want is-equal(elf-audit.findings.length, 0)
+  want is-equal(codesign-res.code, 0)
+
+  # Happy path: zero unwind cleanups, returns 42 + 10 + 100 =
+  # 152, exits 0.
+  want is-equal(happy-run.signal, 0)
+  want is-equal(happy-run.code, 0)
+  want is-equal(to-text(happy-run.output), 'ok:152\n')
+
+  # Error path: inner halts with 73, propagates across 3 frames,
+  # runs LIFO guards Inner -> Middle -> Outer (`IMO`), exits
+  # with exact caught code 73.
+  want is-equal(halt-run.signal, 0)
+  want is-equal(halt-run.code, 73)
+  want is-equal(to-text(halt-run.output), 'halt:IMO:73\n')
+
+# ---- 5. LIVE APPLE SILICON EXECUTION OF `term-wc` ----
+
+test 'emits signs audits and executes native term-wc live on Apple Silicon under 20 KB'
+  firm macho-art, emit-wc-arm64-macho()
+  firm elf-art, emit-wc-x86-64-elf()
+
+  flex allowed-macho, like list, like text
+    make list
+
+  allowed-macho.push('main')
+
+  flex allowed-elf, like list, like text
+    make list
+
+  allowed-elf.push('_start')
+
+  firm macho-audit
+    audit-native-binary(macho-art.emitted.binary, allowed-macho)
+
+  firm elf-audit, audit-native-binary(elf-art.emitted.binary, allowed-elf)
+  firm folder, temp-folder('term-wc-live-')
+  firm bin-path, '{folder}/term-wc'
+
+  write-bytes(bin-path, macho-art.emitted.binary, wait true)
+  write-permission(bin-path, 493, wait true)
+
+  firm codesign-res, verify-macos-codesign(bin-path)
+
+  # Exact 3-line, 8-word, 44-byte multi-line input.
+  firm sample-44-source
+    text
+      alpha beta
+      gamma delta epsilon
+      zeta eta one
+  firm sample-44, '{sample-44-source}\n'
+  firm sample-ref, reference-word-count(from-text(sample-44))
+  firm run-44, run-native-with-stdin(bin-path, sample-44)
+
+  # Empty stdin edge case (`"0 0 0\n"`).
+  firm run-empty, run-native-with-stdin(bin-path, '')
+
+  # Tabs, multiple spaces, and trailing non-newline word.
+  firm mixed-ws, '  one\ttwo\r\nthree   four'
+  firm mixed-ref, reference-word-count(from-text(mixed-ws))
+  firm run-mixed, run-native-with-stdin(bin-path, mixed-ws)
+
+  # Multi-chunk input > 5 KB spanning multiple 4096-byte
+  # `SYS_read` calls.
+  firm big-corpus, build-multi-chunk-corpus()
+  firm big-ref, reference-word-count(from-text(big-corpus))
+  firm run-big, run-native-with-stdin(bin-path, big-corpus)
+
+  # Measure warm execution time across 8 runs (minimum
+  # spawn+exec time must stay strictly under 5 ms).
+  flex best-ns, 999999999
+  flex timing-index, 0
+
+  walk case, is-below(timing-index, 8)
+    firm t0, read-nanoseconds()
+    firm timed, run-native-with-stdin(bin-path, sample-44)
+    firm t1, read-nanoseconds()
+    firm elapsed, subtract(t1, t0)
+
+    case
+      and
+        is-equal(timed.code, 0)
+        is-below(elapsed, best-ns)
+
+      save best-ns, elapsed
+
+    save timing-index, add(timing-index, 1)
+
+  want is-below(macho-art.binary-bytes, 20480)
+  want is-below(elf-art.binary-bytes, 6144)
+  want verify-macho-code-signature(macho-art.emitted.binary)
+  want verify-elf-wx-invariants(elf-art.emitted.binary)
+  want macho-audit.passed
+  want is-equal(macho-audit.findings.length, 0)
+  want elf-audit.passed
+  want is-equal(elf-audit.findings.length, 0)
+  want is-equal(codesign-res.code, 0)
+  want is-equal(sample-ref.formatted, '3 8 44\n')
+  want is-equal(run-44.signal, 0)
+  want is-equal(run-44.code, 0)
+  want is-equal(to-text(run-44.output), '3 8 44\n')
+  want is-equal(run-empty.signal, 0)
+  want is-equal(run-empty.code, 0)
+  want is-equal(to-text(run-empty.output), '0 0 0\n')
+  want is-equal(run-mixed.signal, 0)
+  want is-equal(run-mixed.code, 0)
+  want is-equal(to-text(run-mixed.output), mixed-ref.formatted)
+  want is-equal(to-text(run-mixed.output), '1 4 23\n')
+  want is-above(big-ref.byte-count, 5000)
+  want is-equal(run-big.signal, 0)
+  want is-equal(run-big.code, 0)
+  want is-equal(to-text(run-big.output), big-ref.formatted)
+  want is-below(best-ns, 5000000)
+
+# ---- 6. LIVE APPLE SILICON EXECUTION OF `term-checksum` (FNV-1A 64) ----
+
+test 'emits signs audits and executes native term-checksum live on Apple Silicon under 20 KB'
+  firm macho-art, emit-checksum-arm64-macho()
+  firm elf-art, emit-checksum-x86-64-elf()
+
+  flex allowed-macho, like list, like text
+    make list
+
+  allowed-macho.push('main')
+
+  flex allowed-elf, like list, like text
+    make list
+
+  allowed-elf.push('_start')
+
+  firm macho-audit
+    audit-native-binary(macho-art.emitted.binary, allowed-macho)
+
+  firm elf-audit, audit-native-binary(elf-art.emitted.binary, allowed-elf)
+  firm folder, temp-folder('term-checksum-live-')
+  firm bin-path, '{folder}/term-checksum'
+
+  write-bytes(bin-path, macho-art.emitted.binary, wait true)
+  write-permission(bin-path, 493, wait true)
+
+  firm codesign-res, verify-macos-codesign(bin-path)
+
+  # Standard FNV-1a 64-bit reference test vectors.
+  firm run-empty, run-native-with-stdin(bin-path, '')
+  firm run-a, run-native-with-stdin(bin-path, 'a')
+  firm run-foobar, run-native-with-stdin(bin-path, 'foobar')
+  firm sample-44-source
+    text
+      alpha beta
+      gamma delta epsilon
+      zeta eta one
+  firm sample-44, '{sample-44-source}\n'
+  firm ref-44, reference-fnv1a-64-hex(from-text(sample-44))
+  firm run-44, run-native-with-stdin(bin-path, sample-44)
+  firm big-corpus, build-multi-chunk-corpus()
+  firm ref-big, reference-fnv1a-64-hex(from-text(big-corpus))
+  firm run-big, run-native-with-stdin(bin-path, big-corpus)
+
+  # Measure warm execution time across 8 runs (minimum
+  # spawn+exec time must stay strictly under 5 ms).
+  flex best-ns, 999999999
+  flex timing-index, 0
+
+  walk case, is-below(timing-index, 8)
+    firm t0, read-nanoseconds()
+    firm timed, run-native-with-stdin(bin-path, sample-44)
+    firm t1, read-nanoseconds()
+    firm elapsed, subtract(t1, t0)
+
+    case
+      and
+        is-equal(timed.code, 0)
+        is-below(elapsed, best-ns)
+
+      save best-ns, elapsed
+
+    save timing-index, add(timing-index, 1)
+
+  want is-below(macho-art.binary-bytes, 20480)
+  want is-below(elf-art.binary-bytes, 6144)
+  want verify-macho-code-signature(macho-art.emitted.binary)
+  want verify-elf-wx-invariants(elf-art.emitted.binary)
+  want macho-audit.passed
+  want is-equal(macho-audit.findings.length, 0)
+  want elf-audit.passed
+  want is-equal(elf-audit.findings.length, 0)
+  want is-equal(codesign-res.code, 0)
+
+  # Verify official FNV-1a 64-bit vectors bit-for-bit on native
+  # ARM64!
+  want is-equal(reference-fnv1a-64-hex(from-text('')), 'cbf29ce484222325')
+  want
+    is-equal(reference-fnv1a-64-hex(from-text('a')), 'af63dc4c8601ec8c')
+  want
+    is-equal reference-fnv1a-64-hex(from-text('foobar')), '85944171f73967e8'
+  want is-equal(run-empty.signal, 0)
+  want is-equal(run-empty.code, 0)
+  want is-equal(to-text(run-empty.output), 'cbf29ce484222325\n')
+  want is-equal(run-a.signal, 0)
+  want is-equal(run-a.code, 0)
+  want is-equal(to-text(run-a.output), 'af63dc4c8601ec8c\n')
+  want is-equal(run-foobar.signal, 0)
+  want is-equal(run-foobar.code, 0)
+  want is-equal(to-text(run-foobar.output), '85944171f73967e8\n')
+  want is-equal(run-44.signal, 0)
+  want is-equal(run-44.code, 0)
+  want is-equal(to-text(run-44.output), '{ref-44}\n')
+  want is-equal(run-big.signal, 0)
+  want is-equal(run-big.code, 0)
+  want is-equal(to-text(run-big.output), '{ref-big}\n')
+  want is-below(best-ns, 5000000)

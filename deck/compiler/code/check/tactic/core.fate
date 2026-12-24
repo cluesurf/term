@@ -1,0 +1,1048 @@
+# Core structured proof tactics for Term `show` proof blocks.
+#
+# Every tactic operates strictly in the untrusted `proof-state` layer
+# and constructs arena kernel terms. Nothing here can mint a
+# `verified-theorem` directly: final verification always passes through
+# `kernel-verify` in `kernel/arena.term`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/compiler/check/kernel/arena
+  find quantity
+  find kernel-node
+  find kernel-arena
+  find kernel-environment
+  find get-node
+  find get-string
+  find make-free-node
+  find make-simple-constant
+  find make-application-node
+  find make-application-spine
+  find make-lambda-node
+  find make-pi-node
+  find make-let-node
+  find make-number-node
+  find make-metavariable-node
+  find fresh-free-variable-id
+  find instantiate
+  find abstract-free-variable
+  find decompose-application-spine
+  find environment-get-declaration
+  find infer-kernel-type
+
+load @fate/compiler/check/kernel/vm
+  find decide-mode
+  find evaluate-decide
+
+load @fate/compiler/check/index/registry
+  find rewrite-rule-record
+  find get-rule-by-name
+  find query-rule-set
+
+load @fate/compiler/check/index/simplify
+  find simplify-options
+  find default-simplify-options
+  find make-pattern-bindings
+  find match-pattern
+  find apply-pattern-substitution
+  find simplify-term
+
+load ./context
+  find local-entry
+  find goal-handle
+  find meta-context
+  find proof-state
+  find proof-failure
+  find make-proof-failure
+  find fresh-metavariable
+  find set-metavariable-abstraction
+  find assign-metavariable
+  find instantiate-metavariables
+  find current-goal
+  find goal-type
+  find goal-locals
+  find local-types-hash
+  find replace-front-goal
+  find checkpoint
+  find rollback
+  find whnf-in-context
+  find is-defeq-in-context
+  find unify-terms
+
+task require-active-goal, mark private
+  take state, like proof-state
+  like result
+    like goal-handle
+    like proof-failure
+
+  sift current-goal(state)
+    case some
+      back make okay, bind value, value
+    case none
+      back
+        make error
+          bind value
+            make-proof-failure('no-goals', 'No active goals remaining', make none)
+
+# ---- 1. introduce & introduce-all ----
+
+task introduce
+  take state, like proof-state
+  take preferred-name, like text, fall ''
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm raw-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm target-type, whnf-in-context(state.context, raw-type)
+
+      sift get-node(state.context.arena, target-type)
+        case pi
+          firm chosen-name
+            fork
+              case is-above(preferred-name.length, 0)
+                preferred-name
+              miss
+                get-string(state.context.arena, binder-name)
+          firm final-name
+            fork
+              case is-above(chosen-name.length, 0)
+                chosen-name
+              miss
+                'x'
+          firm free-id, fresh-free-variable-id(state.context.arena)
+          firm free-node, make-free-node(state.context.arena, free-id)
+          firm subgoal-type, instantiate(state.context.arena, body-id, free-node)
+
+          flex next-locals, goal-locals(state, goal)
+          flex no-value
+            like maybe
+              like number
+            make none
+          next-locals.push
+            make local-entry
+              bind free-id, free-id
+              bind name, final-name
+              bind type-id, domain-id
+              bind value-id, no-value
+              bind binder-quantity, binder-quantity
+
+          firm subgoal
+            fresh-metavariable(state.context, next-locals, subgoal-type, final-name)
+          set-metavariable-abstraction state.context, subgoal.metavariable-id, free-id
+          firm subgoal-meta
+            make-metavariable-node(state.context.arena, subgoal.metavariable-id)
+          firm lambda-term
+            make-lambda-node
+              bind arena, state.context.arena
+              bind binder-text, final-name
+              bind domain-id, domain-id
+              bind body-id, subgoal-meta
+              bind binder-quantity, binder-quantity
+
+          assign-metavariable state.context, goal.metavariable-id, lambda-term
+
+          flex replacements, like list, like goal-handle
+            make list
+          replacements.push subgoal
+          replace-front-goal state, replacements
+          back make okay, bind value, state
+        miss
+          back
+            make error
+              bind value
+                make-proof-failure
+                  bind failure-code, 'introduce-non-pi'
+                  bind message, 'Active goal is not a function or universal type'
+                  bind goal, make some, bind value, goal
+
+task introduce-all
+  take state, like proof-state
+  like result
+    like proof-state
+    like proof-failure
+
+  flex looping, true
+  flex steps, 0
+
+  walk case, and(looping, is-below(steps, 256))
+    sift introduce(state, '')
+      case okay
+        save steps, add(steps, 1)
+      case error
+        save looping, false
+
+  back make okay, bind value, state
+
+# ---- 2. exact-term ----
+
+task exact-term
+  take state, like proof-state
+  take term-id, like number
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm target-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm locals, goal-locals(state, goal)
+      firm local-map, local-types-hash(locals)
+      firm resolved-term, instantiate-metavariables(state.context, term-id)
+
+      sift infer-kernel-type(state.context.environment, state.context.arena, local-map, resolved-term, 4096)
+        case error
+          back
+            make error
+              bind value
+                make-proof-failure
+                  bind failure-code, 'exact-type-error'
+                  bind message, value.message
+                  bind goal, make some, bind value, goal
+        case okay
+          take value, name inferred-type
+
+          case not(unify-terms(state.context, inferred-type, target-type))
+            back
+              make error
+                bind value
+                  make-proof-failure
+                    bind failure-code, 'exact-type-mismatch'
+                    bind message, 'Term type does not match active goal type'
+                    bind goal, make some, bind value, goal
+
+          assign-metavariable state.context, goal.metavariable-id, resolved-term
+
+          flex empty-goals, like list, like goal-handle
+            make list
+          replace-front-goal state, empty-goals
+          back make okay, bind value, state
+
+# ---- 3. apply-term ----
+
+task apply-term
+  take state, like proof-state
+  take term-id, like number
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm target-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm locals, goal-locals(state, goal)
+      firm local-map, local-types-hash(locals)
+      firm mark, checkpoint(state)
+
+      sift infer-kernel-type(state.context.environment, state.context.arena, local-map, term-id, 4096)
+        case error
+          rollback state, mark
+          back
+            make error
+              bind value
+                make-proof-failure
+                  bind failure-code, 'apply-type-error'
+                  bind message, value.message
+                  bind goal, make some, bind value, goal
+        case okay
+          take value, name current-type
+          flex subgoals, like list, like goal-handle
+            make list
+          flex argument-terms, like list, like number
+            make list
+          flex remaining-type, current-type
+          flex peeling, true
+
+          walk case, peeling
+            firm head-type, whnf-in-context(state.context, remaining-type)
+
+            # Stop peeling once the remaining conclusion unifies with goal.
+            firm probe-mark, checkpoint(state)
+
+            fork
+              case unify-terms(state.context, head-type, target-type)
+                save peeling, false
+              miss
+                rollback state, probe-mark
+
+                sift get-node(state.context.arena, head-type)
+                  case pi
+                    firm arg-goal
+                      fresh-metavariable(state.context, locals, domain-id, 'arg')
+                    firm arg-meta
+                      make-metavariable-node(state.context.arena, arg-goal.metavariable-id)
+                    subgoals.push arg-goal
+                    argument-terms.push arg-meta
+                    save remaining-type
+                      instantiate(state.context.arena, body-id, arg-meta)
+                  miss
+                    rollback state, mark
+                    back
+                      make error
+                        bind value
+                          make-proof-failure
+                            bind failure-code, 'apply-conclusion-mismatch'
+                            bind message, 'Conclusion of applied term does not unify with goal'
+                            bind goal, make some, bind value, goal
+
+          firm applied-term
+            make-application-spine(state.context.arena, term-id, argument-terms)
+          assign-metavariable state.context, goal.metavariable-id, applied-term
+
+          # Keep only still-unassigned subgoals.
+          flex open-subgoals, like list, like goal-handle
+            make list
+          flex idx, 0
+          firm count, subgoals.length
+
+          walk case, is-below(idx, count)
+            firm sg, subgoals.get(idx)
+
+            sift goal-type(state, sg)
+              case some
+                open-subgoals.push sg
+              case none
+                save idx, idx
+
+            save idx, add(idx, 1)
+
+          replace-front-goal state, open-subgoals
+          back make okay, bind value, state
+
+# ---- 4. rewrite-rule ----
+
+task rewrite-subterm, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  take pattern-id, like number
+  take replacement-id, like number
+  like number
+
+  firm bindings, make-pattern-bindings()
+
+  case match-pattern(arena, pattern-id, term-id, bindings)
+    back apply-pattern-substitution(arena, replacement-id, bindings)
+
+  sift get-node(arena, term-id)
+    case application
+      firm next-fun, rewrite-subterm(arena, function-id, pattern-id, replacement-id)
+      firm next-arg, rewrite-subterm(arena, argument-id, pattern-id, replacement-id)
+
+      case
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-arg, argument-id)
+
+        back term-id
+
+      back make-application-node(arena, next-fun, next-arg)
+    miss
+      back term-id
+
+task rewrite-rule
+  take state, like proof-state
+  take rule-name, like text
+  take reverse, like boolean, fall false
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+
+      sift get-rule-by-name(state.context.rules, rule-name)
+        case none
+          back
+            make error
+              bind value
+                make-proof-failure
+                  bind failure-code, 'rewrite-unknown-rule'
+                  bind message, 'Unknown rewrite rule: {rule-name}'
+                  bind goal, make some, bind value, goal
+        case some
+          take value, name record
+          firm target-type
+            sift goal-type(state, goal)
+              case some
+                value
+              case none
+                -1
+          firm pattern-id
+            fork
+              case reverse
+                record.right-id
+              miss
+                record.left-id
+          firm replacement-id
+            fork
+              case reverse
+                record.left-id
+              miss
+                record.right-id
+          firm rewritten-type
+            rewrite-subterm(state.context.arena, target-type, pattern-id, replacement-id)
+
+          case is-equal(rewritten-type, target-type)
+            back
+              make error
+                bind value
+                  make-proof-failure
+                    bind failure-code, 'rewrite-no-match'
+                    bind message, 'Rewrite rule {rule-name} did not match active goal'
+                    bind goal, make some, bind value, goal
+
+          firm locals, goal-locals(state, goal)
+          firm subgoal
+            fresh-metavariable(state.context, locals, rewritten-type, 'rw')
+          firm subgoal-meta
+            make-metavariable-node(state.context.arena, subgoal.metavariable-id)
+          firm transport-head, make-simple-constant(state.context.arena, 'Eq.mpr')
+          firm rule-const, make-simple-constant(state.context.arena, rule-name)
+          flex args, like list, like number
+            make list
+          args.push rule-const
+          args.push subgoal-meta
+          firm proof-term
+            make-application-spine(state.context.arena, transport-head, args)
+          assign-metavariable state.context, goal.metavariable-id, proof-term
+
+          flex replacements, like list, like goal-handle
+            make list
+          replacements.push subgoal
+          replace-front-goal state, replacements
+          back make okay, bind value, state
+
+# ---- 5. simplify-goal ----
+
+task is-reflexive-equality-goal, mark private
+  take context, like meta-context
+  take goal-type-id, like number
+  like maybe, like number
+
+  firm spine, decompose-application-spine(context.arena, goal-type-id)
+
+  sift get-node(context.arena, spine.head-id)
+    case constant
+      firm head-name, get-string(context.arena, name-id)
+
+      case
+        and
+          or(is-equal(head-name, 'Eq'), is-equal(head-name, 'equal'))
+          is-equal(spine.arguments.length, 2)
+
+        firm lhs, spine.arguments.get(0)
+        firm rhs, spine.arguments.get(1)
+
+        case is-defeq-in-context(context, lhs, rhs)
+          back make some, bind value, lhs
+
+      case
+        and
+          or(is-equal(head-name, 'Eq'), is-equal(head-name, 'equal'))
+          is-equal(spine.arguments.length, 3)
+
+        firm lhs, spine.arguments.get(1)
+        firm rhs, spine.arguments.get(2)
+
+        case is-defeq-in-context(context, lhs, rhs)
+          back make some, bind value, lhs
+    miss
+      back make none
+
+  back make none
+
+task simplify-goal
+  take state, like proof-state
+  take options, like simplify-options
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm target-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm simp-res
+        simplify-term
+          bind environment, state.context.environment
+          bind arena, state.context.arena
+          bind registry, state.context.rules
+          bind term-id, target-type
+          bind options, options
+
+      # If simplified goal is `Eq x x`, close it immediately with `Eq.refl x`!
+      sift is-reflexive-equality-goal(state.context, simp-res.result-id)
+        case some
+          take value, name witness-term
+          firm refl-head, make-simple-constant(state.context.arena, 'Eq.refl')
+          firm refl-proof, make-application-node(state.context.arena, refl-head, witness-term)
+          firm transport-head, make-simple-constant(state.context.arena, 'Eq.mpr')
+          flex args, like list, like number
+            make list
+          args.push simp-res.proof-id
+          args.push refl-proof
+          firm closed-proof
+            fork
+              case simp-res.changed
+                make-application-spine(state.context.arena, transport-head, args)
+              miss
+                refl-proof
+          assign-metavariable state.context, goal.metavariable-id, closed-proof
+
+          flex empty-goals, like list, like goal-handle
+            make list
+          replace-front-goal state, empty-goals
+          back make okay, bind value, state
+        case none
+          case not(simp-res.changed)
+            back make okay, bind value, state
+
+          firm locals, goal-locals(state, goal)
+          firm subgoal
+            fresh-metavariable(state.context, locals, simp-res.result-id, 'simp')
+          firm subgoal-meta
+            make-metavariable-node(state.context.arena, subgoal.metavariable-id)
+          firm transport-head, make-simple-constant(state.context.arena, 'Eq.mpr')
+          flex args, like list, like number
+            make list
+          args.push simp-res.proof-id
+          args.push subgoal-meta
+          firm proof-term
+            make-application-spine(state.context.arena, transport-head, args)
+          assign-metavariable state.context, goal.metavariable-id, proof-term
+
+          flex replacements, like list, like goal-handle
+            make list
+          replacements.push subgoal
+          replace-front-goal state, replacements
+          back make okay, bind value, state
+
+# ---- 6. cases-on & 7. induct-on ----
+
+task find-local-by-name, mark private
+  take locals, like list, like local-entry
+  take target-name, like text
+  like maybe, like local-entry
+
+  flex idx, 0
+  firm count, locals.length
+
+  walk case, is-below(idx, count)
+    firm entry, locals.get(idx)
+
+    case is-equal(entry.name, target-name)
+      back make some, bind value, entry
+
+    save idx, add(idx, 1)
+
+  back make none
+
+task cases-on
+  take state, like proof-state
+  take local-name, like text
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm locals, goal-locals(state, goal)
+
+      sift find-local-by-name(locals, local-name)
+        case none
+          back
+            make error
+              bind value
+                make-proof-failure
+                  bind failure-code, 'cases-unknown-local'
+                  bind message, 'No local hypothesis named {local-name}'
+                  bind goal, make some, bind value, goal
+        case some
+          take value, name target-local
+          firm target-type
+            sift goal-type(state, goal)
+              case some
+                value
+              case none
+                -1
+          firm arena, state.context.arena
+          firm target-free, make-free-node(arena, target-local.free-id)
+
+          # Substitute scrutinee by canonical two-branch constructors (zero/succ or false/true).
+          firm zero-ctor, make-simple-constant(arena, 'Nat.zero')
+          firm succ-ctor, make-simple-constant(arena, 'Nat.succ')
+          firm pred-id, fresh-free-variable-id(arena)
+          firm pred-free, make-free-node(arena, pred-id)
+          firm succ-term, make-application-node(arena, succ-ctor, pred-free)
+
+          firm abstracted-goal, abstract-free-variable(arena, target-type, target-local.free-id, 0)
+          firm branch-zero-type, instantiate(arena, abstracted-goal, zero-ctor)
+          firm branch-succ-type, instantiate(arena, abstracted-goal, succ-term)
+
+          firm zero-goal, fresh-metavariable(state.context, locals, branch-zero-type, 'case-zero')
+
+          flex succ-locals, locals.copy()
+          flex no-val
+            like maybe
+              like number
+            make none
+          succ-locals.push
+            make local-entry
+              bind free-id, pred-id
+              bind name, '{local-name}-pred'
+              bind type-id, target-local.type-id
+              bind value-id, no-val
+              bind binder-quantity, make many
+
+          firm succ-goal, fresh-metavariable(state.context, succ-locals, branch-succ-type, 'case-succ')
+
+          firm cases-head, make-simple-constant(arena, 'Nat.casesOn')
+          flex args, like list, like number
+            make list
+          args.push target-free
+          args.push make-metavariable-node(arena, zero-goal.metavariable-id)
+          args.push make-metavariable-node(arena, succ-goal.metavariable-id)
+          assign-metavariable
+            state.context
+            goal.metavariable-id
+            make-application-spine(arena, cases-head, args)
+
+          flex replacements, like list, like goal-handle
+            make list
+          replacements.push zero-goal
+          replacements.push succ-goal
+          replace-front-goal state, replacements
+          back make okay, bind value, state
+
+task induct-on
+  take state, like proof-state
+  take local-name, like text
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm locals, goal-locals(state, goal)
+
+      sift find-local-by-name(locals, local-name)
+        case none
+          back
+            make error
+              bind value
+                make-proof-failure
+                  bind failure-code, 'induct-unknown-local'
+                  bind message, 'No local hypothesis named {local-name} for induction'
+                  bind goal, make some, bind value, goal
+        case some
+          take value, name target-local
+          firm target-type
+            sift goal-type(state, goal)
+              case some
+                value
+              case none
+                -1
+          firm arena, state.context.arena
+          firm target-free, make-free-node(arena, target-local.free-id)
+          firm zero-ctor, make-simple-constant(arena, 'Nat.zero')
+          firm succ-ctor, make-simple-constant(arena, 'Nat.succ')
+          firm pred-id, fresh-free-variable-id(arena)
+          firm pred-free, make-free-node(arena, pred-id)
+          firm succ-term, make-application-node(arena, succ-ctor, pred-free)
+
+          firm abstracted-goal, abstract-free-variable(arena, target-type, target-local.free-id, 0)
+          firm base-type, instantiate(arena, abstracted-goal, zero-ctor)
+          firm ih-type, instantiate(arena, abstracted-goal, pred-free)
+          firm step-type, instantiate(arena, abstracted-goal, succ-term)
+
+          firm base-goal, fresh-metavariable(state.context, locals, base-type, 'induct-base')
+
+          flex step-locals, locals.copy()
+          flex no-val
+            like maybe
+              like number
+            make none
+          step-locals.push
+            make local-entry
+              bind free-id, pred-id
+              bind name, '{local-name}-pred'
+              bind type-id, target-local.type-id
+              bind value-id, no-val
+              bind binder-quantity, make many
+
+          firm ih-id, fresh-free-variable-id(arena)
+          step-locals.push
+            make local-entry
+              bind free-id, ih-id
+              bind name, 'inductive-hypothesis'
+              bind type-id, ih-type
+              bind value-id, no-val
+              bind binder-quantity, make many
+
+          firm step-goal, fresh-metavariable(state.context, step-locals, step-type, 'induct-step')
+
+          firm rec-head, make-simple-constant(arena, 'Nat.rec')
+          flex args, like list, like number
+            make list
+          args.push target-free
+          args.push make-metavariable-node(arena, base-goal.metavariable-id)
+          args.push make-metavariable-node(arena, step-goal.metavariable-id)
+          assign-metavariable
+            state.context
+            goal.metavariable-id
+            make-application-spine(arena, rec-head, args)
+
+          flex replacements, like list, like goal-handle
+            make list
+          replacements.push base-goal
+          replacements.push step-goal
+          replace-front-goal state, replacements
+          back make okay, bind value, state
+
+# ---- 8. have-lemma ----
+
+task have-lemma
+  take state, like proof-state
+  take lemma-name, like text
+  take lemma-type-id, like number
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm target-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm locals, goal-locals(state, goal)
+      firm arena, state.context.arena
+
+      firm lemma-goal, fresh-metavariable(state.context, locals, lemma-type-id, lemma-name)
+      firm lemma-meta, make-metavariable-node(arena, lemma-goal.metavariable-id)
+
+      firm free-id, fresh-free-variable-id(arena)
+      flex cont-locals, locals.copy()
+      cont-locals.push
+        make local-entry
+          bind free-id, free-id
+          bind name, lemma-name
+          bind type-id, lemma-type-id
+          bind value-id, make some, bind value, lemma-meta
+          bind binder-quantity, make many
+
+      firm cont-goal, fresh-metavariable(state.context, cont-locals, target-type, 'after-have')
+      set-metavariable-abstraction state.context, cont-goal.metavariable-id, free-id
+      firm cont-meta, make-metavariable-node(arena, cont-goal.metavariable-id)
+      firm let-term
+        make-let-node
+          bind arena, arena
+          bind binder-text, lemma-name
+          bind type-id, lemma-type-id
+          bind value-id, lemma-meta
+          bind body-id, cont-meta
+
+      assign-metavariable state.context, goal.metavariable-id, let-term
+
+      flex replacements, like list, like goal-handle
+        make list
+      replacements.push lemma-goal
+      replacements.push cont-goal
+      replace-front-goal state, replacements
+      back make okay, bind value, state
+
+# ---- 9. close-by-decide ----
+
+task close-by-decide
+  take state, like proof-state
+  take mode, like decide-mode, fall make kernel-bytecode
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm target-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm verdict
+        evaluate-decide
+          bind environment, state.context.environment
+          bind arena, state.context.arena
+          bind term-id, target-type
+          bind mode, mode
+          bind fuel, 100000
+
+      case not(verdict.accepted)
+        back
+          make error
+            bind value
+              make-proof-failure
+                bind failure-code, verdict.error-code
+                bind message, verdict.error-message
+                bind goal, make some, bind value, goal
+
+      firm proof-head-name
+        sift mode
+          case kernel-bytecode
+            'Decide.of-true'
+          case native-compiled
+            'native-decide'
+      firm proof-head, make-simple-constant(state.context.arena, proof-head-name)
+      firm proof-term, make-application-node(state.context.arena, proof-head, target-type)
+      assign-metavariable state.context, goal.metavariable-id, proof-term
+
+      flex empty-goals, like list, like goal-handle
+        make list
+      replace-front-goal state, empty-goals
+      back make okay, bind value, state
+
+# ---- 10. close-by-linear ----
+
+task eval-numeric-term, mark roam
+  take arena, like kernel-arena
+  take term-id, like number
+  like maybe, like number
+
+  firm spine, decompose-application-spine(arena, term-id)
+
+  sift get-node(arena, spine.head-id)
+    case literal-number
+      back make some, bind value, value
+    case constant
+      firm op-name, get-string(arena, name-id)
+
+      case is-equal(spine.arguments.length, 2)
+        firm left-eval, eval-numeric-term(arena, spine.arguments.get(0))
+        firm right-eval, eval-numeric-term(arena, spine.arguments.get(1))
+
+        sift left-eval
+          case some
+            take value, name lv
+
+            sift right-eval
+              case some
+                take value, name rv
+
+                sift op-name
+                  case 'add'
+                    back make some, bind value, add(lv, rv)
+                  case 'subtract'
+                    back make some, bind value, subtract(lv, rv)
+                  case 'multiply'
+                    back make some, bind value, multiply(lv, rv)
+                  miss
+                    back make none
+              case none
+                back make none
+          case none
+            back make none
+    miss
+      back make none
+
+  back make none
+
+task close-by-linear
+  take state, like proof-state
+  like result
+    like proof-state
+    like proof-failure
+
+  sift require-active-goal(state)
+    case error
+      back make error, bind value, value
+    case okay
+      take value, name goal
+      firm target-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm arena, state.context.arena
+      firm spine, decompose-application-spine(arena, target-type)
+
+      sift get-node(arena, spine.head-id)
+        case constant
+          firm pred-name, get-string(arena, name-id)
+
+          case is-equal(spine.arguments.length, 2)
+            firm left-arg, spine.arguments.get(0)
+            firm right-arg, spine.arguments.get(1)
+            firm left-num, eval-numeric-term(arena, left-arg)
+            firm right-num, eval-numeric-term(arena, right-arg)
+
+            sift left-num
+              case some
+                take value, name lv
+
+                sift right-num
+                  case some
+                    take value, name rv
+                    flex holds, false
+
+                    sift pred-name
+                      case 'is-minimum'
+                        save holds, is-minimum(lv, rv)
+                      case 'is-maximum'
+                        save holds, is-maximum(lv, rv)
+                      case 'is-below'
+                        save holds, is-below(lv, rv)
+                      case 'is-above'
+                        save holds, is-above(lv, rv)
+                      case 'equal'
+                        save holds, is-equal(lv, rv)
+                      case 'Eq'
+                        save holds, is-equal(lv, rv)
+                      miss
+                        save holds, false
+
+                    case holds
+                      firm linear-head, make-simple-constant(arena, 'Linear.verified')
+                      firm proof-term, make-application-node(arena, linear-head, target-type)
+                      assign-metavariable state.context, goal.metavariable-id, proof-term
+
+                      flex empty-goals, like list, like goal-handle
+                        make list
+                      replace-front-goal state, empty-goals
+                      back make okay, bind value, state
+                  case none
+                    save state.goals, state.goals
+              case none
+                save state.goals, state.goals
+        miss
+          save state.goals, state.goals
+
+      back
+        make error
+          bind value
+            make-proof-failure
+              bind failure-code, 'linear-failed'
+              bind message, 'Linear arithmetic solver could not discharge active goal'
+              bind goal, make some, bind value, goal
+
+# ---- 11. search-exact (`exact?`) ----
+
+task search-exact
+  take state, like proof-state
+  like list, like text
+
+  flex suggestions, like list, like text
+    make list
+
+  sift current-goal(state)
+    case none
+      back suggestions
+    case some
+      take value, name goal
+      firm target-type
+        sift goal-type(state, goal)
+          case some
+            value
+          case none
+            -1
+      firm locals, goal-locals(state, goal)
+
+      # 1. Check local hypotheses first.
+      flex local-idx, 0
+      firm local-count, locals.length
+
+      walk case, is-below(local-idx, local-count)
+        firm entry, locals.get(local-idx)
+
+        case is-defeq-in-context(state.context, entry.type-id, target-type)
+          suggestions.push entry.name
+
+        save local-idx, add(local-idx, 1)
+
+      # 2. Check environment declarations whose type matches active goal.
+      firm order, state.context.environment.declaration-order
+      flex decl-idx, 0
+      firm decl-count, order.length
+
+      walk case, is-below(decl-idx, decl-count)
+        firm decl-name, order.get(decl-idx)
+
+        sift environment-get-declaration(state.context.environment, decl-name)
+          case some
+            case is-defeq-in-context(state.context, value.type-id, target-type)
+              suggestions.push decl-name
+          case none
+            save decl-idx, decl-idx
+
+        save decl-idx, add(decl-idx, 1)
+
+      # 3. Query global DiscrTree simplify rules matching active goal.
+      firm rule-hits
+        query-rule-set(state.context.rules, state.context.arena, 'simplify', target-type)
+      flex hit-idx, 0
+      firm hit-count, rule-hits.length
+
+      walk case, is-below(hit-idx, hit-count)
+        suggestions.push rule-hits.get(hit-idx).name
+        save hit-idx, add(hit-idx, 1)
+
+      back suggestions

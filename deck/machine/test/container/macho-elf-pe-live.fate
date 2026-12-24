@@ -1,0 +1,1083 @@
+# Live end-to-end verification suite for `deck/machine` binary
+# container emitters, internal linkers, fixed-capacity slot
+# patcher, OS runtime syscall tables, and pure-Term Apple
+# Silicon ad-hoc SHA-256 `LC_CODE_SIGNATURE` signing — including
+# LIVE native ARM64 Mach-O execution on macOS with zero `clang`,
+# zero `ld`, and zero `codesign`.
+
+load @fate/audit/dock-audit
+  find audit-native-binary
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find from-hex
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @fate/base/file
+  find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/lace/bytes
+  find make-byte-sink
+  find write-u32-le
+  find finish-bytes
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/machine/emit/elf
+  find elf-image-input
+  find elf-relocation
+  find elf-relocation-kind
+  find elf-section-kind
+  find elf-symbol
+  find emit-elf-executable
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/flat
+  find flat-binary-options
+  find flat-segment
+  find intel-hex-options
+  find emit-flat-binary
+  find emit-intel-hex
+  find verify-intel-hex-checksums
+
+load @fate/machine/emit/macho
+  find macho-image-input
+  find macho-relocation
+  find macho-relocation-kind
+  find macho-symbol
+  find emit-macho-executable
+  find verify-macho-code-signature
+
+load @fate/machine/emit/pe
+  find pe-image-input
+  find pe-relocation
+  find pe-relocation-kind
+  find pe-section-kind
+  find pe-symbol
+  find emit-pe-executable
+  find verify-pe-headers
+
+load @fate/machine/emit/slots
+  find slot-function-input
+  find build-slot-section
+  find decode-padded-u32-leb128
+  find find-slot
+  find pad-code-slot
+  find patch-slot-in-place
+
+load @fate/machine/runtime/core
+  find bump-arena-allocate
+  find bump-arena-reset
+  find describe-runtime-trap
+  find freestanding-layer-zero-routines
+  find freestanding-slab-classes
+  find make-bump-arena-state
+  find profile-requires-zero-allocation
+
+load @fate/machine/runtime/linux
+  find describe-linux-syscall-abi
+  find linux-syscall-number
+
+load @fate/machine/runtime/macos
+  find describe-macos-syscall-abi
+  find macos-bsd-syscall-number
+  find macos-minimal-libsystem-symbols
+  find macos-syscall-register-value
+
+load @fate/machine/runtime/windows
+  find describe-windows-calling-abi
+  find windows-kernel32-imports
+  find windows-minimal-kernel32-imports
+  find windows-ws2-32-imports
+
+# Build the 32-byte ARM64 machine-code sequence:
+#   movz x0, #1         ; fd = stdout
+#   adr  x1, msg        ; patched by Mach-O internal linker
+#   movz x2, #24        ; length("hello from term machine\n")
+#   movz x16, #4        ; Darwin SYS_write
+#   svc  #0x80
+#   movz x0, #42        ; exit status = 42
+#   movz x16, #1        ; Darwin SYS_exit
+#   svc  #0x80
+task build-arm64-hello-exit-code, mark private
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-u32-le(sink, 3531604000)
+  write-u32-le(sink, 268435457)
+  write-u32-le(sink, 3531604738)
+  write-u32-le(sink, 3531604112)
+  write-u32-le(sink, 3556773889)
+  write-u32-le(sink, 3531605312)
+  write-u32-le(sink, 3531604016)
+  write-u32-le(sink, 3556773889)
+
+  back finish-bytes(sink)
+
+# Build the 36-byte Linux x86-64 machine-code sequence:
+#   write(1, msg, 24) via RIP-relative lea + exit_group(42).
+task build-x86-64-hello-exit-code, mark private
+  like bytes
+
+  back
+    from-hex('b801000000bf01000000488d3500000000ba180000000f05b8e7000000bf2a0000000f05')
+
+# Check whether two `bytes` slices match bit-for-bit across
+# `[0 .. length)`.
+task bytes-equal, mark private
+  take left, like bytes
+  take right, like bytes
+  like boolean
+
+  firm left-length, bytes-length(left)
+
+  case is-unequal(left-length, bytes-length(right))
+    back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, left-length)
+    hook step
+      fork test, is-unequal(byte-at-or(left, index, -1), byte-at-or(right, index, -2))
+        hold back false
+      save index, add(index, 1)
+
+  back true
+
+# Directly spawn an emitted temporary Mach-O executable via OS
+# `execve`.
+task execute-emitted-binary
+  mark private
+  mark unsafe
+  take executable-path, like text
+  like wait-result
+
+  flex run-args, like list, like text
+    make list
+
+  back run-wait(executable-path, run-args)
+
+# ---- 1. LIVE APPLE SILICON ARM64 MACH-O EXECUTION ----
+
+test 'emits signs audits and executes native ARM64 Mach-O binary live on macOS'
+  firm message, 'hello from term machine\n'
+  firm cstring-payload, from-text('hello from term machine\n\u0000')
+  firm empty-bytes, from-text('')
+  flex symbols, like list, like macho-symbol
+    make list
+
+  symbols.push
+    make macho-symbol
+      bind name, 'L_msg'
+      bind section, make cstring
+      bind offset, 0
+      bind is-external, false
+
+  flex relocations, like list, like macho-relocation
+    make list
+
+  relocations.push
+    make macho-relocation
+      bind kind, make aarch64-adr-21
+      bind at-offset, 4
+      bind target-symbol, 'L_msg'
+      bind addend, 0
+
+  flex imports, like list, like text
+    make list
+  firm emitted
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make aarch64
+        bind identifier, 'term-machine-live'
+        bind text-bytes, build-arm64-hello-exit-code()
+        bind const-bytes, empty-bytes
+        bind cstring-bytes, cstring-payload
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, 0
+        bind entry-symbol-name, '_main'
+        bind symbols, symbols
+        bind relocations, relocations
+        bind libsystem-imports, imports
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('main')
+
+  firm audit, audit-native-binary(emitted.binary, allowed)
+  firm signature-ok, verify-macho-code-signature(emitted.binary)
+  firm folder, temp-folder('term-machine-macho-')
+  firm binary-path, '{folder}/hello-arm64'
+
+  write-bytes(binary-path, emitted.binary, wait true)
+  write-permission(binary-path, 493, wait true)
+
+  flex verify-args, like list, like text
+    make list
+
+  verify-args.push('--verify')
+  verify-args.push('--strict')
+  verify-args.push(binary-path)
+
+  firm codesign-check, run-wait('/usr/bin/codesign', verify-args)
+  flex otool-args, like list, like text
+    make list
+
+  otool-args.push('-l')
+  otool-args.push(binary-path)
+
+  firm otool-check, run-wait('/usr/bin/otool', otool-args)
+  firm otool-text, to-text(otool-check.output)
+  firm execution, execute-emitted-binary(binary-path)
+  firm stdout-text, to-text(execution.output)
+
+  want, is-equal(bytes-length(emitted.binary), 16782)
+  want, is-equal(emitted.code-signature-offset, 16496)
+  want, is-equal(emitted.code-signature-size, 286)
+  want, is-equal(emitted.code-hash-page-count, 5)
+  want, is-equal(audit.format, 'macho64')
+  want, audit.passed
+  want, is-equal(audit.findings.length, 0)
+  want, is-equal(audit.constructors.length, 0)
+  want, signature-ok
+  want, is-equal(codesign-check.code, 0)
+  want, is-equal(otool-check.code, 0)
+  want, text-contains(otool-text, 'LC_CODE_SIGNATURE')
+  want, text-contains(otool-text, '/usr/lib/libSystem.B.dylib')
+  want, text-contains(otool-text, '/usr/lib/dyld')
+  want, is-equal(execution.signal, 0)
+  want, is-equal(execution.code, 42)
+  want, is-equal(stdout-text, message)
+
+test 'emits signed x86-64 and __DATA Mach-O executables with chained fixups'
+  firm x64-code, from-hex('b801000002bf2a0000000f05')
+  firm const-payload, from-hex('0102030405060708')
+  firm data-payload, from-hex('deadbeefcafebabe')
+  firm cstring-payload, from-text('ok\u0000')
+  flex symbols, like list, like macho-symbol
+    make list
+  flex relocs, like list, like macho-relocation
+    make list
+  flex libsystem-imports, like list, like text
+    make list
+
+  libsystem-imports.push('_write')
+  libsystem-imports.push('_exit')
+
+  firm emitted
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make x86-64
+        bind identifier, 'term-machine-x64'
+        bind text-bytes, x64-code
+        bind const-bytes, const-payload
+        bind cstring-bytes, cstring-payload
+        bind data-bytes, data-payload
+        bind bss-size, 64
+        bind entry-offset, 0
+        bind entry-symbol-name, '_main'
+        bind symbols, symbols
+        bind relocations, relocs
+        bind libsystem-imports, libsystem-imports
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('main')
+
+  firm audit, audit-native-binary(emitted.binary, allowed)
+
+  want, is-equal(audit.format, 'macho64')
+  want, audit.passed
+  want, is-equal(audit.findings.length, 0)
+  want, verify-macho-code-signature(emitted.binary)
+
+# ---- 2. ELF64 STRICT W^X, TINY PIE, AND ELF32 ----
+
+test 'emits strict W^X Linux x86-64 ELF64 binary passing dock-audit'
+  firm empty-bytes, from-text('')
+  firm rodata, from-text('hello from term machine\n')
+  flex symbols, like list, like elf-symbol
+    make list
+
+  symbols.push
+    make elf-symbol
+      bind name, 'msg'
+      bind section, make rodata
+      bind offset, 0
+      bind size, 24
+      bind is-global, false
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  relocations.push
+    make elf-relocation
+      bind kind, make x86-64-relative-32
+      bind at-offset, 13
+      bind target-symbol, 'msg'
+      bind addend, 0
+
+  firm emitted
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make x86-64
+        bind kind, make executable
+        bind text-bytes, build-x86-64-hello-exit-code()
+        bind rodata-bytes, rodata
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, 0
+        bind entry-symbol-name, '_start'
+        bind symbols, symbols
+        bind relocations, relocations
+        bind tiny-mode, false
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('_start')
+
+  firm audit, audit-native-binary(emitted.binary, allowed)
+  firm wx-ok, verify-elf-wx-invariants(emitted.binary)
+
+  want, emitted.is-64-bit
+  want, is-equal(bytes-length(emitted.binary), 4648)
+  want, is-equal(audit.format, 'elf64')
+  want, audit.passed
+  want, is-equal(audit.findings.length, 0)
+  want, wx-ok
+  want, is-equal(emitted.text-address, 4198400)
+
+test 'emits strict W^X ELF64 with .data .bss and AArch64 and RISC-V relocations'
+  firm empty-bytes, from-text('')
+  firm arm-code, build-arm64-hello-exit-code()
+  firm rodata, from-text('hello from term machine\n')
+  firm rwdata, from-hex('2a00000000000000')
+  flex arm-symbols, like list, like elf-symbol
+    make list
+
+  arm-symbols.push
+    make elf-symbol
+      bind name, 'msg'
+      bind section, make rodata
+      bind offset, 0
+      bind size, 24
+      bind is-global, false
+
+  flex arm-relocs, like list, like elf-relocation
+    make list
+
+  arm-relocs.push
+    make elf-relocation
+      bind kind, make aarch64-adr-21
+      bind at-offset, 4
+      bind target-symbol, 'msg'
+      bind addend, 0
+
+  firm arm-elf
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make aarch64
+        bind kind, make static-pie
+        bind text-bytes, arm-code
+        bind rodata-bytes, rodata
+        bind data-bytes, rwdata
+        bind bss-size, 128
+        bind entry-offset, 0
+        bind entry-symbol-name, '_start'
+        bind symbols, arm-symbols
+        bind relocations, arm-relocs
+        bind tiny-mode, false
+  flex rv-symbols, like list, like elf-symbol
+    make list
+
+  rv-symbols.push
+    make elf-symbol
+      bind name, 'helper'
+      bind section, make elf-section-kind.text
+      bind offset, 8
+      bind size, 4
+      bind is-global, false
+
+  flex rv-relocs, like list, like elf-relocation
+    make list
+
+  rv-relocs.push
+    make elf-relocation
+      bind kind, make riscv-jal-21
+      bind at-offset, 0
+      bind target-symbol, 'helper'
+      bind addend, 0
+
+  firm rv-elf
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make riscv64
+        bind kind, make executable
+        bind text-bytes, from-hex('ef0000001300000067800000')
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, 0
+        bind entry-symbol-name, '_start'
+        bind symbols, rv-symbols
+        bind relocations, rv-relocs
+        bind tiny-mode, false
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('_start')
+
+  firm arm-audit, audit-native-binary(arm-elf.binary, allowed)
+  firm rv-audit, audit-native-binary(rv-elf.binary, allowed)
+
+  want, arm-audit.passed
+  want, verify-elf-wx-invariants(arm-elf.binary)
+  want, is-equal(byte-at-or(arm-elf.binary, 18, 0), 183)
+  want, rv-audit.passed
+  want, verify-elf-wx-invariants(rv-elf.binary)
+  want, is-equal(byte-at-or(rv-elf.binary, 18, 0), 243)
+
+test 'emits ultra-tiny static PIE ELF64 under 256 bytes and valid ELF32'
+  firm empty-bytes, from-text('')
+  firm rodata, from-text('hello from term machine\n')
+  flex symbols, like list, like elf-symbol
+    make list
+
+  symbols.push
+    make elf-symbol
+      bind name, 'msg'
+      bind section, make rodata
+      bind offset, 0
+      bind size, 24
+      bind is-global, false
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  relocations.push
+    make elf-relocation
+      bind kind, make x86-64-relative-32
+      bind at-offset, 13
+      bind target-symbol, 'msg'
+      bind addend, 0
+
+  firm tiny
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make x86-64
+        bind kind, make static-pie
+        bind text-bytes, build-x86-64-hello-exit-code()
+        bind rodata-bytes, rodata
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, 0
+        bind entry-symbol-name, '_start'
+        bind symbols, symbols
+        bind relocations, relocations
+        bind tiny-mode, true
+  flex empty-symbols, like list, like elf-symbol
+    make list
+  flex empty-relocs, like list, like elf-relocation
+    make list
+  firm elf32
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make i386
+        bind kind, make executable
+        bind text-bytes, from-hex('b801000000bb2a000000cd80')
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, 0
+        bind entry-symbol-name, '_start'
+        bind symbols, empty-symbols
+        bind relocations, empty-relocs
+        bind tiny-mode, false
+
+  want, is-equal(bytes-length(tiny.binary), 236)
+  want, is-equal(byte-at-or(tiny.binary, 16, 0), 3)
+  want, verify-elf-wx-invariants(tiny.binary)
+  want, not(elf32.is-64-bit)
+  want, is-equal(byte-at-or(elf32.binary, 4, 0), 1)
+  want, verify-elf-wx-invariants(elf32.binary)
+
+# ---- 3. WINDOWS PE32+ AND PE32 WITH KERNEL32 IAT ----
+
+test 'emits Windows PE32+ and PE32 executables passing dock-audit'
+  firm empty-bytes, from-text('')
+  firm rdata, from-text('hello from term machine\n\u0000')
+  firm x64-stub, from-hex('4883ec28b92a000000ff1500000000')
+  firm x86-stub, from-hex('6a2aff1500000000')
+  flex default-imports, like list, like text
+    make list
+  firm pe64
+    emit-pe-executable
+      make pe-image-input
+        bind architecture, make x86-64
+        bind subsystem, make console
+        bind text-bytes, x64-stub
+        bind rdata-bytes, rdata
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind import-dll, 'kernel32.dll'
+        bind import-symbols, default-imports
+  firm pe32
+    emit-pe-executable
+      make pe-image-input
+        bind architecture, make x86-32
+        bind subsystem, make console
+        bind text-bytes, x86-stub
+        bind rdata-bytes, rdata
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind import-dll, 'kernel32.dll'
+        bind import-symbols, default-imports
+  flex allowed, like list, like text
+    make list
+  firm audit-64, audit-native-binary(pe64.binary, allowed)
+  firm audit-32, audit-native-binary(pe32.binary, allowed)
+
+  want, pe64.is-pe32-plus
+  want, is-equal(bytes-length(pe64.binary), 2048)
+  want, is-equal(audit-64.format, 'pe')
+  want, audit-64.passed
+  want, is-equal(audit-64.findings.length, 0)
+  want, verify-pe-headers(pe64.binary)
+  want, pe64.iat-slot-rvas.has('ExitProcess')
+  want, pe64.iat-slot-rvas.has('WriteFile')
+  want, pe64.iat-slot-rvas.has('GetStdHandle')
+  want, pe64.iat-slot-rvas.has('VirtualAlloc')
+  want, not(pe32.is-pe32-plus)
+  want, is-equal(bytes-length(pe32.binary), 2048)
+  want, is-equal(audit-32.format, 'pe')
+  want, audit-32.passed
+  want, verify-pe-headers(pe32.binary)
+
+# ---- 4. FLAT ROM (.bin) AND INTEL HEX (.hex) ----
+
+test 'emits flat ROM binary and Intel HEX with Extended Linear Address 04 and checksums'
+  flex segments, like list, like flat-segment
+    make list
+
+  segments.push
+    make flat-segment
+      bind base-address, 134217728
+      bind data, from-hex('002000200900000842000000')
+  segments.push
+    make flat-segment
+      bind base-address, 134217760
+      bind data, from-hex('feedface')
+
+  firm flat-rom
+    emit-flat-binary
+      bind segments, segments
+      bind options
+        make flat-binary-options
+          bind origin-address, 134217728
+          bind fill-byte, 255
+          bind fixed-size, 64
+  firm hex-text
+    emit-intel-hex
+      bind segments, segments
+      bind options
+        make intel-hex-options
+          bind bytes-per-record, 16
+          bind include-start-address, true
+          bind start-linear-address, 134217737
+
+  want, is-equal(bytes-length(flat-rom), 64)
+  want, is-equal(byte-at-or(flat-rom, 0, 0), 0)
+  want, is-equal(byte-at-or(flat-rom, 12, 0), 255)
+  want, is-equal(byte-at-or(flat-rom, 32, 0), 254)
+  want, is-equal(byte-at-or(flat-rom, 63, 0), 255)
+  want, text-contains(hex-text, ':020000040800F2')
+  want, text-contains(hex-text, ':0400000508000009E6')
+  want, text-contains(hex-text, ':00000001FF')
+  want, verify-intel-hex-checksums(hex-text)
+
+# ---- 5. FIXED-CAPACITY PADDED SLOTS & O(1) IN-PLACE PATCHER ----
+
+test 'pads architecture trap slots and patches Wasm and native slots in place without relinking'
+  firm x64-padded, pad-code-slot(from-hex('90c3'), 8, make x86-64)
+  firm arm-padded, pad-code-slot(from-hex('c0035fd6'), 12, make aarch64)
+  firm rv-padded, pad-code-slot(from-hex('67800000'), 12, make riscv64)
+  firm wasm-padded, pad-code-slot(from-hex('00412a'), 16, make wasm32)
+  flex functions, like list, like slot-function-input
+    make list
+
+  functions.push
+    make slot-function-input
+      bind name, 'alpha'
+      bind code, from-hex('004101')
+      bind minimum-capacity, 16
+  functions.push
+    make slot-function-input
+      bind name, 'beta'
+      bind code, from-hex('004102')
+      bind minimum-capacity, 16
+  functions.push
+    make slot-function-input
+      bind name, 'gamma'
+      bind code, from-hex('004103')
+      bind minimum-capacity, 16
+
+  firm section
+    build-slot-section
+      bind functions, functions
+      bind base-file-offset, 0
+      bind base-virtual-address, 4096
+      bind alignment, 16
+      bind architecture, make wasm32
+  firm maybe-beta, find-slot(section.table, 'beta')
+  flex patch-ok, false
+  flex overflow-needs-relink, false
+  flex untouched-alpha, false
+  flex untouched-gamma, false
+  flex patched-body-len, 0
+  flex patched-const-val, 0
+
+  sift maybe-beta
+    case some
+      take value, name beta-slot
+      firm patched
+        patch-slot-in-place(section.section-bytes, beta-slot, from-hex('00412a'))
+      firm too-big
+        patch-slot-in-place
+          bind binary, section.section-bytes
+          bind slot, beta-slot
+          bind replacement-code, from-hex('000102030405060708090a0b')
+      save patch-ok
+        and
+          patched.ok
+          not(patched.relink-required)
+          is-equal(bytes-length(patched.updated-binary), bytes-length(section.section-bytes))
+      save overflow-needs-relink, and(not(too-big.ok), too-big.relink-required)
+      save patched-body-len
+        decode-padded-u32-leb128(patched.updated-binary, beta-slot.file-offset)
+      save patched-const-val
+        byte-at-or(patched.updated-binary, add(beta-slot.file-offset, 7), 0)
+      save untouched-alpha
+        bytes-equal
+          bind left, bytes-slice(patched.updated-binary, 0, beta-slot.file-offset)
+          bind right, bytes-slice(section.section-bytes, 0, beta-slot.file-offset)
+      firm after-beta, add(beta-slot.file-offset, beta-slot.capacity)
+      firm total-bytes, bytes-length(section.section-bytes)
+      save untouched-gamma
+        bytes-equal
+          bind left, bytes-slice(patched.updated-binary, after-beta, total-bytes)
+          bind right, bytes-slice(section.section-bytes, after-beta, total-bytes)
+
+    case none
+      save patch-ok, false
+
+  want, is-equal(byte-at-or(x64-padded, 2, 0), 204)
+  want, is-equal(byte-at-or(x64-padded, 7, 0), 204)
+  want, is-equal(byte-at-or(arm-padded, 4, 0), 0)
+  want, is-equal(byte-at-or(arm-padded, 6, 0), 32)
+  want, is-equal(byte-at-or(arm-padded, 7, 0), 212)
+  want, is-equal(byte-at-or(rv-padded, 8, 0), 0)
+  want, is-equal(decode-padded-u32-leb128(wasm-padded, 0), 11)
+  want, is-equal(byte-at-or(wasm-padded, 8, 0), 0)
+  want, is-equal(byte-at-or(wasm-padded, 15, 0), 11)
+  want, patch-ok
+  want, overflow-needs-relink
+  want, is-equal(patched-body-len, 11)
+  want, is-equal(patched-const-val, 42)
+  want, untouched-alpha
+  want, untouched-gamma
+
+# ---- 6. OS SYSCALL & FREESTANDING RUNTIME TABLES ----
+
+test 'verifies Linux macOS Windows and freestanding Layer 0 runtime descriptors'
+  firm linux-x64-write
+    linux-syscall-number
+      bind architecture, make x86-64
+      bind operation, make write
+  firm linux-arm64-write
+    linux-syscall-number
+      bind architecture, make aarch64
+      bind operation, make write
+  firm linux-rv64-exit-group
+    linux-syscall-number
+      bind architecture, make riscv64
+      bind operation, make exit-group
+  firm linux-i386-write
+    linux-syscall-number
+      bind architecture, make i386
+      bind operation, make write
+  firm linux-armv7-openat
+    linux-syscall-number
+      bind architecture, make armv7
+      bind operation, make openat
+  firm linux-abi, describe-linux-syscall-abi(make aarch64)
+  firm darwin-arm64-write
+    macos-syscall-register-value
+      bind architecture, make aarch64
+      bind operation, make write
+  firm darwin-x64-write
+    macos-syscall-register-value
+      bind architecture, make x86-64
+      bind operation, make write
+  firm darwin-abi, describe-macos-syscall-abi(make aarch64)
+  firm libsystem-symbols, macos-minimal-libsystem-symbols()
+  firm win-minimal, windows-minimal-kernel32-imports()
+  firm win-full, windows-kernel32-imports()
+  firm win-sock, windows-ws2-32-imports()
+  firm win-abi, describe-windows-calling-abi(make x86-64)
+  firm arena-0, make-bump-arena-state(65536, 128, 16)
+  firm alloc-1, bump-arena-allocate(arena-0, 20, 8)
+  firm alloc-2, bump-arena-allocate(alloc-1.next-state, 32, 32)
+  firm alloc-oom, bump-arena-allocate(alloc-2.next-state, 96, 16)
+  firm arena-reset, bump-arena-reset(alloc-2.next-state)
+  firm overflow-trap, describe-runtime-trap(make integer-overflow)
+  firm slab-classes, freestanding-slab-classes(16384)
+  firm routines, freestanding-layer-zero-routines()
+
+  want, is-equal(linux-x64-write, 1)
+  want, is-equal(linux-arm64-write, 64)
+  want, is-equal(linux-rv64-exit-group, 94)
+  want, is-equal(linux-i386-write, 4)
+  want, is-equal(linux-armv7-openat, 322)
+  want, is-equal(linux-abi.instruction, 'svc #0')
+  want, is-equal(macos-bsd-syscall-number(make exit), 1)
+  want, is-equal(darwin-arm64-write, 4)
+  want, is-equal(darwin-x64-write, 33554436)
+  want, is-equal(darwin-abi.page-size, 16384)
+  want, is-above(libsystem-symbols.length, 10)
+  want, is-equal(win-minimal.length, 4)
+  want, is-above(win-full.length, 10)
+  want, is-above(win-sock.length, 5)
+  want, is-equal(win-abi.shadow-space-bytes, 32)
+  want, alloc-1.ok
+  want, is-equal(alloc-1.allocated-address, 65536)
+  want, alloc-2.ok
+  want, is-equal(alloc-2.allocated-offset, 32)
+  want, not(alloc-oom.ok)
+  want, is-equal(arena-reset.cursor-offset, 0)
+  want, is-equal(overflow-trap.exit-code, 101)
+  want, is-equal(slab-classes.length, 9)
+  want, is-above(routines.length, 10)
+  want, profile-requires-zero-allocation(make retro)
+  want, not(profile-requires-zero-allocation(make full))
+
+# ---- 7. FAIL-CLOSED LINKER RELOCATIONS, ADR-21 RANGE, MACH-O ABS64 & PE RELOCS ----
+
+test 'fails closed on unresolved relocation symbols and out-of-range aarch64-adr-21 across ELF Mach-O and PE'
+  firm empty-bytes, from-text('')
+  firm text-stub, from-hex('0000001000000000')
+
+  flex no-elf-syms, like list, like elf-symbol
+    make list
+  flex missing-elf-relocs, like list, like elf-relocation
+    make list
+
+  missing-elf-relocs.push
+    make elf-relocation
+      bind kind, make elf-relocation-kind.x86-64-relative-32
+      bind at-offset, 0
+      bind target-symbol, '__missing_elf_sym'
+      bind addend, 0
+
+  firm elf-missing
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make x86-64
+        bind kind, make executable
+        bind text-bytes, text-stub
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind symbols, no-elf-syms
+        bind relocations, missing-elf-relocs
+
+  want, not(elf-missing.ok)
+  want, is-equal(bytes-length(elf-missing.binary), 0)
+  want, is-above(elf-missing.diagnostics.length, 0)
+  want, text-contains(elf-missing.diagnostics.get(0), '__missing_elf_sym')
+
+  flex far-elf-syms, like list, like elf-symbol
+    make list
+
+  far-elf-syms.push
+    make elf-symbol
+      bind name, 'far_rodata'
+      bind section, make rodata
+      bind offset, 2000000
+      bind size, 8
+      bind is-global, false
+
+  flex far-elf-relocs, like list, like elf-relocation
+    make list
+
+  far-elf-relocs.push
+    make elf-relocation
+      bind kind, make elf-relocation-kind.aarch64-adr-21
+      bind at-offset, 0
+      bind target-symbol, 'far_rodata'
+      bind addend, 0
+
+  firm elf-far
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make aarch64
+        bind kind, make executable
+        bind text-bytes, text-stub
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind symbols, far-elf-syms
+        bind relocations, far-elf-relocs
+
+  want, not(elf-far.ok)
+  want, is-equal(bytes-length(elf-far.binary), 0)
+  want, is-above(elf-far.diagnostics.length, 0)
+  want, text-contains(elf-far.diagnostics.get(0), 'out of signed 21-bit range')
+
+  flex no-macho-syms, like list, like macho-symbol
+    make list
+  flex missing-macho-relocs, like list, like macho-relocation
+    make list
+
+  missing-macho-relocs.push
+    make macho-relocation
+      bind kind, make macho-relocation-kind.aarch64-call-26
+      bind at-offset, 0
+      bind target-symbol, '__missing_macho_sym'
+      bind addend, 0
+
+  flex no-imports, like list, like text
+    make list
+
+  firm macho-missing
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make aarch64
+        bind identifier, 'missing-sym-test'
+        bind text-bytes, text-stub
+        bind const-bytes, empty-bytes
+        bind cstring-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind symbols, no-macho-syms
+        bind relocations, missing-macho-relocs
+        bind libsystem-imports, no-imports
+
+  want, not(macho-missing.ok)
+  want, is-equal(bytes-length(macho-missing.binary), 0)
+  want, is-above(macho-missing.diagnostics.length, 0)
+  want, text-contains(macho-missing.diagnostics.get(0), '__missing_macho_sym')
+
+  flex far-macho-syms, like list, like macho-symbol
+    make list
+
+  far-macho-syms.push
+    make macho-symbol
+      bind name, 'far_const'
+      bind section, make const-data
+      bind offset, 2000000
+      bind is-external, false
+
+  flex far-macho-relocs, like list, like macho-relocation
+    make list
+
+  far-macho-relocs.push
+    make macho-relocation
+      bind kind, make macho-relocation-kind.aarch64-adr-21
+      bind at-offset, 0
+      bind target-symbol, 'far_const'
+      bind addend, 0
+
+  firm macho-far
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make aarch64
+        bind identifier, 'far-adr-test'
+        bind text-bytes, text-stub
+        bind const-bytes, empty-bytes
+        bind cstring-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind symbols, far-macho-syms
+        bind relocations, far-macho-relocs
+        bind libsystem-imports, no-imports
+
+  want, not(macho-far.ok)
+  want, is-equal(bytes-length(macho-far.binary), 0)
+  want, is-above(macho-far.diagnostics.length, 0)
+  want, text-contains(macho-far.diagnostics.get(0), 'out of signed 21-bit range')
+
+  flex no-pe-syms, like list, like pe-symbol
+    make list
+  flex missing-pe-relocs, like list, like pe-relocation
+    make list
+
+  missing-pe-relocs.push
+    make pe-relocation
+      bind kind, make pe-relocation-kind.x86-64-relative-32
+      bind at-offset, 0
+      bind target-symbol, '__missing_pe_sym'
+      bind addend, 0
+
+  firm pe-missing
+    emit-pe-executable
+      make pe-image-input
+        bind architecture, make x86-64
+        bind subsystem, make console
+        bind text-bytes, text-stub
+        bind rdata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind import-dll, 'kernel32.dll'
+        bind import-symbols, no-imports
+        bind symbols, no-pe-syms
+        bind relocations, missing-pe-relocs
+
+  want, not(pe-missing.ok)
+  want, is-equal(bytes-length(pe-missing.binary), 0)
+  want, is-above(pe-missing.diagnostics.length, 0)
+  want, text-contains(pe-missing.diagnostics.get(0), '__missing_pe_sym')
+
+test 'patches x86-64 abs64 Mach-O relocations and PE32+ rdata/data rel32 and abs64 relocations'
+  firm empty-bytes, from-text('')
+  firm payload, from-text('const-data\u0000')
+  firm rw-payload, from-hex('0102030405060708')
+
+  # Mach-O x86-64: movabs rax, <abs64 sym> (48 b8 + 8-byte placeholder) + ret (c3)
+  firm macho-text, from-hex('48b80000000000000000c3')
+
+  flex macho-syms, like list, like macho-symbol
+    make list
+
+  macho-syms.push
+    make macho-symbol
+      bind name, 'const_target'
+      bind section, make const-data
+      bind offset, 0
+      bind is-external, false
+
+  flex macho-relocs, like list, like macho-relocation
+    make list
+
+  macho-relocs.push
+    make macho-relocation
+      bind kind, make macho-relocation-kind.x86-64-absolute-64
+      bind at-offset, 2
+      bind target-symbol, 'const_target'
+      bind addend, 0
+
+  flex no-imports, like list, like text
+    make list
+
+  firm macho-abs
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make x86-64
+        bind identifier, 'macho-abs64-test'
+        bind text-bytes, macho-text
+        bind const-bytes, payload
+        bind cstring-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind entry-offset, 0
+        bind symbols, macho-syms
+        bind relocations, macho-relocs
+        bind libsystem-imports, no-imports
+
+  want, macho-abs.ok
+  want, verify-macho-code-signature(macho-abs.binary)
+
+  # High 32 bits of 0x1_0000_xxxx must be 0x00000001 at text-offset + 2 + 4.
+  firm macho-patch-base, add(macho-abs.entry-file-offset, 2)
+
+  want, is-equal(byte-at-or(macho-abs.binary, add(macho-patch-base, 4), 0), 1)
+  want, is-above(byte-at-or(macho-abs.binary, macho-patch-base, 0), 0)
+
+  # PE32+ x86-64: lea rax, [rip + disp32] (48 8d 05 + 4B) + movabs rcx, imm64 (48 b9 + 8B) + ret (c3)
+  firm pe-text, from-hex('488d050000000048b90000000000000000c3')
+
+  flex pe-syms, like list, like pe-symbol
+    make list
+
+  pe-syms.push
+    make pe-symbol
+      bind name, 'ro_msg'
+      bind section, make pe-section-kind.rdata
+      bind offset, 0
+
+  pe-syms.push
+    make pe-symbol
+      bind name, 'rw_slot'
+      bind section, make pe-section-kind.data
+      bind offset, 0
+
+  flex pe-relocs, like list, like pe-relocation
+    make list
+
+  pe-relocs.push
+    make pe-relocation
+      bind kind, make pe-relocation-kind.x86-64-relative-32
+      bind at-offset, 3
+      bind target-symbol, 'ro_msg'
+      bind addend, 0
+
+  pe-relocs.push
+    make pe-relocation
+      bind kind, make pe-relocation-kind.x86-64-absolute-64
+      bind at-offset, 9
+      bind target-symbol, 'rw_slot'
+      bind addend, 0
+
+  firm pe-linked
+    emit-pe-executable
+      make pe-image-input
+        bind architecture, make x86-64
+        bind subsystem, make console
+        bind text-bytes, pe-text
+        bind rdata-bytes, payload
+        bind data-bytes, rw-payload
+        bind entry-offset, 0
+        bind import-dll, 'kernel32.dll'
+        bind import-symbols, no-imports
+        bind symbols, pe-syms
+        bind relocations, pe-relocs
+
+  want, pe-linked.ok
+  want, verify-pe-headers(pe-linked.binary)
+
+  # With 4 sections (.text, .rdata, .idata, .data), SizeOfHeaders is 1024 (0x400).
+  # rel32 at +3 targets rdata-rva (0x2000) from (0x1000 + 3 + 4 = 0x1007) -> delta = 0x0FF9 (0xF9, 0x0F, 0x00, 0x00)
+  want, is-equal(pe-linked.rdata-rva, 8192)
+  want, is-equal(pe-linked.data-rva, 16384)
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 3), 0), 249)
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 4), 0), 15)
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 5), 0), 0)
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 6), 0), 0)
+
+  # abs64 at +9 targets image-base (0x1_4000_0000) + data-rva (0x4000) = 0x00000001_40004000
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 9), 0), 0)
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 10), 0), 64)
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 12), 0), 64)
+  want, is-equal(byte-at-or(pe-linked.binary, add(1024, 13), 0), 1)

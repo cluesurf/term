@@ -1,0 +1,1643 @@
+# COMPLETION: what the editor offers at the cursor. In order of
+# what is asked:
+#   after `load @scope/pkg/...`   the modules under that prefix
+# after `find <partial>` the top-level definitions of the module
+# the enclosing `load` names
+#   after `<receiver>.`  the fields and methods of the receiver's type
+# anywhere else the names in scope (a value of the type the
+# current argument expects first), the closure's imported
+# callables, then the keywords and their snippets
+#
+# Ported from server.ts: complete, keywordItems, the KEYWORDS
+# (navigation.term's `keywords`), SNIPPETS, LEAN_SNIPPETS, PHRASES
+# and RETIRED tables, memberReceiver, leadingName, enclosingLoad,
+# and handle's case `textDocument/completion`. The decisions:
+#
+# - an item is the record `completion-item`, a key the original left out a field
+# left out
+#
+# - the snippet tables are tasks over the same texts (their braces escaped);
+# RETIRED, a guard against a retired word coming back through an
+# edit of the tables, is written out by word (`\b` over
+# `[A-Za-z0-9_]`)
+#
+# - every line pattern is written out by unit, and a column is a UTF-16 unit: a
+# slice is fixing.term's `units-text`
+#     over the line's units, clamped as `.slice` clamps
+# - this file loads no host module: the project root
+# is navigation.term's `project-root-of` and the modules under a
+# prefix package-paths.term's `module-completions` over
+# navigation.term's `project-disk`; a resolved source's text is
+# read through @fate/base/json
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find to-lower-case
+
+load @fate/compiler/compile/lowered-members
+  find lowered-text-members
+
+load @fate/base/math
+  find maximum
+
+load @fate/base/json
+  find get-field
+  find as-text
+
+load @fate/compiler/fixing
+  find units-of
+  find units-text
+
+load @fate/compiler/compile/main-entry
+  find whitespace-code
+
+load @fate/compiler/parser/member-path
+  find is-member-separator-code
+
+load @fate/compiler/package/paths
+  find scan-defs
+  find module-completions
+
+load @fate/command/context-slice
+  find written-name
+
+load ./geometry
+  find lsp-position
+  find inner-position
+
+load ./symbol/index
+  find scope-at
+  find call-at
+
+load ./language-server
+  find language-server
+  find document
+  find document-view
+  find resolve-module
+
+load ./document/analysis
+  find settled
+
+load ./navigation
+  find keywords
+  find project-root-of
+  find project-disk
+  find resolve-form-schema
+
+load ./schema-info
+  find known-form-names
+  find enclosing-form-context
+  find find-schema-field
+  find format-field-detail
+  find format-field-markdown
+
+load ./server/reply
+  find respond
+  find position-of
+
+form completion-markup
+  link kind, like text
+  link value, like text
+
+form completion-item
+  link label, like text
+  link kind, like number
+    need false
+  link detail, like text
+    need false
+  link documentation, like completion-markup
+    need false
+  link insert-text, like text
+    need false
+  link insert-text-format, like number
+    need false
+  link sort-text, like text
+    need false
+
+form completion-list
+  link is-incomplete, like boolean
+  link items, like list, like completion-item
+
+form phrase
+  link label, like text
+  link insert, like text
+  # `lean`, `longhand`, or `both`
+  link lean, like text
+  link detail, like text
+
+# ---- the text and the disk ----
+# `value.slice(start, stop)` in UTF-16 units: each end clamped
+# into the text, none when the start is not below the stop
+task slice-from, mark private
+  take value, like text
+  take start, like number
+  take stop, like number
+  like text
+
+  firm units, units-of(value)
+  firm from, maximum(start, 0)
+  flex to, stop
+
+  case is-above(to, units.length)
+    save to, units.length
+
+  case is-minimum(from, to)
+    back ''
+
+  back units-text(units, from, to)
+
+# `value.slice(0, stop)`
+task cut-units, mark private
+  take value, like text
+  take stop, like number
+  like text
+
+  back slice-from(value, 0, stop)
+
+# `source.text` of a resolved source
+task source-text-of, mark private
+  take source, like dynamic
+  like text
+
+  back as-text(get-field(source, 'text'))
+
+# ---- the tables ----
+# statement-starting keywords scaffold their construct when
+# accepted (LSP snippet syntax, insertTextFormat 2). Each is the
+# shape the stdlib writes today
+task snippet-of
+  take label, like text
+  like maybe, like text
+
+  case is-equal(label, 'firm')
+    back make some, 'firm $\{1:name\}, $\{2:value\}'
+  case is-equal(label, 'flex')
+    back make some, 'flex $\{1:name\}, $\{2:value\}'
+  case is-equal(label, 'task')
+    back
+      make some
+        role fate
+          task $\{1:name\}
+            take $\{2:argument\}, like $\{3:type\}
+            like $\{4:type\}
+            back $0
+  case is-equal(label, 'form')
+    back
+      make some
+        text
+          form $\{1:name\}
+            link $\{2:field\}, like $\{3:type\}
+  case is-equal(label, 'mold')
+    back
+      make some
+        text
+          mold $\{1:name\}, like $\{2:defect\}
+            bind note, '$\{3:message\}'
+            link $\{4:field\}, like $\{5:text\}
+  case is-equal(label, 'lace')
+    back
+      make some
+        text
+          lace $\{1:name\}
+            take $\{2:item\}, like $\{3:text\}
+
+            $0
+  case is-equal(label, 'mask')
+    back
+      make some
+        role fate
+          mask $\{1:name\}
+            task $\{2:method\}
+              take self
+              like $\{3:type\}
+  case is-equal(label, 'case')
+    back
+      make some
+        text
+          case $1
+            $0
+  case is-equal(label, 'fork')
+    back
+      make some
+        text
+          fork
+            case $1
+              $2
+            miss
+              $0
+  case is-equal(label, 'risk')
+    back
+      make some
+        text
+          risk
+            $1
+
+            hook halt
+              take $\{2:error\}
+              $0
+  case is-equal(label, 'walk')
+    back
+      make some
+        text
+          walk $\{1:items\}
+            take $\{2:item\}
+            $0
+
+  # `sift <value>` is pattern matching over a tagged form
+  case is-equal(label, 'sift')
+    back
+      make some
+        text
+          sift $\{1:value\}
+            case $\{2:variant\}
+              take $\{3:field\}
+              $0
+            miss
+              $4
+  case is-equal(label, 'test')
+    back
+      make some
+        text
+          test '$\{1:description\}'
+            want is-equal($\{2:actual\}, $\{3:expected\})$0
+  case is-equal(label, 'want')
+    back make some, 'want is-equal($\{1:actual\}, $\{2:expected\})$0'
+  case is-equal(label, 'rule')
+    back
+      make some
+        text
+          rule $\{1:name\}
+            take $\{2:n\}, like $\{3:integer\}
+            hold $\{4:is-equal($\{2:n\}, $\{2:n\})\}
+            show
+              $0
+  case is-equal(label, 'wait')
+    back make some, 'wait true'
+  case is-equal(label, 'mark')
+    back
+      make some
+        'mark $\{1|async,unsafe,deprecated,stable,unstable,keep,draft,roam,open,private,rest,base,simplify|\}'
+  case is-equal(label, 'lead')
+    back
+      make some
+        text
+          lead
+            $0
+  case is-equal(label, 'land')
+    back
+      make some
+        text
+          land
+            $0
+  case is-equal(label, 'fall')
+    back make some, 'fall $0'
+  case is-equal(label, 'hold')
+    back
+      make some
+        text
+          hold
+            $0
+  case is-equal(label, 'have')
+    back
+      make some
+        text
+          have $\{1:x\}, like $\{2:integer\}
+            $0
+  case is-equal(label, 'sole')
+    back
+      make some
+        text
+          sole $\{1:x\}, like $\{2:integer\}
+            $0
+
+  back make none
+
+# the lean spelling of the same constructs: `firm`/`flex`
+# bindings, `back` returns, `case` / `fork` with `case`/`miss`,
+# `walk <list>` / `take`, and `sift` with `take`
+task lean-snippet-of
+  take label, like text
+  like maybe, like text
+
+  case is-equal(label, 'firm')
+    back make some, 'firm $\{1:name\}, $\{2:value\}'
+  case is-equal(label, 'flex')
+    back make some, 'flex $\{1:name\}, $\{2:value\}'
+  case is-equal(label, 'task')
+    back
+      make some
+        role fate
+          task $\{1:name\}
+            take $\{2:argument\}, like $\{3:type\}
+
+            like $\{4:type\}
+
+            back $0
+  case is-equal(label, 'case')
+    back
+      make some
+        text
+          case $1
+            $0
+  case is-equal(label, 'fork')
+    back
+      make some
+        text
+          fork
+            case $1
+              $2
+            miss
+              $0
+  case is-equal(label, 'risk')
+    back
+      make some
+        text
+          risk
+            $1
+
+            hook halt
+              take $\{2:error\}
+              $0
+  case is-equal(label, 'walk')
+    back
+      make some
+        text
+          walk $\{1:items\}
+            take $\{2:item\}
+            $0
+  case is-equal(label, 'sift')
+    back
+      make some
+        text
+          sift $\{1:value\}
+            case $\{2:variant\}
+              take $\{3:field\}
+              $0
+            miss
+              $4
+  case is-equal(label, 'test')
+    back
+      make some
+        text
+          test '$\{1:description\}'
+            want is-equal($\{2:actual\}, $\{3:expected\})$0
+  case is-equal(label, 'want')
+    back make some, 'want is-equal($\{1:actual\}, $\{2:expected\})$0'
+
+  back make none
+
+# phrases offered beside the single words, each a whole
+# construct
+task phrases
+  like list, like phrase
+
+  flex out, make list
+
+  out.push
+    make phrase
+      bind label, 'send back'
+      bind insert, 'send back, $0'
+      bind lean, 'longhand'
+      bind detail, 'return a value'
+  out.push
+    make phrase
+      bind label, 'back'
+      bind insert, 'back $0'
+      bind lean, 'lean'
+      bind detail, 'return a value (concise)'
+  out.push
+    make phrase
+      bind label, 'mark async'
+      bind insert, 'mark async'
+      bind lean, 'both'
+      bind detail, 'this task is asynchronous'
+  out.push
+    make phrase
+      bind label, 'tick'
+      bind insert, 'tick $\{1:task\}($\{2\})'
+      bind lean, 'both'
+      bind detail, 'starts an async task and does not wait for it'
+  out.push
+    make phrase
+      bind label, 'halt kink'
+      bind insert, 'halt kink'
+      bind lean, 'both'
+      bind detail, 'pass the callee\'s exception on'
+
+  # a guarded block is a `fork` with `mark unsafe` as its first
+  # line, offered under either word
+  out.push
+    make phrase
+      bind label, 'fork / mark unsafe'
+      bind insert
+        text
+          fork
+            mark unsafe
+            $1
+          halt take
+            take $\{2:error\}
+            $0
+      bind lean, 'both'
+      bind detail, 'a guarded block and its handler'
+  out.push
+    make phrase
+      bind label, 'mark unsafe'
+      bind insert
+        text
+          fork
+            mark unsafe
+            $1
+          halt take
+            take $\{2:error\}
+            $0
+      bind lean, 'both'
+      bind detail, 'a guarded block and its handler: a fork marked unsafe'
+  out.push
+    make phrase
+      bind label, 'mark private'
+      bind insert, 'mark private'
+      bind lean, 'both'
+      bind detail, 'visible only in this file'
+  out.push
+    make phrase
+      bind label, 'mark base'
+      bind insert, 'mark base'
+      bind lean, 'both'
+      bind detail, 'declare a rule axiom'
+  out.push
+    make phrase
+      bind label, 'walk case'
+      bind insert
+        text
+          walk case, $1
+            $0
+      bind lean, 'both'
+      bind detail, 'condition loop while predicate holds'
+
+  back out
+
+# ---- RETIRED ----
+task is-word-unit, mark private
+  take unit, like number
+  like boolean
+
+  case
+    or
+      and is-minimum(unit, 65), is-maximum(unit, 90)
+      and is-minimum(unit, 97), is-maximum(unit, 122)
+
+    back true
+
+  back
+    or
+      and is-minimum(unit, 48), is-maximum(unit, 57)
+      is-equal(unit, 95)
+
+task spells-at, mark private
+  take units, like list, like number
+  take at, like number
+  take word, like text
+  like boolean
+
+  firm wanted, units-of(word)
+
+  case
+    or
+      is-below(at, 0)
+      is-above(add(at, wanted.length), units.length)
+
+    back false
+
+  flex k, 0
+
+  walk case, is-below(k, wanted.length)
+    case is-unequal(get(units, add(at, k)), get(wanted, k))
+      back false
+
+    save k, add(k, 1)
+
+  back true
+
+# a word at a place with a word boundary on both sides
+task is-bounded-at, mark private
+  take units, like list, like number
+  take at, like number
+  take word, like text
+  like boolean
+
+  case not(spells-at(units, at, word))
+    back false
+
+  case is-above(at, 0)
+    case is-word-unit(get(units, subtract(at, 1)))
+      back false
+
+  firm past, add(at, units-of(word).length)
+
+  case is-below(past, units.length)
+    back is-equal(is-word-unit(get(units, past)), false)
+
+  back true
+
+# `/\bwave\b|\bbust\b|send kink|\bauto\b|\bnote (private|async|...)\b/`
+task is-retired, mark private
+  take value, like text
+  like boolean
+
+  firm units, units-of(value)
+  firm notes
+    split 'private async native unsafe stable unstable deprecated keep draft roam open feature platform'
+      ' '
+  flex at, 0
+
+  walk case, is-maximum(at, units.length)
+    case
+      or
+        is-bounded-at(units, at, 'wave')
+        is-bounded-at(units, at, 'bust')
+        is-bounded-at(units, at, 'auto')
+
+      back true
+    case spells-at(units, at, 'send kink')
+      back true
+
+    case
+      and
+        spells-at(units, at, 'note ')
+        or(is-equal(at, 0), is-equal(is-word-unit(get(units, subtract(at, 1))), false))
+
+      walk notes
+        take word
+
+        case is-bounded-at(units, add(at, 5), word)
+          back true
+
+    save at, add(at, 1)
+
+  back false
+
+# Memoized static keyword completion tables (`lean` and `longhand`),
+# computed at most once per process instead of rebuilding and
+# regex-filtering on every keystroke.
+firm keyword-items-cache
+  like hash
+    like text
+    like list, like completion-item
+  make hash
+
+task keyword-items
+  take lean, like boolean
+  like list, like completion-item
+
+  firm mode-key
+    fork
+      case lean
+        'lean'
+      miss
+        'longhand'
+
+  case keyword-items-cache.has(mode-key)
+    back keyword-items-cache.get(mode-key)
+
+  flex items, make list
+
+  walk keywords()
+    take label
+
+    # `tick` is offered with its snippet and detail by
+    # `phrases()` below
+    case is-equal(label, 'tick')
+      turn next
+
+    flex snippet, make none
+
+    case lean
+      save snippet, lean-snippet-of(label)
+
+    sift snippet
+      case none
+        save snippet, snippet-of(label)
+      case some
+        firm skipped, true
+
+    # keywords sort last (prefix `3`), after scope symbols and
+    # imported names
+    sift snippet
+      case some
+        take body
+        items.push
+          make completion-item
+            bind label, label
+            bind kind, 14
+            bind insert-text, body
+            bind insert-text-format, 2
+            bind sort-text, '3{label}'
+
+      case none
+        items.push
+          make completion-item
+            bind label, label
+            bind kind, 14
+            bind sort-text, '3{label}'
+
+  walk phrases()
+    take one
+
+    case
+      or
+        and is-equal(one.lean, 'lean'), is-equal(lean, false)
+        and is-equal(one.lean, 'longhand'), lean
+
+      turn next
+
+    flex kind, 14
+
+    case has-dollar(one.insert)
+      save kind, 15
+
+    items.push
+      make completion-item
+        bind label, one.label
+        bind kind, kind
+        bind detail, one.detail
+        bind insert-text, one.insert
+        bind insert-text-format, 2
+        bind sort-text, '3{one.label}'
+
+  # a guard against a retired word coming back through an edit
+  # to the tables above
+  flex kept, make list
+
+  walk items
+    take item
+
+    # a left-out insert text reads as its empty value, as the original's
+    # `item.insertText ?? ''` (a `sift` with `case some` over this text field
+    # took neither arm refused it, so the guard never read an insert text)
+    firm inserted, item.insert-text
+    case not(is-retired('{item.label} {inserted}'))
+      kept.push(item)
+
+  keyword-items-cache.set(mode-key, kept)
+  back kept
+
+task has-dollar, mark private
+  take value, like text
+  like boolean
+
+  walk units-of(value)
+    take unit
+
+    case is-equal(unit, 36)
+      back true
+
+  back false
+
+# ---- the line ----
+task is-name-unit, mark private
+  take unit, like number
+  like boolean
+
+  case
+    or
+      and is-minimum(unit, 65), is-maximum(unit, 90)
+      and is-minimum(unit, 97), is-maximum(unit, 122)
+
+    back true
+
+  back
+    or
+      and is-minimum(unit, 48), is-maximum(unit, 57)
+      is-equal(unit, 45)
+
+task is-letter, mark private
+  take unit, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(unit, 65), is-maximum(unit, 90)
+      and is-minimum(unit, 97), is-maximum(unit, 122)
+
+task is-digit, mark private
+  take unit, like number
+  like boolean
+
+  back and(is-minimum(unit, 48), is-maximum(unit, 57))
+
+task skip-space, mark private
+  take units, like list, like number
+  take at, like number
+  like number
+
+  flex k, at
+
+  walk case
+    and
+      is-below(k, units.length)
+      whitespace-code(get(units, k))
+
+    save k, add(k, 1)
+
+  back k
+
+# `/^\s*(?:load|bear)\s+(@\S*)$/`: the package path being
+# written after a `load`, or none
+task load-path-at, mark private
+  take line, like text
+  like maybe, like text
+
+  firm units, units-of(line)
+  flex at, skip-space(units, 0)
+
+  case
+    not
+      or
+        spells-at(units, at, 'load')
+        spells-at(units, at, 'bear')
+
+    back make none
+
+  firm start, skip-space(units, add(at, 4))
+
+  case is-equal(start, add(at, 4))
+    back make none
+
+  case
+    not
+      and
+        is-below(start, units.length)
+        is-equal(get(units, start), 64)
+
+    back make none
+
+  flex k, start
+
+  walk case, is-below(k, units.length)
+    case whitespace-code(get(units, k))
+      back make none
+
+    save k, add(k, 1)
+
+  firm path, slice-from(line, start, units.length)
+  back make some, path
+
+# `/^\s*find\s+[A-Za-z0-9-]*$/`
+task is-find-line, mark private
+  take line, like text
+  like boolean
+
+  firm units, units-of(line)
+  flex at, skip-space(units, 0)
+
+  case not(spells-at(units, at, 'find'))
+    back false
+
+  firm start, skip-space(units, add(at, 4))
+
+  case is-equal(start, add(at, 4))
+    back false
+
+  flex k, start
+
+  walk case, is-below(k, units.length)
+    case not(is-name-unit(get(units, k)))
+      back false
+
+    save k, add(k, 1)
+
+  back true
+
+# the `load @scope/pkg/...` whose block contains the given line
+# (a `find` is indented under its `load`), or none:
+# `/^(?:load|bear)\s+(\S+)/` on a line above, a non-empty
+# unindented line ending the block
+task enclosing-load
+  take body, like text
+  take number, like number
+  like maybe, like text
+
+  firm lines, split(body, '\n')
+  flex i, subtract(number, 1)
+
+  walk case, is-minimum(i, 0)
+    flex line, ''
+
+    case is-below(i, lines.length)
+      save line, get(lines, i)
+
+    firm units, units-of(line)
+
+    case
+      or
+        spells-at(units, 0, 'load')
+        spells-at(units, 0, 'bear')
+
+      firm start, skip-space(units, 4)
+
+      case
+        and
+          is-above(start, 4)
+          is-below(start, units.length)
+
+        flex k, start
+
+        walk case
+          and
+            is-below(k, units.length)
+            is-equal(whitespace-code(get(units, k)), false)
+
+          save k, add(k, 1)
+
+        firm path, slice-from(line, start, k)
+        back make some, path
+
+    # a non-empty column-0 line that is not the `load` ends
+    # the block
+    case
+      and
+        is-above(units.length, 0)
+        is-equal(whitespace-code(get(units, 0)), false)
+
+      back make none
+
+    save i, subtract(i, 1)
+
+  back make none
+
+# true when the line begins with a path directive (`load`,
+# `bear`, `dock`, `hook`) and the cursor token is a path (`/`,
+# `./`, `../`, `@`)
+task is-path-directive-token, mark private
+  take units, like list, like number
+  like boolean
+
+  firm first-word-start, skip-space(units, 0)
+  firm is-import-keyword
+    or
+      spells-at(units, first-word-start, 'load')
+      spells-at(units, first-word-start, 'bear')
+      spells-at(units, first-word-start, 'dock')
+  firm is-hook-keyword, spells-at(units, first-word-start, 'hook')
+
+  case not(or(is-import-keyword, is-hook-keyword))
+    back false
+
+  firm after-keyword, add(first-word-start, 4)
+
+  case
+    not
+      and
+        is-below(after-keyword, units.length)
+        whitespace-code(get(units, after-keyword))
+
+    back false
+
+  flex token-start, units.length
+
+  walk case
+    and
+      is-above(token-start, 0)
+      is-equal(whitespace-code(get(units, subtract(token-start, 1))), false)
+
+    save token-start, subtract(token-start, 1)
+
+  case not(is-below(token-start, units.length))
+    back false
+
+  firm first-unit, get(units, token-start)
+
+  case
+    or
+      is-equal(first-unit, 47)
+      is-equal(first-unit, 64)
+
+    back true
+  case
+    or
+      spells-at(units, token-start, './')
+      spells-at(units, token-start, '../')
+
+    back true
+
+  back false
+
+# the receiver segment chain in a `<root>.<field>.<partial>`
+# member access ending at the cursor, in left-to-right order, or
+# none
+task member-receiver-chain
+  take line, like text
+  like maybe, like list, like text
+
+  firm units, units-of(line)
+  flex index, units.length
+
+  walk case
+    and
+      is-above(index, 0)
+      is-name-unit(get(units, subtract(index, 1)))
+
+    save index, subtract(index, 1)
+
+  case not(is-above(index, 0))
+    back make none
+
+  firm separator, get(units, subtract(index, 1))
+
+  case not(is-member-separator-code(separator))
+    back make none
+
+  case is-path-directive-token(units)
+    back make none
+
+  flex reversed, make list
+  flex segment-end, subtract(index, 1)
+  flex chain-start, segment-end
+  flex scanning, true
+
+  walk case, scanning
+    flex segment-start, segment-end
+
+    walk case
+      and
+        is-above(segment-start, 0)
+        is-name-unit(get(units, subtract(segment-start, 1)))
+
+      save segment-start, subtract(segment-start, 1)
+
+    case not(is-below(segment-start, segment-end))
+      back make none
+
+    case not(is-letter(get(units, segment-start)))
+      back make none
+
+    reversed.push(slice-from(line, segment-start, segment-end))
+
+    save chain-start, segment-start
+
+    fork
+      case
+        and
+          is-above(segment-start, 0)
+          is-equal(get(units, subtract(segment-start, 1)), separator)
+
+        save segment-end, subtract(segment-start, 1)
+      miss
+        save scanning, false
+
+  case is-above(chain-start, 0)
+    firm before, get(units, subtract(chain-start, 1))
+
+    case
+      or
+        is-equal(before, 64)
+        is-equal(before, 47)
+        is-equal(before, 46)
+        is-digit(before)
+
+      back make none
+
+  flex segments, make list
+  flex reverse-index, subtract(reversed.length, 1)
+
+  walk case, is-minimum(reverse-index, 0)
+    case is-below(reverse-index, reversed.length)
+      segments.push(get(reversed, reverse-index))
+
+    save reverse-index, subtract(reverse-index, 1)
+
+  back make some, segments
+
+# advance one field segment along a member receiver chain
+task resolve-field-type, mark private
+  take server, like language-server
+  take document, like document
+  take view, like document-view
+  take type-name, like text
+  take field-name, like text
+  like maybe, like text
+
+  case view.summary.fields.has type-name
+    walk
+      view.summary.fields.get type-name
+      take field
+
+      case is-equal(field.name, field-name)
+        back leading-name(field.type)
+
+  sift resolve-form-schema(server, document, type-name)
+    case some
+      take schema
+
+      sift find-schema-field(schema, field-name)
+        case some
+          take schema-field
+          back leading-name(schema-field.type)
+        case none
+          back make none
+
+    case none
+      back make none
+
+# the leading type name of a detail (`point` from `point`,
+# `list` from `list<number>`): `/^[A-Za-z][A-Za-z0-9-]*/`
+task leading-name
+  take detail, like text
+  like maybe, like text
+
+  firm units, units-of(detail)
+
+  case
+    not
+      and
+        is-above(units.length, 0)
+        is-letter(get(units, 0))
+
+    back make none
+
+  flex k, 1
+
+  walk case
+    and
+      is-below(k, units.length)
+      is-name-unit(get(units, k))
+
+    save k, add(k, 1)
+
+  firm name, slice-from(detail, 0, k)
+  back make some, name
+
+# normalize a receiver's leading type name to its canonical
+# owner key across forms, collections, and primitives
+task normalize-receiver-owner, mark private
+  take type-name, like text
+  like text
+
+  case
+    or
+      is-equal(type-name, 'string')
+      is-equal(type-name, 'text')
+
+    back 'text'
+  case
+    or
+      is-equal(type-name, 'array')
+      is-equal(type-name, 'list')
+
+    back 'list'
+  case
+    or
+      is-equal(type-name, 'map')
+      is-equal(type-name, 'hash')
+
+    back 'hash'
+  case is-equal(type-name, 'bytes')
+    back 'bytes'
+  case
+    or
+      is-equal(type-name, 'number')
+      is-equal(type-name, 'integer')
+      is-equal(type-name, 'size')
+      is-equal(type-name, 'natural')
+
+    back 'number'
+  case
+    or
+      is-equal(type-name, 'float')
+      is-equal(type-name, 'decimal')
+      is-equal(type-name, 'f32')
+      is-equal(type-name, 'f64')
+
+    back 'float'
+  case is-equal(type-name, 'boolean')
+    back 'boolean'
+
+  back type-name
+
+# convert a camelCase host text method name (`startsWith`) to
+# Term kebab-case (`starts-with`)
+task camel-to-kebab, mark private
+  take value, like text
+  like text
+
+  firm units, units-of(value)
+
+  flex out, ''
+  flex index, 0
+
+  walk case, is-below(index, units.length)
+    firm unit, get(units, index)
+    firm segment, slice-from(value, index, add(index, 1))
+
+    fork
+      case and(is-minimum(unit, 65), is-maximum(unit, 90))
+        fork
+          case is-above(index, 0)
+            save out, '{out}-{to-lower-case(segment)}'
+          miss
+            save out, '{out}{to-lower-case(segment)}'
+      miss
+        save out, '{out}{segment}'
+
+    save index, add(index, 1)
+
+  back out
+
+# ---- completion ----
+task completion-kind, mark private
+  take kind, like text
+  like number
+
+  case is-equal(kind, 'function')
+    back 3
+  case is-equal(kind, 'type')
+    back 7
+  case is-equal(kind, 'variant')
+    back 20
+  case is-equal(kind, 'trait')
+    back 8
+
+  back 6
+
+task export-kind, mark private
+  take kind, like text
+  like number
+
+  case
+    or
+      is-equal(kind, 'task')
+      is-equal(kind, 'bind')
+      is-equal(kind, 'rule')
+      is-equal(kind, 'mold')
+      is-equal(kind, 'lace')
+
+    back 3
+  case is-equal(kind, 'firm')
+    back 21
+  case
+    or
+      is-equal(kind, 'flex')
+      is-equal(kind, 'host')
+
+    back 6
+  case is-equal(kind, 'form')
+    back 22
+  case is-equal(kind, 'mask')
+    back 8
+
+  back 9
+
+task answer, mark private
+  take items, like list, like completion-item
+  like completion-list
+
+  back
+    make completion-list
+      bind is-incomplete, false
+      bind items, items
+
+task complete
+  take server, like language-server
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like completion-list
+
+  firm found, settled(server, params, outbox)
+  firm position, position-of(params)
+
+  sift found
+    case some
+      take doc
+      back complete-document(server, doc, position)
+    case none
+      back answer(make list)
+
+task complete-document, mark private
+  take server, like language-server
+  take doc, like document
+  take position, like lsp-position
+  like completion-list
+
+  flex lean, false
+  flex inner, position
+  flex scope, make list
+
+  sift doc.view
+    case some
+      take view
+      save lean, view.lean
+      save inner, inner-position(view.map, position)
+      save scope, scope-at(view.index, inner)
+    case none
+      firm skipped, true
+
+  firm lines, split(doc.text, '\n')
+  flex line, ''
+
+  case
+    and
+      is-minimum(position.line, 0)
+      is-below(position.line, lines.length)
+
+    save line, cut-units(get(lines, position.line), position.character)
+
+  # import-path completion: `load @scope/pkg/...` offers the
+  # modules available under that prefix
+  sift load-path-at(line)
+    case some
+      take prefix
+
+      case is-present(doc.path)
+        firm root, project-root-of(doc.path)
+        flex items, make list
+
+        case is-present(root)
+          walk module-completions(root, prefix, project-disk())
+            take found
+            flex kind, 9
+            case found.is-dir
+              save kind, 19
+
+            items.push
+              make completion-item
+                bind label, found.name
+                bind kind, kind
+
+        case is-above(items.length, 0)
+          back answer(items)
+
+    case none
+      firm skipped, true
+
+  # export completion: `find <partial>` inside a `load` block
+  # offers that module's top-level definitions
+  case is-find-line(line)
+    flex items, make list
+
+    sift enclosing-load(doc.text, position.line)
+      case some
+        take import-path
+
+        sift resolve-module(server, doc, import-path)
+          case some
+            take source
+
+            walk scan-defs(source-text-of(source))
+              take def
+              items.push
+                make completion-item
+                  bind label, def.name
+                  bind kind, export-kind(def.kind)
+                  bind detail, def.kind
+
+          case none
+            firm skipped, true
+
+      case none
+        firm skipped, true
+
+    case is-above(items.length, 0)
+      back answer(items)
+
+  # schema-aware completion: inside `make <form>`,
+  # `bind <field>`, inline `make(<form>, bind(<field>))`, or a
+  # config/data block backed by a `form`, surface every field
+  # name, expected `like` type, optional/default status, and
+  # `note <...>` docstring
+  firm known-forms, known-form-names(doc.text, doc.view)
+
+  sift enclosing-form-context(doc.text, position.line, position.character, known-forms)
+    case some
+      take ctx
+
+      case is-unequal(ctx.mode, 'link-decl')
+        sift resolve-form-schema(server, doc, ctx.form-name)
+          case some
+            take schema
+            flex bound-set, make hash
+
+            walk ctx.bound-names
+              take bname
+              bound-set.set(bname, true)
+
+            flex schema-items, make list
+
+            walk schema.fields
+              take field
+              firm detail-str, format-field-detail(field)
+              firm doc-md
+                make completion-markup
+                  bind kind, 'markdown'
+                  bind value, format-field-markdown(schema.name, field)
+              flex rank, '0'
+
+              fork
+                case bound-set.has(field.name)
+                  save rank, '2'
+                miss
+                  case or(field.optional, field.defaulted)
+                    save rank, '1'
+
+              fork
+                case is-equal(ctx.mode, 'make-body')
+                  schema-items.push
+                    make completion-item
+                      bind label, field.name
+                      bind kind, 5
+                      bind detail, detail-str
+                      bind documentation, doc-md
+                      bind insert-text, 'bind {field.name}, $0'
+                      bind insert-text-format, 2
+                      bind sort-text, '{rank}{field.name}'
+                miss
+                  schema-items.push
+                    make completion-item
+                      bind label, field.name
+                      bind kind, 5
+                      bind detail, detail-str
+                      bind documentation, doc-md
+                      bind sort-text, '{rank}{field.name}'
+
+            case is-above(schema-items.length, 0)
+              back answer(schema-items)
+
+          case none
+            firm skipped, true
+
+    case none
+      firm skipped, true
+
+  # member completion: after `<receiver>.` (including chained
+  # paths), the receiver's resolved type's fields and methods
+  sift doc.view
+    case some
+      take view
+
+      sift member-receiver-chain(line)
+        case some
+          take chain
+          flex detail, ''
+
+          case is-above(chain.length, 0)
+            firm root-name, get(chain, 0)
+
+            walk scope
+              take definition
+
+              case is-equal(definition.name, root-name)
+                save detail, definition.detail
+
+                halt
+
+          flex resolved-type, leading-name(detail)
+          flex segment-index, 1
+          flex resolving, true
+
+          walk case
+            and
+              resolving
+              is-below(segment-index, chain.length)
+
+            sift resolved-type
+              case some
+                take current-type
+                save resolved-type
+                  call resolve-field-type
+                    bind server, server
+                    bind document, doc
+                    bind view, view
+                    bind type-name, current-type
+                    bind field-name, get(chain, segment-index)
+                save segment-index, add(segment-index, 1)
+
+              case none
+                save resolving, false
+
+          sift resolved-type
+            case some
+              take raw-type-name
+              firm type-name, normalize-receiver-owner(raw-type-name)
+              flex items, make list
+              flex seen-members, make hash
+              firm member-schema, resolve-form-schema(server, doc, type-name)
+
+              case view.summary.fields.has type-name
+                walk
+                  view.summary.fields.get type-name
+                  take field
+
+                  case seen-members.has(field.name)
+                    turn next
+
+                  seen-members.set(field.name, true)
+
+                  flex f-detail, field.type
+                  flex has-doc, false
+                  flex f-doc, ''
+
+                  sift member-schema
+                    case some
+                      take schema
+
+                      sift find-schema-field(schema, field.name)
+                        case some
+                          take sf
+                          save f-detail, format-field-detail(sf)
+                          save f-doc, format-field-markdown(schema.name, sf)
+                          save has-doc, true
+                        case none
+                          firm skipped, true
+
+                    case none
+                      firm skipped, true
+
+                  fork
+                    case has-doc
+                      items.push
+                        make completion-item
+                          bind label, field.name
+                          bind kind, 5
+                          bind detail, f-detail
+                          bind documentation
+                            make completion-markup
+                              bind kind, 'markdown'
+                              bind value, f-doc
+                          bind sort-text, '0{field.name}'
+                    miss
+                      items.push
+                        make completion-item
+                          bind label, field.name
+                          bind kind, 5
+                          bind detail, f-detail
+                          bind sort-text, '0{field.name}'
+
+              case view.summary.methods.has type-name
+                walk
+                  view.summary.methods.get type-name
+                  take method
+
+                  case seen-members.has(method.name)
+                    turn next
+
+                  seen-members.set(method.name, true)
+                  items.push
+                    make completion-item
+                      bind label, method.name
+                      bind kind, 2
+                      bind detail, method.detail
+                      bind sort-text, '1{method.name}'
+
+              case view.index.method-table.has type-name
+                walk
+                  view.index.method-table.get type-name
+                  take indexed-method
+                  flex method-label, written-name(indexed-method.name)
+
+                  sift indexed-method.symbol-id
+                    case some
+                      take identity
+                      save method-label, identity.name
+                    case none
+                      firm skipped, true
+
+                  case seen-members.has(method-label)
+                    turn next
+
+                  seen-members.set(method-label, true)
+                  items.push
+                    make completion-item
+                      bind label, method-label
+                      bind kind, 2
+                      bind detail, indexed-method.detail
+                      bind sort-text, '1{method-label}'
+
+              case is-equal(type-name, 'text')
+                walk lowered-text-members()
+                  take native-name
+                  firm kebab, camel-to-kebab(native-name)
+                  case seen-members.has(kebab)
+                    turn next
+
+                  seen-members.set(kebab, true)
+                  items.push
+                    make completion-item
+                      bind label, kebab
+                      bind kind, 2
+                      bind detail, 'text method'
+                      bind sort-text, '1{kebab}'
+
+              # receiver dot-completion always stays scoped to
+              # the receiver's fields, methods, worn masks, and
+              # primitive owner, never leaking unrelated globals
+              # or keywords
+              back answer(items)
+
+            case none
+              firm skipped, true
+
+        case none
+          firm skipped, true
+
+    case none
+      firm skipped, true
+
+  # argument-type ranking: inside a call, the type the current
+  # argument expects. A scope value of that exact type ranks to
+  # the very top
+  flex expected, ''
+
+  sift doc.view
+    case some
+      take view
+
+      sift call-at(view.program, inner)
+        case some
+          take site
+
+          case view.index.signatures.has site.name
+            firm sig, view.index.signatures.get site.name
+
+            case
+              and
+                is-minimum(site.active-param, 0)
+                is-below(site.active-param, sig.params.length)
+
+              save expected, get(sig.params, site.active-param).type
+
+        case none
+          firm skipped, true
+
+    case none
+      firm skipped, true
+
+  # in-scope symbols first (a type match floats up), then
+  # imported callables (from the closure summary, which the
+  # document-scoped index does not carry), then keyword snippets
+  flex seen, make hash
+  flex items, make list
+
+  walk scope
+    take def
+    firm label, written-name(def.name)
+    case seen.has(label)
+      turn next
+
+    seen.set(label, true)
+
+    flex sort, '1{label}'
+
+    case
+      and
+        is-present(expected)
+        is-equal(def.detail, expected)
+
+      save sort, '0{label}'
+
+    items.push
+      make completion-item
+        bind label, label
+        bind kind, completion-kind(def.kind)
+        bind detail, def.detail
+        bind sort-text, sort
+
+  sift doc.view
+    case some
+      take view
+
+      walk view.summary.top-level
+        take entry
+        firm label, written-name(entry.name)
+        case seen.has(label)
+          turn next
+
+        seen.set(label, true)
+        items.push
+          make completion-item
+            bind label, label
+            bind kind, entry.kind
+            bind detail, entry.detail
+            bind sort-text, '2{label}'
+
+    case none
+      firm skipped, true
+
+  walk keyword-items(lean)
+    take item
+    items.push(item)
+
+  back answer(items)
+
+task completion-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  back respond(message, complete(server, params, outbox))

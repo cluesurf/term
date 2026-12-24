@@ -1,0 +1,918 @@
+# Pure-Term bidirectional TOML v1.0 parser (`parse`) and declarative
+# `lace` emitter (`format`) converting directly to and from
+# `@fate/data`'s canonical `data` tree. Delegates parsing to the
+# declarative `@fate/grammar/text/toml` mill and streams output through
+# declarative `lace` templates.
+
+load @fate/base/json
+  find format, name toml-format-json
+  find from-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text
+  find rune-at
+  find starts-with
+  find substring
+
+load @fate/base/text/number
+  find parse-float
+  find plain-decimal
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/grammar/text/toml/form
+  find toml-pair
+  find toml-statement
+  find toml-value
+
+load @fate/grammar/text/toml/read
+  find parse-toml-document
+
+load ./base
+  find data
+  find data-defect
+  find data-entry
+
+load ./node
+  find integer-text
+  find parse-integer
+
+# ---- declarative `lace` view forms and templates ----
+
+form toml-entry-view, mark hide
+  link key, like text
+  link value, like text
+
+form toml-section-view, mark hide
+  link header, like text
+  link array-table, like boolean
+  link entries, like list toml-entry-view
+
+lace toml-inline-array, mark private
+  take items, like list text
+
+  '['
+  walk items
+    take item
+    join ', '
+    '{item}'
+  ']'
+
+lace toml-inline-table-text, mark private
+  take entries, like list toml-entry-view
+
+  bytes 123
+  ' '
+  walk entries
+    take entry
+    join ', '
+    '{entry.key} = {entry.value}'
+  ' '
+  bytes 125
+
+lace toml-quoted-text, mark private
+  take escaped, like text
+
+  '"{escaped}"'
+
+lace toml-document-text, mark private
+  take sections, like list toml-section-view
+
+  walk sections
+    take section
+    join '\n\n'
+
+    case is-present(section.header)
+      fork
+        case section.array-table
+          '[[{section.header}]]'
+        miss
+          '[{section.header}]'
+
+      case is-above(section.entries.length, 0)
+        line
+
+    walk section.entries
+      take entry
+      join '\n'
+      '{entry.key} = {entry.value}'
+
+  case is-above(sections.length, 0)
+    line
+
+# ---- parsing ----
+
+# Parse TOML text into canonical `data` via the declarative TOML mill.
+task parse
+  take input, like text
+  like data
+
+  firm document, parse-toml-document(input)
+
+  case not(document.ok)
+    flex message, 'malformed TOML document'
+
+    case is-above(document.problems.length, 0)
+      save message, document.problems.get(0).message
+
+    halt data-defect
+      bind rule, message
+      bind line, 0
+
+  firm root-entries
+    like list data-entry
+    make list
+  flex current-entries, root-entries
+
+  walk document.statements
+    take statement
+
+    sift statement
+      case toml-array-table-header
+        take path
+        save current-entries, toml-push-array-table(root-entries, path)
+
+      case toml-table-header
+        take path
+        save current-entries, toml-ensure-table(root-entries, path)
+
+      case toml-assignment
+        take path
+        take value
+        firm converted, convert-toml-value(value)
+
+        toml-set-path
+          bind table-entries, current-entries
+          bind key-path, path
+          bind value, converted
+
+  back make hash, bind list, root-entries
+
+task convert-toml-value, mark private
+  take value, like toml-value
+  like data
+
+  sift value
+    case toml-string
+      take content
+      back make text, bind value, content
+
+    case toml-bare
+      take raw
+      back toml-classify-bare(raw)
+
+    case toml-array
+      take items
+      firm output
+        like list data
+        make list
+
+      walk items
+        take item
+
+        output.push(convert-toml-value(item))
+
+      back make array, bind list, output
+
+    case toml-inline-table
+      take pairs
+      firm entries
+        like list data-entry
+        make list
+
+      walk pairs
+        take pair
+
+        toml-set-path
+          bind table-entries, entries
+          bind key-path, pair.path
+          bind value, convert-toml-value(pair.value)
+
+      back make hash, bind list, entries
+
+task toml-classify-bare, mark private
+  take raw, like text
+  like data
+
+  case is-same(raw, 'true')
+    back make flag, bind value, true
+  case is-same(raw, 'false')
+    back make flag, bind value, false
+
+  flex clean, raw.replace-all('_', '')
+
+  case starts-with(clean, '+')
+    save clean, substring(clean, 1)
+
+  case toml-is-digits-integer(clean)
+    back make number, bind value, parse-integer(clean)
+  case toml-is-float(clean)
+    back make decimal, bind value, parse-float(clean)
+
+  back make text, bind value, raw
+
+task toml-is-digits-integer, mark private
+  take content, like text
+  like boolean
+
+  firm codes, to-runes(content)
+  firm count, codes.length
+
+  case is-same(count, 0)
+    back false
+
+  flex index, 0
+
+  case is-same(codes.get(0), 45)
+    save index, 1
+
+  case is-minimum(index, count)
+    back false
+
+  walk case, is-below(index, count)
+    firm code, codes.get(index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task toml-is-float, mark private
+  take content, like text
+  like boolean
+
+  firm codes, to-runes(content)
+  firm count, codes.length
+
+  case is-same(count, 0)
+    back false
+
+  flex index, 0
+
+  case is-same(codes.get(0), 45)
+    save index, 1
+
+  flex digits, 0
+
+  walk case
+    and
+      is-below(index, count)
+      is-minimum(codes.get(index), 48)
+      is-maximum(codes.get(index), 57)
+
+    save digits, add(digits, 1)
+    save index, add(index, 1)
+
+  case is-same(digits, 0)
+    back false
+
+  flex has-dot, false
+
+  case and(is-below(index, count), is-same(codes.get(index), 46))
+    save has-dot, true
+    save index, add(index, 1)
+    flex fraction-digits, 0
+
+    walk case
+      and
+        is-below(index, count)
+        is-minimum(codes.get(index), 48)
+        is-maximum(codes.get(index), 57)
+
+      save fraction-digits, add(fraction-digits, 1)
+      save index, add(index, 1)
+
+    case is-same(fraction-digits, 0)
+      back false
+
+  flex has-exponent, false
+
+  case
+    and
+      is-below(index, count)
+      or(is-same(codes.get(index), 101), is-same(codes.get(index), 69))
+
+    save has-exponent, true
+    save index, add(index, 1)
+
+    case
+      and
+        is-below(index, count)
+        or(is-same(codes.get(index), 43), is-same(codes.get(index), 45))
+
+      save index, add(index, 1)
+
+    flex exponent-digits, 0
+
+    walk case
+      and
+        is-below(index, count)
+        is-minimum(codes.get(index), 48)
+        is-maximum(codes.get(index), 57)
+
+      save exponent-digits, add(exponent-digits, 1)
+      save index, add(index, 1)
+
+    case is-same(exponent-digits, 0)
+      back false
+
+  back and(is-same(index, count), or(has-dot, has-exponent))
+
+task toml-find-entry, mark private
+  take entries, like list data-entry
+  take name, like text
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    case is-same(entries.get(index).name, name)
+      back index
+
+    save index, add(index, 1)
+
+  back subtract(0, 1)
+
+task toml-ensure-table, mark private
+  take root-entries, like list data-entry
+  take path, like list text
+  like list data-entry
+
+  flex current, root-entries
+  flex index, 0
+
+  walk case, is-below(index, path.length)
+    firm segment, path.get(index)
+    firm found-index, toml-find-entry(current, segment)
+
+    fork
+      case is-minimum(found-index, 0)
+        firm existing, current.get(found-index).base
+
+        sift existing
+          case hash
+            take list
+            save current, list
+
+          case array
+            take list
+
+            fork
+              case is-above(list.length, 0)
+                firm last-item, list.get(subtract(list.length, 1))
+
+                sift last-item
+                  case hash
+                    take inner
+                    save current, inner
+                  miss
+                    firm fresh
+                      like list data-entry
+                      make list
+
+                    list.push
+                      make hash
+                        bind list, fresh
+                    save current, fresh
+              miss
+                firm fresh
+                  like list data-entry
+                  make list
+
+                list.push
+                  make hash
+                    bind list, fresh
+                save current, fresh
+
+          miss
+            firm fresh
+              like list data-entry
+              make list
+
+            current.set
+              found-index
+              make data-entry
+                bind name, segment
+                bind base
+                  make hash
+                    bind list, fresh
+
+            save current, fresh
+      miss
+        firm fresh
+          like list data-entry
+          make list
+
+        current.push
+          make data-entry
+            bind name, segment
+            bind base
+              make hash
+                bind list, fresh
+
+        save current, fresh
+
+    save index, add(index, 1)
+
+  back current
+
+task toml-push-array-table, mark private
+  take root-entries, like list data-entry
+  take path, like list text
+  like list data-entry
+
+  firm count, path.length
+
+  case is-same(count, 0)
+    back root-entries
+
+  firm parent-path
+    like list text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, subtract(count, 1))
+    parent-path.push(path.get(index))
+    save index, add(index, 1)
+
+  firm parent, toml-ensure-table(root-entries, parent-path)
+  firm last, path.get(subtract(count, 1))
+  firm found-index, toml-find-entry(parent, last)
+  firm fresh
+    like list data-entry
+    make list
+  firm table-value
+    make hash
+      bind list, fresh
+
+  fork
+    case is-minimum(found-index, 0)
+      firm existing, parent.get(found-index).base
+
+      sift existing
+        case array
+          take list
+          list.push(table-value)
+
+        miss
+          firm table-list
+            like list data
+            make list
+
+          table-list.push(table-value)
+          parent.set
+            found-index
+            make data-entry
+              bind name, last
+              bind base
+                make array
+                  bind list, table-list
+    miss
+      firm table-list
+        like list data
+        make list
+
+      table-list.push(table-value)
+      parent.push
+        make data-entry
+          bind name, last
+          bind base
+            make array
+              bind list, table-list
+
+  back fresh
+
+task toml-set-path, mark private
+  take table-entries, like list data-entry
+  take key-path, like list text
+  take value, like data
+
+  firm count, key-path.length
+
+  case is-same(count, 0)
+    back
+
+  flex target, table-entries
+
+  case is-above(count, 1)
+    firm prefix
+      like list text
+      make list
+    flex index, 0
+
+    walk case, is-below(index, subtract(count, 1))
+      prefix.push(key-path.get(index))
+      save index, add(index, 1)
+
+    save target, toml-ensure-table(table-entries, prefix)
+
+  firm leaf, key-path.get(subtract(count, 1))
+  firm found-index, toml-find-entry(target, leaf)
+  firm entry
+    make data-entry
+      bind name, leaf
+      bind base, value
+
+  fork
+    case is-minimum(found-index, 0)
+      target.set(found-index, entry)
+    miss
+      target.push(entry)
+
+# ---- emitting ----
+
+# Format canonical `data` as clean, deterministic TOML via declarative `lace`.
+task format
+  take value, like data
+  like text
+
+  firm sections
+    like list toml-section-view
+    make list
+
+  sift value
+    case hash
+      take list
+      collect-toml-table
+        bind entries, list
+        bind prefix, ''
+        bind sections
+    miss
+      firm direct
+        like list toml-entry-view
+        make list
+
+      direct.push
+        make toml-entry-view
+          bind key, 'value'
+          bind value, toml-format-inline(value)
+
+      sections.push
+        make toml-section-view
+          bind header, ''
+          bind array-table, false
+          bind entries, direct
+
+  case is-same(sections.length, 0)
+    back ''
+
+  back lace toml-document-text(sections)
+
+task toml-is-table-array, mark private
+  take items, like list data
+  like boolean
+
+  case is-same(items.length, 0)
+    back false
+
+  walk items
+    take item
+
+    sift item
+      case hash
+        firm valid, true
+      miss
+        back false
+
+  back true
+
+task collect-toml-table, mark private
+  take entries, like list data-entry
+  take prefix, like text
+  take sections, like list toml-section-view
+
+  firm direct-entries
+    like list toml-entry-view
+    make list
+  firm sub-tables
+    like list data-entry
+    make list
+  firm array-tables
+    like list data-entry
+    make list
+
+  walk entries
+    take entry
+
+    sift entry.base
+      case hash
+        sub-tables.push(entry)
+
+      case array
+        take list
+
+        fork
+          case toml-is-table-array(list)
+            array-tables.push(entry)
+          miss
+            direct-entries.push
+              make toml-entry-view
+                bind key, toml-format-key(entry.name)
+                bind value, toml-format-inline(entry.base)
+
+      case blank
+        firm skipped, 0
+
+      miss
+        direct-entries.push
+          make toml-entry-view
+            bind key, toml-format-key(entry.name)
+            bind value, toml-format-inline(entry.base)
+
+  fork
+    case is-absent(prefix)
+      case is-above(direct-entries.length, 0)
+        sections.push
+          make toml-section-view
+            bind header, ''
+            bind array-table, false
+            bind entries, direct-entries
+    miss
+      case
+        or
+          is-above(direct-entries.length, 0)
+          and(is-same(sub-tables.length, 0), is-same(array-tables.length, 0))
+
+        sections.push
+          make toml-section-view
+            bind header, prefix
+            bind array-table, false
+            bind entries, direct-entries
+
+  walk sub-tables
+    take sub-table
+
+    firm sub-label, toml-format-key(sub-table.name)
+    firm child-prefix
+      fork
+        case is-present(prefix)
+          '{prefix}.{sub-label}'
+        miss
+          sub-label
+
+    sift sub-table.base
+      case hash
+        take child-entries
+        collect-toml-table
+          bind entries, child-entries
+          bind prefix, child-prefix
+          bind sections
+      miss
+        firm ignored, 0
+
+  walk array-tables
+    take array-entry
+
+    firm key-label, toml-format-key(array-entry.name)
+    firm array-prefix
+      fork
+        case is-present(prefix)
+          '{prefix}.{key-label}'
+        miss
+          key-label
+
+    sift array-entry.base
+      case array
+        take items
+
+        walk items
+          take item
+
+          sift item
+            case hash
+              take item-entries
+              collect-toml-array-table-item
+                bind entries, item-entries
+                bind array-prefix
+                bind sections
+            miss
+              firm ignored, 0
+      miss
+        firm ignored, 0
+
+task collect-toml-array-table-item, mark private
+  take entries, like list data-entry
+  take array-prefix, like text
+  take sections, like list toml-section-view
+
+  firm direct-entries
+    like list toml-entry-view
+    make list
+  firm sub-tables
+    like list data-entry
+    make list
+  firm nested-arrays
+    like list data-entry
+    make list
+
+  walk entries
+    take entry
+
+    sift entry.base
+      case hash
+        sub-tables.push(entry)
+
+      case array
+        take list
+
+        fork
+          case toml-is-table-array(list)
+            nested-arrays.push(entry)
+          miss
+            direct-entries.push
+              make toml-entry-view
+                bind key, toml-format-key(entry.name)
+                bind value, toml-format-inline(entry.base)
+
+      case blank
+        firm skipped, 0
+
+      miss
+        direct-entries.push
+          make toml-entry-view
+            bind key, toml-format-key(entry.name)
+            bind value, toml-format-inline(entry.base)
+
+  sections.push
+    make toml-section-view
+      bind header, array-prefix
+      bind array-table, true
+      bind entries, direct-entries
+
+  walk sub-tables
+    take sub-table
+
+    firm child-prefix, '{array-prefix}.{toml-format-key(sub-table.name)}'
+
+    sift sub-table.base
+      case hash
+        take child-entries
+        collect-toml-table
+          bind entries, child-entries
+          bind prefix, child-prefix
+          bind sections
+      miss
+        firm ignored, 0
+
+  walk nested-arrays
+    take nested-entry
+
+    firm nested-prefix, '{array-prefix}.{toml-format-key(nested-entry.name)}'
+
+    sift nested-entry.base
+      case array
+        take items
+
+        walk items
+          take item
+
+          sift item
+            case hash
+              take item-entries
+              collect-toml-array-table-item
+                bind entries, item-entries
+                bind array-prefix, nested-prefix
+                bind sections
+            miss
+              firm ignored, 0
+      miss
+        firm ignored, 0
+
+task toml-format-inline, mark private
+  take value, like data
+  like text
+
+  sift value
+    case text
+      take content
+      back toml-quote-string(content)
+    case number
+      take whole
+      back integer-text(whole)
+    case decimal
+      take decimal-value
+      back plain-decimal(toml-format-json(from-number(decimal-value)))
+    case flag
+      take state
+
+      case state
+        back 'true'
+
+      back 'false'
+    case blank
+      back '""'
+    case graft
+      take name
+      back toml-quote-string(name)
+
+    case array
+      take items
+      firm parts
+        like list text
+        make list
+
+      walk items
+        take item
+
+        parts.push(toml-format-inline(item))
+
+      back lace toml-inline-array(parts)
+
+    case hash
+      take entries
+      firm pair-views
+        like list toml-entry-view
+        make list
+
+      walk entries
+        take entry
+
+        pair-views.push
+          make toml-entry-view
+            bind key, toml-format-key(entry.name)
+            bind value, toml-format-inline(entry.base)
+
+      back lace toml-inline-table-text(pair-views)
+
+task toml-format-key, mark private
+  take key, like text
+  like text
+
+  firm codes, to-runes(key)
+
+  case is-same(codes.length, 0)
+    back '""'
+
+  walk codes
+    take code
+
+    firm is-alpha
+      or
+        and(is-minimum(code, 65), is-maximum(code, 90))
+        and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-symbol, or(is-same(code, 45), is-same(code, 95))
+
+    case not(or(is-alpha, is-digit, is-symbol))
+      back toml-quote-string(key)
+
+  back key
+
+task toml-hex-nibble, mark private
+  take value, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  firm index, subtract(value, multiply(divide(value, 16), 16))
+
+  back rune-at(digits, index)
+
+task toml-escape-control, mark private
+  take code, like number
+  like text
+
+  firm high, divide(code, 16)
+  firm low, subtract(code, multiply(high, 16))
+
+  back '\\u00{toml-hex-nibble(high)}{toml-hex-nibble(low)}'
+
+task toml-quote-string, mark private
+  take value, like text
+  like text
+
+  firm pieces
+    like list text
+    make list
+
+  walk to-runes(value)
+    take code
+
+    fork
+      case is-same(code, 92)
+        pieces.push('\\\\')
+      case is-same(code, 34)
+        pieces.push('\\"')
+      case is-same(code, 8)
+        pieces.push('\\b')
+      case is-same(code, 12)
+        pieces.push('\\f')
+      case is-same(code, 10)
+        pieces.push('\\n')
+      case is-same(code, 13)
+        pieces.push('\\r')
+      case is-same(code, 9)
+        pieces.push('\\t')
+      case or(is-below(code, 32), is-same(code, 127))
+        pieces.push(toml-escape-control(code))
+      miss
+        pieces.push(rune-to-text(code))
+
+  back lace toml-quoted-text(pieces.join(''))

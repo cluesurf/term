@@ -1,0 +1,462 @@
+# Pillar 5: LSP and Parser Half-Typed Crash Fuzzer.
+#
+# Feeds step-by-step prefix truncations (`0..len`) of complex real
+# `.term` constructs (`form`, `task`, `sift`, `lace`, `mine`/`mint`,
+# `hook`, `hold`/`rule`/`show`), plus malformed inputs (unclosed
+# strings, broken indentation, tabs, CRLF, UTF-8 BOM, astral Unicode,
+# NUL/BiDi bytes), into `parse`, `parse-tolerant`, compiler `analyze`,
+# LSP `analyze`, `decode-file-uri`, `encode-file-uri`, and
+# `resolve-config-root`.
+#
+# Hard invariants:
+# - 0 uncaught exceptions across every prefix and edge input
+# - 0 hangs and fast bounded wall-clock latency
+# - Exact URI UTF-8 round-trip and `base/role.term` root resolution
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains, name text-contains
+  find starts-with
+  find substring
+
+load @fate/base/text/unicode
+  find from-runes
+  find rune-count
+
+load @fate/base/time
+  find now-instant
+
+load @fate/compiler/analyzer
+  find analyze, name compiler-analyze
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+  find parse-tolerant
+
+load @fate/language-server/analysis
+  find analyze, name lsp-analyze
+  find source-document
+
+load @fate/language-server/uri
+  find decode-file-uri
+  find encode-file-uri
+  find resolve-config-root
+
+# ---- Shared Fuzz Helpers ----
+
+form snippet-case
+  link label, like text
+  link source, like text
+
+form prefix-fuzz-report
+  link total-prefixes, like number
+  link crash-count, like number
+  link elapsed-ms, like number
+  link failures, like list, like text
+
+task run-single-input-safely, mark private
+  take label, like text
+  take file-name, like text
+  take text-value, like text
+  take run-lsp-pass, like boolean
+  like text
+
+  # 1. Strict parser
+  fork
+    mark unsafe
+    firm parsed
+      parse
+        make token-source
+          bind file, file-name
+          bind text, text-value
+
+    firm ignored-count, parsed.diagnostics.length
+
+  halt take
+    take error
+    back '{label}: parse crashed ({error.note})'
+
+  # 2. Tolerant parser
+  fork
+    mark unsafe
+    firm tolerant
+      parse-tolerant
+        make token-source
+          bind file, file-name
+          bind text, text-value
+
+    firm ignored-tolerant, tolerant.diagnostics.length
+
+  halt take
+    take error
+    back '{label}: parse-tolerant crashed ({error.note})'
+
+  # 3. Compiler analyzer
+  fork
+    mark unsafe
+    firm analyzed
+      compiler-analyze
+        make token-source
+          bind file, file-name
+          bind text, text-value
+        void
+        true
+        void
+
+    firm ignored-diag, analyzed.diagnostics.length
+
+  halt take
+    take error
+    back '{label}: compiler analyze crashed ({error.note})'
+
+  # 4. LSP analyzer
+  case run-lsp-pass
+    fork
+      mark unsafe
+      firm lsp-result
+        lsp-analyze
+          make source-document
+            bind file, file-name
+            bind text, text-value
+          void
+
+      firm ignored-lsp, lsp-result.diagnostics.length
+
+    halt take
+      take error
+      back '{label}: lsp analyze crashed ({error.note})'
+
+  back ''
+
+task fuzz-snippet-prefixes, mark private
+  take snippets, like list, like snippet-case
+  take lsp-stride, like number
+  like prefix-fuzz-report
+
+  firm started, now-instant()
+  flex total-prefixes, 0
+  flex crash-count, 0
+  flex failures, like list, like text
+    make list
+
+  walk snippets
+    take snippet
+
+    firm length-chars, snippet.source.length
+    flex prefix-end, 0
+
+    walk test
+      hook test, is-maximum(prefix-end, length-chars)
+      hook hold
+        firm sliced, substring(snippet.source, 0, prefix-end)
+        firm do-lsp
+          or
+            is-equal(prefix-end, length-chars)
+            is-equal(modulo(prefix-end, lsp-stride), 0)
+
+        firm failure
+          run-single-input-safely
+            '{snippet.label}@{prefix-end}'
+            'half-{snippet.label}.term'
+            sliced
+            do-lsp
+
+        case is-present(failure)
+          save crash-count, add(crash-count, 1)
+          failures.push(failure)
+
+        save total-prefixes, add(total-prefixes, 1)
+        save prefix-end, add(prefix-end, 1)
+
+  firm elapsed-ms, now-instant().difference(started).to-milliseconds()
+
+  back
+    make prefix-fuzz-report
+      bind total-prefixes, total-prefixes
+      bind crash-count, crash-count
+      bind elapsed-ms, elapsed-ms
+      bind failures, failures
+
+task push-snippet, mark private
+  take target, like list, like snippet-case
+  take label, like text
+  take source-text, like text
+  like void
+
+  target.push
+    make snippet-case
+      bind label, label
+      bind source, source-text
+
+# ---- Test 01: Prefix Truncation Fuzzer (0..len) Across All Major Term Constructs ----
+
+test '01 step-by-step prefix truncations (0..len) across form, task, sift, lace, mine, hook, and hold have 0 exceptions and bounded latency'
+  flex snippets, like list, like snippet-case
+    make list
+
+  firm form-and-mold-snippet
+    role fate
+      form service-node, mark shared
+        link host, like text
+        link port, like number, fall 443
+
+      mold secure-node, like service-node
+        mark shared
+        bind port, 8443
+
+  firm task-and-control-snippet
+    role fate
+      task sum-bounded
+        take limit, like number
+        like number
+
+        flex total, 0
+        flex step, 0
+
+        walk case, is-below(step, limit)
+          fork
+            case is-equal(modulo(step, 2), 0)
+              save total, add(total, step)
+            miss
+              save total, add(total, 1)
+          save step, add(step, 1)
+
+        back total
+
+  firm sift-snippet
+    role fate
+      form packet
+        case ping
+          link id, like number
+        case data
+          link body, like text
+
+      task packet-size
+        take item, like packet
+        like number
+
+        sift item
+          case ping
+            take id
+            back id
+          case data
+            take body
+            back body.length
+
+  firm lace-snippet
+    role fate
+      lace header-bytes, mark bytes
+        take version, like number
+        u8 0x54
+        u16-be version
+
+  firm mine-mint-snippet
+    role fate
+      mine ident
+        take @/[a-z]+/
+
+      mint ident, like text
+        make text
+
+  firm hook-cli-snippet
+    role fate
+      hook tool
+        take format
+          like text
+          take json
+          take line
+          fall 'line'
+
+        hook build
+          slot target
+            like text
+            need true
+
+  firm hold-proof-snippet
+    role fate
+      rule add-zero-right
+        take x, like integer
+        hold
+          is-equal(add(x, 0), x)
+        show
+          simplify
+
+  push-snippet(snippets, 'form-mold', form-and-mold-snippet)
+  push-snippet(snippets, 'task-control', task-and-control-snippet)
+  push-snippet(snippets, 'sift', sift-snippet)
+  push-snippet(snippets, 'lace', lace-snippet)
+  push-snippet(snippets, 'mine-mint', mine-mint-snippet)
+  push-snippet(snippets, 'hook-cli', hook-cli-snippet)
+  push-snippet(snippets, 'hold-proof', hold-proof-snippet)
+
+  # Every single prefix `0..len` runs through parse + parse-tolerant + compiler analyze,
+  # and every 8th prefix plus full length also runs full LSP analyze
+  firm report, fuzz-snippet-prefixes(snippets, 8)
+
+  want, is-minimum(report.total-prefixes, 800)
+  want, is-equal(report.crash-count, 0)
+  want, is-absent(report.failures.join(' | '))
+  want, is-below(report.elapsed-ms, 15000)
+
+# ---- Test 02: Malformed Strings, Indentation, Tabs, CRLF, BOM, and Astral Unicode ----
+
+test '02 malformed edge inputs (unclosed strings, broken indentation, tabs, CRLF, UTF-8 BOM, astral Unicode, NUL, BiDi) never crash parse or analyze'
+  firm bom, from-runes(make list, 65279)
+  firm nul, from-runes(make list, 0)
+  firm bidi, from-runes(make list, 8238)
+
+  flex edge-cases, like list, like snippet-case
+    make list
+
+  push-snippet(edge-cases, 'empty', '')
+  push-snippet(edge-cases, 'unclosed-single-quote', 'task a\n  firm x, \'unclosed string \{interp\n')
+  push-snippet(edge-cases, 'unclosed-interpolation', 'task a\n  firm x, \'hello \{open\'\n')
+  push-snippet(edge-cases, 'broken-indent-jump', 'task odd\n          back 1\n   back 2\n       firm z, 3\n')
+  push-snippet(edge-cases, 'tabs-and-crlf', 'task mixed\r\n\tlike number\r\n  \tback add(1, 2\r\n')
+  push-snippet(edge-cases, 'bom-half-typed', '{bom}task bom-half\n  take x, like\n  firm sym, \'ℤ🚀\'\n')
+  push-snippet(edge-cases, 'astral-broken', 'task ℤ-test\n  firm label, \'🚀ℤ\'\n  sift label\n    case \'ℤ\n')
+  push-snippet(edge-cases, 'nul-and-bidi', 'task bad{nul}id\n  firm s, \'safe{bidi}evil\'\n  back s\n')
+  push-snippet(edge-cases, 'dangling-commas', ',,, task , , (\n  take , like\n  bind , , \n')
+  push-snippet(edge-cases, 'malformed-mine-regex', 'mine bad\n  take @/[unclosed-char-class\n')
+  push-snippet(edge-cases, 'malformed-lace-unclosed', 'lace broken, mark bytes\n  take x, like\n  u8 0x\n')
+  push-snippet(edge-cases, 'crlf-bom-comment-only', '{bom}# first line\r\n# second line ℤ🚀\r\n')
+
+  firm report, fuzz-snippet-prefixes(edge-cases, 4)
+
+  want, is-minimum(report.total-prefixes, 400)
+  want, is-equal(report.crash-count, 0)
+  want, is-absent(report.failures.join(' | '))
+  want, is-below(report.elapsed-ms, 10000)
+
+# ---- Test 03: URI Encode/Decode Fuzz & Edge Cases ----
+
+test '03 decode-file-uri and encode-file-uri handle UTF-8 accents, #, ?, brackets, %253A, Windows drives, and truncated/malformed URIs with 0 crashes'
+  firm round-trip-paths
+    make list
+      '/workspace/simple/demo.term'
+      '/workspace/café/naïve.term'
+      '/workspace/dir #1?x=[id] %3A/demo.term'
+      '/workspace/東京/漢字 🚀 ℤ/file.term'
+      '/workspace/spaces and (parens) & +plus/base.term'
+
+  flex failures, like list, like text
+    make list
+
+  walk round-trip-paths
+    take original-path
+
+    fork
+      mark unsafe
+      firm encoded, encode-file-uri(original-path)
+      firm decoded, decode-file-uri(encoded)
+
+      case not(starts-with(encoded, 'file://'))
+        failures.push('missing file:// prefix for {original-path}')
+
+      case is-unequal(decoded, original-path)
+        failures.push('round-trip mismatch: {decoded} != {original-path}')
+
+    halt take
+      take error
+      failures.push('uri round-trip threw for {original-path}: {error.note}')
+
+  # Explicit special encodings and malformed escapes
+  firm tricky, '/tmp/café #1?x=[id] %3A/demo.term'
+  firm tricky-uri, encode-file-uri(tricky)
+
+  want, text-contains(tricky-uri, '%C3%A9')
+  want, text-contains(tricky-uri, '%23')
+  want, text-contains(tricky-uri, '%3F')
+  want, text-contains(tricky-uri, '%253A')
+  want, is-equal(decode-file-uri(tricky-uri), tricky)
+  want, is-equal(decode-file-uri('file:///tmp/bad%ZZname.term'), '/tmp/bad%ZZname.term')
+  want, is-equal(decode-file-uri('file:///C:/Projects/demo.term'), 'C:/Projects/demo.term')
+
+  # Prefix truncation fuzzing of tricky URIs (never throws on truncated %C3, %, file:, etc.)
+  firm malformed-uri-seeds
+    make list
+      tricky-uri
+      'file:///tmp/%E0%A4%A/broken%2/end%'
+      'file:///C%3A/caf%C3%A9/%ZZ/%'
+      'not-even-a-file-uri%FF%FE'
+
+  flex uri-checks, 0
+
+  walk malformed-uri-seeds
+    take seed-uri
+
+    flex prefix-len, 0
+
+    walk test
+      hook test, is-maximum(prefix-len, seed-uri.length)
+      hook hold
+        firm piece, substring(seed-uri, 0, prefix-len)
+
+        fork
+          mark unsafe
+          firm dec, decode-file-uri(piece)
+          firm enc, encode-file-uri(piece)
+          firm ignored-total, add(dec.length, enc.length)
+
+        halt take
+          take error
+          failures.push('uri fuzz threw on "{piece}": {error.note}')
+
+        save uri-checks, add(uri-checks, 1)
+        save prefix-len, add(prefix-len, 1)
+
+  want, is-minimum(uri-checks, 120)
+  want, is-absent(failures.join(' | '))
+
+# ---- Test 04: resolve-config-root Edge Cases & Prefix Fuzzing ----
+
+test '04 resolve-config-root resolves base/role.term, base/role.tree, deck.term, Unicode roots, and adversarial prefixes with 0 crashes'
+  want, is-equal(resolve-config-root('/repo/pkg/base/role.term'), '/repo/pkg')
+  want, is-equal(resolve-config-root('/repo/pkg/base/role.tree'), '/repo/pkg')
+  want, is-equal(resolve-config-root('/repo/pkg/deck.term'), '/repo/pkg')
+  want, is-equal(resolve-config-root('/repo/pkg/deck.tree'), '/repo/pkg')
+  want, is-equal(resolve-config-root('/repo/café 🚀/base/role.term'), '/repo/café 🚀')
+  want, is-equal(resolve-config-root('/repo/nested/sub/role.term'), '/repo/nested/sub')
+
+  firm root-seeds
+    make list
+      '/repo/pkg/base/role.term'
+      '/repo/café #1/base/role.tree'
+      'base/role.term'
+      '/'
+      ''
+
+  flex failures, like list, like text
+    make list
+
+  flex root-checks, 0
+
+  walk root-seeds
+    take path-seed
+
+    flex prefix-len, 0
+
+    walk test
+      hook test, is-maximum(prefix-len, path-seed.length)
+      hook hold
+        firm piece, substring(path-seed, 0, prefix-len)
+
+        fork
+          mark unsafe
+          firm resolved, resolve-config-root(piece)
+          firm ignored-len, resolved.length
+
+        halt take
+          take error
+          failures.push('resolve-config-root threw on "{piece}": {error.note}')
+
+        save root-checks, add(root-checks, 1)
+        save prefix-len, add(prefix-len, 1)
+
+  want, is-minimum(root-checks, 60)
+  want, is-absent(failures.join(' | '))

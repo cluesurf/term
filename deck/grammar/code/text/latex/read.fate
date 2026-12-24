@@ -1,0 +1,5779 @@
+# The LaTeX reader: LaTeX math to the tree of ./form.term, the
+# same tree KaTeX's parser builds. Three layers, as TeX and KaTeX
+# have them:
+#
+# ./lex.term the source as tokens, by running the grammar
+# (./mine.term); every character is read there
+#   ./gullet.term   macros expanded, KaTeX's src/MacroExpander.ts
+# this file tokens to the tree, KaTeX's src/Parser.ts, its
+# function handlers (src/functions/) and its
+#                   environments (src/environments/), each ported as KaTeX writes it
+#
+# What a command takes, how many arguments and of which kind, is
+# the command table's (./table.term, from KaTeX's registries),
+# never this file's. KaTeX's own regular expressions over an
+# argument's text (a size, a color, a number, an attribute list)
+# are rules of the grammar here, run on that text.
+#
+# Reading stops at the first mistake and says where it is, as
+# KaTeX's ParseError does. A command KaTeX gates behind `trust`
+# (`\href`, `\url`, `\includegraphics`, `\htmlClass` and the
+# rest) is read as KaTeX reads it when trusted: whether to show
+# it is the renderer's to decide, not the reader's.
+# Browser-safe.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find starts-with
+  find contains
+  find substring
+  find last-index-of
+  find trim
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/base/text/number
+  find parse-float
+  find parse-integer
+
+load ./generated/compiled
+  find run-latex-grammar
+  find latex-match
+  find latex-match-text
+  find latex-match-named
+  find latex-matches-named
+
+load ./form
+  find latex-node
+  find latex-measure
+  find latex-column
+  find latex-row-tag
+  find latex-attribute
+  find latex-problem
+  find latex-options
+  find latex-macro
+  find latex-read
+  find latex-strict
+  find latex-warning
+  find latex-place
+
+load ./lex
+  find latex-mistake
+  find latex-table
+  find latex-token
+  find latex-function
+  find latex-report
+  find make-latex-table
+  find make-latex-lexer
+  find set-url
+  find token-at
+  find report-strict
+  find is-strict
+  find place-of
+
+load ./gullet
+  find latex-definition
+  find latex-gullet
+  find make-latex-gullet
+  find refuse
+  find begin-group
+  find end-group
+  find end-groups
+  find set-macro
+  find macro-of
+  find has-tag
+  find future
+  find pop-token
+  find push-token
+  find push-tokens
+  find consume-spaces
+  find scan-argument
+  find consume-argument
+  find expand-next-token
+  find expand-tokens
+  find expand-macro-text
+  find is-expandable
+
+# the parser's state, KaTeX's `Parser`
+form latex-parser, mark shared
+  link table, like latex-table
+  link gullet, like latex-gullet
+  link options, like latex-options
+  link mode, like text
+  link depth, like number
+  link next, like maybe, like latex-token
+  # where the last token taken ended, which is where a node
+  # built from what was read ends
+  link last-end, like number
+
+# a function's arguments as KaTeX's `parseArguments` hands them
+# over: the ordinary ones, and an optional one per place, none
+# where it was left out
+form latex-arguments
+  link values, like list, like latex-node
+  link options, like list, like maybe, like latex-node
+
+# what every node has: KaTeX's type for it, where it stands, and
+# its mode
+form latex-facts
+  link type, like text
+  link at, like number
+  link end, like number
+  link mode, like text
+
+# ---- reading ----
+# The options KaTeX starts from: inline math, equation numbers
+# on the right, 1000 expansions, no macros, and a warning kept
+# for input LaTeX would refuse
+task latex-defaults
+  like latex-options
+
+  back
+    make latex-options
+      bind display, false
+      bind leqno, false
+      bind max-expand, 1000
+      bind color-is-text-color, false
+      bind macros, make list
+      bind strict, make warn
+
+# Read LaTeX math with KaTeX's tables, made once by
+# `make-latex-table` and shared by every reading
+task read-latex
+  take source, like text
+  take table, like latex-table
+  take options, like latex-options
+  like latex-read
+
+  firm report
+    make latex-report
+      bind strict, options.strict
+      bind warnings, make list
+
+  fork
+    mark unsafe
+    flex nodes, parse-tree(source, table, options, report)
+    back
+      make latex-read
+        bind nodes, make some, nodes
+        bind problem, make none
+        bind warnings, report.warnings
+
+  halt take
+    take error
+
+    sift error
+      case latex-mistake
+        firm problem
+          make latex-problem
+            bind at, at
+            bind end, end
+            bind message, reason
+
+        back
+          make latex-read
+            bind nodes, make none
+            bind problem, make some, problem
+            bind warnings, report.warnings
+
+      miss
+        firm problem
+          make latex-problem
+            bind at, 0
+            bind end, 0
+            bind message, 'the reader failed: {error.note}'
+
+        back
+          make latex-read
+            bind nodes, make none
+            bind problem, make some, problem
+            bind warnings, report.warnings
+
+# Read LaTeX math with KaTeX's defaults, the tables made for
+# this one reading
+task read-latex-text
+  take source, like text
+  like latex-read
+
+  back read-latex(source, make-latex-table(), latex-defaults())
+
+# KaTeX's `parseTree`: the source read whole, and wrapped in its
+# `\tag` when it gave one
+task parse-tree
+  take source, like text
+  take table, like latex-table
+  take options, like latex-options
+  take report, like latex-report
+  like list, like latex-node
+
+  firm lexer, make-latex-lexer(table, source, report)
+  firm g, make-latex-gullet(lexer, options.max-expand)
+
+  walk options.macros
+    take one
+    firm definition, make definition-text, bind body, one.expansion
+
+    set-macro g
+      one.name
+      make some, definition
+      false
+
+  firm p
+    make latex-parser
+      bind table, table
+      bind gullet, g
+      bind options, options
+      bind mode, 'math'
+      bind depth, 0
+      bind next, make none
+      bind last-end, 0
+  firm tree, parse(p)
+
+  case has-tag(g)
+    case not(options.display)
+      refuse(token-at('EOF', 0, 0), '\\tag works only in display equations')
+
+    flex tag-tokens, make list
+
+    tag-tokens.push(token-at('\\df@tag', 0, 0))
+
+    firm tag, subparse(p, tag-tokens)
+    flex wrapped, make list
+
+    wrapped.push(make-tag(tree, tag))
+    back wrapped
+
+  back tree
+
+task make-tag, mark private
+  take body, like list, like latex-node
+  take tag, like list, like latex-node
+  like latex-node
+
+  back
+    make latex-tag
+      bind at, 0
+      bind end, 0
+      bind mode, 'text'
+      bind body, body
+      bind tag, tag
+
+# KaTeX's `Parser.parse`
+task parse
+  take p, like latex-parser
+  like list, like latex-node
+
+  begin-group(p.gullet)
+
+  case p.options.color-is-text-color
+    firm alias, make definition-text, bind body, '\\textcolor'
+
+    set-macro p.gullet
+      '\\color'
+      make some, alias
+      false
+
+  # each reading has a gullet of its own, so nothing a mistake
+  # leaves open outlives it, and KaTeX's `finally` that closes
+  # the groups has nothing to protect
+  flex body, parse-expression(p, false, '')
+
+  expect(p, 'EOF', true)
+  end-group(p.gullet)
+
+  back body
+
+# KaTeX's `subparse`: tokens, in reverse order, read on their
+# own, then the parser back where it was
+task subparse
+  take p, like latex-parser
+  take tokens, like list, like latex-token
+  like list, like latex-node
+
+  firm old, p.next
+
+  consume(p)
+  push-token(p.gullet, token-at('\}', 0, 0))
+  push-tokens(p.gullet, tokens)
+
+  flex body, parse-expression(p, false, '')
+
+  expect(p, '\}', true)
+
+  save p.next, old
+  back body
+
+# ---- tokens ----
+task fetch
+  take p, like latex-parser
+  like latex-token
+
+  sift p.next
+    case some
+      take token
+      back token
+    case none
+      firm token, expand-next-token(p.gullet)
+      save p.next, make some, token
+
+      back token
+
+task consume
+  take p, like latex-parser
+
+  sift p.next
+    case some
+      take token
+
+      case is-above(token.end, p.last-end)
+        save p.last-end, token.end
+    case none
+      firm nothing, 0
+
+  save p.next, make none
+
+task expect
+  take p, like latex-parser
+  take text, like text
+  take take-it, like boolean
+
+  flex next, fetch(p)
+
+  case is-unequal(next.text, text)
+    refuse(next, 'Expected \'{text}\', got \'{next.text}\'')
+
+  case take-it
+    consume(p)
+
+task switch-mode
+  take p, like latex-parser
+  take mode, like text
+
+  save p.mode, mode
+  save p.gullet.mode, mode
+
+task consume-parser-spaces
+  take p, like latex-parser
+
+  walk case, is-equal(fetch(p).text, ' ')
+    consume(p)
+
+task fail
+  take p, like latex-parser
+  take reason, like text
+
+  refuse(fetch(p), reason)
+
+# input LaTeX would refuse, reported as `strict` says, at
+# `place` or, where KaTeX names none, where the reading stands
+task report-nonstrict
+  take p, like latex-parser
+  take code, like text
+  take message, like text
+  take place, like maybe, like latex-place
+
+  report-strict(p.gullet.lexer.report, code, message, place, p.last-end)
+
+# ---- expressions ----
+task is-end-of-expression, mark private
+  take text, like text
+  like boolean
+
+  back
+    or
+      is-equal(text, '\}')
+      is-equal(text, '\\endgroup')
+      is-equal(text, '\\end')
+      is-equal(text, '\\right')
+      is-equal(text, '&')
+
+# KaTeX's `parseExpression`: atoms until one ends it. `break-on`
+# is the token that ends it too, `<>` for none, and
+# `break-on-infix` ends it at an infix command such as `\over`
+task parse-expression
+  take p, like latex-parser
+  take break-on-infix, like boolean
+  take break-on, like text
+  like list, like latex-node
+
+  flex body, make list
+
+  walk case, true
+    case is-equal(p.mode, 'math')
+      consume-parser-spaces(p)
+
+    firm lex, fetch(p)
+
+    case is-end-of-expression(lex.text)
+      halt
+    case
+      and
+        is-present(break-on)
+        is-equal(lex.text, break-on)
+
+      halt
+    case and(break-on-infix, is-infix(p, lex.text))
+      halt
+
+    sift parse-atom(p, break-on)
+      case none
+        halt
+      case some
+        take atom
+
+        case is-equal(type-of(atom), 'internal')
+          turn next
+
+        body.push(atom)
+
+  case is-equal(p.mode, 'text')
+    save body, form-ligatures(body)
+
+  back handle-infix-nodes(p, body)
+
+task is-infix, mark private
+  take p, like latex-parser
+  take name, like text
+  like boolean
+
+  case p.table.functions.has(name)
+    back p.table.functions.get(name).infix
+
+  back false
+
+# KaTeX's `handleInfixNodes`: `a \over b` is `\frac{a}{b}`, and
+# a group holds one infix command at most
+task handle-infix-nodes
+  take p, like latex-parser
+  take body, like list, like latex-node
+  like list, like latex-node
+
+  flex over, -1
+  flex replace, ''
+  flex k, 0
+
+  walk body
+    take node
+
+    sift node
+      case latex-infix
+        take at
+        take end
+        take replace-with
+
+        case is-unequal(over, -1)
+          refuse(token-at('', at, end), 'only one infix operator per group')
+
+        save over, k
+        save replace, replace-with
+
+      miss firm nothing, 0
+
+    save k, add(k, 1)
+
+  case is-equal(over, -1)
+    back body
+
+  firm numer-body, body.slice(0, over)
+  firm denom-body, body.slice(add(over, 1), body.length)
+  firm numer, group-of(p, numer-body)
+  firm denom, group-of(p, denom-body)
+  flex values, make list
+
+  fork
+    case is-equal(replace, '\\\\abovefrac')
+      values.push(numer)
+      values.push(get(body, over))
+      values.push(denom)
+    miss
+      values.push(numer)
+      values.push(denom)
+
+  flex out, make list
+
+  out.push
+    call-function p
+      replace
+      values
+      make list
+      token-of(get(body, over))
+      ''
+
+  back out
+
+# a body as one group: the group itself when it is one, else a
+# new one around it
+task group-of, mark private
+  take p, like latex-parser
+  take body, like list, like latex-node
+  like latex-node
+
+  case is-equal(body.length, 1)
+    firm only, get(body, 0)
+
+    case is-equal(type-of(only), 'ordgroup')
+      back only
+
+  back
+    make latex-group
+      bind at, span-at(body)
+      bind end, span-end(body)
+      bind mode, p.mode
+      bind body, body
+      bind semisimple, make none
+
+# KaTeX's `handleSupSubscript`
+task handle-scripts
+  take p, like latex-parser
+  take name, like text
+  like latex-node
+
+  flex symbol, fetch(p)
+
+  consume(p)
+  consume-parser-spaces(p)
+
+  walk case, true
+    sift parse-group(p, name, '')
+      case none
+        refuse(symbol, 'Expected group after \'{symbol.text}\'')
+      case some
+        take group
+
+        case is-unequal(type-of(group), 'internal')
+          back group
+
+  back group-of(p, make list)
+
+# KaTeX's `parseAtom`: a group, and the superscripts,
+# subscripts, primes and limit controls after it
+task parse-atom
+  take p, like latex-parser
+  take break-on, like text
+  like maybe, like latex-node
+
+  flex base, parse-group(p, 'atom', break-on)
+
+  sift base
+    case some
+      take known
+
+      case is-equal(type-of(known), 'internal')
+        back base
+    case none
+      firm nothing, 0
+
+  case is-equal(p.mode, 'text')
+    back base
+
+  flex sup, make none
+  flex sub, make none
+
+  walk case, true
+    consume-parser-spaces(p)
+
+    firm lex, fetch(p)
+
+    case
+      or
+        is-equal(lex.text, '\\limits')
+        is-equal(lex.text, '\\nolimits')
+
+      save base, limit-control(base, is-equal(lex.text, '\\limits'), lex)
+
+      consume(p)
+      turn next
+
+    case is-equal(lex.text, '^')
+      case is-some-node(sup)
+        refuse(lex, 'Double superscript')
+
+      flex found, handle-scripts(p, 'superscript')
+      save sup, make some, found
+
+      turn next
+
+    case is-equal(lex.text, '_')
+      case is-some-node(sub)
+        refuse(lex, 'Double subscript')
+
+      flex found, handle-scripts(p, 'subscript')
+      save sub, make some, found
+
+      turn next
+
+    case is-equal(lex.text, '\'')
+      case is-some-node(sup)
+        refuse(lex, 'Double superscript')
+
+      flex primes, make list
+
+      primes.push(prime-at(p, lex))
+      consume(p)
+
+      walk case, is-equal(fetch(p).text, '\'')
+        primes.push(prime-at(p, fetch(p)))
+        consume(p)
+
+      case is-equal(fetch(p).text, '^')
+        primes.push(handle-scripts(p, 'superscript'))
+
+      firm primed
+        make latex-group
+          bind at, lex.at
+          bind end, p.last-end
+          bind mode, p.mode
+          bind body, primes
+          bind semisimple, make none
+      save sup, make some, primed
+
+      turn next
+
+    case p.table.scripts.has(lex.text)
+      firm first, p.table.scripts.get(lex.text)
+      flex tokens, make list
+
+      tokens.push(token-at(first.value, lex.at, lex.end))
+      consume(p)
+
+      walk case, true
+        flex next, fetch(p)
+
+        case not(p.table.scripts.has(next.text))
+          halt
+
+        firm more, p.table.scripts.get(next.text)
+
+        case is-unequal(more.sub, first.sub)
+          halt
+
+        tokens.unshift(token-at(more.value, next.at, next.end))
+        consume(p)
+
+      firm inner, subparse(p, tokens)
+      firm scripted
+        make latex-group
+          bind at, lex.at
+          bind end, p.last-end
+          bind mode, 'math'
+          bind body, inner
+          bind semisimple, make none
+
+      fork
+        case first.sub
+          save sub, make some, scripted
+        miss
+          save sup, make some, scripted
+
+      turn next
+
+    halt
+
+  case
+    and
+      not(is-some-node(sup))
+      not(is-some-node(sub))
+
+    back base
+
+  flex at, p.last-end
+
+  sift base
+    case some
+      take known
+      save at, facts-of(known).at
+    case none
+      firm nothing, 0
+
+  firm scripts
+    make latex-scripts
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind base, base
+      bind sup, sup
+      bind sub, sub
+
+  back make some, scripts
+
+task prime-at, mark private
+  take p, like latex-parser
+  take token, like latex-token
+  like latex-node
+
+  back
+    make latex-text-ord
+      bind at, token.at
+      bind end, token.end
+      bind mode, p.mode
+      bind text, '\\prime'
+
+# `\limits` and `\nolimits` after an operator
+task limit-control, mark private
+  take base, like maybe, like latex-node
+  take wanted, like boolean
+  take token, like latex-token
+  like maybe, like latex-node
+
+  sift base
+    case some
+      take known
+
+      sift known
+        case latex-op
+          firm changed
+            make latex-op
+              bind at, at
+              bind end, end
+              bind mode, mode
+              bind limits, wanted
+              bind always-handle-sup-sub, make some, true
+              bind suppress-base-shift, suppress-base-shift
+              bind parent-is-sup-sub, parent-is-sup-sub
+              bind symbol, symbol
+              bind name, name
+              bind body, body
+
+          back make some, changed
+
+        case latex-operator-name
+          case always-handle-sup-sub
+            firm changed
+              make latex-operator-name
+                bind at, at
+                bind end, end
+                bind mode, mode
+                bind body, body
+                bind always-handle-sup-sub, always-handle-sup-sub
+                bind limits, wanted
+                bind parent-is-sup-sub, parent-is-sup-sub
+
+            back make some, changed
+
+          back base
+
+        miss firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  refuse(token, 'Limit controls must follow a math operator')
+  back base
+
+task is-some-node
+  take value, like maybe, like latex-node
+  like boolean
+
+  sift value
+    case some
+      back true
+    case none
+      back false
+
+# KaTeX's `parseFunction`: a command the table names, its
+# arguments read, and its handler run. None when the next token
+# names no function
+task parse-function
+  take p, like latex-parser
+  take break-on, like text
+  take name, like text
+  like maybe, like latex-node
+
+  firm token, fetch(p)
+  flex func, token.text
+
+  case not(p.table.functions.has(func))
+    back make none
+
+  firm spec, p.table.functions.get(func)
+
+  consume(p)
+
+  case
+    and
+      is-present(name)
+      is-unequal(name, 'atom')
+      not(spec.in-argument)
+
+    refuse(token, 'Got function \'{func}\' with no arguments as {name}')
+
+  case and(is-equal(p.mode, 'text'), not(spec.in-text))
+    refuse(token, 'Can\'t use function \'{func}\' in text mode')
+
+  case and(is-equal(p.mode, 'math'), not(spec.in-math))
+    refuse(token, 'Can\'t use function \'{func}\' in math mode')
+
+  firm arguments, parse-arguments(p, func, spec)
+  flex node
+    call-function(p, func, arguments.values, arguments.options, token, break-on)
+
+  back make some, node
+
+# KaTeX's `callFunction`: the handler the table names for the
+# function, with its arguments
+task call-function
+  take p, like latex-parser
+  take name, like text
+  take values, like list, like latex-node
+  take options, like list, like maybe, like latex-node
+  take token, like latex-token
+  take break-on, like text
+  like latex-node
+
+  case not(p.table.functions.has(name))
+    refuse(token, 'No function handler for {name}')
+
+  firm spec, p.table.functions.get(name)
+  back handle(p, spec.handler, name, values, options, token, break-on)
+
+# KaTeX's `parseArguments`, for a function or an environment
+task parse-arguments
+  take p, like latex-parser
+  take func, like text
+  take spec, like latex-function
+  like latex-arguments
+
+  flex values, make list
+  flex options, make list
+  flex total, add(spec.arguments, spec.optional)
+  flex i, 0
+
+  walk case, is-below(i, total)
+    flex type, ''
+
+    case is-below(i, spec.argument-types.length)
+      save type, get(spec.argument-types, i)
+
+    firm optional, is-below(i, spec.optional)
+
+    case and(spec.primitive, is-absent(type))
+      save type, 'primitive'
+
+    # `\sqrt` reads a primitive argument when it was given no
+    # optional one
+    case
+      and
+        is-equal(spec.handler, 'sqrt')
+        is-equal(i, 1)
+        not(is-some-node(get(options, 0)))
+
+      save type, 'primitive'
+
+    firm arg, parse-group-of-type(p, 'argument to \'{func}\'', type, optional)
+
+    fork
+      case optional
+        options.push(arg)
+      miss
+        sift arg
+          case some
+            take known
+            values.push(known)
+          case none
+            fail(p, 'Null argument, please report this as a bug')
+
+    save i, add(i, 1)
+
+  back
+    make latex-arguments
+      bind values, values
+      bind options, options
+
+# KaTeX's `parseGroupOfType`
+task parse-group-of-type
+  take p, like latex-parser
+  take name, like text
+  take type, like text
+  take optional, like boolean
+  like maybe, like latex-node
+
+  case is-equal(type, 'color')
+    back parse-color-group(p, optional)
+  case is-equal(type, 'size')
+    back parse-size-group(p, optional)
+  case is-equal(type, 'url')
+    back parse-url-group(p, optional)
+  case
+    or
+      is-equal(type, 'math')
+      is-equal(type, 'text')
+
+    back parse-argument-group(p, optional, type)
+
+  case is-equal(type, 'hbox')
+    sift parse-argument-group(p, optional, 'text')
+      case some
+        take group
+        firm facts, facts-of(group)
+        flex body, make list
+
+        body.push(group)
+
+        firm styled
+          make latex-styling
+            bind at, facts.at
+            bind end, facts.end
+            bind mode, facts.mode
+            bind style, 'text'
+            bind reset-font, make some, true
+            bind body, body
+
+        back make some, styled
+
+      case none
+        back make none
+
+  case is-equal(type, 'raw')
+    sift parse-string-group(p, optional)
+      case some
+        take token
+        firm raw
+          make latex-raw
+            bind at, token.at
+            bind end, token.end
+            bind mode, 'text'
+            bind value, token.text
+
+        back make some, raw
+
+      case none
+        back make none
+
+  case is-equal(type, 'primitive')
+    case optional
+      fail(p, 'A primitive argument cannot be optional')
+
+    firm group, parse-group(p, name, '')
+
+    sift group
+      case none
+        fail(p, 'Expected group as {name}')
+      case some
+        firm nothing, 0
+
+    back group
+
+  case
+    or
+      is-equal(type, 'original')
+      is-absent(type)
+
+    back parse-argument-group(p, optional, '')
+
+  fail(p, 'Unknown group type as {name}')
+  back make none
+
+# KaTeX's `parseStringGroup`: an argument's tokens, expanded, as
+# one text
+task parse-string-group
+  take p, like latex-parser
+  take optional, like boolean
+  like maybe, like latex-token
+
+  sift scan-argument(p.gullet, optional)
+    case none
+      back make none
+
+    case some
+      take argument
+      flex texts, make list
+
+      walk case, is-unequal(fetch(p).text, 'EOF')
+        texts.push(fetch(p).text)
+        consume(p)
+
+      consume(p)
+
+      firm out, argument
+      save out.text, join(texts, '')
+
+      back make some, out
+
+# KaTeX's `parseRegexGroup` for a size written without braces:
+# the longest run of tokens whose text the grammar's `size-text`
+# still reads whole
+task parse-size-run
+  take p, like latex-parser
+  like latex-token
+
+  firm first, fetch(p)
+
+  flex text, ''
+  flex end, first.end
+
+  walk case, true
+    flex next, fetch(p)
+
+    case is-equal(next.text, 'EOF')
+      halt
+
+    firm longer, '{text}{next.text}'
+
+    case not(run-latex-grammar('size-text', longer).ok)
+      halt
+
+    save text, longer
+    save end, next.end
+
+    consume(p)
+
+  case is-absent(text)
+    refuse(first, 'Invalid size: \'{first.text}\'')
+
+  firm out, token-at(text, first.at, end)
+  back out
+
+# KaTeX's `parseColorGroup`: `#f00`, `#ff0000`, `ff0000` (read
+# as `#ff0000`) or a name
+task parse-color-group
+  take p, like latex-parser
+  take optional, like boolean
+  like maybe, like latex-node
+
+  sift parse-string-group(p, optional)
+    case none
+      back make none
+
+    case some
+      take res
+      firm outcome, run-latex-grammar('color-text', res.text)
+
+      case not(outcome.ok)
+        refuse(res, 'Invalid color: \'{res.text}\'')
+
+      flex color, res.text
+
+      sift outcome.match
+        case some
+          take found
+
+          case is-some-match(latex-match-named(found, 'hex-color'))
+            save color, '#{res.text}'
+        case none
+          firm nothing, 0
+
+      flex node
+        make latex-color-token
+          bind at, res.at
+          bind end, res.end
+          bind mode, p.mode
+          bind color, color
+
+      back make some, node
+
+task is-some-match
+  take value, like maybe, like latex-match
+  like boolean
+
+  sift value
+    case some
+      back true
+    case none
+      back false
+
+# KaTeX's `parseSizeGroup`: a number and a unit, `2em`,
+# `-0.5ex`. An empty mandatory size is `0pt` and blank, which is
+# how `\genfrac` and `\above` tell no bar size from a size of
+# zero
+task parse-size-group
+  take p, like latex-parser
+  take optional, like boolean
+  like maybe, like latex-node
+
+  consume-spaces(p.gullet)
+
+  flex found, make none
+
+  fork
+    case
+      and
+        not(optional)
+        is-unequal(future(p.gullet).text, '\{')
+
+      firm run, parse-size-run(p)
+      save found, make some, run
+    miss
+      save found, parse-string-group(p, optional)
+
+  sift found
+    case none
+      back make none
+
+    case some
+      take res
+      flex blank, false
+      flex text, res.text
+
+      case and(not(optional), is-absent(text))
+        save text, '0pt'
+        save blank, true
+
+      firm measure
+        measure-of(p, text, res, 'Invalid size: \'{text}\'', 'Invalid unit: \'', '\'')
+      flex node
+        make latex-size
+          bind at, res.at
+          bind end, res.end
+          bind mode, p.mode
+          bind value, measure
+          bind is-blank, blank
+
+      back make some, node
+
+# the first size in a text, KaTeX's
+# `([-+]?) *(\d+(?:\.\d*)?|\.\d+) *([a-z]{2})`, as the grammar's
+# `size-search` finds it, held to a unit KaTeX knows. A unit it
+# does not know is named between `unit-before` and `unit-after`
+task measure-of
+  take p, like latex-parser
+  take text, like text
+  take token, like latex-token
+  take bad-size, like text
+  take unit-before, like text
+  take unit-after, like text
+  like latex-measure
+
+  firm outcome, run-latex-grammar('size-search', text)
+
+  sift outcome.match
+    case none
+      refuse(token, bad-size)
+
+    case some
+      take found
+
+      sift find-match(found, 'measure')
+        case none
+          refuse(token, bad-size)
+
+        case some
+          take measure
+          firm measured, measure-value(measure, text)
+
+          case not(is-valid-unit(measured.unit))
+            refuse(token, '{unit-before}{measured.unit}{unit-after}')
+
+          back measured
+
+  back zero-measure()
+
+task zero-measure, mark private
+  like latex-measure
+
+  back
+    make latex-measure
+      bind amount, 0.0
+      bind unit, 'pt'
+
+# a `measure` match as a number and a unit: the sign and the
+# digits as written, `.5` and `5.` read as JavaScript reads them
+task measure-value
+  take measure, like latex-match
+  take text, like text
+  like latex-measure
+
+  flex sign, ''
+
+  sift latex-match-named(measure, 'sign')
+    case some
+      take found
+      save sign, latex-match-text(found, text)
+    case none
+      firm nothing, 0
+
+  flex amount, '0'
+
+  sift latex-match-named(measure, 'amount')
+    case some
+      take found
+      save amount, latex-match-text(found, text)
+    case none
+      firm nothing, 0
+
+  flex unit, ''
+
+  sift latex-match-named(measure, 'unit')
+    case some
+      take found
+      save unit, latex-match-text(found, text)
+    case none
+      firm nothing, 0
+
+  back
+    make latex-measure
+      bind amount, number-of(sign, amount)
+      bind unit, unit
+
+# a sign and digits with at most one point as a float: `.5` is
+# 0.5 and `5.` is 5
+task number-of
+  take sign, like text
+  take digits, like text
+  like float
+
+  flex written, digits
+
+  case starts-with(written, '.')
+    save written, '0{written}'
+
+  case ends-with-point(written)
+    save written, substring(written, 0, subtract(char-length(written), 1))
+
+  case is-equal(sign, '-')
+    save written, '-{written}'
+
+  back parse-float(written)
+
+task ends-with-point, mark private
+  take text, like text
+  like boolean
+
+  firm parts, split(text, '')
+
+  case is-equal(parts.length, 0)
+    back false
+
+  back is-equal(get(parts, subtract(parts.length, 1)), '.')
+
+task char-length, mark private
+  take text, like text
+  like number
+
+  back split(text, '').length
+
+# the match named `rule` anywhere under `match`, first in
+# reading order
+task find-match
+  take match, like latex-match
+  take rule, like text
+  like maybe, like latex-match
+
+  walk match.children
+    take one
+
+    case is-equal(one.rule, rule)
+      back make some, one
+
+    sift find-match(one, rule)
+      case some
+        take found
+        back make some, found
+      case none
+        firm nothing, 0
+
+  back make none
+
+# KaTeX's `validUnit` (src/units.ts)
+task is-valid-unit
+  take unit, like text
+  like boolean
+
+  walk split('pt mm cm in bp pc dd cc nd nc sp px ex em mu', ' ')
+    take one
+
+    case is-equal(one, unit)
+      back true
+
+  back false
+
+# KaTeX's `parseUrlGroup`: the argument read while `%` is a
+# character and `~` no macro, and `\` taken off before the
+# characters a url escapes
+task parse-url-group
+  take p, like latex-parser
+  take optional, like boolean
+  like maybe, like latex-node
+
+  set-url(p.gullet.lexer, true)
+
+  firm res, parse-string-group(p, optional)
+
+  set-url(p.gullet.lexer, false)
+
+  sift res
+    case none
+      back make none
+
+    case some
+      take token
+      flex node
+        make latex-url
+          bind at, token.at
+          bind end, token.end
+          bind mode, p.mode
+          bind url, unescaped-url(p, token.text)
+
+      back make some, node
+
+task unescaped-url, mark private
+  take p, like latex-parser
+  take text, like text
+  like text
+
+  firm outcome, run-latex-grammar('url-text', text)
+  flex parts, make list
+
+  sift outcome.match
+    case some
+      take found
+
+      walk found.children
+        take one
+
+        fork
+          case is-equal(one.rule, 'url-escape')
+            sift latex-match-named(one, 'url-escaped')
+              case some
+                take escaped
+                parts.push(latex-match-text(escaped, text))
+              case none
+                firm nothing, 0
+          miss
+            parts.push(latex-match-text(one, text))
+
+    case none
+      back text
+
+  back join(parts, '')
+
+# KaTeX's `parseArgumentGroup`: an argument read as a group, in
+# `mode` when it names one
+task parse-argument-group
+  take p, like latex-parser
+  take optional, like boolean
+  take mode, like text
+  like maybe, like latex-node
+
+  sift scan-argument(p.gullet, optional)
+    case none
+      back make none
+
+    case some
+      take argument
+      firm outer, p.mode
+
+      case is-present(mode)
+        switch-mode(p, mode)
+
+      begin-group(p.gullet)
+
+      firm expression, parse-expression(p, false, 'EOF')
+
+      expect(p, 'EOF', true)
+      end-group(p.gullet)
+
+      firm group
+        make latex-group
+          bind at, argument.at
+          bind end, argument.end
+          bind mode, p.mode
+          bind body, expression
+          bind semisimple, make none
+
+      case is-present(mode)
+        switch-mode(p, outer)
+
+      back make some, group
+
+# KaTeX's `parseGroup`: `{...}`, `\begingroup...\endgroup`, a
+# function with its arguments, or a symbol
+task parse-group
+  take p, like latex-parser
+  take name, like text
+  take break-on, like text
+  like maybe, like latex-node
+
+  firm first, fetch(p)
+  flex text, first.text
+
+  case
+    or
+      is-equal(text, '\{')
+      is-equal(text, '\\begingroup')
+
+    consume(p)
+
+    flex close, '\}'
+    flex semisimple, make none
+
+    case is-equal(text, '\\begingroup')
+      save close, '\\endgroup'
+      save semisimple, make some, true
+
+    begin-group(p.gullet)
+
+    firm expression, parse-expression(p, false, close)
+
+    expect(p, close, true)
+    end-group(p.gullet)
+
+    firm group
+      make latex-group
+        bind at, first.at
+        bind end, p.last-end
+        bind mode, p.mode
+        bind body, expression
+        bind semisimple, semisimple
+
+    back make some, group
+
+  flex result, parse-function(p, break-on, name)
+
+  sift result
+    case some
+      back result
+    case none
+      firm nothing, 0
+
+  save result, parse-symbol(p)
+
+  sift result
+    case some
+      back result
+
+    case none
+      case
+        and
+          starts-with(text, '\\')
+          not(is-implicit(text))
+
+        refuse(first, 'Undefined control sequence: {text}')
+
+  back result
+
+# the commands the parser reads itself, KaTeX's
+# `implicitCommands`
+task is-implicit, mark private
+  take text, like text
+  like boolean
+
+  back
+    or
+      is-equal(text, '^')
+      is-equal(text, '_')
+      is-equal(text, '\\limits')
+      is-equal(text, '\\nolimits')
+
+# KaTeX's `formLigatures` in text: `--`, `---`, ``` `` ``` and
+# `''` read as one
+task form-ligatures
+  take group, like list, like latex-node
+  like list, like latex-node
+
+  flex out, make list
+  flex i, 0
+
+  walk case, is-below(i, group.length)
+    firm here, get(group, i)
+    firm v, text-ord-of(here)
+    flex next, ''
+
+    case is-below(add(i, 1), group.length)
+      save next, text-ord-of(get(group, add(i, 1)))
+
+    flex after, ''
+
+    case is-below(add(i, 2), group.length)
+      save after, text-ord-of(get(group, add(i, 2)))
+
+    case and(is-equal(v, '-'), is-equal(next, '-'))
+      case is-equal(after, '-')
+        out.push(ligature(here, get(group, add(i, 2)), '---'))
+
+        save i, add(i, 3)
+        turn next
+
+      out.push(ligature(here, get(group, add(i, 1)), '--'))
+
+      save i, add(i, 2)
+      turn next
+
+    case
+      and
+        or(is-equal(v, '\''), is-equal(v, '`'))
+        is-equal(next, v)
+
+      out.push(ligature(here, get(group, add(i, 1)), '{v}{v}'))
+
+      save i, add(i, 2)
+      turn next
+
+    out.push(here)
+
+    save i, add(i, 1)
+
+  back out
+
+# the text of a `textord`, empty for any other node, which no
+# ligature begins with
+task text-ord-of, mark private
+  take node, like latex-node
+  like text
+
+  sift node
+    case latex-text-ord
+      take at
+      take end
+      take mode
+      take text, name written
+      back written
+
+    miss back ''
+
+task ligature, mark private
+  take first, like latex-node
+  take last, like latex-node
+  take text, like text
+  like latex-node
+
+  back
+    make latex-text-ord
+      bind at, facts-of(first).at
+      bind end, facts-of(last).end
+      bind mode, 'text'
+      bind text, text
+
+# KaTeX's `parseSymbol`: a `\verb`, or one character or command
+# KaTeX's symbol table names. An accented letter is the letter
+# under its accents, a combining mark after a character is an
+# accent over it, and a character no table names is text
+task parse-symbol
+  take p, like latex-parser
+  like maybe, like latex-node
+
+  firm nucleus, fetch(p)
+
+  sift nucleus.verb
+    case some
+      take body
+      consume(p)
+
+      flex node
+        make latex-verb
+          bind at, nucleus.at
+          bind end, nucleus.end
+          bind mode, 'text'
+          bind body, body
+          bind star, nucleus.star
+
+      back make some, node
+
+    case none
+      firm nothing, 0
+
+  flex text, nucleus.text
+  flex marks, make list
+  firm symbols, symbols-of(p, p.mode)
+
+  # A command, or one character before U+00C0, which is nearly
+  # every token, has no letter KaTeX composes (each is U+00C0 or
+  # past it) and no combining mark to come off, so it goes as it
+  # is. A command's own last character can be a mark only in `\`
+  # and the mark, which no table names either way
+  case not(is-plain-symbol(text))
+    flex runes, to-runes(text)
+
+    case is-equal(runes.length, 0)
+      back make none
+
+    firm head, from-runes(runes.slice(0, 1))
+
+    case
+      and
+        p.table.composed.has(head)
+        not(symbols.has(head))
+
+      # XeTeX reads an accented letter in math, LaTeX does
+      # not
+      case is-equal(p.mode, 'math')
+        report-nonstrict p
+          'unicodeTextInMathMode'
+          'Accented Unicode text character "{head}" used in math mode'
+          place-of(nucleus)
+
+      firm spelled, p.table.composed.get(head)
+      firm tail, from-runes(runes.slice(1, runes.length))
+      save runes, to-runes('{spelled}{tail}')
+
+    # the combining marks at the end come off, and are the
+    # accents
+    flex cut, runes.length
+
+    walk case
+      and
+        is-above(cut, 0)
+        is-combining(get(runes, subtract(cut, 1)))
+
+      save cut, subtract(cut, 1)
+
+    save marks, runes.slice(cut, runes.length)
+    save text, from-runes(runes.slice(0, cut))
+
+    case is-above(marks.length, 0)
+      case is-equal(text, 'i')
+        save text, 'ı'
+
+      case is-equal(text, 'j')
+        save text, 'ȷ'
+
+  flex symbol, make none
+
+  fork
+    case symbols.has(text)
+      # KaTeX's `extraLatin`: three Latin-1 letters its math
+      # fonts carry and LaTeX's do not
+      case
+        and
+          is-equal(p.mode, 'math')
+          p.table.extra-latin.has(text)
+
+        report-nonstrict p
+          'unicodeTextInMathMode'
+          'Latin-1/Unicode text character "{text}" used in math mode'
+          place-of(nucleus)
+
+      firm group, symbols.get(text).group
+      firm made, symbol-node(group, nucleus, p.mode, text)
+      save symbol, make some, made
+    miss
+      firm codes, to-runes(text)
+
+      fork
+        case
+          and
+            is-above(codes.length, 0)
+            is-minimum(get(codes, 0), 128)
+
+          # KaTeX asks of the first UTF-16 unit, so a character
+          # past U+FFFF is asked of as its high surrogate, which
+          # no script holds
+          flex unit, utf16-head(get(codes, 0))
+
+          fork
+            case not(is-supported-unit(p.table, unit))
+              report-nonstrict p
+                'unknownSymbol'
+                'Unrecognized Unicode character "{mark-of(unit)}" ({unit})'
+                place-of(nucleus)
+            miss
+              case is-equal(p.mode, 'math')
+                report-nonstrict p
+                  'unicodeTextInMathMode'
+                  'Unicode text character "{mark-of(unit)}" used in math mode'
+                  place-of(nucleus)
+
+          firm made
+            make latex-text-ord
+              bind at, nucleus.at
+              bind end, nucleus.end
+              bind mode, 'text'
+              bind text, text
+          save symbol, make some, made
+        miss
+          back make none
+
+  consume(p)
+
+  sift symbol
+    case some
+      take known
+      flex node, known
+
+      walk marks
+        take mark
+        firm mark-text, mark-of(mark)
+        case not(p.table.accents.has(mark-text))
+          refuse(nucleus, 'Unknown accent \' {mark-text}\'')
+
+        firm spelling, p.table.accents.get(mark-text)
+        flex command, spelling.text-command
+
+        case
+          and
+            is-equal(p.mode, 'math')
+            is-present(spelling.math-command)
+
+          save command, spelling.math-command
+
+        save node
+          make latex-accent
+            bind at, nucleus.at
+            bind end, nucleus.end
+            bind mode, p.mode
+            bind label, command
+            bind is-stretchy, make some, false
+            bind is-shifty, make some, true
+            bind base, node
+
+      back make some, node
+
+    case none
+      back make none
+
+# a command, or one character before U+00C0
+task is-plain-symbol, mark private
+  take text, like text
+  like boolean
+
+  case starts-with(text, '\\')
+    back true
+
+  flex runes, to-runes(text)
+
+  back
+    and
+      is-equal(runes.length, 1)
+      is-below(get(runes, 0), 192)
+
+# the first UTF-16 unit of a code point: itself, or its high
+# surrogate past U+FFFF
+task utf16-head, mark private
+  take code, like number
+  like number
+
+  case is-below(code, 65536)
+    back code
+
+  firm above, subtract(code, 65536)
+  back add(55296, divide(subtract(above, modulo(above, 1024)), 1024))
+
+task mark-of, mark private
+  take code, like number
+  like text
+
+  flex codes, make list
+  codes.push(code)
+
+  back from-runes(codes)
+
+task is-combining, mark private
+  take code, like number
+  like boolean
+
+  back
+    and
+      is-minimum(code, 768)
+      is-maximum(code, 879)
+
+task symbols-of, mark private
+  take p, like latex-parser
+  take mode, like text
+  like hash
+    like text
+    like latex-symbol
+
+  firm table, p.table
+
+  case is-equal(mode, 'math')
+    back table.math-symbols
+
+  back table.text-symbols
+
+# a symbol as the node its group names: an atom for `bin`,
+# `rel`, `open`, `close`, `punct` and `inner`, else the group's
+# own node
+task symbol-node
+  take group, like text
+  take token, like latex-token
+  take mode, like text
+  take text, like text
+  like latex-node
+
+  case is-equal(group, 'mathord')
+    back
+      make latex-math-ord
+        bind at, token.at
+        bind end, token.end
+        bind mode, mode
+        bind text, text
+  case is-equal(group, 'textord')
+    back
+      make latex-text-ord
+        bind at, token.at
+        bind end, token.end
+        bind mode, mode
+        bind text, text
+  case is-equal(group, 'spacing')
+    back
+      make latex-spacing
+        bind at, token.at
+        bind end, token.end
+        bind mode, mode
+        bind text, text
+  case is-equal(group, 'accent-token')
+    back
+      make latex-accent-token
+        bind at, token.at
+        bind end, token.end
+        bind mode, mode
+        bind text, text
+  case is-equal(group, 'op-token')
+    back
+      make latex-op-token
+        bind at, token.at
+        bind end, token.end
+        bind mode, mode
+        bind text, text
+
+  back
+    make latex-atom
+      bind at, token.at
+      bind end, token.end
+      bind mode, mode
+      bind family, group
+      bind text, text
+
+# ---- what the handlers share (src/defineFunction.ts, src/parseNode.ts,
+# src/utils.ts) ---- KaTeX's `ordargument`: a group's body, or
+# the one node
+task ord-argument
+  take arg, like latex-node
+  like list, like latex-node
+
+  sift arg
+    case latex-group
+      back body
+    miss
+      flex out, make list
+      out.push(arg)
+
+      back out
+
+# KaTeX's `normalizeArgument`: a group of one is that one
+task normalize-argument
+  take arg, like latex-node
+  like latex-node
+
+  sift arg
+    case latex-group
+      case is-equal(body.length, 1)
+        back get(body, 0)
+
+      back arg
+    miss back arg
+
+# the text of a symbol node, none for any other node: KaTeX's
+# `checkSymbolNodeType`
+task symbol-text
+  take node, like latex-node
+  like maybe, like text
+
+  # `text` is a word of the language, so each arm names the
+  # field by its place: `written`
+  sift node
+    case latex-atom
+      take at
+      take end
+      take mode
+      take family
+      take text, name written
+      back make some, written
+
+    case latex-math-ord
+      take at
+      take end
+      take mode
+      take text, name written
+      back make some, written
+
+    case latex-text-ord
+      take at
+      take end
+      take mode
+      take text, name written
+      back make some, written
+
+    case latex-spacing
+      take at
+      take end
+      take mode
+      take text, name written
+      back make some, written
+
+    case latex-accent-token
+      take at
+      take end
+      take mode
+      take text, name written
+      back make some, written
+
+    case latex-op-token
+      take at
+      take end
+      take mode
+      take text, name written
+      back make some, written
+
+    miss back make none
+
+# KaTeX's `assertSymbolNodeType`
+task assert-symbol
+  take node, like latex-node
+  like text
+
+  sift symbol-text(node)
+    case some
+      take text
+      back text
+    case none
+      refuse-node node
+        'Expected node of symbol group type, but got node of type {type-of(node)}'
+
+  back ''
+
+task refuse-node
+  take node, like latex-node
+  take reason, like text
+
+  firm facts, facts-of(node)
+
+  refuse(token-at('', facts.at, facts.end), reason)
+
+# KaTeX's `assertNodeType` for a group
+task assert-group
+  take node, like latex-node
+  like list, like latex-node
+
+  sift node
+    case latex-group
+      back body
+    miss
+      refuse-node node
+        'Expected node of type ordgroup, but got node of type {type-of(node)}'
+
+  back make list
+
+# KaTeX's `assertCharacterGroup`: the characters a group of
+# plain characters spells. With `spaces`, a space counts
+task assert-characters
+  take body, like list, like latex-node
+  take message, like text
+  take spaces, like boolean
+  take group, like latex-node
+  like text
+
+  flex out, make list
+
+  walk body
+    take node
+
+    sift node
+      case latex-text-ord
+        take at
+        take end
+        take mode
+        take text, name written
+        out.push(written)
+
+      case latex-spacing
+        take at
+        take end
+        take mode
+        take text, name written
+
+        fork
+          case and(spaces, is-equal(written, ' '))
+            out.push(' ')
+          miss
+            refuse-node(group, message)
+
+      miss refuse-node(group, message)
+
+  back join(out, '')
+
+# KaTeX's `getBaseElem` and `isCharacterBox`
+task base-element
+  take group, like latex-node
+  like latex-node
+
+  sift group
+    case latex-group
+      case is-equal(body.length, 1)
+        back base-element(get(body, 0))
+
+      back group
+    case latex-color
+      case is-equal(body.length, 1)
+        back base-element(get(body, 0))
+
+      back group
+    case latex-font
+      back base-element(body)
+    miss back group
+
+task is-character-box
+  take group, like latex-node
+  like boolean
+
+  flex type, type-of(base-element(group))
+
+  back
+    or
+      is-equal(type, 'mathord')
+      is-equal(type, 'textord')
+      is-equal(type, 'atom')
+
+# KaTeX's `binrelClass`: `mbin` or `mrel` when the argument is
+# that atom, else `mord`
+task binrel-class
+  take arg, like latex-node
+  like text
+
+  flex atom, arg
+
+  sift arg
+    case latex-group
+      case is-above(body.length, 0)
+        save atom, get(body, 0)
+    miss firm nothing, 0
+
+  sift atom
+    case latex-atom
+      case
+        or
+          is-equal(family, 'bin')
+          is-equal(family, 'rel')
+
+        back 'm{family}'
+
+      back 'mord'
+
+    miss back 'mord'
+
+# KaTeX's `checkDelimiter`: a symbol from the delimiters
+# `\left`, `\right`, `\middle` and `\big` take
+task check-delimiter
+  take delim, like latex-node
+  take func, like text
+  like text
+
+  sift symbol-text(delim)
+    case some
+      take text
+
+      case is-delimiter(text)
+        back text
+
+      refuse-node(delim, 'Invalid delimiter \'{text}\' after \'{func}\'')
+    case none
+      refuse-node(delim, 'Invalid delimiter type \'{type-of(delim)}\'')
+
+  back ''
+
+# KaTeX's `delimiters` (src/functions/delimsizing.ts)
+task is-delimiter, mark private
+  take text, like text
+  like boolean
+
+  walk
+    split '( \\lparen ) \\rparen [ \\lbrack ] \\rbrack \\\{ \\lbrace \\\} \\rbrace \\lfloor \\rfloor ⌊ ⌋ \\lceil \\rceil ⌈ ⌉ < > \\langle ⟨ \\rangle ⟩ \\lt \\gt \\lvert \\rvert \\lVert \\rVert \\lgroup \\rgroup ⟮ ⟯ \\lmoustache \\rmoustache ⎰ ⎱ / \\backslash | \\vert \\| \\Vert \\uparrow \\Uparrow \\downarrow \\Downarrow \\updownarrow \\Updownarrow .'
+      ' '
+    take one
+
+    case is-equal(one, text)
+      back true
+
+  back false
+
+# the token a node was read from, for a mistake that names it
+task token-of
+  take node, like latex-node
+  like latex-token
+
+  firm facts, facts-of(node)
+  back token-at('', facts.at, facts.end)
+
+task span-at, mark private
+  take body, like list, like latex-node
+  like number
+
+  case is-equal(body.length, 0)
+    back 0
+
+  back facts-of(get(body, 0)).at
+
+task span-end, mark private
+  take body, like list, like latex-node
+  like number
+
+  case is-equal(body.length, 0)
+    back 0
+
+  back facts-of(get(body, subtract(body.length, 1))).end
+
+task the-option, mark private
+  take options, like list, like maybe, like latex-node
+  take index, like number
+  like maybe, like latex-node
+
+  case is-below(index, options.length)
+    back get(options, index)
+
+  back make none
+
+task one-node, mark private
+  take node, like latex-node
+  like list, like latex-node
+
+  flex out, make list
+  out.push(node)
+
+  back out
+
+# ---- the handlers: one for each kind of function KaTeX defines (src/functions/),
+# by the table's name for it ----
+task handle
+  take p, like latex-parser
+  take handler, like text
+  take name, like text
+  take values, like list, like latex-node
+  take options, like list, like maybe, like latex-node
+  take token, like latex-token
+  take break-on, like text
+  like latex-node
+
+  flex at, token.at
+  firm mode, p.mode
+
+  case is-equal(handler, 'accent')
+    firm stretchy, not(is-plain-accent(name))
+    firm shifty
+      or
+        not(stretchy)
+        is-equal(name, '\\widehat')
+        is-equal(name, '\\widetilde')
+        is-equal(name, '\\widecheck')
+
+    back
+      make latex-accent
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind label, name
+        bind is-stretchy, make some, stretchy
+        bind is-shifty, make some, shifty
+        bind base, normalize-argument(get(values, 0))
+
+  case is-equal(handler, 'text-accent')
+    case is-equal(mode, 'math')
+      report-nonstrict p
+        'mathVsTextAccents'
+        'LaTeX\'s accent {name} works only in text mode'
+        make none
+
+    back
+      make latex-accent
+        bind at, at
+        bind end, p.last-end
+        bind mode, 'text'
+        bind label, name
+        bind is-stretchy, make some, false
+        bind is-shifty, make some, true
+        bind base, get(values, 0)
+
+  case is-equal(handler, 'accent-under')
+    back
+      make latex-accent-under
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind label, name
+        bind base, get(values, 0)
+
+  case is-equal(handler, 'x-arrow')
+    flex body, make none
+
+    case is-above(values.length, 0)
+      firm first, get(values, 0)
+      save body, make some, first
+
+    back
+      make latex-x-arrow
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind label, name
+        bind body, body
+        bind below, the-option(options, 0)
+
+  case is-equal(handler, 'math-class')
+    flex body, get(values, 0)
+
+    back
+      make latex-math-class
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind mclass, 'm{substring(name, 5)}'
+        bind body, ord-argument(body)
+        bind is-character-box, is-character-box(body)
+
+  case is-equal(handler, 'bin-rel')
+    back
+      make latex-math-class
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind mclass, binrel-class(get(values, 0))
+        bind body, ord-argument(get(values, 1))
+        bind is-character-box, is-character-box(get(values, 1))
+  case is-equal(handler, 'stack')
+    back handle-stack(p, name, values, at)
+  case is-equal(handler, 'poor-bold')
+    back
+      make latex-poor-bold
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind mclass, binrel-class(get(values, 0))
+        bind body, ord-argument(get(values, 0))
+  case is-equal(handler, 'cd-label')
+    back
+      make latex-cd-label
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind side, substring(name, 4)
+        bind label, get(values, 0)
+  case is-equal(handler, 'cd-label-parent')
+    back
+      make latex-cd-label-parent
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind fragment, get(values, 0)
+  case is-equal(handler, 'char')
+    back handle-char(p, get(values, 0), at)
+  case is-equal(handler, 'text-color')
+    back
+      make latex-color
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind color, color-of(get(values, 0))
+        bind body, ord-argument(get(values, 1))
+
+  case is-equal(handler, 'color')
+    flex color, color-of(get(values, 0))
+    flex value, make definition-text, bind body, color
+
+    set-macro p.gullet
+      '\\current@color'
+      make some, value
+      false
+
+    flex body, parse-expression(p, true, break-on)
+
+    back
+      make latex-color
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind color, color
+        bind body, body
+
+  case is-equal(handler, 'line-break')
+    flex size, make none
+
+    case is-equal(future(p.gullet).text, '[')
+      sift parse-size-group(p, true)
+        case some
+          take known
+          firm measured, size-value(known)
+          save size, make some, measured
+        case none
+          firm nothing, 0
+
+    # in display math LaTeX reads `\\` as nothing, and strict
+    # reads it so
+    flex new-line, true
+
+    case p.options.display
+      save new-line
+        not
+          is-strict(p.gullet.lexer.report, 'newLineInDisplayMode', 'In LaTeX, \\\\ or \\newline does nothing in display mode')
+
+    back
+      make latex-line-break
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind new-line, new-line
+        bind size, size
+
+  case is-equal(handler, 'prefix')
+    consume-parser-spaces(p)
+
+    flex next, fetch(p)
+    firm mapped, global-of(next.text)
+
+    case is-absent(mapped)
+      refuse(next, 'Invalid token after macro prefix')
+
+    case
+      or
+        is-equal(name, '\\global')
+        is-equal(name, '\\\\globallong')
+
+      firm changed, next
+      save changed.text, mapped
+      save p.next, make some, changed
+
+    sift parse-function(p, '', '')
+      case some
+        take node
+
+        case is-unequal(type-of(node), 'internal')
+          refuse-node node
+            'Expected node of type internal, but got node of type {type-of(node)}'
+
+        back node
+
+      case none
+        refuse(next, 'Expected node of type internal, but got undefined')
+
+    back internal(at, p)
+
+  case is-equal(handler, 'define')
+    handle-define(p, name)
+    back internal(at, p)
+
+  case is-equal(handler, 'let')
+    firm target, check-control-sequence(pop-token(p.gullet))
+
+    consume-spaces(p.gullet)
+
+    firm right-side, right-hand-side(p)
+
+    let-command(p, target, right-side, is-equal(name, '\\\\globallet'))
+    back internal(at, p)
+
+  case is-equal(handler, 'future-let')
+    firm target, check-control-sequence(pop-token(p.gullet))
+    firm middle, pop-token(p.gullet)
+    flex next, pop-token(p.gullet)
+
+    let-command(p, target, next, is-equal(name, '\\\\globalfuture'))
+    push-token(p.gullet, next)
+    push-token(p.gullet, middle)
+
+    back internal(at, p)
+
+  case is-equal(handler, 'delimiter-size')
+    firm delim, check-delimiter(normalize-argument(get(values, 0)), name)
+
+    back
+      make latex-delimiter-size
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind size, delimiter-size-of(name)
+        bind mclass, delimiter-class-of(name)
+        bind delim, delim
+
+  case is-equal(handler, 'right')
+    flex color, make none
+
+    sift macro-of(p.gullet, '\\current@color')
+      case some
+        take known
+
+        sift known
+          case definition-text
+            take current
+            save color, make some, current
+          miss refuse(token, '\\current@color set to non-string in \\right')
+
+      case none
+        firm nothing, 0
+
+    back
+      make latex-right
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind delim, check-delimiter(get(values, 0), name)
+        bind color, color
+
+  case is-equal(handler, 'left')
+    firm delim, check-delimiter(get(values, 0), name)
+    save p.depth, add(p.depth, 1)
+    flex body, parse-expression(p, false, '')
+    save p.depth, subtract(p.depth, 1)
+
+    expect(p, '\\right', false)
+
+    flex right-delim, ''
+    flex right-color, make none
+
+    sift parse-function(p, '', '')
+      case some
+        take closing
+
+        sift closing
+          case latex-right
+            # the `\right`'s own fields, in the order the case
+            # declares them, apart from the `\left`'s
+            take at, name right-at
+            take end, name right-end
+            take mode, name right-mode
+            take delim, name closing-delim
+            take color, name closing-color
+            save right-delim, closing-delim
+            save right-color, closing-color
+
+          miss
+            refuse-node closing
+              'Expected node of type leftright-right, but got node of type {type-of(closing)}'
+
+      case none
+        fail(p, 'Expected node of type leftright-right, but got undefined')
+
+    back
+      make latex-left-right
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, body
+        bind left, delim
+        bind right, right-delim
+        bind right-color, right-color
+
+  case is-equal(handler, 'middle')
+    firm delim, check-delimiter(get(values, 0), name)
+
+    case is-equal(p.depth, 0)
+      refuse-node(get(values, 0), '\\middle without preceding \\left')
+
+    back
+      make latex-middle
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind delim, delim
+
+  case is-equal(handler, 'color-box')
+    firm background, color-of(get(values, 0))
+
+    back
+      enclose p
+        at
+        name
+        make some, background
+        make none
+        get(values, 1)
+
+  case is-equal(handler, 'frame-color-box')
+    firm border, color-of(get(values, 0))
+    firm background, color-of(get(values, 1))
+
+    back
+      enclose p
+        at
+        name
+        make some, background
+        make some, border
+        get(values, 2)
+
+  case is-equal(handler, 'frame-box')
+    back
+      enclose p
+        at
+        '\\fbox'
+        make none
+        make none
+        get(values, 0)
+  case is-equal(handler, 'enclose')
+    back
+      enclose p
+        at
+        name
+        make none
+        make none
+        get(values, 0)
+
+  case is-equal(handler, 'strike-out')
+    case is-equal(mode, 'math')
+      report-nonstrict p
+        'mathVsSout'
+        'LaTeX\'s \\sout works only in text mode'
+        make none
+
+    back
+      enclose p
+        at
+        name
+        make none
+        make none
+        get(values, 0)
+
+  case is-equal(handler, 'angle-box')
+    back
+      enclose p
+        at
+        '\\angl'
+        make none
+        make none
+        get(values, 0)
+
+  case is-equal(handler, 'array-only')
+    refuse(token, '{name} valid only within array environment')
+
+  case is-equal(handler, 'environment')
+    back handle-environment(p, name, get(values, 0), at)
+
+  case is-equal(handler, 'font')
+    flex func, name
+
+    case is-equal(name, '\\Bbb')
+      save func, '\\mathbb'
+
+    case is-equal(name, '\\bold')
+      save func, '\\mathbf'
+
+    case is-equal(name, '\\frak')
+      save func, '\\mathfrak'
+
+    back
+      make latex-font
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind font, substring(func, 1)
+        bind body, normalize-argument(get(values, 0))
+
+  case is-equal(handler, 'bold-symbol')
+    flex body, get(values, 0)
+    firm font
+      make latex-font
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind font, 'boldsymbol'
+        bind body, body
+
+    back
+      make latex-math-class
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind mclass, binrel-class(body)
+        bind body, one-node(font)
+        bind is-character-box, is-character-box(body)
+
+  case is-equal(handler, 'old-font')
+    flex body, parse-expression(p, true, break-on)
+    firm group
+      make latex-group
+        bind at, at
+        bind end, p.last-end
+        bind mode, p.mode
+        bind body, body
+        bind semisimple, make none
+
+    back
+      make latex-font
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind font, 'math{substring(name, 1)}'
+        bind body, group
+
+  case is-equal(handler, 'fraction')
+    back handle-fraction(p, name, get(values, 0), get(values, 1), at)
+
+  case is-equal(handler, 'infix')
+    flex replace, ''
+
+    case is-equal(name, '\\over')
+      save replace, '\\frac'
+
+    case is-equal(name, '\\choose')
+      save replace, '\\binom'
+
+    case is-equal(name, '\\atop')
+      save replace, '\\\\atopfrac'
+
+    case is-equal(name, '\\brace')
+      save replace, '\\\\bracefrac'
+
+    case is-equal(name, '\\brack')
+      save replace, '\\\\brackfrac'
+
+    back
+      make latex-infix
+        bind at, at
+        bind end, token.end
+        bind mode, mode
+        bind replace-with, replace
+        bind size, make none
+
+  case is-equal(handler, 'general-fraction')
+    back handle-general-fraction(p, values, at)
+
+  case is-equal(handler, 'above')
+    firm measured, size-value(get(values, 0))
+
+    back
+      make latex-infix
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind replace-with, '\\\\abovefrac'
+        bind size, make some, measured
+
+  case is-equal(handler, 'above-fraction')
+    flex bar, make none
+
+    sift get(values, 1)
+      case latex-infix
+        take at, name infix-at
+        take end, name infix-end
+        take mode, name infix-mode
+        take replace-with, name infix-replace
+        take size, name infix-size
+        save bar, infix-size
+
+      miss
+        refuse-node get(values, 1)
+          'Expected node of type infix, but got node of type {type-of(get(values, 1))}'
+
+    flex bar-line, false
+
+    sift bar
+      case some
+        take known
+        save bar-line, is-above(known.amount, 0.0)
+      case none
+        refuse(token, '\\\\abovefrac expected size, but got undefined')
+
+    back
+      make latex-fraction
+        bind at, facts-of(get(values, 0)).at
+        bind end, facts-of(get(values, 2)).end
+        bind mode, mode
+        bind continued, false
+        bind numer, get(values, 0)
+        bind denom, get(values, 2)
+        bind has-bar-line, bar-line
+        bind left-delim, make none
+        bind right-delim, make none
+        bind bar-size, bar
+
+  case is-equal(handler, 'horizontal-brace')
+    back
+      make latex-horizontal-brace
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind label, name
+        bind is-over, contains(name, '\\over')
+        bind base, get(values, 0)
+
+  case is-equal(handler, 'href')
+    firm href, url-of(get(values, 0))
+
+    case not(is-trusted-url(p, href))
+      back unsupported(p, name, at)
+
+    back
+      make latex-href
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind href, href
+        bind body, ord-argument(get(values, 1))
+
+  case is-equal(handler, 'url')
+    firm href, url-of(get(values, 0))
+
+    case not(is-trusted-url(p, href))
+      back unsupported(p, name, at)
+
+    back handle-url(p, href, at)
+
+  case is-equal(handler, 'hbox')
+    back
+      make latex-hbox
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, ord-argument(get(values, 0))
+  case is-equal(handler, 'html')
+    back handle-html(p, name, raw-of(get(values, 0)), get(values, 1), at)
+  case is-equal(handler, 'html-mathml')
+    back
+      make latex-html-mathml
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind html, ord-argument(get(values, 0))
+        bind mathml, ord-argument(get(values, 1))
+  case is-equal(handler, 'include-graphics')
+    back handle-graphics(p, the-option(options, 0), get(values, 0), at)
+
+  case is-equal(handler, 'kern')
+    firm dimension, size-value(get(values, 0))
+
+    # `\mkern` and `\mskip` take math units in math, `\kern`
+    # and `\hskip` take no math units
+    firm mu, is-equal(dimension.unit, 'mu')
+
+    fork
+      case starts-with(name, '\\m')
+        case not(mu)
+          report-nonstrict p
+            'mathVsTextUnits'
+            'LaTeX\'s {name} supports only mu units, not {dimension.unit} units'
+            make none
+
+        case is-unequal(mode, 'math')
+          report-nonstrict p
+            'mathVsTextUnits'
+            'LaTeX\'s {name} works only in math mode'
+            make none
+      miss
+        case mu
+          report-nonstrict p
+            'mathVsTextUnits'
+            'LaTeX\'s {name} doesn\'t support mu units'
+            make none
+
+    back
+      make latex-kern
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind dimension, dimension
+
+  case is-equal(handler, 'lap')
+    back
+      make latex-lap
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind alignment, substring(name, 5)
+        bind body, get(values, 0)
+
+  case is-equal(handler, 'math-shift')
+    firm outer, p.mode
+
+    switch-mode(p, 'math')
+
+    flex close, '$'
+
+    case is-equal(name, '\\(')
+      save close, '\\)'
+
+    flex body, parse-expression(p, false, close)
+
+    expect(p, close, true)
+    switch-mode(p, outer)
+
+    back
+      make latex-styling
+        bind at, at
+        bind end, p.last-end
+        bind mode, p.mode
+        bind style, 'text'
+        bind reset-font, make some, true
+        bind body, body
+
+  case is-equal(handler, 'mismatched')
+    refuse(token, 'Mismatched {name}')
+
+  case is-equal(handler, 'math-choice')
+    back
+      make latex-math-choice
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind display, ord-argument(get(values, 0))
+        bind text, ord-argument(get(values, 1))
+        bind script, ord-argument(get(values, 2))
+        bind scriptscript, ord-argument(get(values, 3))
+  case is-equal(handler, 'big-operator')
+    back operator(p, at, single-big-operator(name), true, true, make none)
+  case is-equal(handler, 'integral')
+    back operator(p, at, single-integral(name), false, true, make none)
+  case is-equal(handler, 'function-name')
+    back operator(p, at, name, false, false, make none)
+  case is-equal(handler, 'limit-name')
+    back operator(p, at, name, true, false, make none)
+
+  case is-equal(handler, 'math-operator')
+    flex body, ord-argument(get(values, 0))
+
+    back
+      make latex-op
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind limits, false
+        bind always-handle-sup-sub, make none
+        bind suppress-base-shift, make none
+        bind parent-is-sup-sub, false
+        bind symbol, false
+        bind name, make none
+        bind body, make some, body
+
+  case is-equal(handler, 'operator-name')
+    back
+      make latex-operator-name
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, ord-argument(get(values, 0))
+        bind always-handle-sup-sub, is-equal(name, '\\operatornamewithlimits')
+        bind limits, false
+        bind parent-is-sup-sub, false
+  case is-equal(handler, 'overline')
+    back
+      make latex-overline
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, get(values, 0)
+  case is-equal(handler, 'underline')
+    back
+      make latex-underline
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, get(values, 0)
+  case is-equal(handler, 'phantom')
+    back
+      make latex-phantom
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, ord-argument(get(values, 0))
+  case is-equal(handler, 'vertical-phantom')
+    back
+      make latex-vertical-phantom
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, get(values, 0)
+  case is-equal(handler, 'raise-box')
+    back
+      make latex-raise-box
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind dy, size-value(get(values, 0))
+        bind body, get(values, 1)
+  case is-equal(handler, 'reflect-box')
+    back
+      make latex-reflect-box
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, get(values, 0)
+  case is-equal(handler, 'relax')
+    back internal(at, p)
+
+  case is-equal(handler, 'rule')
+    flex shift, make none
+
+    sift the-option(options, 0)
+      case some
+        take known
+        firm measured, size-value(known)
+        save shift, make some, measured
+      case none
+        firm nothing, 0
+
+    back
+      make latex-rule
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind shift, shift
+        bind width, size-value(get(values, 0))
+        bind height, size-value(get(values, 1))
+
+  case is-equal(handler, 'sizing')
+    flex body, parse-expression(p, false, break-on)
+
+    back
+      make latex-sizing
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind size, sizing-of(name)
+        bind body, body
+
+  case is-equal(handler, 'smash')
+    back handle-smash(p, the-option(options, 0), get(values, 0), at)
+  case is-equal(handler, 'sqrt')
+    back
+      make latex-sqrt
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, get(values, 0)
+        bind index, the-option(options, 0)
+
+  case is-equal(handler, 'styling')
+    flex body, parse-expression(p, true, break-on)
+    firm length, char-length(name)
+
+    back
+      make latex-styling
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind style, substring(name, 1, subtract(length, 5))
+        bind reset-font, make none
+        bind body, body
+
+  case is-equal(handler, 'text')
+    back
+      make latex-text
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, ord-argument(get(values, 0))
+        bind font, make some, name
+  case is-equal(handler, 'vertical-center')
+    back
+      make latex-vertical-center
+        bind at, at
+        bind end, p.last-end
+        bind mode, mode
+        bind body, get(values, 0)
+
+  case is-equal(handler, 'verb')
+    refuse(token, '\\verb ended by end of line instead of matching delimiter')
+
+  refuse(token, 'No function handler for {name}')
+  back internal(at, p)
+
+task internal
+  take at, like number
+  take p, like latex-parser
+  like latex-node
+
+  back
+    make latex-internal
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+
+# KaTeX's `NON_STRETCHY_ACCENT_REGEX`: the accents that keep
+# their width
+task is-plain-accent, mark private
+  take name, like text
+  like boolean
+
+  walk
+    split '\\acute \\grave \\ddot \\tilde \\bar \\breve \\check \\hat \\vec \\dot \\mathring'
+      ' '
+    take one
+
+    case contains(name, one)
+      back true
+
+  back false
+
+task color-of, mark private
+  take node, like latex-node
+  like text
+
+  sift node
+    case latex-color-token
+      back color
+    miss
+      refuse-node node
+        'Expected node of type color-token, but got node of type {type-of(node)}'
+
+  back ''
+
+task url-of, mark private
+  take node, like latex-node
+  like text
+
+  sift node
+    case latex-url
+      back url
+    miss
+      refuse-node node
+        'Expected node of type url, but got node of type {type-of(node)}'
+
+  back ''
+
+task raw-of, mark private
+  take node, like latex-node
+  like text
+
+  sift node
+    case latex-raw
+      back value
+    miss
+      refuse-node node
+        'Expected node of type raw, but got node of type {type-of(node)}'
+
+  back ''
+
+task size-value
+  take node, like latex-node
+  like latex-measure
+
+  sift node
+    case latex-size
+      back value
+    miss
+      refuse-node node
+        'Expected node of type size, but got node of type {type-of(node)}'
+
+  back zero-measure()
+
+task enclose, mark private
+  take p, like latex-parser
+  take at, like number
+  take label, like text
+  take background, like maybe, like text
+  take border, like maybe, like text
+  take body, like latex-node
+  like latex-node
+
+  back
+    make latex-enclose
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind label, label
+      bind background-color, background
+      bind border-color, border
+      bind body, body
+
+task operator, mark private
+  take p, like latex-parser
+  take at, like number
+  take name, like text
+  take limits, like boolean
+  take symbol, like boolean
+  take body, like maybe, like list, like latex-node
+  like latex-node
+
+  back
+    make latex-op
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind limits, limits
+      bind always-handle-sup-sub, make none
+      bind suppress-base-shift, make none
+      bind parent-is-sup-sub, false
+      bind symbol, symbol
+      bind name, make some, name
+      bind body, body
+
+# KaTeX's `singleCharBigOps`: `∑` is `\sum`
+task single-big-operator, mark private
+  take name, like text
+  like text
+
+  firm pairs
+    split '∏ \\prod ∐ \\coprod ∑ \\sum ⋀ \\bigwedge ⋁ \\bigvee ⋂ \\bigcap ⋃ \\bigcup ⨀ \\bigodot ⨁ \\bigoplus ⨂ \\bigotimes ⨄ \\biguplus ⨆ \\bigsqcup'
+      ' '
+
+  back paired(pairs, name)
+
+# KaTeX's `singleCharIntegrals`: `∫` is `\int`
+task single-integral, mark private
+  take name, like text
+  like text
+
+  firm pairs, split('∫ \\int ∬ \\iint ∭ \\iiint ∮ \\oint ∯ \\oiint ∰ \\oiiint', ' ')
+  back paired(pairs, name)
+
+task paired, mark private
+  take pairs, like list, like text
+  take name, like text
+  like text
+
+  flex k, 0
+
+  walk case, is-below(add(k, 1), pairs.length)
+    case is-equal(get(pairs, k), name)
+      back get(pairs, add(k, 1))
+
+    save k, add(k, 2)
+
+  back name
+
+# KaTeX's `delimiterSizes`
+task delimiter-size-of, mark private
+  take name, like text
+  like number
+
+  case contains(name, 'Bigg')
+    back 4
+  case contains(name, 'bigg')
+    back 3
+  case contains(name, 'Big')
+    back 2
+
+  back 1
+
+task delimiter-class-of, mark private
+  take name, like text
+  like text
+
+  firm last, substring(name, subtract(char-length(name), 1))
+
+  case is-equal(last, 'l')
+    back 'mopen'
+  case is-equal(last, 'r')
+    back 'mclose'
+  case is-equal(last, 'm')
+    back 'mrel'
+
+  back 'mord'
+
+# KaTeX's `sizeFuncs`: `\tiny` is 1, `\Huge` 11
+task sizing-of, mark private
+  take name, like text
+  like number
+
+  flex k, 1
+
+  walk
+    split '\\tiny \\sixptsize \\scriptsize \\footnotesize \\small \\normalsize \\large \\Large \\LARGE \\huge \\Huge'
+      ' '
+    take one
+
+    case is-equal(one, name)
+      back k
+
+    save k, add(k, 1)
+
+  back 0
+
+# `\stackrel`, `\overset` and `\underset`: the base as an
+# operator with the other above or below it
+task handle-stack, mark private
+  take p, like latex-parser
+  take name, like text
+  take values, like list, like latex-node
+  take at, like number
+  like latex-node
+
+  firm base-arg, get(values, 1)
+  firm shifted, get(values, 0)
+  flex mclass, 'mrel'
+
+  case is-unequal(name, '\\stackrel')
+    save mclass, binrel-class(base-arg)
+
+  firm base-body, ord-argument(base-arg)
+  firm suppress, is-unequal(name, '\\stackrel')
+  firm base-op
+    make latex-op
+      bind at, at
+      bind end, p.last-end
+      bind mode, facts-of(base-arg).mode
+      bind limits, true
+      bind always-handle-sup-sub, make some, true
+      bind suppress-base-shift, make some, suppress
+      bind parent-is-sup-sub, false
+      bind symbol, false
+      bind name, make none
+      bind body, make some, base-body
+
+  flex sup, make some, shifted
+  flex sub, make none
+
+  case is-equal(name, '\\underset')
+    save sup, make none
+    save sub, make some, shifted
+
+  firm scripts
+    make latex-scripts
+      bind at, at
+      bind end, p.last-end
+      bind mode, facts-of(shifted).mode
+      bind base, make some, base-op
+      bind sup, sup
+      bind sub, sub
+
+  back
+    make latex-math-class
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind mclass, mclass
+      bind body, one-node(scripts)
+      bind is-character-box, is-character-box(scripts)
+
+# `\@char{65}`: the character at that code point, read as
+# JavaScript's `parseInt` reads the number
+task handle-char, mark private
+  take p, like latex-parser
+  take arg, like latex-node
+  take at, like number
+  like latex-node
+
+  flex body, assert-group(arg)
+  firm number, assert-characters(body, '\\@char has non-numeric argument', false, arg)
+  firm outcome, run-latex-grammar('integer-text', number)
+
+  case not(outcome.ok)
+    refuse-node(arg, '\\@char has non-numeric argument {number}')
+
+  flex code, 0
+
+  sift outcome.match
+    case some
+      take found
+      save code, integer-value(found, number)
+    case none
+      firm nothing, 0
+
+  case is-below(code, -1)
+    refuse-node(arg, '\\@char with invalid code point {number}')
+
+  case is-equal(code, -1)
+    refuse-node(arg, '\\@char has non-numeric argument {number}')
+
+  case is-above(code, 1114111)
+    refuse-node(arg, '\\@char with invalid code point {number}')
+
+  flex codes, make list
+  codes.push(code)
+
+  back
+    make latex-text-ord
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind text, from-runes(codes)
+
+# an `integer-text` match as JavaScript's `parseInt` reads it:
+# -1 for NaN (no digits after `0x`), and every negative value
+# below -1, which no code point is
+task integer-value, mark private
+  take found, like latex-match
+  take text, like text
+  like number
+
+  flex negative, false
+
+  sift latex-match-named(found, 'sign')
+    case some
+      take sign
+      save negative, is-equal(latex-match-text(sign, text), '-')
+    case none
+      firm nothing, 0
+
+  flex value, 0
+
+  sift latex-match-named(found, 'hex-integer')
+    case some
+      take hex
+      firm digits, latex-matches-named(hex, 'hex-digit')
+
+      case is-equal(digits.length, 0)
+        back -1
+
+      walk digits
+        take one
+        save value
+          add(multiply(value, 16), parse-integer(latex-match-text(one, text), 16))
+
+    case none
+      sift latex-match-named(found, 'digits')
+        case some
+          take decimal
+          save value, parse-integer(latex-match-text(decimal, text))
+        case none
+          back -1
+
+  case and(negative, is-above(value, 0))
+    back subtract(-2, value)
+
+  back value
+
+# Whether KaTeX trusts a url when it is told to trust every
+# command (src/Settings.ts `isTrusted`): one with no protocol is
+# relative, and trusted, and one is refused when its protocol's
+# colon is written as an entity or its scheme is no scheme RFC
+# 3986 allows
+task is-trusted-url, mark private
+  take p, like latex-parser
+  take url, like text
+  like boolean
+
+  firm outcome, run-latex-grammar('url-protocol', url)
+
+  sift outcome.match
+    case none
+      back true
+
+    case some
+      take found
+      flex start, 0
+
+      sift latex-match-named(found, 'url-scheme-search')
+        case some
+          take search
+          save start, search.start
+        case none
+          back true
+
+      sift find-match(found, 'url-separator-rest')
+        case some
+          take rest
+
+          case is-some-match(latex-match-named(rest, 'url-entity-colon'))
+            back false
+
+          firm scheme, substring(url, start, rest.start)
+          back run-latex-grammar('url-scheme-name', scheme).ok
+
+        case none
+          back true
+
+# KaTeX's `formatUnsupportedCmd`: a command it will not read,
+# shown as its own name in red text
+task unsupported, mark private
+  take p, like latex-parser
+  take name, like text
+  take at, like number
+  like latex-node
+
+  flex chars, make list
+
+  walk split(name, '')
+    take one
+    firm ord
+      make latex-text-ord
+        bind at, at
+        bind end, p.last-end
+        bind mode, 'text'
+        bind text, one
+
+    chars.push(ord)
+
+  firm shown
+    make latex-text
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind body, chars
+      bind font, make none
+
+  back
+    make latex-color
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind color, '#cc0000'
+      bind body, one-node(shown)
+
+# `\url{...}`: a link whose text is the url itself, in
+# typewriter, `~` written as `\textasciitilde`
+task handle-url, mark private
+  take p, like latex-parser
+  take href, like text
+  take at, like number
+  like latex-node
+
+  flex chars, make list
+
+  walk to-runes(href)
+    take code
+    flex c, mark-of(code)
+    case is-equal(c, '~')
+      save c, '\\textasciitilde'
+
+    firm ord
+      make latex-text-ord
+        bind at, at
+        bind end, p.last-end
+        bind mode, 'text'
+        bind text, c
+
+    chars.push(ord)
+
+  flex body
+    make latex-text
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind body, chars
+      bind font, make some, '\\texttt'
+
+  back
+    make latex-href
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind href, href
+      bind body, ord-argument(body)
+
+# `\htmlClass`, `\htmlId`, `\htmlStyle`, `\htmlData`: the
+# attributes they set
+task handle-html, mark private
+  take p, like latex-parser
+  take name, like text
+  take value, like text
+  take body, like latex-node
+  take at, like number
+  like latex-node
+
+  report-nonstrict p
+    'htmlExtension'
+    'HTML extension is disabled on strict mode'
+    make none
+
+  flex attributes, make list
+
+  case is-equal(name, '\\htmlClass')
+    attributes.push(attribute('class', value))
+
+  case is-equal(name, '\\htmlId')
+    attributes.push(attribute('id', value))
+
+  case is-equal(name, '\\htmlStyle')
+    attributes.push(attribute('style', value))
+
+  case is-equal(name, '\\htmlData')
+    firm outcome, run-latex-grammar('data-attributes', value)
+
+    sift outcome.match
+      case some
+        take found
+
+        walk latex-matches-named(found, 'data-item')
+          take item
+
+          sift latex-match-named(item, 'data-pair')
+            case some
+              take pair
+              flex key, ''
+
+              sift latex-match-named(pair, 'data-key')
+                case some
+                  take key-match
+                  save key, unescaped-data(key-match, value)
+                case none
+                  firm nothing, 0
+
+              flex data-value, ''
+
+              sift latex-match-named(pair, 'data-value')
+                case some
+                  take value-match
+                  save data-value, unescaped-data(value-match, value)
+                case none
+                  firm nothing, 0
+
+              attributes.push(attribute('data-{trim(key)}', data-value))
+
+            case none
+              refuse token-at('', at, p.last-end)
+                '\\htmlData key/value \'{unescaped-data(item, value)}\' missing equals sign'
+
+      case none
+        firm nothing, 0
+
+  back
+    make latex-html
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind attributes, attributes
+      bind body, ord-argument(body)
+
+# a data key or value with each `{,}` read as a comma
+task unescaped-data, mark private
+  take found, like latex-match
+  take text, like text
+  like text
+
+  flex parts, make list
+
+  walk found.children
+    take one
+
+    fork
+      case is-equal(one.rule, 'escaped-comma')
+        parts.push(',')
+      miss
+        sift latex-match-named(one, 'data-value')
+          case some
+            take inner
+            parts.push(unescaped-data(inner, text))
+          case none
+            parts.push(latex-match-text(one, text))
+
+  back join(parts, '')
+
+task attribute, mark private
+  take name, like text
+  take value, like text
+  like latex-attribute
+
+  back
+    make latex-attribute
+      bind name, name
+      bind value, value
+
+# `\includegraphics[width=...]{src}`
+task handle-graphics, mark private
+  take p, like latex-parser
+  take option, like maybe, like latex-node
+  take source, like latex-node
+  take at, like number
+  like latex-node
+
+  flex width
+    make latex-measure
+      bind amount, 0.0
+      bind unit, 'em'
+  flex height
+    make latex-measure
+      bind amount, 0.9
+      bind unit, 'em'
+  flex total
+    make latex-measure
+      bind amount, 0.0
+      bind unit, 'em'
+  flex alt, ''
+
+  sift option
+    case some
+      take known
+      flex written, raw-of(known)
+      firm outcome, run-latex-grammar('graphic-attributes', written)
+
+      sift outcome.match
+        case some
+          take found
+
+          walk latex-matches-named(found, 'graphic-item')
+            take item
+
+            sift latex-match-named(item, 'graphic-pair')
+              case some
+                take pair
+                firm parts, latex-matches-named(pair, 'graphic-part')
+                flex key, trim(latex-match-text(get(parts, 0), written))
+                firm str, trim(latex-match-text(get(parts, 1), written))
+
+                fork
+                  case is-equal(key, 'alt')
+                    save alt, str
+                  miss
+                    fork
+                      case is-equal(key, 'width')
+                        save width, graphic-size(p, str, at)
+                      miss
+                        fork
+                          case is-equal(key, 'height')
+                            save height, graphic-size(p, str, at)
+                          miss
+                            fork
+                              case is-equal(key, 'totalheight')
+                                save total, graphic-size(p, str, at)
+                              miss
+                                # KaTeX names the key as written,
+                                # its spaces kept
+                                refuse token-at('', at, p.last-end)
+                                  'Invalid key: \'{latex-match-text(get(parts, 0), written)}\' in \\includegraphics.'
+
+              case none
+                firm nothing, 0
+
+        case none
+          firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  firm src, url-of(source)
+
+  case is-absent(alt)
+    flex cut, last-index-of(src, '/')
+    firm other, last-index-of(src, '\\')
+
+    case is-above(other, cut)
+      save cut, other
+
+    save alt, substring(src, add(cut, 1))
+    save alt, substring(alt, 0, last-index-of(alt, '.'))
+
+  case not(is-trusted-url(p, src))
+    back unsupported(p, '\\includegraphics', at)
+
+  back
+    make latex-include-graphics
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind alt, alt
+      bind width, width
+      bind height, height
+      bind totalheight, total
+      bind src, src
+
+# a size in `\includegraphics`: a bare number is in `bp`
+task graphic-size, mark private
+  take p, like latex-parser
+  take str, like text
+  take at, like number
+  like latex-measure
+
+  firm bare, run-latex-grammar('graphic-number', str)
+
+  sift bare.match
+    case some
+      take found
+      flex sign, ''
+
+      sift latex-match-named(found, 'sign')
+        case some
+          take known
+          save sign, latex-match-text(known, str)
+        case none
+          firm nothing, 0
+
+      flex amount, '0'
+
+      sift latex-match-named(found, 'amount')
+        case some
+          take known
+          save amount, latex-match-text(known, str)
+        case none
+          firm nothing, 0
+
+      back
+        make latex-measure
+          bind amount, number-of(sign, amount)
+          bind unit, 'bp'
+
+    case none
+      firm nothing, 0
+
+  back
+    measure-of p
+      str
+      token-at('', at, p.last-end)
+      'Invalid size: \'{str}\' in \\includegraphics'
+      'Invalid unit: \''
+      '\' in \\includegraphics.'
+
+# `\smash[tb]{...}`: which of height and depth it takes away
+task handle-smash, mark private
+  take p, like latex-parser
+  take option, like maybe, like latex-node
+  take body, like latex-node
+  take at, like number
+  like latex-node
+
+  flex height, true
+  flex depth, true
+
+  sift option
+    case some
+      take known
+      firm letters, assert-group(known)
+      save height, false
+      save depth, false
+
+      walk letters
+        take node
+        firm letter, assert-symbol(node)
+        fork
+          case is-equal(letter, 't')
+            save height, true
+          miss
+            fork
+              case is-equal(letter, 'b')
+                save depth, true
+              miss
+                save height, false
+                save depth, false
+
+                halt
+
+    case none
+      firm nothing, 0
+
+  back
+    make latex-smash
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind body, body
+      bind smash-height, height
+      bind smash-depth, depth
+
+# `\frac`, `\dfrac`, `\tfrac`, `\cfrac`, `\binom` and the rest,
+# and the fractions `\over`, `\atop`, `\brace` and `\brack`
+# stand for
+task handle-fraction, mark private
+  take p, like latex-parser
+  take name, like text
+  take numer, like latex-node
+  take denom, like latex-node
+  take at, like number
+  like latex-node
+
+  flex bar, true
+  flex left, make none
+  flex right, make none
+
+  case is-equal(name, '\\\\atopfrac')
+    save bar, false
+
+  case
+    or
+      is-equal(name, '\\dbinom')
+      is-equal(name, '\\binom')
+      is-equal(name, '\\tbinom')
+
+    save bar, false
+    save left, make some, '('
+    save right, make some, ')'
+
+  case is-equal(name, '\\\\bracefrac')
+    save bar, false
+    save left, make some, '\\\{'
+    save right, make some, '\\\}'
+
+  case is-equal(name, '\\\\brackfrac')
+    save bar, false
+    save left, make some, '['
+    save right, make some, ']'
+
+  firm continued, is-equal(name, '\\cfrac')
+  flex style, ''
+
+  fork
+    case or(continued, starts-with(name, '\\d'))
+      save style, 'display'
+    miss
+      case starts-with(name, '\\t')
+        save style, 'text'
+
+  firm fraction
+    make latex-fraction
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind continued, continued
+      bind numer, numer
+      bind denom, denom
+      bind has-bar-line, bar
+      bind left-delim, left
+      bind right-delim, right
+      bind bar-size, make none
+
+  back with-style(fraction, style)
+
+# KaTeX's `wrapWithStyle`
+task with-style, mark private
+  take node, like latex-node
+  take style, like text
+  like latex-node
+
+  case is-absent(style)
+    back node
+
+  firm facts, facts-of(node)
+
+  back
+    make latex-styling
+      bind at, facts.at
+      bind end, facts.end
+      bind mode, facts.mode
+      bind style, style
+      bind reset-font, make none
+      bind body, one-node(node)
+
+# `\genfrac{left}{right}{bar}{style}{numer}{denom}`
+task handle-general-fraction, mark private
+  take p, like latex-parser
+  take values, like list, like latex-node
+  take at, like number
+  like latex-node
+
+  flex left, delimiter-from(normalize-argument(get(values, 0)), 'open')
+  flex right, delimiter-from(normalize-argument(get(values, 1)), 'close')
+  flex bar-line, true
+  flex bar-size, make none
+
+  sift get(values, 2)
+    case latex-size
+      take value
+      take is-blank
+
+      case not(is-blank)
+        save bar-size, make some, value
+        save bar-line, is-above(value.amount, 0.0)
+
+    miss
+      refuse-node get(values, 2)
+        'Expected node of type size, but got node of type {type-of(get(values, 2))}'
+
+  flex style, ''
+  firm styl, get(values, 3)
+
+  sift styl
+    case latex-group
+      take at, name group-at
+      take end, name group-end
+      take mode, name group-mode
+      take body, name group-body
+
+      case is-above(group-body.length, 0)
+        firm first, get(group-body, 0)
+
+        case is-unequal(type-of(first), 'textord')
+          refuse-node first
+            'Expected node of type textord, but got node of type {type-of(first)}'
+
+        save style, style-at(text-ord-of(first))
+
+    miss
+      case is-unequal(type-of(styl), 'textord')
+        refuse-node styl
+          'Expected node of type textord, but got node of type {type-of(styl)}'
+
+      save style, style-at(text-ord-of(styl))
+
+  firm fraction
+    make latex-fraction
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind continued, false
+      bind numer, get(values, 4)
+      bind denom, get(values, 5)
+      bind has-bar-line, bar-line
+      bind left-delim, left
+      bind right-delim, right
+      bind bar-size, bar-size
+
+  back with-style(fraction, style)
+
+# KaTeX's `stylArray[Number(text)]`: `0` display to `3`
+# scriptscript, anything else no style
+task style-at, mark private
+  take text, like text
+  like text
+
+  case is-equal(text, '0')
+    back 'display'
+  case is-equal(text, '1')
+    back 'text'
+  case is-equal(text, '2')
+    back 'script'
+  case is-equal(text, '3')
+    back 'scriptscript'
+
+  back ''
+
+# a `\genfrac` delimiter: an atom of the family wanted, `.`
+# meaning none
+task delimiter-from, mark private
+  take node, like latex-node
+  take wanted, like text
+  like maybe, like text
+
+  flex written, ''
+
+  sift symbol-text(node)
+    case some
+      take known
+      save written, known
+    case none
+      firm nothing, 0
+
+  sift node
+    case latex-atom
+      case
+        and
+          is-equal(family, wanted)
+          is-unequal(written, '.')
+          is-present(written)
+
+        back make some, written
+
+      back make none
+
+    miss back make none
+
+# ---- definitions (src/functions/def.ts) ----
+# KaTeX's `globalMap`: what `\global` makes of the definition
+# after it
+task global-of, mark private
+  take text, like text
+  like text
+
+  firm pairs
+    split '\\global \\global \\long \\\\globallong \\\\globallong \\\\globallong \\def \\gdef \\gdef \\gdef \\edef \\xdef \\xdef \\xdef \\let \\\\globallet \\futurelet \\\\globalfuture'
+      ' '
+  flex k, 0
+
+  walk case, is-below(add(k, 1), pairs.length)
+    case is-equal(get(pairs, k), text)
+      back get(pairs, add(k, 1))
+
+    save k, add(k, 2)
+
+  back ''
+
+task is-global-definition, mark private
+  take name, like text
+  like boolean
+
+  back is-equal(global-of(name), name)
+
+task check-control-sequence, mark private
+  take token, like latex-token
+  like text
+
+  flex name, token.text
+
+  walk split('\\ \{ \} $ & # ^ _ EOF', ' ')
+    take one
+
+    case is-equal(one, name)
+      refuse(token, 'Expected a control sequence')
+
+  back name
+
+# `\def`, `\gdef`, `\edef`, `\xdef`: a name, its parameter text,
+# and its body
+task handle-define, mark private
+  take p, like latex-parser
+  take func, like text
+
+  firm g, p.gullet
+
+  flex tok, pop-token(g)
+  flex name, tok.text
+
+  walk split('\\ \{ \} $ & # ^ _ EOF', ' ')
+    take one
+
+    case is-equal(one, name)
+      refuse(tok, 'Expected a control sequence')
+
+  flex count, 0
+  flex insert, make none
+  flex delimiters, make list
+
+  delimiters.push(make list)
+
+  walk case, is-unequal(future(g).text, '\{')
+    save tok, pop-token(g)
+
+    fork
+      case is-equal(tok.text, '#')
+        case is-equal(future(g).text, '\{')
+          firm brace, future(g)
+          save insert, make some, brace
+
+          push(get(delimiters, count), '\{')
+
+          halt
+
+        save tok, pop-token(g)
+        firm index, digit-of(tok.text)
+
+        case is-below(index, 1)
+          refuse(tok, 'Invalid argument number "{tok.text}"')
+
+        case is-unequal(index, add(count, 1))
+          refuse(tok, 'Argument number "{tok.text}" out of order')
+
+        save count, add(count, 1)
+
+        delimiters.push(make list)
+      miss
+        case is-equal(tok.text, 'EOF')
+          refuse(tok, 'Expected a macro definition')
+
+        push(get(delimiters, count), tok.text)
+
+  flex tokens, consume-argument(g, make none).tokens
+
+  sift insert
+    case some
+      take inserted
+      tokens.unshift(inserted)
+    case none
+      firm nothing, 0
+
+  case
+    or
+      is-equal(func, '\\edef')
+      is-equal(func, '\\xdef')
+
+    firm expanded, expand-tokens(g, tokens)
+    save tokens, expanded.reverse()
+
+  firm definition
+    make definition-tokens
+      bind tokens, tokens
+      bind arguments, count
+      bind delimiters, delimiters
+      bind unexpandable, false
+
+  set-macro g
+    name
+    make some, definition
+    is-global-definition(func)
+
+task digit-of, mark private
+  take text, like text
+  like number
+
+  flex k, 1
+
+  walk split('1 2 3 4 5 6 7 8 9', ' ')
+    take one
+
+    case is-equal(one, text)
+      back k
+
+    save k, add(k, 1)
+
+  back 0
+
+# what `\let` takes: the token after an optional `=` and one
+# optional space
+task right-hand-side, mark private
+  take p, like latex-parser
+  like latex-token
+
+  flex tok, pop-token(p.gullet)
+
+  case is-equal(tok.text, '=')
+    save tok, pop-token(p.gullet)
+
+    case is-equal(tok.text, ' ')
+      save tok, pop-token(p.gullet)
+
+  back tok
+
+# KaTeX's `letCommand`: the name means what the token means now.
+# A token that is no macro is kept unexpanded, so redefining it
+# later does not change what was let
+task let-command, mark private
+  take p, like latex-parser
+  take name, like text
+  take tok, like latex-token
+  take global, like boolean
+
+  sift macro-of(p.gullet, tok.text)
+    case some
+      take known
+      set-macro p.gullet
+        name
+        make some, known
+        global
+
+    case none
+      firm kept, tok
+      save kept.noexpand, true
+      flex tokens, make list
+
+      tokens.push(kept)
+
+      firm definition
+        make definition-tokens
+          bind tokens, tokens
+          bind arguments, 0
+          bind delimiters, make list
+          bind unexpandable, not(is-expandable(p.gullet, tok.text))
+
+      set-macro p.gullet
+        name
+        make some, definition
+        global
+
+# ---- environments (src/functions/environment.ts, src/environments/) ----
+# `\begin{name}...\end{name}`, and the `\end{name}` that closes
+# it
+task handle-environment, mark private
+  take p, like latex-parser
+  take func, like text
+  take name-group, like latex-node
+  take at, like number
+  like latex-node
+
+  flex name-body, make list
+
+  sift name-group
+    case latex-group
+      take at, name group-at
+      take end, name group-end
+      take mode, name group-mode
+      take body, name group-body
+      save name-body, group-body
+
+    miss refuse-node(name-group, 'Invalid environment name')
+
+  flex name
+    assert-characters name-body
+      'Environment name should contain only text characters and spaces'
+      true
+      name-group
+
+  case is-equal(func, '\\begin')
+    case not(p.table.environments.has(name))
+      refuse-node(name-group, 'No such environment: {name}')
+
+    firm spec, p.table.environments.get(name)
+    firm arguments, parse-arguments(p, '\\begin\{{name}\}', spec)
+    flex result, environment-of(p, spec.handler, name, arguments, at)
+
+    expect(p, '\\end', false)
+
+    firm end-token, fetch(p)
+    flex closing-name, ''
+
+    sift parse-function(p, '', '')
+      case some
+        take closing
+
+        sift closing
+          case latex-environment
+            take at, name closing-at
+            take end, name closing-end
+            take mode, name closing-mode
+            take name, name closing-environment
+            take name-group, name closing-group
+            save closing-name, closing-environment
+
+          miss
+            refuse-node closing
+              'Expected node of type environment, but got node of type {type-of(closing)}'
+
+        case is-unequal(closing-name, name)
+          refuse end-token
+            'Mismatch: \\begin\{{name}\} matched by \\end\{{closing-name}\}'
+
+      case none
+        refuse(end-token, 'Expected node of type environment, but got undefined')
+
+    back result
+
+  back
+    make latex-environment
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind name, name
+      bind name-group, name-group
+
+task environment-of, mark private
+  take p, like latex-parser
+  take handler, like text
+  take name, like text
+  take arguments, like latex-arguments
+  take at, like number
+  like latex-node
+
+  case is-equal(handler, 'array')
+    firm cols, column-spec(get(arguments.values, 0), true)
+    firm setup, array-setup()
+    save setup.cols, make some, cols
+    save setup.hskip, make some, true
+    save setup.most-columns, cols.length
+
+    back array-node(parse-array(p, setup, cell-style(name), at))
+
+  case is-equal(handler, 'matrix')
+    back matrix-environment(p, name, at)
+
+  case is-equal(handler, 'small-matrix')
+    firm setup, array-setup()
+    save setup.stretch, 0.5
+    firm array, parse-array(p, setup, 'script', at)
+    save array.separation, make some, 'small'
+
+    back array-node(array)
+
+  case is-equal(handler, 'sub-array')
+    firm cols, column-spec(get(arguments.values, 0), false)
+
+    case is-above(cols.length, 1)
+      refuse-node get(arguments.values, 0)
+        '\{subarray\} can contain only one column'
+
+    firm setup, array-setup()
+    save setup.cols, make some, cols
+    save setup.hskip, make some, false
+    save setup.stretch, 0.5
+    firm array, parse-array(p, setup, 'script', at)
+
+    case is-above(array.body.length, 0)
+      case is-above(get(array.body, 0).length, 1)
+        refuse token-at('', at, p.last-end)
+          '\{subarray\} can contain only one column'
+
+    back array-node(array)
+
+  case is-equal(handler, 'cases')
+    flex cols, make list
+
+    cols.push(aligned-column('l', 0.0, 1.0))
+    cols.push(aligned-column('l', 0.0, 0.0))
+
+    firm setup, array-setup()
+    save setup.stretch, 1.2
+    save setup.cols, make some, cols
+    firm array, array-node(parse-array(p, setup, cell-style(name), at))
+    flex left, '\\\{'
+    flex right, '.'
+
+    case contains(name, 'r')
+      save left, '.'
+      save right, '\\\}'
+
+    back delimited(p, array, left, right, at)
+
+  case is-equal(handler, 'align')
+    back align-environment(p, name, arguments, at)
+
+  case is-equal(handler, 'gather')
+    case
+      or
+        is-equal(name, 'gather')
+        is-equal(name, 'gather*')
+
+      require-display(p, name, at)
+
+    flex cols, make list
+    cols.push(plain-column('c'))
+
+    firm setup, array-setup()
+    save setup.cols, make some, cols
+    save setup.add-jot, make some, true
+    save setup.separation, make some, 'gather'
+    save setup.auto-tag, auto-tag-of(name)
+    save setup.empty-single-row, true
+    save setup.leqno, make some, p.options.leqno
+
+    back array-node(parse-array(p, setup, 'display', at))
+
+  case is-equal(handler, 'equation')
+    require-display(p, name, at)
+
+    firm setup, array-setup()
+    save setup.auto-tag, auto-tag-of(name)
+    save setup.empty-single-row, true
+    save setup.single-row, true
+    save setup.most-columns, 1
+    save setup.leqno, make some, p.options.leqno
+
+    back array-node(parse-array(p, setup, 'display', at))
+
+  case is-equal(handler, 'commutative-diagram')
+    require-display(p, name, at)
+    back parse-cd(p, at)
+
+  refuse(token-at('', at, p.last-end), 'No such environment: {name}')
+  back internal(at, p)
+
+# KaTeX's `validateAmsEnvironmentContext`. KaTeX names no place
+# for this mistake, so it is placed at the `\begin`
+task require-display, mark private
+  take p, like latex-parser
+  take name, like text
+  take at, like number
+
+  case not(p.options.display)
+    refuse token-at('', at, p.last-end)
+      '\{{name}\} can be used only in display mode.'
+
+# KaTeX's `getAutoTag`: `none` for an array numbered by nothing,
+# `true` numbered automatically, `false` numbered only by a
+# `\tag`
+task auto-tag-of, mark private
+  take name, like text
+  like text
+
+  case not(contains(name, 'ed'))
+    case contains(name, '*')
+      back 'false'
+
+    back 'true'
+
+  back 'none'
+
+# KaTeX's `dCellStyle`
+task cell-style, mark private
+  take name, like text
+  like text
+
+  case starts-with(name, 'd')
+    back 'display'
+
+  back 'text'
+
+task plain-column, mark private
+  take align, like text
+  like latex-column
+
+  back
+    make column-align
+      bind align, align
+      bind pregap, make none
+      bind postgap, make none
+
+task aligned-column, mark private
+  take align, like text
+  take pregap, like float
+  take postgap, like float
+  like latex-column
+
+  back
+    make column-align
+      bind align, align
+      bind pregap, make some, pregap
+      bind postgap, make some, postgap
+
+# an `array`'s or `subarray`'s column argument: `l`, `c`, `r`,
+# and for an array `|` and `:`
+task column-spec, mark private
+  take arg, like latex-node
+  take separators, like boolean
+  like list, like latex-column
+
+  flex nodes, make list
+
+  sift symbol-text(arg)
+    case some
+      nodes.push(arg)
+    case none
+      save nodes, assert-group(arg)
+
+  flex cols, make list
+
+  walk nodes
+    take node
+    firm ca, assert-symbol(node)
+    case
+      or
+        is-equal(ca, 'l')
+        is-equal(ca, 'c')
+        and separators, is-equal(ca, 'r')
+
+      cols.push(plain-column(ca))
+      turn next
+
+    case
+      and
+        separators
+        or(is-equal(ca, '|'), is-equal(ca, ':'))
+
+      firm separator, make column-separator, bind separator, ca
+
+      cols.push(separator)
+      turn next
+
+    refuse-node(node, 'Unknown column alignment: {ca}')
+
+  back cols
+
+# `\left...\right` around an array, as the delimited matrices
+# and `cases` are
+task delimited, mark private
+  take p, like latex-parser
+  take array, like latex-node
+  take left, like text
+  take right, like text
+  take at, like number
+  like latex-node
+
+  back
+    make latex-left-right
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind body, one-node(array)
+      bind left, left
+      bind right, right
+      bind right-color, make none
+
+# `matrix`, `pmatrix`, `bmatrix`, `Bmatrix`, `vmatrix`,
+# `Vmatrix`, and their starred forms, which take `[l]`, `[c]` or
+# `[r]`
+task matrix-environment, mark private
+  take p, like latex-parser
+  take name, like text
+  take at, like number
+  like latex-node
+
+  flex align, 'c'
+
+  case contains(name, '*')
+    consume-parser-spaces(p)
+
+    case is-equal(fetch(p).text, '[')
+      consume(p)
+      consume-parser-spaces(p)
+
+      save align, fetch(p).text
+
+      case
+        not
+          or
+            is-equal(align, 'l')
+            is-equal(align, 'c')
+            is-equal(align, 'r')
+
+        fail(p, 'Expected l or c or r')
+
+      consume(p)
+      consume-parser-spaces(p)
+      expect(p, ']', false)
+      consume(p)
+
+  firm setup, array-setup()
+  save setup.hskip, make some, false
+  firm read, parse-array(p, setup, cell-style(name), at)
+  flex widest, 0
+
+  walk read.body
+    take row
+
+    case is-above(row.length, widest)
+      save widest, row.length
+
+  flex cols, make list
+  flex k, 0
+
+  walk case, is-below(k, widest)
+    cols.push(plain-column(align))
+
+    save k, add(k, 1)
+
+  save read.cols, make some, cols
+  firm array, array-node(read)
+  flex kind, name
+
+  case contains(name, '*')
+    save kind, substring(name, 0, subtract(char-length(name), 1))
+
+  case is-equal(kind, 'pmatrix')
+    back delimited(p, array, '(', ')', at)
+  case is-equal(kind, 'bmatrix')
+    back delimited(p, array, '[', ']', at)
+  case is-equal(kind, 'Bmatrix')
+    back delimited(p, array, '\\\{', '\\\}', at)
+  case is-equal(kind, 'vmatrix')
+    back delimited(p, array, '|', '|', at)
+  case is-equal(kind, 'Vmatrix')
+    back delimited(p, array, '\\Vert', '\\Vert', at)
+
+  back array
+
+# `align`, `align*`, `aligned`, `split`, `alignat`, `alignat*`,
+# `alignedat`: columns right and left in turn, each left one
+# opening with an empty group
+task align-environment, mark private
+  take p, like latex-parser
+  take name, like text
+  take arguments, like latex-arguments
+  take at, like number
+  like latex-node
+
+  case not(contains(name, 'ed'))
+    require-display(p, name, at)
+
+  firm split, is-equal(name, 'split')
+  firm setup, array-setup()
+
+  flex no-cols, make list
+  save setup.cols, make some, no-cols
+  save setup.add-jot, make some, true
+
+  case not(split)
+    save setup.auto-tag, auto-tag-of(name)
+
+  save setup.empty-single-row, true
+  flex separation, 'align'
+
+  case contains(name, 'at')
+    save separation, 'alignat'
+
+  save setup.separation, make some, separation
+
+  case split
+    save setup.most-columns, 2
+
+  save setup.leqno, make some, p.options.leqno
+  firm array, parse-array(p, setup, 'display', at)
+
+  flex maths, 0
+  flex columns, 0
+
+  case is-above(arguments.values.length, 0)
+    sift get(arguments.values, 0)
+      case latex-group
+        take at, name group-at
+        take end, name group-end
+        take mode, name group-mode
+        take body, name group-body
+        firm message, 'Number of columns should be a positive integer'
+        flex written
+          assert-characters(group-body, message, false, get(arguments.values, 0))
+        firm counted, run-latex-grammar('column-count', written)
+
+        case not(counted.ok)
+          refuse-node(get(arguments.values, 0), message)
+
+        save maths, parse-integer(written)
+
+        case is-below(maths, 1)
+          refuse-node(get(arguments.values, 0), message)
+
+        save columns, multiply(maths, 2)
+
+      miss firm nothing, 0
+
+  firm aligned, is-equal(columns, 0)
+  flex rows, make list
+
+  walk array.body
+    take row
+    flex entries, make list
+    flex i, 0
+
+    walk row
+      take entry
+
+      fork
+        case is-equal(modulo(i, 2), 1)
+          entries.push(open-with-empty(entry))
+        miss
+          entries.push(entry)
+
+      save i, add(i, 1)
+
+    fork
+      case not(aligned)
+        case is-below(multiply(maths, 2), row.length)
+          refuse token-at('', at, p.last-end)
+            'Too many math in a row: expected {maths}, but got {half-of(row.length)}'
+      miss
+        case is-below(columns, row.length)
+          save columns, row.length
+
+    rows.push(entries)
+
+  flex cols, make list
+  flex i, 0
+
+  walk case, is-below(i, columns)
+    flex align, 'r'
+    flex pregap, 0.0
+
+    fork
+      case is-equal(modulo(i, 2), 1)
+        save align, 'l'
+      miss
+        case and(is-above(i, 0), aligned)
+          save pregap, 1.0
+
+    cols.push(aligned-column(align, pregap, 0.0))
+
+    save i, add(i, 1)
+
+  save array.body, rows
+  save array.cols, make some, cols
+
+  fork
+    case aligned
+      save array.separation, make some, 'align'
+    miss
+      save array.separation, make some, 'alignat'
+
+  back array-node(array)
+
+# half a count as JavaScript prints it: `3` or `1.5`
+task half-of, mark private
+  take count, like number
+  like text
+
+  case is-equal(modulo(count, 2), 0)
+    back '{divide(count, 2)}'
+
+  back '{divide(subtract(count, 1), 2)}.5'
+
+# an align entry with an empty group put first inside it, as
+# KaTeX's `ordgroup.body.unshift(emptyGroup)`
+task open-with-empty, mark private
+  take entry, like latex-node
+  like latex-node
+
+  sift entry
+    case latex-styling
+      take at, name outer-at
+      take end, name outer-end
+      take mode, name outer-mode
+      take style, name outer-style
+      take reset-font, name outer-reset
+      take body, name outer-body
+
+      case is-above(outer-body.length, 0)
+        sift get(outer-body, 0)
+          case latex-group
+            firm empty
+              make latex-group
+                bind at, at
+                bind end, at
+                bind mode, mode
+                bind body, make list
+                bind semisimple, make none
+            flex grown, make list
+
+            grown.push(empty)
+
+            walk body
+              take one
+              grown.push(one)
+
+            firm inner
+              make latex-group
+                bind at, at
+                bind end, end
+                bind mode, mode
+                bind body, grown
+                bind semisimple, semisimple
+
+            back
+              make latex-styling
+                bind at, outer-at
+                bind end, outer-end
+                bind mode, outer-mode
+                bind style, outer-style
+                bind reset-font, outer-reset
+                bind body, one-node(inner)
+
+          miss
+            refuse-node get(outer-body, 0)
+              'Expected node of type ordgroup, but got node of type {type-of(get(outer-body, 0))}'
+
+      refuse-node(entry, 'Expected node of type ordgroup, but got undefined')
+
+    miss
+      refuse-node entry
+        'Expected node of type styling, but got node of type {type-of(entry)}'
+
+  back entry
+
+# what KaTeX's `parseArray` is told
+form latex-array-setup
+  link hskip, like maybe, like boolean
+  link add-jot, like maybe, like boolean
+  link cols, like maybe, like list, like latex-column
+  # 0 when the environment sets none, and `\arraystretch` or 1
+  # is used
+  link stretch, like float
+  link separation, like maybe, like text
+  # `none`, `true` or `false`, as ./read.term `auto-tag-of` says
+  link auto-tag, like text
+  link single-row, like boolean
+  link empty-single-row, like boolean
+  # 0 for no limit
+  link most-columns, like number
+  link leqno, like maybe, like boolean
+
+task array-setup, mark private
+  like latex-array-setup
+
+  back
+    make latex-array-setup
+      bind hskip, make none
+      bind add-jot, make none
+      bind cols, make none
+      bind stretch, 0.0
+      bind separation, make none
+      bind auto-tag, 'none'
+      bind single-row, false
+      bind empty-single-row, false
+      bind most-columns, 0
+      bind leqno, make none
+
+# KaTeX's `getHLines`: the `\hline`s and `\hdashline`s after a
+# row, true for each dashed one
+task horizontal-lines, mark private
+  take p, like latex-parser
+  like list, like boolean
+
+  flex lines, make list
+
+  consume-parser-spaces(p)
+
+  flex next, fetch(p).text
+
+  case is-equal(next, '\\relax')
+    consume(p)
+    consume-parser-spaces(p)
+
+    save next, fetch(p).text
+
+  walk case
+    or
+      is-equal(next, '\\hline')
+      is-equal(next, '\\hdashline')
+
+    consume(p)
+    lines.push(is-equal(next, '\\hdashline'))
+    consume-parser-spaces(p)
+
+    save next, fetch(p).text
+
+  back lines
+
+# whether `\@eqnsw` is `1`: KaTeX's
+# `macros.get("\\@eqnsw") === "1"`
+task numbering-on, mark private
+  take p, like latex-parser
+  like boolean
+
+  sift macro-of(p.gullet, '\\@eqnsw')
+    case some
+      take known
+
+      sift known
+        case definition-text
+          back is-equal(body, '1')
+        miss back false
+
+    case none
+      back false
+
+task set-numbering, mark private
+  take p, like latex-parser
+  take value, like maybe, like text
+  take name, like text
+
+  sift value
+    case some
+      take known
+      firm definition, make definition-text, bind body, known
+
+      set-macro p.gullet
+        name
+        make some, definition
+        true
+
+    case none
+      set-macro p.gullet
+        name
+        make none
+        true
+
+# KaTeX's `parseArray`: rows split by `\\`, entries by `&`, each
+# entry in its own group and cast into `style` what
+# `parse-array` read, before an environment settles its columns:
+# the fields of the `array` node
+form latex-array-read
+  link at, like number
+  link end, like number
+  link mode, like text
+  link separation, like maybe, like text
+  link hskip, like maybe, like boolean
+  link add-jot, like maybe, like boolean
+  link cols, like maybe, like list, like latex-column
+  link stretch, like float
+  link body, like list, like list, like latex-node
+  link gaps, like list, like maybe, like latex-measure
+  link lines, like list, like list, like boolean
+  link tags, like maybe, like list, like latex-row-tag
+  link leqno, like maybe, like boolean
+
+task array-node, mark private
+  take read, like latex-array-read
+  like latex-node
+
+  back
+    make latex-array
+      bind at, read.at
+      bind end, read.end
+      bind mode, read.mode
+      bind col-separation-type, read.separation
+      bind hskip-before-and-after, read.hskip
+      bind add-jot, read.add-jot
+      bind cols, read.cols
+      bind arraystretch, read.stretch
+      bind body, read.body
+      bind row-gaps, read.gaps
+      bind h-lines-before-row, read.lines
+      bind tags, read.tags
+      bind leqno, read.leqno
+
+task parse-array
+  take p, like latex-parser
+  take setup, like latex-array-setup
+  take style, like text
+  take at, like number
+  like latex-array-read
+
+  firm g, p.gullet
+
+  begin-group(g)
+
+  case not(setup.single-row)
+    firm cr, make definition-text, bind body, '\\\\\\relax'
+
+    set-macro g
+      '\\cr'
+      make some, cr
+      false
+
+  flex stretch, setup.stretch
+
+  case is-equal(stretch, 0.0)
+    sift expand-macro-text(g, '\\arraystretch')
+      case none
+        save stretch, 1.0
+
+      case some
+        take written
+        save stretch, float-prefix(p, written)
+
+        case not(is-above(stretch, 0.0))
+          fail(p, 'Invalid \\arraystretch: {written}')
+
+  begin-group(g)
+
+  flex row, make list
+  flex body, make list
+
+  body.push(row)
+
+  flex gaps, make list
+  flex lines, make list
+  flex tags, make list
+  firm tagged, is-unequal(setup.auto-tag, 'none')
+  firm auto, is-equal(setup.auto-tag, 'true')
+
+  case auto
+    set-numbering p
+      make some, '1'
+      '\\@eqnsw'
+
+  lines.push(horizontal-lines(p))
+
+  walk case, true
+    flex closer, '\\\\'
+
+    case setup.single-row
+      save closer, '\\end'
+
+    flex start, fetch(p).at
+    firm cell-body, parse-expression(p, false, closer)
+
+    end-group(g)
+    begin-group(g)
+
+    firm group
+      make latex-group
+        bind at, start
+        bind end, p.last-end
+        bind mode, p.mode
+        bind body, cell-body
+        bind semisimple, make none
+    flex entry
+      make latex-styling
+        bind at, start
+        bind end, p.last-end
+        bind mode, p.mode
+        bind style, style
+        bind reset-font, make some, true
+        bind body, one-node(group)
+
+    row.push(entry)
+
+    flex next, fetch(p).text
+
+    case is-equal(next, '&')
+      case
+        and
+          is-above(setup.most-columns, 0)
+          is-equal(row.length, setup.most-columns)
+
+        fork
+          case
+            or
+              setup.single-row
+              is-some-text(setup.separation)
+
+            fail(p, 'Too many tab characters: &')
+          miss
+            report-nonstrict p
+              'textEnv'
+              'Too few columns specified in the \{array\} column argument.'
+              make none
+
+      consume(p)
+      turn next
+
+    case is-equal(next, '\\end')
+      case tagged
+        tags.push(row-tag(p, auto))
+
+      # an empty last row goes, as `\crcr` takes it, unless
+      # it is the only one of an AMS environment, or carries
+      # a tag, or was numbered automatically
+      flex last-tag-given, false
+      flex last-tag-true, false
+
+      case and(tagged, is-above(tags.length, 0))
+        sift get(tags, subtract(tags.length, 1))
+          case tag-given
+            take given-body
+            save last-tag-given, true
+          case tag-numbered
+            take numbered
+            save last-tag-true, numbered
+
+      case
+        and
+          is-equal(row.length, 1)
+          is-empty-entry(entry)
+          or(is-above(body.length, 1), not(setup.empty-single-row))
+          not(last-tag-given)
+          not(and(auto, last-tag-true))
+
+        body.pop()
+
+      case is-below(lines.length, add(body.length, 1))
+        lines.push(make list)
+
+      halt
+
+    case is-equal(next, '\\\\')
+      consume(p)
+
+      flex gap, make none
+
+      case is-unequal(future(g).text, ' ')
+        sift parse-size-group(p, true)
+          case some
+            take known
+            firm measure, size-value(known)
+            save gap, make some, measure
+          case none
+            firm nothing, 0
+
+      gaps.push(gap)
+
+      case tagged
+        tags.push(row-tag(p, auto))
+
+      lines.push(horizontal-lines(p))
+
+      save row, make list
+
+      body.push(row)
+
+      case auto
+        set-numbering p
+          make some, '1'
+          '\\@eqnsw'
+
+      turn next
+
+    fail(p, 'Expected & or \\\\ or \\cr or \\end')
+
+  end-group(g)
+  end-group(g)
+
+  flex tag-list, make none
+
+  case tagged
+    save tag-list, make some, tags
+
+  back
+    make latex-array-read
+      bind at, at
+      bind end, p.last-end
+      bind mode, p.mode
+      bind separation, setup.separation
+      bind hskip, setup.hskip
+      bind add-jot, setup.add-jot
+      bind cols, setup.cols
+      bind stretch, stretch
+      bind body, body
+      bind gaps, gaps
+      bind lines, lines
+      bind tags, tag-list
+      bind leqno, setup.leqno
+
+task is-some-text, mark private
+  take value, like maybe, like text
+  like boolean
+
+  sift value
+    case some
+      back true
+    case none
+      back false
+
+# an entry KaTeX would take as the empty last row: a styling
+# around an empty group
+task is-empty-entry, mark private
+  take entry, like latex-node
+  like boolean
+
+  sift entry
+    case latex-styling
+      case is-equal(body.length, 1)
+        sift get(body, 0)
+          case latex-group
+            take at, name group-at
+            take end, name group-end
+            take mode, name group-mode
+            take body, name group-body
+            back is-equal(group-body.length, 0)
+
+          miss back false
+
+      back false
+
+    miss back false
+
+# what numbers a row that ended, in an array whose rows are
+# numbered: its `\tag` when it gave one, else whether it is
+# numbered
+task row-tag, mark private
+  take p, like latex-parser
+  take auto, like boolean
+  like latex-row-tag
+
+  case has-tag(p.gullet)
+    flex tag-tokens, make list
+
+    tag-tokens.push(token-at('\\df@tag', 0, 0))
+
+    firm tag-body, subparse(p, tag-tokens)
+
+    set-numbering p
+      make none
+      '\\df@tag'
+
+    back make tag-given, bind body, tag-body
+
+  back make tag-numbered, bind numbered, and(auto, numbering-on(p))
+
+# a number at the front of a text as JavaScript's `parseFloat`
+# reads it, 0 for none (which is no valid stretch)
+task float-prefix, mark private
+  take p, like latex-parser
+  take text, like text
+  like float
+
+  firm outcome, run-latex-grammar('float-text', text)
+
+  sift outcome.match
+    case some
+      take found
+
+      sift find-match(found, 'float-number')
+        case some
+          take number
+          flex sign, ''
+
+          sift latex-match-named(number, 'sign')
+            case some
+              take known
+              save sign, latex-match-text(known, text)
+            case none
+              firm nothing, 0
+
+          flex amount, '0'
+
+          sift latex-match-named(number, 'amount')
+            case some
+              take known
+              save amount, latex-match-text(known, text)
+            case none
+              firm nothing, 0
+
+          flex exponent, ''
+
+          sift latex-match-named(number, 'exponent')
+            case some
+              take known
+              save exponent, latex-match-text(known, text)
+            case none
+              firm nothing, 0
+
+          flex base, number-of(sign, amount)
+
+          case is-absent(exponent)
+            back base
+
+          back parse-float('{base}{exponent}')
+
+        case none
+          back 0.0
+
+    case none
+      back 0.0
+
+  back 0.0
+
+# ---- the commutative diagram (src/environments/cd.ts) ----
+task cd-entry, mark private
+  take at, like number
+  like latex-node
+
+  back
+    make latex-styling
+      bind at, at
+      bind end, at
+      bind mode, 'math'
+      bind style, 'display'
+      bind reset-font, make some, true
+      bind body, make list
+
+task add-to-entry, mark private
+  take entry, like latex-node
+  take node, like latex-node
+  like latex-node
+
+  sift entry
+    case latex-styling
+      firm grown, body.slice(0, body.length)
+
+      grown.push(node)
+
+      back
+        make latex-styling
+          bind at, at
+          bind end, end
+          bind mode, mode
+          bind style, style
+          bind reset-font, reset-font
+          bind body, grown
+
+    miss back entry
+
+task is-arrow-start, mark private
+  take node, like latex-node
+  like boolean
+
+  sift node
+    case latex-text-ord
+      back is-equal(text-ord-of(node), '@')
+    miss back false
+
+task is-label-end, mark private
+  take node, like latex-node
+  take end-char, like text
+  like boolean
+
+  flex type, type-of(node)
+
+  case
+    or
+      is-equal(type, 'mathord')
+      is-equal(type, 'atom')
+
+    sift symbol-text(node)
+      case some
+        take known
+        back is-equal(known, end-char)
+      case none
+        back false
+
+  back false
+
+task cd-group, mark private
+  take body, like list, like latex-node
+  take at, like number
+  like latex-node
+
+  back
+    make latex-group
+      bind at, at
+      bind end, at
+      bind mode, 'math'
+      bind body, body
+      bind semisimple, make none
+
+# KaTeX's `cdArrow`: the arrow `@>`, `@<`, `@=`, `@A`, `@V`,
+# `@|` or `@.` stands for, with its labels
+task cd-arrow, mark private
+  take p, like latex-parser
+  take arrow, like text
+  take labels, like list, like latex-node
+  take at, like number
+  like latex-node
+
+  firm none-token, token-at('', at, at)
+
+  case or(is-equal(arrow, '\>'), is-equal(arrow, '\<'))
+    flex name, '\\\\cdrightarrow'
+
+    case is-equal(arrow, '\<')
+      save name, '\\\\cdleftarrow'
+
+    firm values, one-node(get(labels, 0))
+    flex options, make list
+    firm below, get(labels, 1)
+
+    options.push
+      make some, below
+    back call-function(p, name, values, options, none-token, '')
+
+  case or(is-equal(arrow, 'A'), is-equal(arrow, 'V'))
+    flex left
+      call-function p
+        '\\\\cdleft'
+        one-node(get(labels, 0))
+        make list
+        none-token
+        ''
+    flex text, '\\uparrow'
+
+    case is-equal(arrow, 'V')
+      save text, '\\downarrow'
+
+    firm bare
+      make latex-atom
+        bind at, at
+        bind end, at
+        bind mode, 'math'
+        bind family, 'rel'
+        bind text, text
+    firm sized
+      call-function p
+        '\\Big'
+        one-node(bare)
+        make list
+        none-token
+        ''
+    flex right
+      call-function p
+        '\\\\cdright'
+        one-node(get(labels, 1))
+        make list
+        none-token
+        ''
+    flex parts, make list
+
+    parts.push(left)
+    parts.push(sized)
+    parts.push(right)
+
+    back
+      call-function p
+        '\\\\cdparent'
+        one-node(cd-group(parts, at))
+        make list
+        none-token
+        ''
+
+  case is-equal(arrow, '=')
+    back
+      call-function p
+        '\\\\cdlongequal'
+        make list
+        make list
+        none-token
+        ''
+
+  case is-equal(arrow, '|')
+    firm vert
+      make latex-text-ord
+        bind at, at
+        bind end, at
+        bind mode, 'math'
+        bind text, '\\Vert'
+
+    back
+      call-function p
+        '\\Big'
+        one-node(vert)
+        make list
+        none-token
+        ''
+
+  back
+    make latex-text-ord
+      bind at, at
+      bind end, at
+      bind mode, 'math'
+      bind text, ' '
+
+# KaTeX's `parseCD`: rows of entries and arrows, every entry the
+# space between two arrows
+task parse-cd, mark private
+  take p, like latex-parser
+  take at, like number
+  like latex-node
+
+  firm g, p.gullet
+  flex parsed-rows, make list
+
+  begin-group(g)
+
+  firm cr, make definition-text, bind body, '\\\\\\relax'
+
+  set-macro g
+    '\\cr'
+    make some, cr
+    false
+  begin-group(g)
+
+  walk case, true
+    parsed-rows.push(parse-expression(p, false, '\\\\'))
+    end-group(g)
+    begin-group(g)
+
+    flex next, fetch(p).text
+
+    case or(is-equal(next, '&'), is-equal(next, '\\\\'))
+      consume(p)
+      turn next
+
+    case is-equal(next, '\\end')
+      case is-equal(get(parsed-rows, subtract(parsed-rows.length, 1)).length, 0)
+        parsed-rows.pop()
+
+      halt
+
+    fail(p, 'Expected \\\\ or \\cr or \\end')
+
+  flex body, make list
+  flex row, make list
+  flex i, 0
+
+  walk parsed-rows
+    take row-nodes
+    flex entry, cd-entry(at)
+    flex j, 0
+
+    walk case, is-below(j, row-nodes.length)
+      flex node, get(row-nodes, j)
+
+      case not(is-arrow-start(node))
+        save entry, add-to-entry(entry, node)
+        save j, add(j, 1)
+
+        turn next
+
+      row.push(entry)
+
+      save j, add(j, 1)
+
+      case not(is-below(j, row-nodes.length))
+        refuse-node node, 'Expected node of symbol group type, but got undefined'
+
+      firm arrow, assert-symbol(get(row-nodes, j))
+      flex labels, make list
+
+      labels.push
+        cd-group
+          make list
+          at
+      labels.push
+        cd-group
+          make list
+          at
+
+      fork
+        case
+          or
+            is-equal(arrow, '=')
+            is-equal(arrow, '|')
+            is-equal(arrow, '.')
+
+          firm nothing, 0
+        miss
+          fork
+            case
+              or
+                is-equal(arrow, '\<')
+                is-equal(arrow, '\>')
+                is-equal(arrow, 'A')
+                is-equal(arrow, 'V')
+
+              flex label-number, 0
+
+              walk case, is-below(label-number, 2)
+                flex in-label, true
+                flex collected, make list
+                flex k, add(j, 1)
+
+                walk case, is-below(k, row-nodes.length)
+                  firm candidate, get(row-nodes, k)
+
+                  case is-label-end(candidate, arrow)
+                    save in-label, false
+                    save j, k
+
+                    halt
+
+                  case is-arrow-start(candidate)
+                    refuse-node candidate
+                      'Missing a {arrow} character to complete a CD arrow.'
+
+                  collected.push(candidate)
+
+                  save k, add(k, 1)
+
+                case in-label
+                  refuse-node get(row-nodes, j)
+                    'Missing a {arrow} character to complete a CD arrow.'
+
+                labels.splice(label-number, 1, cd-group(collected, at))
+
+                save label-number, add(label-number, 1)
+            miss
+              refuse-node(get(row-nodes, j), 'Expected one of "<>AV=|." after @')
+
+      firm made, cd-arrow(p, arrow, labels, at)
+      firm wrapped
+        make latex-styling
+          bind at, at
+          bind end, at
+          bind mode, 'math'
+          bind style, 'display'
+          bind reset-font, make some, true
+          bind body, one-node(made)
+
+      row.push(wrapped)
+
+      save entry, cd-entry(at)
+      save j, add(j, 1)
+
+    fork
+      case is-equal(modulo(i, 2), 0)
+        row.push(entry)
+      miss
+        # KaTeX shifts an odd row that holds no arrow too, which
+        # takes nothing from an empty one
+        case is-above(row.length, 0)
+          row.shift()
+
+    body.push(row)
+
+    save row, make list
+    save i, add(i, 1)
+
+  body.push(row)
+  end-group(g)
+  end-group(g)
+
+  flex cols, make list
+  firm first-row, get(body, 0)
+  flex k, 0
+
+  walk case, is-below(k, first-row.length)
+    cols.push(aligned-column('c', 0.25, 0.25))
+
+    save k, add(k, 1)
+
+  flex gaps, make list
+  gaps.push(make none)
+
+  flex lines, make list
+  save k, 0
+
+  walk case, is-below(k, add(body.length, 1))
+    lines.push(make list)
+
+    save k, add(k, 1)
+
+  back
+    make latex-array
+      bind at, at
+      bind end, p.last-end
+      bind mode, 'math'
+      bind col-separation-type, make some, 'CD'
+      bind hskip-before-and-after, make none
+      bind add-jot, make some, true
+      bind cols, make some, cols
+      bind arraystretch, 1.0
+      bind body, body
+      bind row-gaps, gaps
+      bind h-lines-before-row, lines
+      bind tags, make none
+      bind leqno, make none
+
+# ---- every node's facts ----
+# KaTeX's type for a node, read without making a record: what
+# every test of a node's kind asks
+task type-of
+  take node, like latex-node
+  like text
+
+  sift node
+    case latex-atom
+      back 'atom'
+    case latex-math-ord
+      back 'mathord'
+    case latex-text-ord
+      back 'textord'
+    case latex-spacing
+      back 'spacing'
+    case latex-accent-token
+      back 'accent-token'
+    case latex-op-token
+      back 'op-token'
+    case latex-group
+      back 'ordgroup'
+    case latex-scripts
+      back 'supsub'
+    case latex-raw
+      back 'raw'
+    case latex-size
+      back 'size'
+    case latex-color-token
+      back 'color-token'
+    case latex-url
+      back 'url'
+    case latex-accent
+      back 'accent'
+    case latex-accent-under
+      back 'accentUnder'
+    case latex-array
+      back 'array'
+    case latex-cd-label
+      back 'cdlabel'
+    case latex-cd-label-parent
+      back 'cdlabelparent'
+    case latex-color
+      back 'color'
+    case latex-line-break
+      back 'cr'
+    case latex-delimiter-size
+      back 'delimsizing'
+    case latex-enclose
+      back 'enclose'
+    case latex-environment
+      back 'environment'
+    case latex-font
+      back 'font'
+    case latex-fraction
+      back 'genfrac'
+    case latex-hbox
+      back 'hbox'
+    case latex-horizontal-brace
+      back 'horizBrace'
+    case latex-href
+      back 'href'
+    case latex-html
+      back 'html'
+    case latex-html-mathml
+      back 'htmlmathml'
+    case latex-include-graphics
+      back 'includegraphics'
+    case latex-infix
+      back 'infix'
+    case latex-internal
+      back 'internal'
+    case latex-kern
+      back 'kern'
+    case latex-lap
+      back 'lap'
+    case latex-left-right
+      back 'leftright'
+    case latex-right
+      back 'leftright-right'
+    case latex-math-choice
+      back 'mathchoice'
+    case latex-middle
+      back 'middle'
+    case latex-math-class
+      back 'mclass'
+    case latex-op
+      back 'op'
+    case latex-operator-name
+      back 'operatorname'
+    case latex-overline
+      back 'overline'
+    case latex-underline
+      back 'underline'
+    case latex-phantom
+      back 'phantom'
+    case latex-vertical-phantom
+      back 'vphantom'
+    case latex-poor-bold
+      back 'pmb'
+    case latex-raise-box
+      back 'raisebox'
+    case latex-reflect-box
+      back 'reflectbox'
+    case latex-rule
+      back 'rule'
+    case latex-sizing
+      back 'sizing'
+    case latex-smash
+      back 'smash'
+    case latex-sqrt
+      back 'sqrt'
+    case latex-styling
+      back 'styling'
+    case latex-tag
+      back 'tag'
+    case latex-text
+      back 'text'
+    case latex-verb
+      back 'verb'
+    case latex-vertical-center
+      back 'vcenter'
+    case latex-x-arrow
+      back 'xArrow'
+
+task facts-of
+  take node, like latex-node
+  like latex-facts
+
+  sift node
+    case latex-atom
+      back facts('atom', at, end, mode)
+    case latex-math-ord
+      back facts('mathord', at, end, mode)
+    case latex-text-ord
+      back facts('textord', at, end, mode)
+    case latex-spacing
+      back facts('spacing', at, end, mode)
+    case latex-accent-token
+      back facts('accent-token', at, end, mode)
+    case latex-op-token
+      back facts('op-token', at, end, mode)
+    case latex-group
+      back facts('ordgroup', at, end, mode)
+    case latex-scripts
+      back facts('supsub', at, end, mode)
+    case latex-raw
+      back facts('raw', at, end, mode)
+    case latex-size
+      back facts('size', at, end, mode)
+    case latex-color-token
+      back facts('color-token', at, end, mode)
+    case latex-url
+      back facts('url', at, end, mode)
+    case latex-accent
+      back facts('accent', at, end, mode)
+    case latex-accent-under
+      back facts('accentUnder', at, end, mode)
+    case latex-array
+      back facts('array', at, end, mode)
+    case latex-cd-label
+      back facts('cdlabel', at, end, mode)
+    case latex-cd-label-parent
+      back facts('cdlabelparent', at, end, mode)
+    case latex-color
+      back facts('color', at, end, mode)
+    case latex-line-break
+      back facts('cr', at, end, mode)
+    case latex-delimiter-size
+      back facts('delimsizing', at, end, mode)
+    case latex-enclose
+      back facts('enclose', at, end, mode)
+    case latex-environment
+      back facts('environment', at, end, mode)
+    case latex-font
+      back facts('font', at, end, mode)
+    case latex-fraction
+      back facts('genfrac', at, end, mode)
+    case latex-hbox
+      back facts('hbox', at, end, mode)
+    case latex-horizontal-brace
+      back facts('horizBrace', at, end, mode)
+    case latex-href
+      back facts('href', at, end, mode)
+    case latex-html
+      back facts('html', at, end, mode)
+    case latex-html-mathml
+      back facts('htmlmathml', at, end, mode)
+    case latex-include-graphics
+      back facts('includegraphics', at, end, mode)
+    case latex-infix
+      back facts('infix', at, end, mode)
+    case latex-internal
+      back facts('internal', at, end, mode)
+    case latex-kern
+      back facts('kern', at, end, mode)
+    case latex-lap
+      back facts('lap', at, end, mode)
+    case latex-left-right
+      back facts('leftright', at, end, mode)
+    case latex-right
+      back facts('leftright-right', at, end, mode)
+    case latex-math-choice
+      back facts('mathchoice', at, end, mode)
+    case latex-middle
+      back facts('middle', at, end, mode)
+    case latex-math-class
+      back facts('mclass', at, end, mode)
+    case latex-op
+      back facts('op', at, end, mode)
+    case latex-operator-name
+      back facts('operatorname', at, end, mode)
+    case latex-overline
+      back facts('overline', at, end, mode)
+    case latex-underline
+      back facts('underline', at, end, mode)
+    case latex-phantom
+      back facts('phantom', at, end, mode)
+    case latex-vertical-phantom
+      back facts('vphantom', at, end, mode)
+    case latex-poor-bold
+      back facts('pmb', at, end, mode)
+    case latex-raise-box
+      back facts('raisebox', at, end, mode)
+    case latex-reflect-box
+      back facts('reflectbox', at, end, mode)
+    case latex-rule
+      back facts('rule', at, end, mode)
+    case latex-sizing
+      back facts('sizing', at, end, mode)
+    case latex-smash
+      back facts('smash', at, end, mode)
+    case latex-sqrt
+      back facts('sqrt', at, end, mode)
+    case latex-styling
+      back facts('styling', at, end, mode)
+    case latex-tag
+      back facts('tag', at, end, mode)
+    case latex-text
+      back facts('text', at, end, mode)
+    case latex-verb
+      back facts('verb', at, end, mode)
+    case latex-vertical-center
+      back facts('vcenter', at, end, mode)
+    case latex-x-arrow
+      back facts('xArrow', at, end, mode)
+
+task facts, mark private
+  take type, like text
+  take at, like number
+  take end, like number
+  take mode, like text
+  like latex-facts
+
+  back
+    make latex-facts
+      bind type, type
+      bind at, at
+      bind end, end
+      bind mode, mode

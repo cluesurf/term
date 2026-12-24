@@ -1,0 +1,711 @@
+# Mint bridge for Term's `send tool` / `tool` and `command`
+# subprocess invocation DSL. Reconstructs canonical command
+# dialect lines from the parsed CST nodes and delegates all
+# tokenization, quoting, `{expr}` / `raw({expr})` interpolation,
+# `pipe` staging, unit literals (`120s`, `16mb`), option/hook
+# validation (`CMD001`..`CMD011`), and lowering directly to
+# `@fate/compiler/compile/command`.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find diagnose
+  find diagnostic-input
+
+load @fate/compiler/parser/tree
+  find node
+  find render-head
+
+load @fate/compiler/compile/node
+  find expression
+
+load @fate/compiler/compile/mill/running
+  find minted
+
+load @fate/compiler/compile/command/form
+  find command-argument
+  find command-parse-result
+
+load @fate/compiler/compile/command/parse
+  find parse-send-command
+
+load @fate/compiler/compile/command/lower
+  find lower-send-command
+
+load ./reads
+  find mint-state
+  find forms-at
+
+task minted-node-of, mark private
+  take value, like minted
+  like maybe, like node
+
+  sift value
+    case word
+      take node, name found
+      back found
+    case text
+      take node, name found
+      back found
+    case number
+      take node, name found
+      back found
+    case form
+      take node, name found
+      back found
+
+task push-command-problem, mark private
+  take state, like mint-state
+  take where, like span
+  take message, like text
+  take hint, like text
+  like void
+
+  firm input
+    make diagnostic-input
+      bind file, state.file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+
+  firm issue-kind, make unexpected-node
+  state.diagnostics.push(diagnose(issue-kind, input))
+
+task node-start-line, mark private
+  take item, like node
+  like number
+
+  sift item
+    case group
+      take nodes
+
+      case is-above(nodes.length, 0)
+        back node-start-line(nodes.get(0))
+
+      back -1
+
+    case name
+      take parts
+
+      case is-above(parts.length, 0)
+        back node-start-line(parts.get(0))
+
+      back -1
+
+    case text
+      take parts
+
+      case is-above(parts.length, 0)
+        back node-start-line(parts.get(0))
+
+      back -1
+
+    case chunk
+      take span, name item-span
+      back item-span.start.line
+    case integer
+      take span, name item-span
+      back item-span.start.line
+    case decimal
+      take span, name item-span
+      back item-span.start.line
+    case radix
+      take span, name item-span
+      back item-span.start.line
+    miss back -1
+
+task node-start-column, mark private
+  take item, like node
+  like number
+
+  sift item
+    case group
+      take nodes
+
+      case is-above(nodes.length, 0)
+        back node-start-column(nodes.get(0))
+
+      back -1
+
+    case name
+      take parts
+
+      case is-above(parts.length, 0)
+        back node-start-column(parts.get(0))
+
+      back -1
+
+    case text
+      take parts
+
+      case is-above(parts.length, 0)
+        back node-start-column(parts.get(0))
+
+      back -1
+
+    case chunk
+      take span, name item-span
+      back item-span.start.column
+    case integer
+      take span, name item-span
+      back item-span.start.column
+    case decimal
+      take span, name item-span
+      back item-span.start.column
+    case radix
+      take span, name item-span
+      back item-span.start.column
+    miss back -1
+
+task node-end-column, mark private
+  take item, like node
+  like number
+
+  sift item
+    case group
+      take nodes
+
+      case is-above(nodes.length, 0)
+        back node-end-column(nodes.get(subtract(nodes.length, 1)))
+
+      back -1
+
+    case name
+      take parts
+
+      case is-above(parts.length, 0)
+        back node-end-column(parts.get(subtract(parts.length, 1)))
+
+      back -1
+
+    case text
+      take parts
+
+      case is-above(parts.length, 0)
+        back node-end-column(parts.get(subtract(parts.length, 1)))
+
+      back -1
+
+    case chunk
+      take span, name item-span
+      back item-span.end.column
+    case integer
+      take span, name item-span
+      back item-span.end.column
+    case decimal
+      take span, name item-span
+      back item-span.end.column
+    case radix
+      take span, name item-span
+      back item-span.end.column
+    miss back -1
+
+task group-head-text, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      take nodes
+
+      case is-above(nodes.length, 0)
+        back render-head(nodes.get(0))
+
+      back ''
+
+    miss back render-head(item)
+
+# Flatten a parsed command-line group into space-separated tokens,
+# preserving `raw({expr})` calls and joining zero-gap adjacent
+# tokens such as `120` + `s` -> `120s` or `16` + `mb` -> `16mb`.
+task flatten-command-node, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      take nodes
+
+      case is-equal(nodes.length, 0)
+        back ''
+
+      firm first-text, render-head(nodes.get(0))
+
+      case is-equal(first-text, 'raw')
+        back render-head(item)
+
+      flex pieces, make list
+      pieces.push(first-text)
+
+      flex previous-end, node-end-column(nodes.get(0))
+      flex previous-line, node-start-line(nodes.get(0))
+      flex index, 1
+
+      walk case, is-below(index, nodes.length)
+        firm child, nodes.get(index)
+        firm rendered, flatten-command-node(child)
+        firm child-line, node-start-line(child)
+        firm child-start, node-start-column(child)
+
+        case is-present(rendered)
+          fork
+            case
+              and
+                is-equal(child-line, previous-line)
+                is-minimum(previous-end, 0)
+                is-equal(child-start, previous-end)
+
+              firm last-index, subtract(pieces.length, 1)
+              firm merged, '{pieces.get(last-index)}{rendered}'
+              pieces.pop()
+              pieces.push(merged)
+            miss
+              pieces.push(rendered)
+
+          save previous-end, node-end-column(child)
+          save previous-line, child-line
+
+        save index, add(index, 1)
+
+      back pieces.join(' ')
+
+    miss back render-head(item)
+
+task render-option-value-node, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      take nodes
+
+      case is-equal(nodes.length, 0)
+        back ''
+
+      firm head, render-head(nodes.get(0))
+
+      case
+        and
+          is-equal(head, 'make')
+          is-above(nodes.length, 1)
+          is-equal(group-head-text(nodes.get(1)), 'list')
+
+        flex values, make list
+        flex index, 2
+
+        walk case, is-below(index, nodes.length)
+          values.push(flatten-command-node(nodes.get(index)))
+          save index, add(index, 1)
+
+        case is-above(values.length, 0)
+          back 'make list, {values.join(', ')}'
+
+        back 'make list'
+
+      back flatten-command-node(item)
+
+    miss back render-head(item)
+
+task collect-command-stage-lines, mark private
+  take stage-node, like node
+  take prefix, like text
+  take lines, like list, like text
+  like void
+
+  sift stage-node
+    case group
+      take nodes
+
+      case is-below(nodes.length, 2)
+        back
+
+      firm header-line, node-start-line(nodes.get(0))
+      flex inline-tokens, make list
+      flex block-lines, make list
+      flex index, 1
+
+      walk case, is-below(index, nodes.length)
+        firm child, nodes.get(index)
+        firm child-line, node-start-line(child)
+        firm rendered, flatten-command-node(child)
+
+        case is-present(rendered)
+          fork
+            case is-equal(child-line, header-line)
+              inline-tokens.push(rendered)
+            miss
+              block-lines.push(rendered)
+
+        save index, add(index, 1)
+
+      fork
+        case is-above(inline-tokens.length, 0)
+          lines.push('  {prefix}{inline-tokens.join(' ')}')
+        miss
+          lines.push('  {prefix.trim()}')
+
+      walk block-lines
+        take line-text
+        lines.push('    {line-text}')
+
+    miss void
+
+task collect-pipe-stage-lines, mark private
+  take pipe-node, like node
+  take lines, like list, like text
+  like void
+
+  sift pipe-node
+    case group
+      take nodes
+
+      case is-below(nodes.length, 2)
+        back
+
+      # Stacked or nested `pipe, command ...`: child 1 is a `command` group
+      firm first-child, nodes.get(1)
+      flex handled-group, false
+
+      sift first-child
+        case group
+          case is-equal(group-head-text(first-child), 'command')
+            collect-command-stage-lines(first-child, 'pipe command ', lines)
+            save handled-group, true
+        miss void
+
+      case handled-group
+        back
+
+      # Flat `pipe command <args...>` (and optional indented arg lines)
+      firm header-line, node-start-line(nodes.get(0))
+      flex start-index, 1
+
+      case is-equal(group-head-text(first-child), 'command')
+        save start-index, 2
+
+      flex inline-tokens, make list
+      flex block-lines, make list
+      flex index, start-index
+
+      walk case, is-below(index, nodes.length)
+        firm child, nodes.get(index)
+        firm child-line, node-start-line(child)
+        firm rendered, flatten-command-node(child)
+
+        case is-present(rendered)
+          fork
+            case is-equal(child-line, header-line)
+              inline-tokens.push(rendered)
+            miss
+              block-lines.push(rendered)
+
+        save index, add(index, 1)
+
+      fork
+        case is-above(inline-tokens.length, 0)
+          lines.push('  pipe command {inline-tokens.join(' ')}')
+        miss
+          lines.push('  pipe command')
+
+      walk block-lines
+        take line-text
+        lines.push('    {line-text}')
+
+    miss void
+
+task collect-bind-option-lines, mark private
+  take bind-node, like node
+  take lines, like list, like text
+  like void
+
+  sift bind-node
+    case group
+      take nodes
+
+      case is-below(nodes.length, 2)
+        back
+
+      firm key, group-head-text(nodes.get(1))
+
+      case is-equal(key, 'command')
+        case is-minimum(nodes.length, 3)
+          firm bound-command, render-option-value-node(nodes.get(2))
+          lines.push('  command \{{bound-command}\}')
+
+        back
+
+      case is-equal(key, 'environment')
+        lines.push('  bind environment')
+
+        flex index, 2
+
+        walk case, is-below(index, nodes.length)
+          firm entry, nodes.get(index)
+
+          sift entry
+            case group
+              take nodes, name entry-nodes
+
+              case
+                and
+                  is-minimum(entry-nodes.length, 3)
+                  is-equal(render-head(entry-nodes.get(0)), 'bind')
+
+                firm entry-key, group-head-text(entry-nodes.get(1))
+                firm entry-value, render-option-value-node(entry-nodes.get(2))
+                lines.push('    bind {entry-key}, {entry-value}')
+
+            miss void
+
+          save index, add(index, 1)
+
+        back
+
+      case is-below(nodes.length, 3)
+        back
+
+      # Merge adjacent sibling tokens for unit literals such as `120s` / `16mb`
+      flex value-pieces, make list
+      flex previous-end, -1
+      flex previous-line, -1
+      flex index, 2
+
+      walk case, is-below(index, nodes.length)
+        firm part, nodes.get(index)
+        firm rendered, render-option-value-node(part)
+        firm part-line, node-start-line(part)
+        firm part-start, node-start-column(part)
+
+        case is-present(rendered)
+          fork
+            case
+              and
+                is-above(value-pieces.length, 0)
+                is-equal(part-line, previous-line)
+                is-minimum(previous-end, 0)
+                is-equal(part-start, previous-end)
+
+              firm last-index, subtract(value-pieces.length, 1)
+              firm merged, '{value-pieces.get(last-index)}{rendered}'
+              value-pieces.pop()
+              value-pieces.push(merged)
+            miss
+              value-pieces.push(rendered)
+
+          save previous-end, node-end-column(part)
+          save previous-line, part-line
+
+        save index, add(index, 1)
+
+      lines.push('  bind {key}, {value-pieces.join(', ')}')
+
+    miss void
+
+task collect-hook-lines, mark private
+  take hook-node, like node
+  take lines, like list, like text
+  like void
+
+  sift hook-node
+    case group
+      take nodes
+
+      case is-below(nodes.length, 2)
+        back
+
+      firm hook-name, group-head-text(nodes.get(1))
+      lines.push('  hook {hook-name}')
+
+      flex index, 2
+
+      walk case, is-below(index, nodes.length)
+        firm child, nodes.get(index)
+        firm rendered, flatten-command-node(child)
+
+        case is-present(rendered)
+          lines.push('    {rendered}')
+
+        save index, add(index, 1)
+
+    miss void
+
+task collect-interpolated-variables, mark private
+  take argument, like command-argument
+  take where, like span
+  take out, like list, like expression
+  like void
+
+  walk argument.parts
+    take part
+
+    sift part
+      case interpolation-part
+        take expression, name variable-name
+        out.push
+          make expression.variable
+            bind name, variable-name
+            bind span, where
+      case raw-interpolation-part
+        take expression, name variable-name
+        out.push
+          make expression.variable
+            bind name, variable-name
+            bind span, where
+      case literal-part
+        void
+
+task build-command-source, mark private
+  take value, like minted
+  take is-send-tool, like boolean
+  like text
+
+  firm held, make some, value
+  flex lines, make list
+
+  fork
+    case is-send-tool
+      lines.push('send tool')
+    miss
+      lines.push('tool')
+
+  walk forms-at(held, 'command')
+    take stage-form
+
+    sift minted-node-of(stage-form)
+      case some
+        take stage-node
+        collect-command-stage-lines(stage-node, 'command ', lines)
+      case none
+        void
+
+  walk forms-at(held, 'pipe')
+    take pipe-form
+
+    sift minted-node-of(pipe-form)
+      case some
+        take pipe-node
+        collect-pipe-stage-lines(pipe-node, lines)
+      case none
+        void
+
+  walk forms-at(held, 'wait')
+    take wait-form
+
+    sift minted-node-of(wait-form)
+      case some
+        take wait-node
+        firm wait-text, flatten-command-node(wait-node)
+
+        case is-present(wait-text)
+          lines.push('  {wait-text}')
+      case none
+        lines.push('  wait true')
+
+  walk forms-at(held, 'bind')
+    take bind-form
+
+    sift minted-node-of(bind-form)
+      case some
+        take bind-node
+        collect-bind-option-lines(bind-node, lines)
+      case none
+        void
+
+  walk forms-at(held, 'hook')
+    take hook-form
+
+    sift minted-node-of(hook-form)
+      case some
+        take hook-node
+        collect-hook-lines(hook-node, lines)
+      case none
+        void
+
+  back lines.join('\n')
+
+# Lower a surface `send tool` or `tool` CST node into a typed
+# `expression.call` carrying `command-spec: some(pipeline)` for
+# 4-backend emission via `@fate/compiler/compile/command/emit`.
+task mint-command-expression
+  take state, like mint-state
+  take value, like minted
+  take where, like span
+  take is-send-tool, like boolean
+  like maybe, like expression
+
+  firm reconstructed, build-command-source(value, is-send-tool)
+  flex parsed-maybe, like maybe, like command-parse-result
+    make none
+
+  fork
+    mark unsafe
+    save parsed-maybe, make some, parse-send-command(reconstructed)
+  halt take
+    take problem
+    firm ignored-problem, problem
+    push-command-problem state
+      where
+      'CMD001: malformed numeric value in send tool option'
+      'Pass a valid number or duration literal for timeout, max-output, or retry options.'
+
+  sift parsed-maybe
+    case none
+      back make none
+    case some
+      take parsed
+
+      walk parsed.diagnostics
+        take diagnostic-item
+
+        sift diagnostic-item.severity
+          case diagnostic-error
+            push-command-problem state
+              where
+              '{diagnostic-item.code}: {diagnostic-item.message}'
+              diagnostic-item.hint
+          case diagnostic-warning
+            void
+
+      firm lowered, lower-send-command(parsed.pipeline)
+
+      walk lowered.diagnostics
+        take diagnostic-item
+
+        sift diagnostic-item.severity
+          case diagnostic-error
+            push-command-problem state
+              where
+              '{diagnostic-item.code}: {diagnostic-item.message}'
+              diagnostic-item.hint
+          case diagnostic-warning
+            void
+
+      flex referenced-args, like list, like expression
+        make list
+
+      walk lowered.pipeline.stages
+        take stage
+        collect-interpolated-variables(stage.program, where, referenced-args)
+
+        walk stage.arguments
+          take argument
+          collect-interpolated-variables(argument, where, referenced-args)
+
+      firm callee
+        make expression.variable
+          bind name, 'call-keyword'
+          bind span, where
+
+      firm command-call
+        make expression.call
+          bind callee, callee
+          bind args, referenced-args
+          bind span, where
+          bind command-spec, make some, lowered.pipeline
+
+      back make some, command-call

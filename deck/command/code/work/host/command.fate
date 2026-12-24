@@ -1,0 +1,735 @@
+# Standalone CLI handlers for `host` configuration preflight checking
+# and multi-format export (`json`, `env`, `schema`, `dockerfile`).
+#
+# All private helpers are prefixed `host-cli-*` to prevent
+# whole-program symbol collisions in the CLI closure.
+
+load @fate/base/file/blocking
+  find entry-kind, name host-cli-entry-kind
+  find exists, name host-cli-path-exists
+  find list, name host-cli-list-folder
+  find read, name host-cli-read-file
+  find write-path, name host-cli-write-file
+
+load @fate/base/file/create
+  find make-folder, name host-cli-make-folder
+
+load @fate/base/host
+  find host-context
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name host-cli-path-directory
+  find join, name host-cli-path-join
+  find resolve-path, name host-cli-resolve-path
+
+load @fate/base/result
+  find result
+
+load @fate/compiler/compile/host-configuration
+  find host-configuration-spec
+
+load @fate/command/work/home
+  find root, name host-cli-project-root
+
+load @fate/command/work/host-probe
+  find host-probe-entry
+  find host-probe-outcome
+  find run-host-probe
+
+load @fate/command/work/output/printer
+  find close-typed-run
+  find count
+  find field
+  find item-input
+  find location
+  find make-typed-item
+  find no-item-fields
+  find no-tallies
+  find open-typed-run
+  find print-data
+  find report-typed
+  find run-closing
+  find run-opening
+  find show-path
+
+load ./evaluate
+  find evaluate-all-host-configurations
+  find evaluated-host-probe-entries
+  find evaluated-host-spec
+  find extract-host-specs-from-text
+  find resolve-host-evaluation-context
+
+load ./export
+  find export-host-format
+  find export-hosts-json
+
+# ---- Structured preflight check outcome ----
+
+form host-check-finding
+  link host-name, like text
+  link severity, like text
+  link category, like text
+  link subject, like text
+  link detail, like text
+
+form host-check-report
+  link ok, like boolean
+  link evaluated, like list, like evaluated-host-spec
+  link findings, like list, like host-check-finding
+  link passed-count, like number
+  link warning-count, like number
+  link failure-count, like number
+
+# ---- File discovery helpers ----
+
+task host-cli-maybe-text, mark private
+  take given, like maybe, like text
+  like text
+
+  sift given
+    case some
+      take value
+      back value.trim()
+    case none
+      back ''
+
+task host-cli-is-directory-kind, mark private
+  take kind, like host-cli-entry-kind
+  like boolean
+
+  sift kind
+    case directory
+      back true
+    miss
+      back false
+
+task host-cli-is-file-kind, mark private
+  take kind, like host-cli-entry-kind
+  like boolean
+
+  sift kind
+    case file
+      back true
+    miss
+      back false
+
+task host-cli-skip-directory, mark private
+  take folder-name, like text
+  like boolean
+
+  sift folder-name
+    case '.git'
+      back true
+    case 'node_modules'
+      back true
+    case 'target'
+      back true
+    case 'host'
+      back true
+    case 'tmp'
+      back true
+    case '.base'
+      back true
+    miss
+      back false
+
+form host-cli-file-collector, mark shared
+  link files, like list, like text
+
+task host-cli-collect-term-files, mark private
+  mark roam
+  take directory, like text
+  take collector, like host-cli-file-collector
+  like void
+
+  case is-minimum(collector.files.length, 512)
+    back
+
+  case not(host-cli-path-exists(directory))
+    back
+
+  fork
+    mark unsafe
+    walk host-cli-list-folder(directory)
+      take entry
+      case is-minimum(collector.files.length, 512)
+        back
+
+      firm child-path, host-cli-path-join(directory, entry.name)
+
+      case host-cli-is-directory-kind(entry.kind)
+        case not(host-cli-skip-directory(entry.name))
+          host-cli-collect-term-files(child-path, collector)
+        turn next
+
+      case host-cli-is-file-kind(entry.kind)
+        case entry.name.ends-with('.term')
+          collector.files.push(child-path)
+
+  halt take
+    take error
+    void
+
+task host-cli-read-file-safe, mark private
+  take file-path, like text
+  like text
+
+  fork
+    mark unsafe
+    back host-cli-read-file(file-path)
+
+  halt take
+    take error
+    back ''
+
+task host-cli-discover-files, mark private
+  mark roam
+  take root, like text
+  take file, like maybe, like text
+  like list, like text
+
+  flex files, like list, like text
+    make list
+
+  firm explicit-file, host-cli-maybe-text(file)
+
+  case is-unequal(explicit-file, '')
+    firm resolved, host-cli-resolve-path(root, explicit-file)
+    files.push(resolved)
+    back files
+
+  firm collector
+    make host-cli-file-collector
+      bind files, files
+
+  firm code-directory, host-cli-path-join(root, 'code')
+  case host-cli-path-exists(code-directory)
+    host-cli-collect-term-files(code-directory, collector)
+
+  fork
+    mark unsafe
+    walk host-cli-list-folder(root)
+      take entry
+      case is-minimum(collector.files.length, 512)
+        back collector.files
+
+      firm is-manifest
+        or
+          is-equal(entry.name, 'deck.term')
+          is-equal(entry.name, 'lock.term')
+
+      firm is-root-term
+        and
+          host-cli-is-file-kind(entry.kind)
+          entry.name.ends-with('.term')
+          not(is-manifest)
+
+      case is-root-term
+        collector.files.push(host-cli-path-join(root, entry.name))
+
+  halt take
+    take error
+    void
+
+  back collector.files
+
+# ---- Pure testable preflight check and export cores ----
+
+# Evaluate and validate `host` declarations in `source-text` under
+# `context`, optionally probing active requirements on the machine
+# when `run-probes` is true. Fails closed on parse errors, missing
+# named hosts, evaluation faults, missing required probes, and (when
+# `strict` is true) optional `want` warnings.
+task host-cli-check-source
+  mark roam
+  take file-path, like text
+  take source-text, like text
+  take context, like host-context
+  take selected-name, like text
+    fall ''
+  take strict, like boolean
+    fall false
+  take run-probes, like boolean
+    fall true
+  like host-check-report
+
+  flex findings, like list, like host-check-finding
+    make list
+  flex empty-evaluated, like list, like evaluated-host-spec
+    make list
+
+  firm extracted, extract-host-specs-from-text(file-path, source-text)
+
+  case not(extracted.ok)
+    walk extracted.errors
+      take error-message
+      findings.push
+        make host-check-finding
+          bind host-name, ''
+          bind severity, 'error'
+          bind category, 'parse'
+          bind subject, file-path
+          bind detail, error-message
+
+    back
+      make host-check-report
+        bind ok, false
+        bind evaluated, empty-evaluated
+        bind findings, findings
+        bind passed-count, 0
+        bind warning-count, 0
+        bind failure-count, findings.length
+
+  firm evaluated, evaluate-all-host-configurations(extracted.specs, context, selected-name)
+  firm trimmed-name, selected-name.trim()
+
+  case and(is-unequal(trimmed-name, ''), is-equal(evaluated.length, 0))
+    findings.push
+      make host-check-finding
+        bind host-name, trimmed-name
+        bind severity, 'error'
+        bind category, 'lookup'
+        bind subject, 'host {trimmed-name} not found'
+        bind detail, file-path
+
+    back
+      make host-check-report
+        bind ok, false
+        bind evaluated, evaluated
+        bind findings, findings
+        bind passed-count, 0
+        bind warning-count, 0
+        bind failure-count, 1
+
+  flex passed-count, 0
+  flex warning-count, 0
+  flex failure-count, 0
+
+  walk evaluated
+    take item
+
+    fork
+      case is-above(item.faults.length, 0)
+        walk item.faults
+          take fault-message
+          findings.push
+            make host-check-finding
+              bind host-name, item.name
+              bind severity, 'error'
+              bind category, 'configuration'
+              bind subject, '{item.name}: {fault-message}'
+              bind detail, ''
+          save failure-count, add(failure-count, 1)
+      miss
+        findings.push
+          make host-check-finding
+            bind host-name, item.name
+            bind severity, 'pass'
+            bind category, 'configuration'
+            bind subject, '{item.name}: slots and holds valid'
+            bind detail, ''
+        save passed-count, add(passed-count, 1)
+
+    case run-probes
+      firm probes, evaluated-host-probe-entries(item)
+      walk probes
+        take probe-entry
+        firm outcome, run-host-probe(probe-entry, context.operating-system)
+        fork
+          case outcome.ok
+            findings.push
+              make host-check-finding
+                bind host-name, item.name
+                bind severity, 'pass'
+                bind category, 'probe'
+                bind subject, '{item.name}: {probe-entry.target-name}'
+                bind detail, outcome.detail
+            save passed-count, add(passed-count, 1)
+          case probe-entry.required
+            findings.push
+              make host-check-finding
+                bind host-name, item.name
+                bind severity, 'error'
+                bind category, 'probe'
+                bind subject, '{item.name}: {probe-entry.target-name} missing'
+                bind detail, outcome.detail
+            save failure-count, add(failure-count, 1)
+          miss
+            findings.push
+              make host-check-finding
+                bind host-name, item.name
+                bind severity, 'warning'
+                bind category, 'probe'
+                bind subject, '{item.name}: {probe-entry.target-name} unavailable (optional)'
+                bind detail, outcome.detail
+            save warning-count, add(warning-count, 1)
+
+  firm strict-ok
+    or
+      not(strict)
+      is-equal(warning-count, 0)
+  firm overall-ok
+    and
+      is-equal(failure-count, 0)
+      strict-ok
+
+  back
+    make host-check-report
+      bind ok, overall-ok
+      bind evaluated, evaluated
+      bind findings, findings
+      bind passed-count, passed-count
+      bind warning-count, warning-count
+      bind failure-count, failure-count
+
+# Export evaluated host configuration(s) from `source-text` into the
+# requested format (`json`, `env`, `schema`, `dockerfile`).
+task host-cli-export-source
+  mark roam
+  take file-path, like text
+  take source-text, like text
+  take context, like host-context
+  take selected-name, like text
+    fall ''
+  take format-name, like text
+    fall 'json'
+  like result
+    like text
+    like text
+
+  firm extracted, extract-host-specs-from-text(file-path, source-text)
+  case not(extracted.ok)
+    back
+      make error
+        bind value, 'failed to parse host source file: {file-path}'
+
+  firm evaluated, evaluate-all-host-configurations(extracted.specs, context, selected-name)
+  firm trimmed-name, selected-name.trim()
+
+  case is-equal(evaluated.length, 0)
+    fork
+      case is-unequal(trimmed-name, '')
+        back
+          make error
+            bind value, 'host {trimmed-name} not found in {file-path}'
+      miss
+        back
+          make error
+            bind value, 'no host configurations found in {file-path}'
+
+  firm normalized-format, format-name.trim().to-lower-case()
+
+  case and(is-equal(normalized-format, 'json'), is-above(evaluated.length, 1))
+    firm multi-json, export-hosts-json(evaluated, context)
+    back
+      make okay
+        bind value, multi-json
+
+  back export-host-format(evaluated.get(0), context, normalized-format)
+
+# ---- CLI command entry points ----
+
+task run-host-check
+  mark roam
+  take file, like maybe, like text
+  take operating-system, like maybe, like text
+  take architecture, like maybe, like text
+  take environment, like maybe, like text
+  take build-mode, like maybe, like text
+  take site, like maybe, like text
+  take strict, like boolean
+  take name, like maybe, like text
+  like void
+
+  firm root, host-cli-project-root()
+  firm context
+    resolve-host-evaluation-context
+      bind operating-system, operating-system
+      bind architecture, architecture
+      bind environment, environment
+      bind build-mode, build-mode
+      bind site, site
+  firm selected-name, host-cli-maybe-text(name)
+
+  open-typed-run
+    make run-opening
+      bind verb, 'host'
+      bind root, root
+      bind counts, no-tallies()
+
+  firm files, host-cli-discover-files(root, file)
+  flex passed-total, 0
+  flex warning-total, 0
+  flex failure-total, 0
+  flex matched-hosts, 0
+
+  walk files
+    take file-path
+    case not(host-cli-path-exists(file-path))
+      flex missing-fields, no-item-fields()
+      missing-fields.push(location(show-path(file-path, root)))
+      report-typed
+        make-typed-item
+          make item-input
+            bind glyph, 'fail'
+            bind verb, 'host'
+            bind subject, 'host file not found'
+            bind facts, make list
+            bind fields, missing-fields
+      save failure-total, add(failure-total, 1)
+      turn next
+
+    firm source-text, host-cli-read-file-safe(file-path)
+    case not(source-text.includes('host '))
+      turn next
+
+    firm report
+      host-cli-check-source
+        bind file-path, file-path
+        bind source-text, source-text
+        bind context, context
+        bind selected-name, selected-name
+        bind strict, strict
+        bind run-probes, true
+
+    save matched-hosts, add(matched-hosts, report.evaluated.length)
+    save passed-total, add(passed-total, report.passed-count)
+    save warning-total, add(warning-total, report.warning-count)
+    save failure-total, add(failure-total, report.failure-count)
+
+    walk report.findings
+      take finding
+      flex glyph, 'done'
+      sift finding.severity
+        case 'error'
+          save glyph, 'fail'
+        case 'warning'
+          save glyph, 'warning'
+        miss
+          save glyph, 'done'
+
+      flex item-facts, like list, like text
+        make list
+      item-facts.push(finding.category)
+
+      flex item-fields, no-item-fields()
+      case is-unequal(finding.detail, '')
+        item-fields.push(field('detail', finding.detail))
+
+      report-typed
+        make-typed-item
+          make item-input
+            bind glyph, glyph
+            bind verb, 'host'
+            bind subject, finding.subject
+            bind facts, item-facts
+            bind fields, item-fields
+
+  case and(is-unequal(selected-name, ''), is-equal(matched-hosts, 0), is-equal(failure-total, 0))
+    save failure-total, add(failure-total, 1)
+    report-typed
+      make-typed-item
+        make item-input
+          bind glyph, 'fail'
+          bind verb, 'host'
+          bind subject, 'host {selected-name} not found'
+          bind facts, make list
+          bind fields, no-item-fields()
+
+  flex counts, make list
+  counts.push(count(passed-total, 'passed', 'passed'))
+  case is-above(warning-total, 0)
+    counts.push(count(warning-total, 'warnings', 'warning'))
+  case is-above(failure-total, 0)
+    counts.push(count(failure-total, 'failed', 'failed'))
+
+  firm strict-passed
+    or
+      not(strict)
+      is-equal(warning-total, 0)
+  firm run-ok
+    and
+      is-equal(failure-total, 0)
+      strict-passed
+
+  flex verdict, 'Host configuration check passed'
+  case not(run-ok)
+    save verdict, 'Host configuration check failed'
+
+  close-typed-run
+    make run-closing
+      bind verdict, verdict
+      bind counts, counts
+      bind done, run-ok
+
+task run-host-export
+  mark roam
+  take file, like maybe, like text
+  take operating-system, like maybe, like text
+  take architecture, like maybe, like text
+  take environment, like maybe, like text
+  take build-mode, like maybe, like text
+  take site, like maybe, like text
+  take name, like maybe, like text
+  take format, like maybe, like text
+  take output, like maybe, like text
+  like void
+
+  firm root, host-cli-project-root()
+  firm context
+    resolve-host-evaluation-context
+      bind operating-system, operating-system
+      bind architecture, architecture
+      bind environment, environment
+      bind build-mode, build-mode
+      bind site, site
+  firm selected-name, host-cli-maybe-text(name)
+  flex chosen-format, host-cli-maybe-text(format)
+  case is-equal(chosen-format, '')
+    save chosen-format, 'json'
+  firm output-path, host-cli-maybe-text(output)
+
+  firm files, host-cli-discover-files(root, file)
+  flex merged-specs, like list, like host-configuration-spec
+    make list
+  flex first-error, ''
+
+  walk files
+    take file-path
+    case not(host-cli-path-exists(file-path))
+      case is-equal(first-error, '')
+        save first-error, 'host file not found: {file-path}'
+      turn next
+
+    firm source-text, host-cli-read-file-safe(file-path)
+    case not(source-text.includes('host '))
+      turn next
+
+    firm extracted, extract-host-specs-from-text(file-path, source-text)
+    fork
+      case extracted.ok
+        walk extracted.specs
+          take spec
+          merged-specs.push(spec)
+      miss
+        case is-equal(first-error, '')
+          save first-error, 'failed to parse host source file: {file-path}'
+
+  firm evaluated, evaluate-all-host-configurations(merged-specs, context, selected-name)
+
+  case or(is-unequal(first-error, ''), is-equal(evaluated.length, 0))
+    open-typed-run
+      make run-opening
+        bind verb, 'host'
+        bind root, root
+        bind counts, no-tallies()
+
+    flex reason, first-error
+    case is-equal(reason, '')
+      fork
+        case is-unequal(selected-name, '')
+          save reason, 'host {selected-name} not found'
+        miss
+          save reason, 'no host configurations found'
+
+    report-typed
+      make-typed-item
+        make item-input
+          bind glyph, 'fail'
+          bind verb, 'host'
+          bind subject, reason
+          bind facts, make list
+          bind fields, no-item-fields()
+
+    close-typed-run
+      make run-closing
+        bind verdict, 'Host export failed'
+        bind counts, no-tallies()
+        bind done, false
+    back
+
+  flex exported
+    like result
+      like text
+      like text
+    make error
+      bind value, 'export not started'
+
+  fork
+    case and(is-equal(chosen-format.to-lower-case(), 'json'), is-above(evaluated.length, 1))
+      firm multi-json, export-hosts-json(evaluated, context)
+      save exported, make okay, bind value, multi-json
+    miss
+      save exported, export-host-format(evaluated.get(0), context, chosen-format)
+
+  sift exported
+    case okay
+      take payload
+      fork
+        case is-unequal(output-path, '')
+          firm resolved-output, host-cli-resolve-path(root, output-path)
+          firm parent-directory, host-cli-path-directory(resolved-output)
+          case is-unequal(parent-directory, '')
+            host-cli-make-folder(parent-directory)
+          firm wrote, host-cli-write-file(resolved-output, payload)
+
+          open-typed-run
+            make run-opening
+              bind verb, 'host'
+              bind root, root
+              bind counts, no-tallies()
+
+          flex write-fields, no-item-fields()
+          write-fields.push(location(show-path(resolved-output, root)))
+          write-fields.push(field('format', chosen-format))
+
+          flex write-glyph, 'done'
+          flex write-verdict, 'Exported host configuration'
+          case not(wrote)
+            save write-glyph, 'fail'
+            save write-verdict, 'Failed to write host export file'
+
+          report-typed
+            make-typed-item
+              make item-input
+                bind glyph, write-glyph
+                bind verb, 'host'
+                bind subject, 'wrote {chosen-format} export'
+                bind facts, make list
+                bind fields, write-fields
+
+          close-typed-run
+            make run-closing
+              bind verdict, write-verdict
+              bind counts, no-tallies()
+              bind done, wrote
+        miss
+          print-data(payload)
+    case error
+      take error-message
+      open-typed-run
+        make run-opening
+          bind verb, 'host'
+          bind root, root
+          bind counts, no-tallies()
+
+      report-typed
+        make-typed-item
+          make item-input
+            bind glyph, 'fail'
+            bind verb, 'host'
+            bind subject, error-message
+            bind facts, make list
+            bind fields, no-item-fields()
+
+      close-typed-run
+        make run-closing
+          bind verdict, 'Host export failed'
+          bind counts, no-tallies()
+          bind done, false

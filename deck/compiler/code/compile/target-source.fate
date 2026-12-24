@@ -1,0 +1,4487 @@
+# ONE program's complete source for one backend, from a compile
+# that succeeded: the runtime shims the program docks
+# (`nativePrelude`), then the backend's emit. What
+# `term make --emit <target>` writes (call/code/emit.ts) and
+# what the browser worker shows (call/code/browser/worker.ts),
+# so the two cannot say different things about the same program.
+#
+# Browser-safe: no `fs`, no `path`. The caller hands over how to
+# read a runtime shim, from disk or from a snapshot.
+#
+#   node     TypeScript, ESM, with the shims the program docks in front
+#   rust     one `.rs` file for `rustc`
+#   swift    one `.swift` file for `swiftc`
+#   kotlin   one `.kt` file for `kotlinc`, every import hoisted to the top
+#
+# Ported from compile/emit-target.ts (self-hosting, 2026-10-07),
+# which stays as the face. The decisions:
+#
+# - THE EMITTERS ARE HANDED IN. The prelude (compile/native.ts, which reads shims
+# through the caller's reader, closed over by the face), the
+# join of a prelude and the compile's TypeScript, each emitter
+# and Kotlin's import hoist are TypeScript today, so this module
+# asks for each as a task and holds what is its own: which
+# target runs what, how the
+#     texts are put together, and how a program is cut into one file per module
+# - the targets are two text forms: every target, and the three native ones a split
+# by module is written for (the
+#     original's `Exclude<EmitTarget, 'node'>`)
+# - a pair of file name and text is a `file-text`, and the files of a program a list
+# of them
+#
+# - a regular expression is written out by character. `^import .+$` and
+# `^(package|import) .+$` over lines, with the `m` flag, read a
+# line as ending at any of \n \r U+2028 U+2029, and `.+` needs
+# one unit beyond the keyword. `[^A-Za-z0-9]` over a text is
+# applied per UTF-16 unit, so a character past U+FFFF is two
+# underscores. The hash is the original's,
+#     over units, `((hash * 33) ^ unit) >>> 0` from 5381, written in base 36
+# - `trimEnd` is JavaScript's: the white space and line ends `whitespace-code`
+# lists, which the stdlib's `trim-end` leaves out in part (it
+# keeps U+FEFF)
+load @fate/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+load @fate/base/text
+  find trim
+  find starts-with
+  find ends-with
+  find split
+  find substring
+  find rune-code-at
+  find contains
+  find index-of
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/text/number
+  find to-radix
+
+load @fate/base/bit
+  find bitwise-exclusive-or
+
+load ./node
+  find statement
+  find expression
+  find type
+  find statement-span
+  find expression-type
+
+load ./node/reach
+  find reach-statements
+
+load @fate/compiler/fixing
+  find units-of
+  find units-text
+
+load ./unit/split
+  find split-units
+  find unit-text
+
+load ./rust/assemble
+  find has-rust-runtime-block
+  find strip-rust-runtime-for-crate
+  find rust-runtime-crate-source
+  find rust-runtime-crate-manifest
+
+load ./main-entry
+  find whitespace-code
+
+# every target
+form emit-target-name, mark text
+  case node
+  case rust
+  case swift
+  case kotlin
+
+# the targets a program can be split by module for
+form native-target-name, mark text
+  case rust
+  case swift
+  case kotlin
+
+# a file's name and its text
+form file-text
+  link name, like text
+  link text, like text
+
+# the program as files: the file a toolchain starts from, and
+# every file, that one first
+form unit-files
+  link main, like text
+  link files, like list, like file-text
+
+# two-layer Cargo workspace payload for incremental Rust
+# compilation: a stable `term_runtime` library crate plus the
+# binary crate's `src/` files
+form rust-workspace-files
+  link uses-runtime-crate, like boolean
+  link runtime-manifest, like text
+  link runtime-lib, like text
+  link main, like text
+  link src-files, like list, like file-text
+
+# directed dependency edge between two emitted module units:
+# `from` depends on `to`
+form module-edge
+  link from, like text
+  link to, like text
+
+# one strongly connected component (SCC) library crate inside a
+# multi-crate Cargo workspace
+form rust-scc-crate
+  link name, like text
+  link path, like text
+  link modules, like list, like text
+  link dependencies, like list, like text
+  link manifest, like text
+  link source, like text
+  link build-wave, like number
+    fall 0
+  link files, like list, like file-text
+    fall make list
+
+# multi-crate Cargo workspace payload: base `[workspace]`
+# Cargo.toml, optional `term_runtime` library crate, acyclic
+# per-SCC library crates, thin entry crate, parallel build waves
+# for concurrent compilation, and flat relative file list
+form rust-multi-crate-layout
+  link uses-runtime-crate, like boolean
+  link workspace-manifest, like text
+  link runtime-manifest, like text
+  link runtime-lib, like text
+  link crates, like list, like rust-scc-crate
+  link main-manifest, like text
+  link main-source, like text
+  link files, like list, like file-text
+  link parallel-waves, like list, like list, like text
+    fall make list
+  link critical-path-length, like number
+    fall 0
+  link edge-source, like text
+    fall 'semantic'
+
+task list-emit-targets
+  like list, like text
+
+  flex out, make list
+
+  out.push('node')
+  out.push('rust')
+  out.push('swift')
+  out.push('kotlin')
+
+  back out
+
+task is-emit-target
+  take value, like text
+  like boolean
+
+  walk list-emit-targets()
+    take one
+
+    case is-equal(one, value)
+      back true
+
+  back false
+
+# the source for one target. `typescript` is the compile's own
+# TypeScript, which the `node` target uses as it is; the native
+# targets emit from `program`. The compile must have been run
+# with `env` set to the same target, because the env decides
+# which `{platform}` modules the program was built from. A
+# native target emits first and hands its code to `prelude-of`,
+# which takes only the shims that code names: every shim the
+# closure docks pulled in the watch shim of a program that only
+# appends, beside a pruned watch-event, and no native toolchain
+# built it (item 0821)
+task emit-target
+  take program, like list, like statement
+  take typescript, like text
+  take target, like emit-target-name
+  take prelude-of
+    like task
+      take program, like list, like statement
+      take target, like emit-target-name
+      take emitted, like text
+      like text
+  take join-prelude
+    like task
+      take prelude, like text
+      take typescript, like text
+      like text
+  take emit-rust
+    like task
+      take program, like list, like statement
+      like text
+  take emit-swift
+    like task
+      take program, like list, like statement
+      like text
+  take emit-kotlin
+    like task
+      take program, like list, like statement
+      like text
+  take hoist-imports
+    like task
+      take source, like text
+      like text
+  like text
+
+  sift target
+    case node
+      back join-prelude(prelude-of(program, target, ''), typescript)
+    case rust
+      flex emitted, emit-rust(program)
+      flex prelude, prelude-of(program, target, emitted)
+
+      back '{prelude}\n{emitted}'
+    case swift
+      flex emitted, emit-swift(program)
+      flex prelude, prelude-of(program, target, emitted)
+
+      back '{prelude}\n{emitted}'
+    case kotlin
+      flex emitted, emit-kotlin(program)
+      flex prelude, prelude-of(program, target, emitted)
+
+      back hoist-imports('{prelude}\n{emitted}')
+
+# THE SAME PROGRAM AS FILES, ONE PER TERM MODULE
+# (compile/unit-split,
+# note/project/term/incremental-best-in-class.md, step 15):
+# every decision still made over the whole program, and each
+# module's statements in a file of their own beside one shared
+# file, so an edit to a module changes that module's file alone
+# and the toolchain's incremental build redoes what it holds.
+# `main` is the file a toolchain starts from:
+#
+# rust main.rs, the runtime and every
+# `include!("u_<module>.rs")`: one crate, one namespace, as the
+# one file was swift Term.swift and U_<module>.swift, one
+# module: every file of it shares one namespace kotlin Term.kt
+# and U_<module>.kt, one package, every file with every import
+# hoisted
+#
+# `emit-rust`, `emit-swift` and `emit-kotlin` are asked for the
+# program written as units
+task emit-target-units
+  take program, like list, like statement
+  take target, like native-target-name
+  take prelude-of
+    like task
+      take program, like list, like statement
+      take target, like emit-target-name
+      take emitted, like text
+      like text
+  take emit-rust
+    like task
+      take program, like list, like statement
+      like text
+  take emit-swift
+    like task
+      take program, like list, like statement
+      like text
+  take emit-kotlin
+    like task
+      take program, like list, like statement
+      like text
+  take hoist-imports
+    like task
+      take source, like text
+      like text
+  like unit-files
+
+  sift target
+    case rust
+      flex emitted, emit-rust(program)
+      flex prelude, prelude-of(program, to-emit-target(target), emitted)
+      flex cut, split-units('{prelude}\n{emitted}')
+      flex named, make list
+      walk cut.units
+        take one
+        firm header-path, portable-unit-path(one.file)
+        flex unit-body, one.text
+
+        case is-unequal(header-path, '')
+          save unit-body, '// @term-unit: {header-path}\n{one.text}'
+
+        named.push(make-file('u_{unit-name(one.file)}.rs', unit-body))
+
+      flex includes, make list
+      walk named
+        take one
+        includes.push('include!("{one.name}");')
+
+      flex main, '{js-trim-end(cut.shared)}\n\n{join(includes, '\n')}\n'
+      flex files, make list
+
+      files.push(make-file('main.rs', main))
+
+      walk named
+        take one
+        files.push(one)
+
+      back make-unit-files('main.rs', files)
+
+    case swift
+      flex emitted, emit-swift(program)
+      flex prelude, prelude-of(program, to-emit-target(target), emitted)
+      flex cut, split-units('{prelude}\n{emitted}')
+      flex imports, import-lines(cut.shared, false)
+      flex files, make list
+
+      files.push(make-file('Term.swift', cut.shared))
+
+      walk cut.units
+        take one
+        files.push
+          make-file('U_{unit-name(one.file)}.swift', '{imports}{one.text}')
+
+      back make-unit-files('Term.swift', files)
+
+    case kotlin
+      flex emitted, emit-kotlin(program)
+      flex prelude, prelude-of(program, to-emit-target(target), emitted)
+      flex cut, split-units(hoist-imports('{prelude}\n{emitted}'))
+      flex imports, import-lines(cut.shared, true)
+      flex files, make list
+
+      files.push(make-file('Term.kt', cut.shared))
+
+      walk cut.units
+        take one
+        files.push(make-file('U_{unit-name(one.file)}.kt', '{imports}{one.text}'))
+
+      back make-unit-files('Term.kt', files)
+
+# Partition a single Rust program source into the two-layer
+# workspace layout: `term_runtime` library crate (when the core
+# runtime block is present) + binary `src/main.rs` importing
+# `pub use term_runtime::*;`.
+task rust-workspace-from-source
+  take source, like text
+  like rust-workspace-files
+
+  flex uses-runtime, has-rust-runtime-block(source)
+  flex main-text, source
+
+  case uses-runtime
+    save main-text, strip-rust-runtime-for-crate(source)
+
+  flex src-files, like list, like file-text
+    make list
+
+  src-files.push(make-file('main.rs', main-text))
+
+  flex rt-manifest, ''
+  flex rt-lib, ''
+
+  case uses-runtime
+    save rt-manifest, rust-runtime-crate-manifest()
+    save rt-lib, rust-runtime-crate-source()
+
+  back
+    make rust-workspace-files
+      bind uses-runtime-crate, uses-runtime
+      bind runtime-manifest, rt-manifest
+      bind runtime-lib, rt-lib
+      bind main, 'main.rs'
+      bind src-files, src-files
+
+# Partition a per-module `unit-files` Rust emit into the
+# two-layer workspace layout: `term_runtime` library crate +
+# `src/main.rs` + unchanged `src/u_*.rs` module files so
+# Cargo/rustc incremental CGU caches skip untouched modules.
+task rust-workspace-from-units
+  take units, like unit-files
+  take main-suffix, like text
+    fall ''
+  like rust-workspace-files
+
+  flex uses-runtime, false
+  flex src-files, like list, like file-text
+    make list
+
+  walk units.files
+    take one, like file-text
+
+    fork
+      case is-equal(one.name, units.main)
+        flex body, one.text
+
+        case has-rust-runtime-block(body)
+          save uses-runtime, true
+          save body, strip-rust-runtime-for-crate(body)
+
+        case is-present(main-suffix)
+          save body, '{body}\n{main-suffix}\n'
+
+        src-files.push(make-file('main.rs', body))
+      miss
+        src-files.push(one)
+
+  flex rt-manifest, ''
+  flex rt-lib, ''
+
+  case uses-runtime
+    save rt-manifest, rust-runtime-crate-manifest()
+    save rt-lib, rust-runtime-crate-source()
+
+  back
+    make rust-workspace-files
+      bind uses-runtime-crate, uses-runtime
+      bind runtime-manifest, rt-manifest
+      bind runtime-lib, rt-lib
+      bind main, 'main.rs'
+      bind src-files, src-files
+
+# ---- true multi-crate incremental Rust workspace emit ----
+form tarjan-state, mark shared
+  link next-index, like number
+  link index-map
+    like hash
+      like text
+      like number
+  link lowlink-map
+    like hash
+      like text
+      like number
+  link on-stack
+    like hash
+      like text
+      like boolean
+  link stack, like list, like text
+  link components, like list, like list, like text
+  link adjacency
+    like hash
+      like text
+      like list, like text
+
+task ascii-lower-unit
+  take unit, like number
+  like text
+  mark private
+
+  case and(is-minimum(unit, 65), is-maximum(unit, 90))
+    back rune-to-text(add(unit, 32))
+
+  back rune-to-text(unit)
+
+task ascii-lower-text
+  take value, like text
+  like text
+  mark private
+
+  flex pieces, make list
+  walk units-of(value)
+    take unit
+    pieces.push(ascii-lower-unit(unit))
+
+  back join(pieces, '')
+
+task is-rust-identifier-start
+  take code, like number
+  like boolean
+  mark private
+
+  back
+    or
+      or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
+      is-equal(code, 95)
+
+task is-rust-identifier-part
+  take code, like number
+  like boolean
+  mark private
+
+  back
+    or
+      is-rust-identifier-start(code)
+      and is-minimum(code, 48), is-maximum(code, 57)
+
+task has-text-entry
+  take items, like list, like text
+  take target, like text
+  like boolean
+  mark private
+
+  walk items
+    take item
+
+    case is-equal(item, target)
+      back true
+
+  back false
+
+task leading-identifier
+  take text-after, like text
+  like text
+  mark private
+
+  flex units, units-of(text-after)
+  flex size, units.length
+  flex at, 0
+
+  walk case
+    and
+      is-below(at, size)
+      is-equal(get(units, at), 32)
+
+    save at, add(at, 1)
+
+  case
+    or
+      is-minimum(at, size)
+      not(is-rust-identifier-start(get(units, at)))
+
+    back ''
+
+  flex start, at
+  save at, add(at, 1)
+
+  walk case
+    and
+      is-below(at, size)
+      is-rust-identifier-part(get(units, at))
+
+    save at, add(at, 1)
+
+  back units-text(units, start, at)
+
+# cross-line Rust lexical state (nested block comments, raw
+# strings, and multi-line double-quoted strings)
+form rust-lex-state, mark shared
+  link block-comment-depth, like number
+  link raw-string-hashes, like number
+  link in-string, like boolean
+    fall false
+
+task fresh-rust-lex-state
+  like rust-lex-state
+
+  back
+    make rust-lex-state
+      bind block-comment-depth, 0
+      bind raw-string-hashes, -1
+      bind in-string, false
+
+task rust-raw-string-hashes-at
+  take units, like list, like number
+  take position, like number
+  like number
+  mark private
+
+  firm total, units.length
+
+  case is-unequal(units.get(position), 114)
+    back -1
+
+  case is-above(position, 0)
+    firm previous, units.get(subtract(position, 1))
+
+    case is-rust-identifier-part(previous)
+      case and(is-unequal(previous, 98), is-unequal(previous, 99))
+        back -1
+
+      case and(is-above(position, 1), is-rust-identifier-part(units.get(subtract(position, 2))))
+        back -1
+
+  flex cursor, add(position, 1)
+  flex hashes, 0
+
+  walk case, and(is-below(cursor, total), is-equal(units.get(cursor), 35))
+    save hashes, add(hashes, 1)
+    save cursor, add(cursor, 1)
+
+  case and(is-below(cursor, total), is-equal(units.get(cursor), 34))
+    back hashes
+
+  back -1
+
+task find-rust-raw-string-end
+  take units, like list, like number
+  take start, like number
+  take hashes, like number
+  like number
+  mark private
+
+  flex total, units.length
+  flex position, start
+
+  walk case, is-below(position, total)
+    case is-equal(get(units, position), 34)
+      flex matched, 0
+
+      walk case
+        and
+          is-below(matched, hashes)
+          and is-below(add(position, add(1, matched)), total), is-equal(get(units, add(position, add(1, matched))), 35)
+
+        save matched, add(matched, 1)
+
+      case is-equal(matched, hashes)
+        back add(position, add(1, hashes))
+
+    save position, add(position, 1)
+
+  back -1
+
+task rust-char-literal-end
+  take units, like list, like number
+  take position, like number
+  like number
+  mark private
+
+  firm total, units.length
+
+  case is-unequal(units.get(position), 39)
+    back -1
+
+  case is-below(add(position, 2), total)
+    firm first-unit, units.get(add(position, 1))
+    firm second-unit, units.get(add(position, 2))
+    firm is-plain-char
+      and
+        is-unequal(first-unit, 92)
+        is-unequal(first-unit, 39)
+        is-equal(second-unit, 39)
+
+    case is-plain-char
+      back add(position, 3)
+
+  case and(is-below(add(position, 3), total), is-equal(units.get(add(position, 1)), 92))
+    firm escape-unit, units.get(add(position, 2))
+    firm is-hex-escape
+      and
+        is-equal(escape-unit, 120)
+        is-below(add(position, 5), total)
+        is-equal(units.get(add(position, 5)), 39)
+
+    case is-hex-escape
+      back add(position, 6)
+
+    firm is-unicode-escape
+      and
+        is-equal(escape-unit, 117)
+        is-below(add(position, 4), total)
+        is-equal(units.get(add(position, 3)), 123)
+
+    case is-unicode-escape
+      flex limit, add(position, 14)
+
+      case is-above(limit, total)
+        save limit, total
+
+      flex cursor, add(position, 4)
+
+      walk case, is-below(cursor, limit)
+        firm code, units.get(cursor)
+
+        case is-equal(code, 125)
+          case and(is-below(add(cursor, 1), total), is-equal(units.get(add(cursor, 1)), 39))
+            back add(cursor, 2)
+
+          back -1
+
+        case or(is-equal(code, 32), is-equal(code, 9))
+          back -1
+
+        save cursor, add(cursor, 1)
+
+      back -1
+
+    case is-equal(units.get(add(position, 3)), 39)
+      back add(position, 4)
+
+  back -1
+
+task continue-rust-double-quoted
+  take units, like list, like number
+  take start, like number
+  take lexer-state, like rust-lex-state
+  like number
+  mark private
+
+  firm total, units.length
+  flex position, start
+
+  walk case, is-below(position, total)
+    firm code, units.get(position)
+
+    case is-equal(code, 92)
+      case is-below(add(position, 1), total)
+        save position, add(position, 2)
+        turn next
+
+      back total
+
+    case is-equal(code, 34)
+      save lexer-state.in-string, false
+      back add(position, 1)
+
+    save position, add(position, 1)
+
+  back total
+
+task skip-rust-double-quoted
+  take units, like list, like number
+  take start, like number
+  like number
+  mark private
+  mark roam
+
+  flex total, units.length
+  flex position, add(start, 1)
+
+  walk case, is-below(position, total)
+    flex code, get(units, position)
+
+    case is-equal(code, 92)
+      save position, add(position, 2)
+      turn next
+
+    case is-equal(code, 34)
+      back add(position, 1)
+
+    save position, add(position, 1)
+
+  back total
+
+task trim-leading-spaces
+  take line, like text
+  like text
+  mark private
+
+  flex units, units-of(line)
+  flex total, units.length
+  flex position, 0
+
+  walk case
+    and
+      is-below(position, total)
+      or(is-equal(get(units, position), 32), is-equal(get(units, position), 9))
+
+    save position, add(position, 1)
+
+  back units-text(units, position, total)
+
+task strip-rust-item-prefixes
+  take trimmed, like text
+  like text
+  mark private
+  mark roam
+
+  flex current, trimmed
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+
+    case starts-with(current, 'pub(')
+      flex close-paren, index-of(current, ')', 4)
+
+      case is-above(close-paren, 4)
+        save current
+          trim-leading-spaces
+            substring(current, add(close-paren, 1), current.length)
+        save changed, true
+
+        turn next
+
+    case starts-with(current, 'pub ')
+      save current, trim-leading-spaces(substring(current, 4, current.length))
+      save changed, true
+
+      turn next
+
+    case starts-with(current, 'unsafe ')
+      save current, trim-leading-spaces(substring(current, 7, current.length))
+      save changed, true
+
+      turn next
+
+    case starts-with(current, 'async ')
+      save current, trim-leading-spaces(substring(current, 6, current.length))
+      save changed, true
+
+      turn next
+
+    case starts-with(current, 'const fn ')
+      save current, substring(current, 6, current.length)
+      save changed, true
+
+      turn next
+
+    case starts-with(current, 'extern ')
+      flex rest, trim-leading-spaces(substring(current, 7, current.length))
+
+      case starts-with(rest, '"')
+        flex end-quote, index-of(rest, '"', 1)
+
+        case is-above(end-quote, 0)
+          save rest
+            trim-leading-spaces(substring(rest, add(end-quote, 1), rest.length))
+
+      save current, rest
+      save changed, true
+
+      turn next
+
+  back current
+
+task declared-symbol-on-line
+  take line, like text
+  like text
+  mark private
+
+  flex stripped, strip-rust-item-prefixes(trim-leading-spaces(line))
+
+  case starts-with(stripped, 'fn ')
+    back leading-identifier(substring(stripped, 3, stripped.length))
+  case starts-with(stripped, 'struct ')
+    back leading-identifier(substring(stripped, 7, stripped.length))
+  case starts-with(stripped, 'enum ')
+    back leading-identifier(substring(stripped, 5, stripped.length))
+  case starts-with(stripped, 'trait ')
+    back leading-identifier(substring(stripped, 6, stripped.length))
+  case starts-with(stripped, 'type ')
+    back leading-identifier(substring(stripped, 5, stripped.length))
+  case starts-with(stripped, 'static ')
+    back leading-identifier(substring(stripped, 7, stripped.length))
+  case starts-with(stripped, 'const ')
+    back leading-identifier(substring(stripped, 6, stripped.length))
+
+  back ''
+
+task extract-declared-rust-symbols
+  take source, like text
+  like list, like text
+  mark private
+
+  flex symbols, make list
+  flex seen, make hash
+  flex lex, fresh-rust-lex-state()
+  flex brace-depth, 0
+
+  walk split(source, '\n')
+    take line
+    flex plain-start
+      and
+        is-equal(lex.block-comment-depth, 0)
+        is-below(lex.raw-string-hashes, 0)
+        not(lex.in-string)
+
+    case and(plain-start, is-equal(brace-depth, 0))
+      flex symbol, declared-symbol-on-line(line)
+
+      case
+        and
+          is-present(symbol)
+          not(seen.has(symbol))
+
+        seen.set(symbol, true)
+        symbols.push(symbol)
+
+    save brace-depth, add(brace-depth, count-braces-delta-lex(line, lex))
+
+    case is-below(brace-depth, 0)
+      save brace-depth, 0
+
+  back symbols
+
+# extract identifier tokens from Rust source outside strings,
+# raw strings, char literals, line comments, and nested block
+# comments
+task scan-rust-identifiers
+  take source, like text
+  like list, like text
+  mark private
+  mark roam
+
+  flex found, make list
+  flex seen, make hash
+  flex units, units-of(source)
+  flex total, units.length
+  flex position, 0
+  flex block-depth, 0
+
+  walk case, is-below(position, total)
+    flex code, get(units, position)
+
+    case is-above(block-depth, 0)
+      case
+        and
+          is-equal(code, 47)
+          and is-below(add(position, 1), total), is-equal(get(units, add(position, 1)), 42)
+
+        save block-depth, add(block-depth, 1)
+        save position, add(position, 2)
+
+        turn next
+
+      case
+        and
+          is-equal(code, 42)
+          and is-below(add(position, 1), total), is-equal(get(units, add(position, 1)), 47)
+
+        save block-depth, subtract(block-depth, 1)
+        save position, add(position, 2)
+
+        turn next
+
+      save position, add(position, 1)
+      turn next
+
+    case
+      and
+        is-equal(code, 47)
+        and is-below(add(position, 1), total), is-equal(get(units, add(position, 1)), 47)
+
+      save position, add(position, 2)
+
+      walk case
+        and
+          is-below(position, total)
+          is-unequal(get(units, position), 10)
+
+        save position, add(position, 1)
+
+      turn next
+
+    case
+      and
+        is-equal(code, 47)
+        and is-below(add(position, 1), total), is-equal(get(units, add(position, 1)), 42)
+
+      save block-depth, 1
+      save position, add(position, 2)
+
+      turn next
+
+    case is-equal(code, 34)
+      save position, skip-rust-double-quoted(units, position)
+      turn next
+
+    case is-equal(code, 39)
+      flex char-end, rust-char-literal-end(units, position)
+
+      case is-above(char-end, position)
+        save position, char-end
+        turn next
+
+      save position, add(position, 1)
+      turn next
+
+    case is-equal(code, 114)
+      flex hashes, rust-raw-string-hashes-at(units, position)
+
+      case is-minimum(hashes, 0)
+        flex raw-end
+          find-rust-raw-string-end(units, add(position, add(2, hashes)), hashes)
+
+        case is-above(raw-end, position)
+          save position, raw-end
+          turn next
+
+        back found
+
+    case is-rust-identifier-start(code)
+      flex start, position
+      save position, add(position, 1)
+
+      walk case
+        and
+          is-below(position, total)
+          is-rust-identifier-part(get(units, position))
+
+        save position, add(position, 1)
+
+      flex identifier, units-text(units, start, position)
+
+      case not(seen.has(identifier))
+        seen.set(identifier, true)
+        found.push(identifier)
+
+      turn next
+
+    save position, add(position, 1)
+
+  back found
+
+task add-owner-file
+  take owners-table
+    like hash
+      like text
+      like list, like text
+  take symbol, like text
+  take owner-file, like text
+  mark private
+
+  case
+    or
+      is-absent(symbol)
+      is-absent(owner-file)
+
+    back
+
+  flex existing, make list
+
+  case owners-table.has(symbol)
+    save existing, owners-table.get(symbol)
+
+  case not(has-text-entry(existing, owner-file))
+    existing.push(owner-file)
+    owners-table.set(symbol, existing)
+
+task record-module-edge
+  take from-file, like text
+  take target-file, like text
+  take seen-edges
+    like hash
+      like text
+      like boolean
+  take edges, like list, like module-edge
+  mark private
+
+  case
+    or
+      is-absent(from-file)
+      or(is-absent(target-file), is-equal(target-file, from-file))
+
+    back
+
+  flex edge-key, '{from-file}->{target-file}'
+
+  case not(seen-edges.has(edge-key))
+    seen-edges.set(edge-key, true)
+    edges.push
+      make module-edge
+        bind from, from-file
+        bind to, target-file
+
+task record-owner-edges
+  take from-file, like text
+  take owners-table
+    like hash
+      like text
+      like list, like text
+  take symbol, like text
+  take seen-edges
+    like hash
+      like text
+      like boolean
+  take edges, like list, like module-edge
+  mark private
+
+  case or(is-equal(symbol, ''), not(owners-table.has(symbol)))
+    back
+
+  firm owners, owners-table.get(symbol)
+
+  # Restrict unqualified fallback edges strictly to symbols with a
+  # unique public owner across the program so ambiguous shared
+  # names or variants can never synthesize false cycles.
+  case is-unequal(owners.length, 1)
+    back
+
+  record-module-edge(from-file, owners.get(0), seen-edges, edges)
+
+task named-form-of-type
+  take maybe-type, like maybe, like type
+  like text
+  mark private
+
+  sift maybe-type
+    case some
+      take known
+
+      sift known
+        case named
+          take name
+          back name
+        miss back ''
+
+    case none
+      back ''
+
+task statement-owner-file
+  take one, like statement
+  like text
+  mark private
+
+  sift statement-span(one).file
+    case some
+      take file-name
+      back file-name
+    case none
+      back ''
+
+task collect-local-bindings
+  take one, like statement
+  like hash
+    like text
+    like boolean
+  mark private
+
+  flex local-names, make hash
+
+  sift one
+    case function
+      take params
+      take body
+
+      walk params
+        take parameter
+        local-names.set(parameter.name, true)
+
+      flex skip-metadata, make list
+
+      skip-metadata.push('span')
+      skip-metadata.push('type')
+
+      flex reached, reach-statements(body, skip-metadata)
+
+      walk reached.statements
+        take inner
+
+        sift inner
+          case let
+            take name
+            local-names.set(name, true)
+
+          case for-each
+            take item
+            take index
+            local-names.set(item, true)
+
+            case is-present(index)
+              local-names.set(index, true)
+
+          case match
+            take cases
+
+            walk cases
+              take arm
+
+              walk arm.binds
+                take bound-name
+                local-names.set(bound-name, true)
+
+          case guard
+            take catches
+
+            walk catches
+              take caught
+
+              case is-present(caught.name)
+                local-names.set(caught.name, true)
+
+          miss flex idle, 0
+
+      walk reached.expressions
+        take expression-node
+
+        sift expression-node
+          case closure
+            take params, name closure-parameters
+
+            walk closure-parameters
+              take closure-parameter
+              local-names.set(closure-parameter.name, true)
+          miss flex idle, 0
+
+    miss flex idle, 0
+
+  back local-names
+
+# Derive directed module dependency edges structurally from
+# checked IR statements using owning files, exact typed
+# variant/form resolution, local scope filtering (preventing
+# shadowed parameter/local false positives), and trait/method
+# links.
+task module-edges-from-program
+  take program, like list, like statement
+  like list, like module-edge
+
+  flex type-owners
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex value-owners
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex variant-by-form
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex variant-owners
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk program
+    take one
+    flex owner-file, statement-owner-file(one)
+    case is-equal(owner-file, '')
+      turn next
+
+    sift one
+      case function
+        take name
+        take private
+        take stub
+
+        case and(not(private), not(stub))
+          add-owner-file
+            bind owners-table, value-owners
+            bind symbol, name
+            bind owner-file, owner-file
+
+      case record-type
+        take name
+        take variants
+        take stub-export
+
+        case is-equal(stub-export, '')
+          add-owner-file
+            bind owners-table, type-owners
+            bind symbol, name
+            bind owner-file, owner-file
+
+          walk variants
+            take variant
+            firm qualified-key, '{name}/{variant.name}'
+
+            add-owner-file
+              bind owners-table, variant-by-form
+              bind symbol, qualified-key
+              bind owner-file, owner-file
+
+            add-owner-file
+              bind owners-table, variant-owners
+              bind symbol, variant.name
+              bind owner-file, owner-file
+
+      case let
+        take name
+        take stub-export
+
+        case is-equal(stub-export, '')
+          add-owner-file
+            bind owners-table, value-owners
+            bind symbol, name
+            bind owner-file, owner-file
+
+      case mask
+        take name
+        take stub-export
+
+        case is-equal(stub-export, '')
+          add-owner-file
+            bind owners-table, type-owners
+            bind symbol, name
+            bind owner-file, owner-file
+
+      case native
+        take alias
+        take kind
+        flex is-type-binding, false
+
+        sift kind
+          case some
+            take native-kind
+
+            sift native-kind
+              case type
+                save is-type-binding, true
+              miss flex idle, 0
+
+          case none
+            flex idle, 0
+
+        fork
+          case is-type-binding
+            add-owner-file(type-owners, alias, owner-file)
+          miss
+            add-owner-file(value-owners, alias, owner-file)
+
+      case
+        bind
+        take name
+        add-owner-file(value-owners, name, owner-file)
+      miss flex nothing, 0
+
+  flex edges, make list
+  flex seen-edges, make hash
+  flex skip-span, make list
+
+  skip-span.push('span')
+
+  walk program
+    take one
+    flex from-file, statement-owner-file(one)
+    case is-absent(from-file)
+      turn next
+
+    flex local-names, collect-local-bindings(one)
+
+    sift one
+      case record-type
+        take chain
+
+        walk chain
+          take chain-name
+          record-owner-edges(from-file, type-owners, chain-name, seen-edges, edges)
+      case instance
+        take mask
+        take target
+        record-owner-edges(from-file, type-owners, mask, seen-edges, edges)
+        record-owner-edges(from-file, type-owners, target, seen-edges, edges)
+
+      case function
+        take method
+
+        sift method
+          case some
+            take method-target
+            record-owner-edges from-file
+              type-owners
+              method-target.form
+              seen-edges
+              edges
+
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+    flex single, make list
+    single.push(one)
+
+    flex reached, reach-statements(single, skip-span)
+
+    walk reached.statements
+      take inner
+
+      sift inner
+        case match
+          take subject
+          take cases
+          flex subject-form, named-form-of-type(expression-type(subject))
+
+          case is-present(subject-form)
+            record-owner-edges from-file, type-owners, subject-form, seen-edges, edges
+
+          walk cases
+            take arm
+            flex matched-exact, false
+            case is-unequal(subject-form, '')
+              firm qualified-key, '{subject-form}/{arm.label}'
+
+              case variant-by-form.has(qualified-key)
+                record-owner-edges
+                  bind from-file, from-file
+                  bind owners-table, variant-by-form
+                  bind symbol, qualified-key
+                  bind seen-edges, seen-edges
+                  bind edges, edges
+                save matched-exact, true
+
+            case not(matched-exact)
+              flex arm-form, named-form-of-type(arm.type)
+
+              fork
+                case
+                  and
+                    is-present(arm-form)
+                    type-owners.has(arm-form)
+
+                  record-owner-edges from-file
+                    type-owners
+                    arm-form
+                    seen-edges
+                    edges
+                miss
+                  record-owner-edges from-file
+                    variant-owners
+                    arm.label
+                    seen-edges
+                    edges
+
+        case guard
+          take catches
+
+          walk catches
+            take clause
+            flex clause-form, named-form-of-type(clause.type)
+
+            case
+              and
+                is-present(clause-form)
+                type-owners.has(clause-form)
+
+              record-owner-edges from-file
+                type-owners
+                clause-form
+                seen-edges
+                edges
+
+        case instance
+          take mask
+          take target
+          record-owner-edges(from-file, type-owners, mask, seen-edges, edges)
+          record-owner-edges(from-file, type-owners, target, seen-edges, edges)
+        miss flex nothing, 0
+
+    walk reached.expressions
+      take expression-node
+
+      sift expression-node
+        case variable
+          take name
+          take binding
+          flex is-local-or-builtin, false
+          flex is-known-external, false
+
+          sift binding
+            case some
+              take bound-kind
+
+              sift bound-kind
+                case parameter
+                  save is-local-or-builtin, true
+                case local
+                  save is-local-or-builtin, true
+                case builtin
+                  save is-local-or-builtin, true
+                case function
+                  save is-known-external, true
+                miss flex nothing, 0
+
+            case none
+              flex nothing, 0
+
+          case is-local-or-builtin
+            turn next
+          case
+            and
+              not(is-known-external)
+              local-names.has(name)
+
+            turn next
+
+          fork
+            case value-owners.has(name)
+              record-owner-edges(from-file, value-owners, name, seen-edges, edges)
+            miss
+              record-owner-edges(from-file, type-owners, name, seen-edges, edges)
+
+        case record
+          take name
+          take owner
+          flex resolved-form, owner
+
+          case is-absent(resolved-form)
+            save resolved-form, named-form-of-type(expression-type(expression-node))
+
+          flex matched-exact, false
+
+          case is-unequal(resolved-form, '')
+            firm qualified-key, '{resolved-form}/{name}'
+
+            fork
+              case variant-by-form.has(qualified-key)
+                record-owner-edges
+                  bind from-file, from-file
+                  bind owners-table, variant-by-form
+                  bind symbol, qualified-key
+                  bind seen-edges, seen-edges
+                  bind edges, edges
+                save matched-exact, true
+              miss
+                case type-owners.has(resolved-form)
+                  record-owner-edges
+                    bind from-file, from-file
+                    bind owners-table, type-owners
+                    bind symbol, resolved-form
+                    bind seen-edges, seen-edges
+                    bind edges, edges
+                  save matched-exact, true
+
+          case not(matched-exact)
+            fork
+              case type-owners.has(name)
+                record-owner-edges(from-file, type-owners, name, seen-edges, edges)
+              miss
+                record-owner-edges(from-file, variant-owners, name, seen-edges, edges)
+
+        case member
+          take target
+          take tag
+          flex target-form, named-form-of-type(expression-type(target))
+
+          case is-present(target-form)
+            record-owner-edges(from-file, type-owners, target-form, seen-edges, edges)
+
+          case is-present(tag)
+            record-owner-edges(from-file, type-owners, tag, seen-edges, edges)
+
+        miss flex nothing, 0
+
+    walk reached.types
+      take member-type
+
+      sift member-type
+        case named
+          take name
+          record-owner-edges(from-file, type-owners, name, seen-edges, edges)
+        miss flex nothing, 0
+
+    sift one
+      case function
+        take lace-spec
+
+        sift lace-spec
+          case some
+            walk reached.names
+              take mentioned-name
+
+              case not(local-names.has(mentioned-name))
+                case value-owners.has(mentioned-name)
+                  record-owner-edges(from-file, value-owners, mentioned-name, seen-edges, edges)
+                case type-owners.has(mentioned-name)
+                  record-owner-edges(from-file, type-owners, mentioned-name, seen-edges, edges)
+          case none
+            firm ignored-lace, 0
+      miss
+        firm ignored-non-fn, 0
+
+  back edges
+
+# infer directed module dependency edges from emitted Rust unit
+# code when no structured IR program or explicit edge list was
+# handed in
+task infer-module-edges
+  take units, like list, like unit-text
+  like list, like module-edge
+  mark private
+
+  flex owner-of, make hash
+
+  walk units
+    take unit
+
+    walk extract-declared-rust-symbols(unit.text)
+      take symbol
+
+      case not(owner-of.has(symbol))
+        owner-of.set(symbol, unit.file)
+
+  flex edges, make list
+  flex seen-edges, make hash
+
+  walk units
+    take unit
+
+    walk scan-rust-identifiers(unit.text)
+      take ident
+
+      case owner-of.has(ident)
+        flex target-file, owner-of.get(ident)
+
+        case is-unequal(target-file, unit.file)
+          flex edge-key, '{unit.file}->{target-file}'
+
+          case not(seen-edges.has(edge-key))
+            seen-edges.set(edge-key, true)
+            edges.push
+              make module-edge
+                bind from, unit.file
+                bind to, target-file
+
+  back edges
+
+task tarjan-visit
+  take node, like text
+  take state, like tarjan-state
+  like void
+  mark private
+
+  flex current-index, state.next-index
+  save state.next-index, add(current-index, 1)
+
+  state.index-map.set(node, current-index)
+  state.lowlink-map.set(node, current-index)
+  state.stack.push(node)
+  state.on-stack.set(node, true)
+
+  case state.adjacency.has(node)
+    walk state.adjacency.get(node)
+      take neighbor
+
+      fork
+        case not(state.index-map.has(neighbor))
+          tarjan-visit(neighbor, state)
+
+          flex neighbor-low, state.lowlink-map.get(neighbor)
+          flex node-low, state.lowlink-map.get(node)
+
+          case is-below(neighbor-low, node-low)
+            state.lowlink-map.set(node, neighbor-low)
+        miss
+          case
+            and
+              state.on-stack.has(neighbor)
+              state.on-stack.get(neighbor)
+
+            flex neighbor-index, state.index-map.get(neighbor)
+            flex node-low, state.lowlink-map.get(node)
+
+            case is-below(neighbor-index, node-low)
+              state.lowlink-map.set(node, neighbor-index)
+
+  case is-equal(state.lowlink-map.get(node), state.index-map.get(node))
+    flex component, make list
+    flex popping, true
+
+    walk case, and(popping, is-above(state.stack.length, 0))
+      flex member, state.stack.pop()
+
+      state.on-stack.set(member, false)
+      component.push(member)
+
+      case is-equal(member, node)
+        save popping, false
+
+    state.components.push(sort(component, from-texts))
+
+# Tarjan strongly connected components in reverse topological
+# order (dependencies first)
+task tarjan-condense-modules
+  take nodes, like list, like text
+  take edges, like list, like module-edge
+  like list, like list, like text
+
+  flex sorted-nodes, sort(nodes, from-texts)
+  flex known, make hash
+
+  walk sorted-nodes
+    take node
+    known.set(node, true)
+
+  flex adjacency, make hash
+
+  walk sorted-nodes
+    take node
+    flex empty-neighbors, make list
+
+    adjacency.set(node, empty-neighbors)
+
+  walk edges
+    take edge
+
+    case
+      and
+        known.has(edge.from)
+        and known.has(edge.to), is-unequal(edge.from, edge.to)
+
+      flex neighbors, adjacency.get(edge.from)
+
+      case not(has-text-entry(neighbors, edge.to))
+        neighbors.push(edge.to)
+        adjacency.set(edge.from, neighbors)
+
+  walk sorted-nodes
+    take node
+    adjacency.set(node, sort(adjacency.get(node), from-texts))
+
+  flex state
+    make tarjan-state
+      bind next-index, 0
+      bind index-map, make hash
+      bind lowlink-map, make hash
+      bind on-stack, make hash
+      bind stack, make list
+      bind components, make list
+      bind adjacency, adjacency
+
+  walk sorted-nodes
+    take node
+
+    case not(state.index-map.has(node))
+      tarjan-visit(node, state)
+
+  back state.components
+
+# Return true when a trimmed top-level Rust line starts a
+# compiler-emitted runtime helper (`__term_*`, `__Term*`,
+# `__TERM_*`, `IntrusiveDropQueue`, `TermIterativeDrop`,
+# `TermInspectSeq`, `__term_at`) that can be extracted safely
+# into `term_shims` without blocking multi-crate workspace
+# planning.
+task is-compiler-runtime-item-line
+  take trimmed, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed, 'fn __term_')
+      starts-with(trimmed, 'pub fn __term_')
+      starts-with(trimmed, 'pub(crate) fn __term_')
+      starts-with(trimmed, 'async fn __term_')
+      starts-with(trimmed, 'pub async fn __term_')
+      starts-with(trimmed, 'pub(crate) async fn __term_')
+      starts-with(trimmed, 'struct __Term')
+      starts-with(trimmed, 'pub struct __Term')
+      starts-with(trimmed, 'enum __Term')
+      starts-with(trimmed, 'pub enum __Term')
+      starts-with(trimmed, 'trait __Term')
+      starts-with(trimmed, 'pub trait __Term')
+      starts-with(trimmed, 'type __Term')
+      starts-with(trimmed, 'pub type __Term')
+      starts-with(trimmed, 'extern "C"')
+      starts-with(trimmed, 'unsafe extern "C"')
+      starts-with(trimmed, 'static __TERM_')
+      starts-with(trimmed, 'pub static __TERM_')
+      starts-with(trimmed, 'const __TERM_')
+      starts-with(trimmed, 'pub const __TERM_')
+      starts-with(trimmed, 'const MODULE___CONST_')
+      starts-with(trimmed, 'pub const MODULE___CONST_')
+      starts-with(trimmed, 'static MODULE___CONST_')
+      starts-with(trimmed, 'pub static MODULE___CONST_')
+      starts-with(trimmed, 'trait TermIterativeDrop')
+      starts-with(trimmed, 'pub trait TermIterativeDrop')
+      starts-with(trimmed, 'trait TermInspectSeq')
+      starts-with(trimmed, 'pub trait TermInspectSeq')
+      starts-with(trimmed, 'struct IntrusiveDropQueue')
+      starts-with(trimmed, 'pub struct IntrusiveDropQueue')
+      starts-with(trimmed, 'macro_rules! __term_')
+      and starts-with(trimmed, 'thread_local!'), contains(trimmed, '__TERM_')
+      and starts-with(trimmed, 'thread_local!'), contains(trimmed, 'MODULE___CONST_')
+      and
+        or(starts-with(trimmed, 'impl '), starts-with(trimmed, 'impl<'))
+        or
+          contains(trimmed, '__Term')
+          contains(trimmed, 'IntrusiveDropQueue')
+          contains(trimmed, 'TermIterativeDrop')
+          contains(trimmed, 'TermInspectSeq')
+
+# Return true when a docked Rust `mod <name> { ... }` shim
+# imports user-defined types from its enclosing module via
+# `use super::` at module top level (or `use super::super::` in
+# a nested submodule), ignoring comments and string literals, so
+# it stays in `main.rs` rather than moving into `term_shims`.
+task shim-block-depends-on-user-types
+  take block-text, like text
+  like boolean
+
+  flex lex, fresh-rust-lex-state()
+  flex brace-depth, 0
+
+  walk split(block-text, '\n')
+    take line, like text
+    firm plain-start
+      and
+        is-equal(lex.block-comment-depth, 0)
+        is-below(lex.raw-string-hashes, 0)
+        not(lex.in-string)
+    firm trimmed, trim(line)
+    firm check-line
+      and
+        plain-start
+        is-present(trimmed)
+        not(starts-with(trimmed, '//'))
+
+    case check-line
+      case contains(trimmed, 'use super::')
+        firm super-at
+          index-of
+            bind value, trimmed
+            bind search, 'use super::'
+            bind start-index, 0
+        firm before-super
+          substring
+            bind value, trimmed
+            bind start-index, 0
+            bind end-index, super-at
+        firm depth-at-super, add(brace-depth, count-braces-delta-lex(before-super, fresh-rust-lex-state()))
+
+        case is-equal(depth-at-super, 1)
+          back true
+
+      case and(is-above(brace-depth, 1), contains(trimmed, 'use super::super::'))
+        back true
+
+    save brace-depth, add(brace-depth, count-braces-delta-lex(line, lex))
+
+    case is-below(brace-depth, 0)
+      save brace-depth, 0
+
+  back false
+
+# Bounded deterministic hash over UTF-16 code units (exact in
+# both 53-bit JS numbers and 64-bit native integers).
+task bounded-unit-hash
+  take value, like text
+  take seed, like number
+  take factor, like number
+  like number
+  mark private
+
+  flex hash-value, seed
+
+  walk units-of(value)
+    take unit
+    flex product, modulo(multiply(hash-value, factor), 4294967296)
+    save hash-value, bitwise-exclusive-or(product, unit)
+
+  back hash-value
+
+form parsed-module-path
+  link deck, like text
+  link segments, like list, like text
+
+form rust-crate-module-bundle
+  link source, like text
+  link files, like list, like file-text
+
+task portable-unit-path, mark private
+  take raw-file, like text
+  like text
+
+  case is-equal(raw-file, '')
+    back ''
+
+  firm normalized, join(split(raw-file, '\\'), '/')
+  firm deck-marker, '/deck/'
+  firm deck-at
+    index-of
+      bind value, normalized
+      bind search, deck-marker
+      bind start-index, 0
+
+  case is-minimum(deck-at, 0)
+    back
+      substring
+        bind value, normalized
+        bind start-index, add(deck-at, 1)
+        bind end-index, normalized.length
+
+  case starts-with(normalized, 'deck/')
+    back normalized
+
+  firm code-marker, '/code/'
+  firm code-at
+    index-of
+      bind value, normalized
+      bind search, code-marker
+      bind start-index, 0
+
+  case is-minimum(code-at, 0)
+    back
+      substring
+        bind value, normalized
+        bind start-index, add(code-at, 1)
+        bind end-index, normalized.length
+
+  back normalized
+
+task is-known-term-deck, mark private
+  take stem, like text
+  like boolean
+
+  back
+    or
+      is-equal(stem, 'base')
+      is-equal(stem, 'grammar')
+      is-equal(stem, 'compiler')
+      is-equal(stem, 'command')
+      is-equal(stem, 'package')
+      is-equal(stem, 'proof')
+      is-equal(stem, 'test')
+      is-equal(stem, 'machine')
+      is-equal(stem, 'book')
+      is-equal(stem, 'data')
+      is-equal(stem, 'math')
+      is-equal(stem, 'platform')
+      is-equal(stem, 'tool')
+
+task is-rust-reserved-module-ident, mark private
+  take ident, like text
+  like boolean
+
+  sift ident
+    case 'as'
+      back true
+    case 'break'
+      back true
+    case 'const'
+      back true
+    case 'continue'
+      back true
+    case 'crate'
+      back true
+    case 'dyn'
+      back true
+    case 'else'
+      back true
+    case 'enum'
+      back true
+    case 'extern'
+      back true
+    case 'false'
+      back true
+    case 'fn'
+      back true
+    case 'for'
+      back true
+    case 'if'
+      back true
+    case 'impl'
+      back true
+    case 'in'
+      back true
+    case 'let'
+      back true
+    case 'loop'
+      back true
+    case 'match'
+      back true
+    case 'mod'
+      back true
+    case 'move'
+      back true
+    case 'mut'
+      back true
+    case 'pub'
+      back true
+    case 'ref'
+      back true
+    case 'return'
+      back true
+    case 'self'
+      back true
+    case 'static'
+      back true
+    case 'struct'
+      back true
+    case 'super'
+      back true
+    case 'trait'
+      back true
+    case 'true'
+      back true
+    case 'type'
+      back true
+    case 'unsafe'
+      back true
+    case 'use'
+      back true
+    case 'where'
+      back true
+    case 'while'
+      back true
+    case 'async'
+      back true
+    case 'await'
+      back true
+    case 'abstract'
+      back true
+    case 'become'
+      back true
+    case 'box'
+      back true
+    case 'do'
+      back true
+    case 'final'
+      back true
+    case 'macro'
+      back true
+    case 'override'
+      back true
+    case 'priv'
+      back true
+    case 'typeof'
+      back true
+    case 'unsized'
+      back true
+    case 'virtual'
+      back true
+    case 'yield'
+      back true
+    case 'try'
+      back true
+    case 'gen'
+      back true
+    case 'union'
+      back true
+    case 'lib'
+      back true
+    case 'main'
+      back true
+    miss
+      back false
+
+task sanitize-rust-segment, mark private
+  take raw, like text
+  like text
+
+  flex pieces, like list, like text
+    make list
+  flex last-underscore, true
+
+  walk units-of(raw)
+    take code
+    firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+
+    fork
+      case is-upper
+        pieces.push(rune-to-text(add(code, 32)))
+        save last-underscore, false
+      case or(is-lower, is-digit)
+        pieces.push(rune-to-text(code))
+        save last-underscore, false
+      miss
+        case not(last-underscore)
+          pieces.push('_')
+          save last-underscore, true
+
+  flex cleaned, join(pieces, '')
+
+  case and(is-above(cleaned.length, 0), ends-with(cleaned, '_'))
+    save cleaned, substring(cleaned, 0, subtract(cleaned.length, 1))
+
+  case is-equal(cleaned, '')
+    back 'unit'
+
+  firm first-code, rune-code-at(cleaned, 0)
+
+  case and(is-minimum(first-code, 48), is-maximum(first-code, 57))
+    save cleaned, 'm_{cleaned}'
+
+  case is-rust-reserved-module-ident(cleaned)
+    back '{cleaned}_mod'
+
+  back cleaned
+
+task strip-source-extension, mark private
+  take path, like text
+  like text
+
+  case or(ends-with(path, '.term'), ends-with(path, '.tree'))
+    back substring(path, 0, subtract(path.length, 5))
+
+  case ends-with(path, '.rs')
+    back substring(path, 0, subtract(path.length, 3))
+
+  back path
+
+task looks-like-unit-hash-token, mark private
+  take token, like text
+  like boolean
+
+  case or(is-below(token.length, 5), is-above(token.length, 8))
+    back false
+
+  flex has-digit, false
+  flex has-letter, false
+
+  walk units-of(token)
+    take code
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+
+    fork
+      case is-digit
+        save has-digit, true
+      case is-lower
+        save has-letter, true
+      miss
+        back false
+
+  back and(has-digit, has-letter)
+
+task extract-unit-logical-path, mark private
+  take module-file, like text
+  take source-text, like text
+  like text
+
+  firm header-prefix, '// @term-unit: '
+
+  case starts-with(source-text, header-prefix)
+    firm newline-at
+      index-of
+        bind value, source-text
+        bind search, '\n'
+        bind start-index, header-prefix.length
+
+    flex line-end, source-text.length
+
+    case is-minimum(newline-at, 0)
+      save line-end, newline-at
+
+    firm raw-header
+      substring
+        bind value, source-text
+        bind start-index, header-prefix.length
+        bind end-index, line-end
+
+    firm header-value, trim(raw-header)
+
+    case is-unequal(header-value, '')
+      back portable-unit-path(header-value)
+
+  back portable-unit-path(module-file)
+
+task parse-logical-path, mark private
+  take logical-path, like text
+  like parsed-module-path
+
+  firm normalized, portable-unit-path(logical-path)
+
+  case starts-with(normalized, 'deck/')
+    firm after-deck
+      substring
+        bind value, normalized
+        bind start-index, 5
+        bind end-index, normalized.length
+
+    firm slash-at
+      index-of
+        bind value, after-deck
+        bind search, '/'
+        bind start-index, 0
+
+    flex deck-raw, after-deck
+    flex rest, ''
+
+    case is-above(slash-at, 0)
+      save deck-raw
+        substring
+          bind value, after-deck
+          bind start-index, 0
+          bind end-index, slash-at
+
+      save rest
+        substring
+          bind value, after-deck
+          bind start-index, add(slash-at, 1)
+          bind end-index, after-deck.length
+
+    case starts-with(rest, 'code/')
+      save rest
+        substring
+          bind value, rest
+          bind start-index, 5
+          bind end-index, rest.length
+
+    firm stripped-rest, strip-source-extension(rest)
+    flex segments, like list, like text
+      make list
+
+    walk split(stripped-rest, '/')
+      take piece
+      case is-unequal(piece, '')
+        segments.push(sanitize-rust-segment(piece))
+
+    back
+      make parsed-module-path
+        bind deck, 'term_{sanitize-rust-segment(deck-raw)}'
+        bind segments, segments
+
+  case starts-with(normalized, 'code/')
+    firm after-code
+      substring
+        bind value, normalized
+        bind start-index, 5
+        bind end-index, normalized.length
+
+    firm rest, strip-source-extension(after-code)
+    flex segments, like list, like text
+      make list
+
+    walk split(rest, '/')
+      take piece
+      case is-unequal(piece, '')
+        segments.push(sanitize-rust-segment(piece))
+
+    back
+      make parsed-module-path
+        bind deck, ''
+        bind segments, segments
+
+  case starts-with(normalized, 'u_')
+    firm after-prefix
+      substring
+        bind value, normalized
+        bind start-index, 2
+        bind end-index, normalized.length
+
+    firm stem, strip-source-extension(after-prefix)
+    firm raw-tokens, split(stem, '_')
+    flex tokens, like list, like text
+      make list
+
+    walk raw-tokens
+      take token
+      case is-unequal(token, '')
+        tokens.push(ascii-lower-text(token))
+
+    case and(is-minimum(tokens.length, 3), looks-like-unit-hash-token(tokens.get(subtract(tokens.length, 1))))
+      tokens.pop()
+
+    case and(is-minimum(tokens.length, 2), is-known-term-deck(tokens.get(0)))
+      firm deck-stem, tokens.get(0)
+      flex start-index, 1
+
+      case and(is-above(tokens.length, 2), is-equal(tokens.get(1), 'code'))
+        save start-index, 2
+
+      flex segments, like list, like text
+        make list
+      flex cursor, start-index
+
+      walk case, is-below(cursor, tokens.length)
+        segments.push(sanitize-rust-segment(tokens.get(cursor)))
+        save cursor, add(cursor, 1)
+
+      back
+        make parsed-module-path
+          bind deck, 'term_{deck-stem}'
+          bind segments, segments
+
+    flex fallback-segments, like list, like text
+      make list
+    fallback-segments.push(sanitize-rust-segment(stem))
+
+    back
+      make parsed-module-path
+        bind deck, ''
+        bind segments, fallback-segments
+
+  firm stripped-generic, strip-source-extension(normalized)
+  firm generic-parts, split(stripped-generic, '/')
+  flex generic-segments, like list, like text
+    make list
+
+  walk generic-parts
+    take piece
+    case is-unequal(piece, '')
+      generic-segments.push(sanitize-rust-segment(piece))
+
+  back
+    make parsed-module-path
+      bind deck, ''
+      bind segments, generic-segments
+
+task is-compiler-backend-subscope, mark private
+  take segment, like text
+  like boolean
+
+  back
+    or
+      is-equal(segment, 'rust')
+      is-equal(segment, 'swift')
+      is-equal(segment, 'kotlin')
+      is-equal(segment, 'ts')
+      is-equal(segment, 'typescript')
+      is-equal(segment, 'llvm')
+      is-equal(segment, 'program')
+      is-equal(segment, 'node')
+      is-equal(segment, 'unit')
+      is-equal(segment, 'backend')
+      is-equal(segment, 'lace')
+      is-equal(segment, 'mill')
+
+# Derive a clean package/subsystem scope name from a logical module
+# path (e.g., `term_base`, `term_base_text`, `term_grammar`,
+# `term_compiler_parser`, `term_compiler_check`, `term_compiler_ir`,
+# `term_compiler_rust`, `term_machine`, `term_command`).
+task subsystem-scope-of, mark private
+  take logical-path, like text
+  like text
+
+  firm parsed, parse-logical-path(logical-path)
+
+  case is-unequal(parsed.deck, '')
+    case is-minimum(parsed.segments.length, 2)
+      firm first, parsed.segments.get(0)
+
+      case
+        and
+          is-equal(parsed.deck, 'term_compiler')
+          is-equal(first, 'compile')
+          is-minimum(parsed.segments.length, 3)
+
+        firm second, parsed.segments.get(1)
+
+        case is-compiler-backend-subscope(second)
+          back 'term_compiler_{second}'
+
+      back '{parsed.deck}_{first}'
+
+    back parsed.deck
+
+  case is-above(parsed.segments.length, 0)
+    back 'term_{parsed.segments.get(0)}'
+
+  back 'term_unit'
+
+task trim-crate-name-length, mark private
+  take candidate, like text
+  take limit, like number
+  like text
+
+  flex out, candidate
+
+  case is-above(out.length, limit)
+    save out
+      substring
+        bind value, out
+        bind start-index, 0
+        bind end-index, limit
+
+  firm initial-length, out.length
+  flex step, 0
+
+  walk case, is-below(step, initial-length)
+    case is-equal(out.length, 0)
+      back 'term_crate'
+
+    case not(ends-with(out, '_'))
+      back out
+
+    save out, substring(out, 0, subtract(out.length, 1))
+    save step, add(step, 1)
+
+  case is-equal(out, '')
+    back 'term_crate'
+
+  back out
+
+task allocate-unique-crate-name, mark private
+  take base-name, like text
+  take used-names
+    like hash
+      like text
+      like boolean
+  like text
+
+  firm primary, trim-crate-name-length(base-name, 48)
+
+  case not(used-names.has(primary))
+    used-names.set(primary, true)
+    back primary
+
+  firm short-base, trim-crate-name-length(primary, 42)
+  flex suffix, 2
+
+  walk case, is-below(suffix, 100000)
+    firm candidate, '{short-base}_{suffix}'
+
+    case not(used-names.has(candidate))
+      used-names.set(candidate, true)
+      back candidate
+
+    save suffix, add(suffix, 1)
+
+  back primary
+
+# Derive a clean, stable, deterministic package/deck-scoped Cargo
+# crate name for an SCC component, using numeric `_2`, `_3`
+# disambiguators strictly on collision instead of hash gibberish.
+task scc-crate-name
+  take modules, like list, like text
+  take logical-paths
+    like hash
+      like text
+      like text
+  take used-names
+    like hash
+      like text
+      like boolean
+  like text
+  mark private
+
+  case is-equal(modules.length, 0)
+    back allocate-unique-crate-name('term_crate', used-names)
+
+  case is-equal(modules.length, 1)
+    firm single-module, modules.get(0)
+    firm logical, logical-paths.get-or(single-module, single-module)
+    firm parsed, parse-logical-path(logical)
+    firm scope, subsystem-scope-of(logical)
+    flex candidate, scope
+
+    case is-above(parsed.segments.length, 0)
+      firm leaf, parsed.segments.get(subtract(parsed.segments.length, 1))
+
+      fork
+        case is-unequal(parsed.deck, '')
+          case is-equal(parsed.segments.length, 1)
+            save candidate, '{parsed.deck}_{leaf}'
+          case not(ends-with(scope, '_{leaf}'))
+            save candidate, '{scope}_{leaf}'
+        miss
+          save candidate, 'term_{join(parsed.segments, '_')}'
+
+    back allocate-unique-crate-name(candidate, used-names)
+
+  flex scope-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex deck-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex best-scope, 'term_crate'
+  flex best-scope-count, 0
+  flex best-deck, ''
+  flex best-deck-count, 0
+
+  walk modules
+    take module-file
+    firm logical, logical-paths.get-or(module-file, module-file)
+    firm scope, subsystem-scope-of(logical)
+    firm next-scope-count, add(scope-counts.get-or(scope, 0), 1)
+    scope-counts.set(scope, next-scope-count)
+
+    firm scope-better
+      or
+        is-above(next-scope-count, best-scope-count)
+        and
+          is-equal(next-scope-count, best-scope-count)
+          is-equal(from-texts(scope, best-scope), make less)
+
+    case scope-better
+      save best-scope, scope
+      save best-scope-count, next-scope-count
+
+    firm parsed, parse-logical-path(logical)
+
+    case is-unequal(parsed.deck, '')
+      firm next-deck-count, add(deck-counts.get-or(parsed.deck, 0), 1)
+      deck-counts.set(parsed.deck, next-deck-count)
+
+      firm deck-better
+        or
+          is-above(next-deck-count, best-deck-count)
+          and
+            is-equal(next-deck-count, best-deck-count)
+            is-equal(from-texts(parsed.deck, best-deck), make less)
+
+      case deck-better
+        save best-deck, parsed.deck
+        save best-deck-count, next-deck-count
+
+  flex chosen-base, best-scope
+
+  case
+    and
+      is-unequal(best-deck, '')
+      is-below(multiply(best-scope-count, 2), modules.length)
+
+    save chosen-base, best-deck
+
+  back allocate-unique-crate-name(chosen-base, used-names)
+
+form weighted-component
+  link modules, like list, like text
+  link canonical-name, like text
+  link weight, like number
+  link level, like number
+
+form level-band
+  link components, like list, like weighted-component
+  link total-weight, like number
+  link is-single-level, like boolean
+
+form band-allocation
+  link band, like level-band
+  link bucket-count, like number
+  link maximum-buckets, like number
+
+form crate-bucket
+  link modules, like list, like text
+  link weight, like number
+
+form deck-group
+  link key, like text
+  link items, like list, like weighted-component
+  link total-weight, like number
+  link bucket-count, like number
+
+# Extract the Term deck prefix (e.g. `term_base`, `term_grammar`,
+# `term_compiler`, `term_command`) from a module path or unit file
+# name so SCC coalescing groups crates by deck boundary first.
+task deck-prefix-of, mark private
+  take module-file, like text
+  like text
+
+  firm deck-marker, '/deck/'
+  firm deck-at, index-of(module-file, deck-marker, 0)
+
+  case is-minimum(deck-at, 0)
+    firm after, substring(module-file, add(deck-at, deck-marker.length), module-file.length)
+    firm slash, index-of(after, '/', 0)
+    flex deck-name, after
+
+    case is-above(slash, 0)
+      save deck-name, substring(after, 0, slash)
+
+    case is-present(deck-name)
+      back 'term_{deck-name}'
+
+  case starts-with(module-file, 'deck/')
+    firm after, substring(module-file, 5, module-file.length)
+    firm slash, index-of(after, '/', 0)
+    flex deck-name, after
+
+    case is-above(slash, 0)
+      save deck-name, substring(after, 0, slash)
+
+    case is-present(deck-name)
+      back 'term_{deck-name}'
+
+  case starts-with(module-file, 'u_')
+    firm after, substring(module-file, 2, module-file.length)
+    firm under, index-of(after, '_', 0)
+
+    case is-above(under, 0)
+      firm stem, substring(after, 0, under)
+      firm known-deck
+        or
+          is-equal(stem, 'base')
+          is-equal(stem, 'grammar')
+          is-equal(stem, 'compiler')
+          is-equal(stem, 'command')
+          is-equal(stem, 'package')
+          is-equal(stem, 'proof')
+          is-equal(stem, 'test')
+          is-equal(stem, 'machine')
+          is-equal(stem, 'book')
+          is-equal(stem, 'data')
+          is-equal(stem, 'math')
+
+      case known-deck
+        back 'term_{stem}'
+
+  back 'term_other'
+
+task component-deck-key, mark private
+  take modules, like list, like text
+  take logical-paths
+    like hash
+      like text
+      like text
+  like text
+
+  flex chosen, 'term_other'
+
+  walk modules
+    take module-file
+    firm logical, logical-paths.get-or(module-file, module-file)
+    firm candidate, subsystem-scope-of(logical)
+
+    case is-unequal(candidate, 'term_unit')
+      case is-equal(chosen, 'term_other')
+        save chosen, candidate
+
+      case is-equal(from-texts(candidate, chosen), make less)
+        save chosen, candidate
+
+  back chosen
+
+task band-dominant-deck, mark private
+  take band, like level-band
+  take logical-paths
+    like hash
+      like text
+      like text
+  like text
+
+  flex weight-by-deck
+    like hash
+      like text
+      like number
+    make hash
+  flex best-deck, 'term_other'
+  flex best-weight, 0
+
+  walk band.components
+    take item
+    firm deck-key, component-deck-key(item.modules, logical-paths)
+    flex prior, 0
+
+    case weight-by-deck.has(deck-key)
+      save prior, weight-by-deck.get(deck-key)
+
+    firm updated, add(prior, item.weight)
+    weight-by-deck.set(deck-key, updated)
+
+    case is-above(updated, best-weight)
+      save best-weight, updated
+      save best-deck, deck-key
+
+  back best-deck
+
+task compare-deck-group-key, mark private
+  take left, like deck-group
+  take right, like deck-group
+  like ordering
+
+  back from-texts(left.key, right.key)
+
+task compare-deck-group-weight-desc, mark private
+  take left, like deck-group
+  take right, like deck-group
+  like ordering
+
+  case is-above(left.total-weight, right.total-weight)
+    back make less
+  case is-below(left.total-weight, right.total-weight)
+    back make greater
+
+  back from-texts(left.key, right.key)
+
+task pack-components-lpt, mark private
+  take items, like list, like weighted-component
+  take bucket-count, like number
+  like list, like list, like text
+
+  flex result, like list, like list, like text
+    make list
+
+  case is-maximum(bucket-count, 1)
+    flex combined, like list, like text
+      make list
+
+    walk items
+      take item
+
+      walk item.modules
+        take module-file
+        combined.push(module-file)
+
+    case is-above(combined.length, 0)
+      result.push(sort(combined, from-texts))
+
+    back result
+
+  firm sorted-items, sort(items, compare-weighted-component-desc)
+  flex buckets, like list, like crate-bucket
+    make list
+  flex bucket-init, 0
+
+  walk case, is-below(bucket-init, bucket-count)
+    buckets.push
+      make crate-bucket
+        bind modules, make list
+        bind weight, 0
+    save bucket-init, add(bucket-init, 1)
+
+  walk sorted-items
+    take item
+    flex lightest-index, 0
+    flex lightest-weight, buckets.get(0).weight
+    flex probe-index, 1
+
+    walk case, is-below(probe-index, buckets.length)
+      firm candidate-bucket, buckets.get(probe-index)
+
+      case is-below(candidate-bucket.weight, lightest-weight)
+        save lightest-index, probe-index
+        save lightest-weight, candidate-bucket.weight
+
+      save probe-index, add(probe-index, 1)
+
+    firm target-bucket, buckets.get(lightest-index)
+
+    walk item.modules
+      take module-file
+      target-bucket.modules.push(module-file)
+
+    save target-bucket.weight, add(target-bucket.weight, item.weight)
+
+  walk buckets
+    take bucket
+
+    case is-above(bucket.modules.length, 0)
+      result.push(sort(bucket.modules, from-texts))
+
+  back result
+
+# Partition a single-level band across `bucket-count` crates,
+# grouping SCCs by deck prefix first (`term_base`, `term_grammar`,
+# `term_compiler`, `term_command`, ...) so editing a single file in
+# one deck leaves other decks' crates byte-identical and Cargo-cached.
+task pack-band-by-deck, mark private
+  take components, like list, like weighted-component
+  take bucket-count, like number
+  take logical-paths
+    like hash
+      like text
+      like text
+  like list, like list, like text
+
+  flex deck-index
+    like hash
+      like text
+      like number
+    make hash
+  flex groups, like list, like deck-group
+    make list
+
+  walk components
+    take item
+    firm deck-key, component-deck-key(item.modules, logical-paths)
+
+    fork
+      case deck-index.has(deck-key)
+        firm existing, groups.get(deck-index.get(deck-key))
+        existing.items.push(item)
+        save existing.total-weight, add(existing.total-weight, item.weight)
+      miss
+        flex initial-items, like list, like weighted-component
+          make list
+        initial-items.push(item)
+        deck-index.set(deck-key, groups.length)
+        groups.push
+          make deck-group
+            bind key, deck-key
+            bind items, initial-items
+            bind total-weight, item.weight
+            bind bucket-count, 1
+
+  flex level-buckets, like list, like list, like text
+    make list
+
+  fork
+    case is-maximum(groups.length, bucket-count)
+      firm ordered-groups, sort(groups, compare-deck-group-key)
+      flex allocated, ordered-groups.length
+
+      walk case, is-below(allocated, bucket-count)
+        flex best-index, -1
+        flex best-weight, 0
+        flex best-count, 1
+        flex candidate-index, 0
+
+        walk ordered-groups
+          take group
+
+          case is-below(group.bucket-count, group.items.length)
+            firm better
+              or
+                is-below(best-index, 0)
+                is-above
+                  multiply(group.total-weight, best-count)
+                  multiply(best-weight, group.bucket-count)
+
+            case better
+              save best-index, candidate-index
+              save best-weight, group.total-weight
+              save best-count, group.bucket-count
+
+          save candidate-index, add(candidate-index, 1)
+
+        case is-below(best-index, 0)
+          halt
+
+        firm chosen, ordered-groups.get(best-index)
+        save chosen.bucket-count, add(chosen.bucket-count, 1)
+        save allocated, add(allocated, 1)
+
+      walk ordered-groups
+        take group
+
+        walk pack-components-lpt(group.items, group.bucket-count)
+          take packed-modules
+          level-buckets.push(packed-modules)
+    miss
+      firm heavy-groups, sort(groups, compare-deck-group-weight-desc)
+      flex buckets, like list, like crate-bucket
+        make list
+      flex bucket-init, 0
+
+      walk case, is-below(bucket-init, bucket-count)
+        buckets.push
+          make crate-bucket
+            bind modules, make list
+            bind weight, 0
+        save bucket-init, add(bucket-init, 1)
+
+      walk heavy-groups
+        take group
+        flex lightest-index, 0
+        flex lightest-weight, buckets.get(0).weight
+        flex probe-index, 1
+
+        walk case, is-below(probe-index, buckets.length)
+          firm candidate-bucket, buckets.get(probe-index)
+
+          case is-below(candidate-bucket.weight, lightest-weight)
+            save lightest-index, probe-index
+            save lightest-weight, candidate-bucket.weight
+
+          save probe-index, add(probe-index, 1)
+
+        firm target-bucket, buckets.get(lightest-index)
+
+        walk group.items
+          take item
+
+          walk item.modules
+            take module-file
+            target-bucket.modules.push(module-file)
+
+        save target-bucket.weight, add(target-bucket.weight, group.total-weight)
+
+      walk buckets
+        take bucket
+
+        case is-above(bucket.modules.length, 0)
+          level-buckets.push(sort(bucket.modules, from-texts))
+
+  back sort(level-buckets, compare-module-lists)
+
+task clamp-crate-target
+  take raw-target, like number
+  like number
+  mark private
+
+  case is-below(raw-target, 1)
+    back 1
+  case is-above(raw-target, 64)
+    back 64
+
+  back raw-target
+
+task compare-weighted-component-desc
+  take left, like weighted-component
+  take right, like weighted-component
+  like ordering
+  mark private
+
+  case is-above(left.weight, right.weight)
+    back make less
+  case is-below(left.weight, right.weight)
+    back make greater
+
+  back from-texts(left.canonical-name, right.canonical-name)
+
+task compare-module-lists
+  take left, like list, like text
+  take right, like list, like text
+  like ordering
+  mark private
+
+  flex left-head, ''
+  flex right-head, ''
+
+  case is-above(left.length, 0)
+    save left-head, get(left, 0)
+
+  case is-above(right.length, 0)
+    save right-head, get(right, 0)
+
+  back from-texts(left-head, right-head)
+
+# Coalesce raw Tarjan SCCs into at most `target-crate-count`
+# balanced, strictly acyclic Cargo workspace crates in O(V log V
+# + E).
+#
+# Acyclicity theorem:
+# 1. Every SCC receives its exact topological depth `level`
+#    (0 for leaves, `1 + max(level(dep))` for dependents).
+# 2. Adjacent levels are grouped into contiguous bands ONLY when
+#    the number of distinct levels exceeds `target-crate-count`;
+#    multi-level bands are NEVER split into multiple crates.
+# 3. Single-level bands may be split into multiple balanced
+#    crates via deterministic LPT bin-packing because no two SCCs
+#    at the exact same topological level can have a path between
+#    them.
+#
+# Therefore every inter-crate edge strictly decreases band index,
+# making cycles mathematically impossible.
+task coalesce-scc-components
+  take components, like list, like list, like text
+  take edges, like list, like module-edge
+  take unit-sources
+    like hash
+      like text
+      like text
+  take target-crate-count, like number
+  like list, like list, like text
+
+  firm budget, clamp-crate-target(target-crate-count)
+
+  case is-maximum(components.length, budget)
+    back components
+
+  flex logical-paths
+    like hash
+      like text
+      like text
+    make hash
+
+  walk unit-sources.keys()
+    take source-key
+    logical-paths.set(source-key, extract-unit-logical-path(source-key, unit-sources.get(source-key)))
+
+  flex module-to-component
+    like hash
+      like text
+      like number
+    make hash
+  flex component-index, 0
+
+  walk components
+    take component
+
+    walk component
+      take module-file
+      module-to-component.set(module-file, component-index)
+
+    save component-index, add(component-index, 1)
+
+  flex raw-dependencies, make list
+  flex init-index, 0
+
+  walk case, is-below(init-index, components.length)
+    raw-dependencies.push(make list)
+    save init-index, add(init-index, 1)
+
+  flex seen-pair
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk edges
+    take edge
+
+    case
+      and
+        module-to-component.has(edge.from)
+        module-to-component.has(edge.to)
+
+      firm from-index, module-to-component.get(edge.from)
+      firm to-index, module-to-component.get(edge.to)
+
+      case is-unequal(from-index, to-index)
+        firm pair-key, '{from-index}->{to-index}'
+
+        case not(seen-pair.has(pair-key))
+          seen-pair.set(pair-key, true)
+          firm dependency-list, get(raw-dependencies, from-index)
+          dependency-list.push(to-index)
+
+  flex levels, make list
+  flex weighted-items, make list
+  flex maximum-level, 0
+  flex total-weight, 0
+  flex scan-index, 0
+
+  walk components
+    take component
+    flex level, 0
+    firm dependencies, get(raw-dependencies, scan-index)
+
+    walk dependencies
+      take dependency-index
+
+      case is-below(dependency-index, levels.length)
+        firm candidate-level, add(get(levels, dependency-index), 1)
+
+        case is-above(candidate-level, level)
+          save level, candidate-level
+
+    levels.push(level)
+
+    case is-above(level, maximum-level)
+      save maximum-level, level
+
+    flex component-weight, 0
+
+    walk component
+      take module-file
+
+      fork
+        case unit-sources.has(module-file)
+          firm source-length, unit-sources.get(module-file).length
+
+          fork
+            case is-above(source-length, 0)
+              save component-weight, add(component-weight, source-length)
+            miss
+              save component-weight, add(component-weight, 1)
+        miss
+          save component-weight, add(component-weight, 1)
+
+    case is-below(component-weight, 1)
+      save component-weight, 1
+
+    save total-weight, add(total-weight, component-weight)
+
+    flex canonical-name, ''
+
+    case is-above(component.length, 0)
+      save canonical-name, get(component, 0)
+
+    weighted-items.push
+      make weighted-component
+        bind modules, component
+        bind canonical-name, canonical-name
+        bind weight, component-weight
+        bind level, level
+
+    save scan-index, add(scan-index, 1)
+
+  flex level-groups, make list
+  flex level-cursor, 0
+
+  walk case, is-maximum(level-cursor, maximum-level)
+    level-groups.push(make list)
+    save level-cursor, add(level-cursor, 1)
+
+  walk weighted-items
+    take item
+    firm group, get(level-groups, item.level)
+    group.push(item)
+
+  flex bands, make list
+  flex band-cursor, 0
+
+  walk case, is-maximum(band-cursor, maximum-level)
+    firm group, get(level-groups, band-cursor)
+
+    case is-above(group.length, 0)
+      flex band-weight, 0
+
+      walk group
+        take item
+        save band-weight, add(band-weight, item.weight)
+
+      bands.push
+        make level-band
+          bind components, group
+          bind total-weight, band-weight
+          bind is-single-level, true
+
+    save band-cursor, add(band-cursor, 1)
+
+  flex active-bands, bands
+
+  case is-above(bands.length, budget)
+    flex merged-bands, make list
+    flex ideal-weight, divide(total-weight, budget)
+
+    case is-below(ideal-weight, 1)
+      save ideal-weight, 1
+
+    flex remaining-weight, total-weight
+    flex current-components, like list, like weighted-component
+      make list
+    flex current-weight, 0
+    flex current-level-count, 0
+    flex current-deck, ''
+    flex merge-cursor, 0
+
+    walk bands
+      take band
+      firm slots-left, subtract(budget, merged-bands.length)
+      firm remaining-bands, subtract(bands.length, merge-cursor)
+      firm band-deck, band-dominant-deck(band, logical-paths)
+      flex fair-threshold, ideal-weight
+
+      case is-above(slots-left, 0)
+        firm dynamic-threshold, divide(remaining-weight, slots-left)
+
+        case is-above(dynamic-threshold, fair-threshold)
+          save fair-threshold, dynamic-threshold
+
+      firm deck-boundary
+        and
+          is-above(current-level-count, 0)
+          is-above(slots-left, 1)
+          is-minimum(remaining-bands, slots-left)
+          is-present(current-deck)
+          is-unequal(current-deck, band-deck)
+
+      case deck-boundary
+        merged-bands.push
+          make level-band
+            bind components, current-components
+            bind total-weight, current-weight
+            bind is-single-level, is-equal(current-level-count, 1)
+        save current-components, make list
+        save current-weight, 0
+        save current-level-count, 0
+        save current-deck, ''
+
+      firm slots-after-boundary, subtract(budget, merged-bands.length)
+      firm can-isolate-heavy
+        and
+          is-minimum(band.total-weight, fair-threshold)
+          or
+            is-minimum(slots-after-boundary, 3)
+            and
+              is-equal(slots-after-boundary, 2)
+              or(is-equal(current-level-count, 0), is-equal(remaining-bands, 1))
+
+      fork
+        case can-isolate-heavy
+          case is-above(current-level-count, 0)
+            merged-bands.push
+              make level-band
+                bind components, current-components
+                bind total-weight, current-weight
+                bind is-single-level, is-equal(current-level-count, 1)
+            save current-components, make list
+            save current-weight, 0
+            save current-level-count, 0
+            save current-deck, ''
+
+          merged-bands.push(band)
+          save remaining-weight, subtract(remaining-weight, band.total-weight)
+        miss
+          walk band.components
+            take item
+            current-components.push(item)
+
+          save current-weight, add(current-weight, band.total-weight)
+          save current-level-count, add(current-level-count, 1)
+          save current-deck, band-deck
+          save remaining-weight, subtract(remaining-weight, band.total-weight)
+
+          firm flush-current
+            and
+              is-above(slots-after-boundary, 1)
+              is-minimum(current-weight, fair-threshold)
+
+          case flush-current
+            merged-bands.push
+              make level-band
+                bind components, current-components
+                bind total-weight, current-weight
+                bind is-single-level, is-equal(current-level-count, 1)
+            save current-components, make list
+            save current-weight, 0
+            save current-level-count, 0
+            save current-deck, ''
+
+      save merge-cursor, add(merge-cursor, 1)
+
+    case is-above(current-level-count, 0)
+      merged-bands.push
+        make level-band
+          bind components, current-components
+          bind total-weight, current-weight
+          bind is-single-level, is-equal(current-level-count, 1)
+
+    save active-bands, merged-bands
+
+  flex plans, make list
+
+  walk active-bands
+    take band
+    flex maximum-buckets, 1
+
+    case band.is-single-level
+      save maximum-buckets, band.components.length
+
+    plans.push
+      make band-allocation
+        bind band, band
+        bind bucket-count, 1
+        bind maximum-buckets, maximum-buckets
+
+  flex allocated, plans.length
+
+  walk case, is-below(allocated, budget)
+    flex best-index, -1
+    flex best-weight, 0
+    flex best-count, 1
+    flex candidate-index, 0
+
+    walk plans
+      take plan
+
+      case is-below(plan.bucket-count, plan.maximum-buckets)
+        case
+          or
+            is-below(best-index, 0)
+            is-above
+              multiply(plan.band.total-weight, best-count)
+              multiply(best-weight, plan.bucket-count)
+
+          save best-index, candidate-index
+          save best-weight, plan.band.total-weight
+          save best-count, plan.bucket-count
+
+      save candidate-index, add(candidate-index, 1)
+
+    case is-below(best-index, 0)
+      halt
+
+    firm chosen, get(plans, best-index)
+    save chosen.bucket-count, add(chosen.bucket-count, 1)
+    save allocated, add(allocated, 1)
+
+  flex coalesced, like list, like list, like text
+    make list
+
+  walk plans
+    take plan
+
+    fork
+      case is-maximum(plan.bucket-count, 1)
+        flex combined-modules, like list, like text
+          make list
+
+        walk plan.band.components
+          take item
+
+          walk item.modules
+            take module-file
+            combined-modules.push(module-file)
+
+        case is-above(combined-modules.length, 0)
+          coalesced.push(sort(combined-modules, from-texts))
+      miss
+        firm band-buckets
+          pack-band-by-deck
+            bind components, plan.band.components
+            bind bucket-count, plan.bucket-count
+            bind logical-paths, logical-paths
+
+        walk band-buckets
+          take bucket-modules
+          coalesced.push(bucket-modules)
+
+  back coalesced
+
+task count-braces-delta-lex
+  take line, like text
+  take lex, like rust-lex-state
+  like number
+  mark roam
+
+  flex delta, 0
+  firm units, units-of(line)
+  firm total, units.length
+  flex position, 0
+
+  walk case, is-below(position, total)
+    case is-above(lex.block-comment-depth, 0)
+      firm opens-nested
+        and
+          is-equal(units.get(position), 47)
+          is-below(add(position, 1), total)
+          is-equal(units.get(add(position, 1)), 42)
+
+      case opens-nested
+        save lex.block-comment-depth, add(lex.block-comment-depth, 1)
+        save position, add(position, 2)
+        turn next
+
+      firm closes-nested
+        and
+          is-equal(units.get(position), 42)
+          is-below(add(position, 1), total)
+          is-equal(units.get(add(position, 1)), 47)
+
+      case closes-nested
+        save lex.block-comment-depth, subtract(lex.block-comment-depth, 1)
+        save position, add(position, 2)
+        turn next
+
+      save position, add(position, 1)
+      turn next
+
+    case is-minimum(lex.raw-string-hashes, 0)
+      firm raw-end
+        find-rust-raw-string-end
+          bind units, units
+          bind start, position
+          bind hashes, lex.raw-string-hashes
+
+      case is-below(raw-end, 0)
+        back delta
+
+      save lex.raw-string-hashes, -1
+      save position, raw-end
+      turn next
+
+    case lex.in-string
+      save position
+        continue-rust-double-quoted
+          bind units, units
+          bind start, position
+          bind lexer-state, lex
+      turn next
+
+    firm code, units.get(position)
+    firm starts-line-comment
+      and
+        is-equal(code, 47)
+        is-below(add(position, 1), total)
+        is-equal(units.get(add(position, 1)), 47)
+
+    case starts-line-comment
+      halt
+
+    firm starts-block-comment
+      and
+        is-equal(code, 47)
+        is-below(add(position, 1), total)
+        is-equal(units.get(add(position, 1)), 42)
+
+    case starts-block-comment
+      save lex.block-comment-depth, 1
+      save position, add(position, 2)
+      turn next
+
+    case is-equal(code, 34)
+      save lex.in-string, true
+      save position
+        continue-rust-double-quoted
+          bind units, units
+          bind start, add(position, 1)
+          bind lexer-state, lex
+      turn next
+
+    case is-equal(code, 39)
+      firm character-end, rust-char-literal-end(units, position)
+
+      case is-above(character-end, position)
+        save position, character-end
+        turn next
+
+      save position, add(position, 1)
+      turn next
+
+    case is-equal(code, 114)
+      firm hashes, rust-raw-string-hashes-at(units, position)
+
+      case is-minimum(hashes, 0)
+        save lex.raw-string-hashes, hashes
+        save position, add(position, add(2, hashes))
+        turn next
+
+    case is-equal(code, 123)
+      save delta, add(delta, 1)
+
+    case is-equal(code, 125)
+      save delta, subtract(delta, 1)
+
+    save position, add(position, 1)
+
+  back delta
+
+task split-top-level-struct-fields
+  take inner, like text
+  like list, like text
+  mark private
+  mark roam
+
+  flex fields, make list
+  flex units, units-of(inner)
+  flex total, units.length
+  flex start, 0
+  flex position, 0
+  flex angle-depth, 0
+  flex paren-depth, 0
+  flex bracket-depth, 0
+  flex brace-depth, 0
+
+  walk case, is-below(position, total)
+    flex code, get(units, position)
+
+    case is-equal(code, 34)
+      save position, skip-rust-double-quoted(units, position)
+      turn next
+
+    case is-equal(code, 39)
+      flex char-end, rust-char-literal-end(units, position)
+
+      case is-above(char-end, position)
+        save position, char-end
+        turn next
+
+      save position, add(position, 1)
+      turn next
+
+    case is-equal(code, 60)
+      save angle-depth, add(angle-depth, 1)
+
+    case
+      and
+        is-equal(code, 62)
+        is-above(angle-depth, 0)
+
+      save angle-depth, subtract(angle-depth, 1)
+
+    case is-equal(code, 40)
+      save paren-depth, add(paren-depth, 1)
+
+    case
+      and
+        is-equal(code, 41)
+        is-above(paren-depth, 0)
+
+      save paren-depth, subtract(paren-depth, 1)
+
+    case is-equal(code, 91)
+      save bracket-depth, add(bracket-depth, 1)
+
+    case
+      and
+        is-equal(code, 93)
+        is-above(bracket-depth, 0)
+
+      save bracket-depth, subtract(bracket-depth, 1)
+
+    case is-equal(code, 123)
+      save brace-depth, add(brace-depth, 1)
+
+    case
+      and
+        is-equal(code, 125)
+        is-above(brace-depth, 0)
+
+      save brace-depth, subtract(brace-depth, 1)
+
+    case
+      and
+        is-equal(code, 44)
+        and
+          and is-equal(angle-depth, 0), is-equal(paren-depth, 0)
+          and is-equal(bracket-depth, 0), is-equal(brace-depth, 0)
+
+      fields.push(units-text(units, start, position))
+
+      save start, add(position, 1)
+
+    save position, add(position, 1)
+
+  fields.push(units-text(units, start, total))
+  back fields
+
+task promote-inline-struct-fields
+  take line, like text
+  like text
+  mark private
+
+  flex open-brace, index-of(line, '\{', 0)
+
+  case is-below(open-brace, 0)
+    back line
+
+  flex close-brace, index-of(line, '\}', add(open-brace, 1))
+
+  case is-maximum(close-brace, open-brace)
+    back line
+
+  flex prefix, substring(line, 0, add(open-brace, 1))
+  flex inner, substring(line, add(open-brace, 1), close-brace)
+  flex suffix, substring(line, close-brace, line.length)
+  flex promoted, make list
+
+  walk split-top-level-struct-fields(inner)
+    take segment
+    flex start, 0
+
+    walk case
+      and
+        is-below(start, segment.length)
+        is-equal(rune-code-at(segment, start), 32)
+
+      save start, add(start, 1)
+
+    flex head, substring(segment, 0, start)
+    flex rest, substring(segment, start, segment.length)
+
+    fork
+      case
+        and
+          contains(rest, ':')
+          and not(starts-with(rest, 'pub ')), not(starts-with(rest, 'pub('))
+
+        promoted.push('{head}pub {rest}')
+      miss
+        promoted.push(segment)
+
+  back '{prefix}{join(promoted, ',')}{suffix}'
+
+task is-promotable-top-level
+  take line, like text
+  like boolean
+  mark private
+
+  case
+    or
+      starts-with(line, 'pub ')
+      starts-with(line, 'pub(')
+
+    back false
+
+  flex stripped, strip-rust-item-prefixes(line)
+
+  back
+    or
+      or
+        or(starts-with(stripped, 'fn '), starts-with(stripped, 'struct '))
+        or(starts-with(stripped, 'enum '), starts-with(stripped, 'trait '))
+      or
+        or(starts-with(stripped, 'type '), starts-with(stripped, 'static '))
+        or(starts-with(stripped, 'const '), or(starts-with(stripped, 'mod '), starts-with(stripped, 'use ')))
+
+task promote-thread-local-line
+  take line, like text
+  like text
+  mark private
+
+  firm open-brace, index-of(line, '\{', 0)
+
+  case is-below(open-brace, 0)
+    back line
+
+  firm crate-at, index-of(line, 'pub(crate) static ', open-brace)
+
+  case is-above(crate-at, open-brace)
+    firm before, substring(line, 0, crate-at)
+    firm after, substring(line, add(crate-at, 18), line.length)
+    back '{before}pub static {after}'
+
+  flex search-from, add(open-brace, 1)
+  firm total, line.length
+  flex step, 0
+
+  walk case, is-below(step, total)
+    case not(is-below(search-from, total))
+      back line
+
+    firm static-at, index-of(line, 'static ', search-from)
+
+    case is-below(static-at, 0)
+      back line
+
+    firm before, substring(line, 0, static-at)
+    firm boundary-before
+      or
+        ends-with(before, ' ')
+        ends-with(before, '\t')
+        ends-with(before, '\{')
+
+    case boundary-before
+      case ends-with(before, 'pub ')
+        back line
+
+      firm after, substring(line, add(static-at, 7), total)
+      back '{before}pub static {after}'
+
+    save search-from, add(static-at, 7)
+    save step, add(step, 1)
+
+  back line
+
+# promote top-level Rust items and struct fields to `pub` so
+# downstream SCC crates and the entry binary crate can import
+# them cleanly via `pub use <crate>::*;`
+task promote-rust-visibility
+  take source, like text
+  like text
+
+  flex out-lines, make list
+  flex lex, fresh-rust-lex-state()
+  flex brace-depth, 0
+  flex in-struct, false
+  flex in-thread-local, false
+  flex pending-struct, false
+
+  walk split(source, '\n')
+    take line
+    flex emitted, line
+    flex plain-start
+      and
+        is-equal(lex.block-comment-depth, 0)
+        is-below(lex.raw-string-hashes, 0)
+        not(lex.in-string)
+
+    case plain-start
+      fork
+        case is-equal(brace-depth, 0)
+          firm trimmed-top, trim-leading-spaces(line)
+
+          fork
+            case starts-with(line, 'pub(crate) ')
+              save emitted, 'pub {substring(line, 11, line.length)}'
+            case starts-with(trimmed-top, 'thread_local!')
+              save emitted, promote-thread-local-line(line)
+
+              flex thread-lex, fresh-rust-lex-state()
+              firm thread-delta, count-braces-delta-lex(emitted, thread-lex)
+
+              case is-above(thread-delta, 0)
+                save in-thread-local, true
+            case is-promotable-top-level(line)
+              save emitted, 'pub {line}'
+
+          flex header, strip-rust-item-prefixes(trim-leading-spaces(emitted))
+
+          fork
+            case starts-with(header, 'struct ')
+              flex probe-lex, fresh-rust-lex-state()
+              flex delta, count-braces-delta-lex(emitted, probe-lex)
+
+              fork
+                case is-above(delta, 0)
+                  save in-struct, true
+                  save pending-struct, false
+                miss
+                  fork
+                    case contains(emitted, '\{')
+                      save emitted, promote-inline-struct-fields(emitted)
+                      save pending-struct, false
+                    miss
+                      case not(contains(emitted, ';'))
+                        save pending-struct, true
+            miss
+              case pending-struct
+                flex probe-lex, fresh-rust-lex-state()
+                flex delta, count-braces-delta-lex(emitted, probe-lex)
+
+                fork
+                  case is-above(delta, 0)
+                    save in-struct, true
+                    save pending-struct, false
+                  miss
+                    case contains(emitted, ';')
+                      save pending-struct, false
+        miss
+          case and(in-thread-local, is-equal(brace-depth, 1))
+            flex lead, 0
+
+            walk case, and(is-below(lead, line.length), is-equal(rune-code-at(line, lead), 32))
+              save lead, add(lead, 1)
+
+            firm trimmed, substring(line, lead, line.length)
+            firm indent, substring(line, 0, lead)
+
+            fork
+              case starts-with(trimmed, 'pub(crate) static ')
+                save emitted, '{indent}pub {substring(trimmed, 11, trimmed.length)}'
+              case starts-with(trimmed, 'static ')
+                save emitted, '{indent}pub {trimmed}'
+
+          case and(in-struct, is-equal(brace-depth, 1))
+            flex lead, 0
+
+            walk case, and(is-below(lead, line.length), is-equal(rune-code-at(line, lead), 32))
+              save lead, add(lead, 1)
+
+            flex trimmed, substring(line, lead, line.length)
+            firm is-field-line
+              and
+                and is-above(lead, 0), contains(trimmed, ':')
+                and
+                  and not(starts-with(trimmed, 'pub ')), not(starts-with(trimmed, 'pub('))
+                  and not(starts-with(trimmed, '//')), and(not(starts-with(trimmed, '#')), not(starts-with(trimmed, '\}')))
+
+            case is-field-line
+              flex indent, substring(line, 0, lead)
+              save emitted, '{indent}pub {trimmed}'
+
+    out-lines.push(emitted)
+
+    save brace-depth, add(brace-depth, count-braces-delta-lex(emitted, lex))
+
+    case is-maximum(brace-depth, 0)
+      save brace-depth, 0
+      save in-struct, false
+      save in-thread-local, false
+
+  back join(out-lines, '\n')
+
+task rust-scc-crate-manifest
+  take crate-name, like text
+  take uses-runtime, like boolean
+  take dependencies, like list, like text
+  like text
+  mark private
+
+  flex lines, make list
+
+  lines.push('[package]')
+  lines.push('name = "{crate-name}"')
+  lines.push('version = "0.1.0"')
+  lines.push('edition = "2021"')
+  lines.push('')
+  lines.push('[lib]')
+  lines.push('path = "src/lib.rs"')
+
+  case
+    or
+      uses-runtime
+      is-above(dependencies.length, 0)
+
+    lines.push('')
+    lines.push('[dependencies]')
+
+    case uses-runtime
+      lines.push('term_runtime = \{ path = "../../term_runtime" \}')
+
+    walk dependencies
+      take dependency
+      lines.push('{dependency} = \{ path = "../{dependency}" \}')
+
+  back '{join(lines, '\n')}\n'
+
+task allocate-module-rs-path, mark private
+  take logical-path, like text
+  take used-paths
+    like hash
+      like text
+      like boolean
+  like text
+
+  firm parsed, parse-logical-path(logical-path)
+  flex segments, like list, like text
+    make list
+
+  walk parsed.segments
+    take segment
+    segments.push(segment)
+
+  case is-equal(segments.length, 0)
+    segments.push('unit')
+
+  firm stem-base, join(segments, '/')
+  firm primary, '{stem-base}.rs'
+
+  case not(used-paths.has(primary))
+    used-paths.set(primary, true)
+    back primary
+
+  case is-unequal(parsed.deck, '')
+    firm deck-scoped, '{parsed.deck}/{stem-base}.rs'
+
+    case not(used-paths.has(deck-scoped))
+      used-paths.set(deck-scoped, true)
+      back deck-scoped
+
+  flex suffix, 2
+
+  walk case, is-below(suffix, 100000)
+    firm numbered, '{stem-base}_{suffix}.rs'
+
+    case not(used-paths.has(numbered))
+      used-paths.set(numbered, true)
+      back numbered
+
+    save suffix, add(suffix, 1)
+
+  back primary
+
+task allocate-module-internal-ident, mark private
+  take relative-path, like text
+  take used-idents
+    like hash
+      like text
+      like boolean
+  like text
+
+  firm stripped, strip-source-extension(relative-path)
+  firm sanitized, sanitize-rust-segment(join(split(stripped, '/'), '_'))
+  firm primary, '__unit_{sanitized}'
+
+  case not(used-idents.has(primary))
+    used-idents.set(primary, true)
+    back primary
+
+  flex suffix, 2
+
+  walk case, is-below(suffix, 100000)
+    firm numbered, '{primary}_{suffix}'
+
+    case not(used-idents.has(numbered))
+      used-idents.set(numbered, true)
+      back numbered
+
+    save suffix, add(suffix, 1)
+
+  back primary
+
+task rust-scc-crate-bundle, mark private
+  take uses-runtime, like boolean
+  take dependencies, like list, like text
+  take component, like list, like text
+  take unit-sources
+    like hash
+      like text
+      like text
+  take logical-paths
+    like hash
+      like text
+      like text
+  like rust-crate-module-bundle
+
+  flex lines, like list, like text
+    make list
+
+  lines.push
+    '#!\[allow(unused_imports, dead_code, unused_variables, unused_mut, non_snake_case, non_camel_case_types, clippy::all)\]'
+
+  flex imports, like list, like text
+    make list
+
+  case uses-runtime
+    imports.push('pub use term_runtime::*;')
+
+  walk dependencies
+    take dependency
+    imports.push('pub use {dependency}::*;')
+
+  case is-above(imports.length, 0)
+    lines.push('')
+
+    walk imports
+      take import-line
+      lines.push(import-line)
+
+  flex crate-files, like list, like file-text
+    make list
+  flex used-paths
+    like hash
+      like text
+      like boolean
+    make hash
+  flex used-idents
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk component
+    take module-file
+
+    case not(unit-sources.has(module-file))
+      turn next
+
+    firm raw-source, unit-sources.get(module-file)
+    firm logical, logical-paths.get-or(module-file, module-file)
+    firm relative-path, allocate-module-rs-path(logical, used-paths)
+    firm module-ident, allocate-module-internal-ident(relative-path, used-idents)
+    firm cleaned, js-trim-end(promote-rust-visibility(raw-source))
+
+    flex module-lines, like list, like text
+      make list
+    module-lines.push('#[allow(unused_imports)]')
+    module-lines.push('use crate::*;')
+
+    case is-unequal(cleaned, '')
+      module-lines.push('')
+      module-lines.push(cleaned)
+
+    crate-files.push(make-file(relative-path, '{join(module-lines, '\n')}\n'))
+    lines.push('')
+    lines.push('#[path = "{relative-path}"]')
+    lines.push('mod {module-ident};')
+    lines.push('#[allow(unused_imports)]')
+    lines.push('pub use {module-ident}::*;')
+
+  back
+    make rust-crate-module-bundle
+      bind source, '{join(lines, '\n')}\n'
+      bind files, crate-files
+
+task rust-workspace-root-manifest
+  take package-name, like text
+  take uses-runtime, like boolean
+  take crates, like list, like rust-scc-crate
+  like text
+  mark private
+
+  flex lines, make list
+
+  lines.push('[workspace]')
+  lines.push('members = [')
+
+  case uses-runtime
+    lines.push('  "term_runtime",')
+
+  walk crates
+    take crate
+    lines.push('  "{crate.path}",')
+
+  lines.push(']')
+  lines.push('resolver = "2"')
+  lines.push('')
+  lines.push('[package]')
+  lines.push('name = "{package-name}"')
+  lines.push('version = "0.1.0"')
+  lines.push('edition = "2021"')
+  lines.push('')
+  lines.push('[[bin]]')
+  lines.push('name = "{package-name}"')
+  lines.push('path = "src/main.rs"')
+
+  case or(uses-runtime, is-above(crates.length, 0))
+    lines.push('')
+    lines.push('[dependencies]')
+
+    case uses-runtime
+      lines.push('term_runtime = \{ path = "term_runtime" \}')
+
+    walk crates
+      take crate
+      lines.push('{crate.name} = \{ path = "{crate.path}" \}')
+
+  back '{join(lines, '\n')}\n'
+
+# Partition acyclic SCC crates into parallelizable topological
+# build waves. Every crate inside wave `w` depends strictly on
+# crates in waves `< w`, so all crates in the same wave can
+# compile concurrently with zero cyclic waits.
+task rust-parallel-build-waves
+  take crates, like list, like rust-scc-crate
+  like list, like list, like text
+
+  flex wave-of, make hash
+  flex maximum-wave, -1
+
+  walk crates
+    take crate
+    flex level, 0
+
+    walk crate.dependencies
+      take dependency
+
+      case wave-of.has(dependency)
+        flex candidate, add(wave-of.get(dependency), 1)
+
+        case is-above(candidate, level)
+          save level, candidate
+
+    wave-of.set(crate.name, level)
+
+    case is-above(level, maximum-wave)
+      save maximum-wave, level
+
+  flex waves, make list
+  flex wave-index, 0
+
+  walk case, is-maximum(wave-index, maximum-wave)
+    flex group, make list
+
+    walk crates
+      take crate
+
+      case is-equal(wave-of.get(crate.name), wave-index)
+        group.push(crate.name)
+
+    waves.push(sort(group, from-texts))
+
+    save wave-index, add(wave-index, 1)
+
+  back waves
+
+# Partition a unit-marked Rust emit into a true multi-crate
+# Cargo workspace: `term_runtime` library crate + acyclic
+# per-SCC library crates (Tarjan condensation)
+#
+# + thin `src/main.rs` entry crate + base `[workspace]` `Cargo.toml`, plus acyclic
+# parallel build waves so editing a single leaf module leaves
+# all upstream SCC crates byte-identical and un-recompiled.
+task rust-multi-crate-workspace
+  take marked-source, like text
+  take edges, like list, like module-edge
+    fall make list
+  take package-name, like text
+    fall 'term_app'
+  take main-suffix, like text
+    fall ''
+  take program, like list, like statement
+    fall make list
+  take target-crate-count, like number
+    fall 40
+  like rust-multi-crate-layout
+
+  flex cut, split-units(marked-source)
+  flex uses-runtime, has-rust-runtime-block(cut.shared)
+  flex unit-sources
+    like hash
+      like text
+      like text
+    make hash
+  flex logical-paths
+    like hash
+      like text
+      like text
+    make hash
+  flex module-files, like list, like text
+    make list
+
+  walk cut.units
+    take unit
+    unit-sources.set(unit.file, unit.text)
+    logical-paths.set(unit.file, extract-unit-logical-path(unit.file, unit.text))
+    module-files.push(unit.file)
+
+  flex resolved-edges, edges
+  flex edge-source, 'explicit'
+
+  case is-equal(resolved-edges.length, 0)
+    fork
+      case is-above(program.length, 0)
+        save resolved-edges, module-edges-from-program(program)
+        save edge-source, 'semantic'
+        flex covered-files, make hash
+
+        walk program
+          take one
+          flex file-name, statement-owner-file(one)
+          case is-present(file-name)
+            covered-files.set(file-name, true)
+
+        flex has-opaque-unit, false
+
+        walk cut.units
+          take unit
+
+          case not(covered-files.has(unit.file))
+            save has-opaque-unit, true
+
+        case
+          and
+            has-opaque-unit
+            is-above(cut.units.length, 1)
+
+          flex seen-edge-keys, make hash
+
+          walk resolved-edges
+            take existing-edge
+            seen-edge-keys.set('{existing-edge.from}->{existing-edge.to}', true)
+
+          walk infer-module-edges(cut.units)
+            take fallback-edge
+
+            case
+              or
+                not(covered-files.has(fallback-edge.from))
+                not(covered-files.has(fallback-edge.to))
+
+              flex edge-key, '{fallback-edge.from}->{fallback-edge.to}'
+
+              case not(seen-edge-keys.has(edge-key))
+                seen-edge-keys.set(edge-key, true)
+                resolved-edges.push(fallback-edge)
+
+                save edge-source, 'semantic-plus-fallback'
+      miss
+        fork
+          case is-above(cut.units.length, 1)
+            save resolved-edges, infer-module-edges(cut.units)
+            save edge-source, 'lexical-fallback'
+          miss
+            save edge-source, 'semantic'
+
+  flex raw-components, tarjan-condense-modules(module-files, resolved-edges)
+  flex components
+    coalesce-scc-components raw-components
+      resolved-edges
+      unit-sources
+      target-crate-count
+  flex module-to-crate
+    like hash
+      like text
+      like text
+    make hash
+  flex component-names, like list, like text
+    make list
+  flex used-crate-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  used-crate-names.set('term_runtime', true)
+  used-crate-names.set('term_shims', true)
+  used-crate-names.set(package-name, true)
+  used-crate-names.set(sanitize-rust-segment(package-name), true)
+
+  walk components
+    take component
+    firm crate-name
+      scc-crate-name
+        bind modules, component
+        bind logical-paths, logical-paths
+        bind used-names, used-crate-names
+
+    component-names.push(crate-name)
+
+    walk component
+      take module-file
+      module-to-crate.set(module-file, crate-name)
+
+  flex crate-edges, make hash
+
+  walk component-names
+    take crate-name
+    flex empty-deps, make list
+
+    crate-edges.set(crate-name, empty-deps)
+
+  flex seen-crate-edges, make hash
+
+  walk resolved-edges
+    take edge
+
+    case
+      and
+        module-to-crate.has(edge.from)
+        module-to-crate.has(edge.to)
+
+      flex from-crate, module-to-crate.get(edge.from)
+      flex to-crate, module-to-crate.get(edge.to)
+
+      case is-unequal(from-crate, to-crate)
+        flex crate-edge-key, '{from-crate}->{to-crate}'
+
+        case not(seen-crate-edges.has(crate-edge-key))
+          seen-crate-edges.set(crate-edge-key, true)
+          flex deps, crate-edges.get(from-crate)
+          deps.push(to-crate)
+          crate-edges.set(from-crate, deps)
+
+  flex crates, make list
+  flex crate-wave-map, make hash
+  flex index, 0
+
+  walk components
+    take component
+    flex crate-name, get(component-names, index)
+    flex dependencies, sort(crate-edges.get(crate-name), from-texts)
+    flex crate-wave, 0
+
+    walk dependencies
+      take dependency
+
+      case crate-wave-map.has(dependency)
+        flex candidate-wave, add(crate-wave-map.get(dependency), 1)
+
+        case is-above(candidate-wave, crate-wave)
+          save crate-wave, candidate-wave
+
+    crate-wave-map.set(crate-name, crate-wave)
+
+    firm manifest
+      rust-scc-crate-manifest
+        bind crate-name, crate-name
+        bind uses-runtime, uses-runtime
+        bind dependencies, dependencies
+    firm bundle
+      rust-scc-crate-bundle
+        bind uses-runtime, uses-runtime
+        bind dependencies, dependencies
+        bind component, component
+        bind unit-sources, unit-sources
+        bind logical-paths, logical-paths
+    firm crate-entry
+      make rust-scc-crate
+        bind name, crate-name
+        bind path, 'crates/{crate-name}'
+        bind modules, component
+        bind dependencies, dependencies
+        bind manifest, manifest
+        bind source, bundle.source
+        bind build-wave, crate-wave
+        bind files, bundle.files
+
+    crates.push(crate-entry)
+
+    save index, add(index, 1)
+
+  flex parallel-waves, rust-parallel-build-waves(crates)
+  flex runtime-manifest, ''
+  flex runtime-lib, ''
+  flex main-body, cut.shared
+
+  case uses-runtime
+    save runtime-manifest, rust-runtime-crate-manifest()
+    save runtime-lib, rust-runtime-crate-source()
+    save main-body, strip-rust-runtime-for-crate(cut.shared)
+
+  flex main-lines, make list
+  flex trimmed-main, js-trim-end(main-body)
+
+  main-lines.push('#![allow(unused_imports, dead_code, unused_variables, unused_mut)]')
+
+  case is-present(trimmed-main)
+    main-lines.push(trimmed-main)
+
+  case is-above(crates.length, 0)
+    case is-above(main-lines.length, 0)
+      main-lines.push('')
+
+    main-lines.push('#[allow(unused_imports)]')
+
+    walk crates
+      take crate
+      main-lines.push('use {crate.name}::*;')
+
+  case is-present(main-suffix)
+    main-lines.push('')
+    main-lines.push(js-trim-end(main-suffix))
+
+  flex main-source, '{join(main-lines, '\n')}\n'
+  flex workspace-manifest
+    rust-workspace-root-manifest(package-name, uses-runtime, crates)
+  flex files, make list
+
+  files.push(make-file('Cargo.toml', workspace-manifest))
+
+  case uses-runtime
+    files.push(make-file('term_runtime/Cargo.toml', runtime-manifest))
+    files.push(make-file('term_runtime/src/lib.rs', runtime-lib))
+
+  walk crates
+    take crate
+    files.push(make-file('{crate.path}/Cargo.toml', crate.manifest))
+    files.push(make-file('{crate.path}/src/lib.rs', crate.source))
+
+    walk crate.files
+      take module-entry
+      files.push(make-file('{crate.path}/src/{module-entry.name}', module-entry.text))
+
+  files.push(make-file('src/main.rs', main-source))
+
+  back
+    make rust-multi-crate-layout
+      bind uses-runtime-crate, uses-runtime
+      bind workspace-manifest, workspace-manifest
+      bind runtime-manifest, runtime-manifest
+      bind runtime-lib, runtime-lib
+      bind crates, crates
+      bind main-manifest, workspace-manifest
+      bind main-source, main-source
+      bind files, files
+      bind parallel-waves, parallel-waves
+      bind critical-path-length, parallel-waves.length
+      bind edge-source, edge-source
+
+# JavaScript's `trimEnd`
+task js-trim-end
+  take text, like text
+  like text
+  mark private
+
+  flex end, text.length
+
+  walk case
+    and
+      is-above(end, 0)
+      whitespace-code(rune-code-at(text, subtract(end, 1)))
+
+    save end, subtract(end, 1)
+
+  back substring(text, 0, end)
+
+task to-emit-target
+  take target, like native-target-name
+  like emit-target-name
+  mark private
+
+  sift target
+    case rust
+      back make rust
+    case swift
+      back make swift
+    case kotlin
+      back make kotlin
+
+task make-file
+  take name, like text
+  take text, like text
+  like file-text
+  mark private
+
+  back
+    make file-text
+      bind name, name
+      bind text, text
+
+task make-unit-files
+  take main, like text
+  take files, like list, like file-text
+  like unit-files
+  mark private
+
+  back
+    make unit-files
+      bind main, main
+      bind files, files
+
+# a module's file name: the end of its path in identifier
+# characters, and a short hash of the whole path, so two modules
+# of one name in two folders never meet and the name stays
+# readable (a Kotlin file names a JVM class)
+task unit-name
+  take file, like text
+  like text
+  mark private
+
+  flex stripped, file
+
+  case
+    or
+      ends-with(file, '.term')
+      ends-with(file, '.tree')
+
+    save stripped, substring(file, 0, subtract(file.length, 5))
+
+  flex parts, split(stripped, '/')
+  flex first, 0
+
+  case is-above(parts.length, 3)
+    save first, subtract(parts.length, 3)
+
+  flex kept, like list, like text
+    make list
+  firm deck-tag, deck-prefix-of(file)
+
+  case is-unequal(deck-tag, 'term_other')
+    firm short-deck, substring(deck-tag, 5, deck-tag.length)
+    flex already-prefixed, false
+
+    case is-below(first, parts.length)
+      case is-equal(parts.get(first), short-deck)
+        save already-prefixed, true
+
+    case not(already-prefixed)
+      kept.push(short-deck)
+
+  flex at, first
+
+  walk case, is-below(at, parts.length)
+    kept.push(parts.get(at))
+
+    save at, add(at, 1)
+
+  flex pieces, make list
+  walk units-of(join(kept, '_'))
+    take unit
+    pieces.push(identifier-unit(unit))
+
+  flex hash, 5381
+
+  walk units-of(file)
+    take unit
+    flex product, modulo(multiply(hash, 33), 4294967296)
+    save hash, bitwise-exclusive-or(product, unit)
+
+  back '{join(pieces, '')}_{to-radix(hash, 36)}'
+
+# a UTF-16 unit as `[^A-Za-z0-9]` replaced by `_` leaves it
+task identifier-unit
+  take unit, like number
+  like text
+  mark private
+
+  case and(is-minimum(unit, 48), is-maximum(unit, 57))
+    back rune-to-text(unit)
+  case and(is-minimum(unit, 65), is-maximum(unit, 90))
+    back rune-to-text(unit)
+  case and(is-minimum(unit, 97), is-maximum(unit, 122))
+    back rune-to-text(unit)
+
+  back '_'
+
+# the import lines of a file, each unit file's head: a Swift or
+# Kotlin file sees only the modules it imports itself. A line is
+# a stretch between line ends (\n, \r, U+2028, U+2029), and one
+# counts when it starts with its keyword and a space and holds
+# at least one unit more. `with-package` also takes `package`
+# lines
+task import-lines
+  take text, like text
+  take with-package, like boolean
+  like text
+  mark private
+
+  flex units, units-of(text)
+  flex lines, make list
+  flex from, 0
+  flex at, 0
+
+  walk case, is-minimum(units.length, at)
+    flex ended, is-equal(at, units.length)
+
+    case is-equal(ended, false)
+      flex unit, get(units, at)
+      save ended
+        or
+          or(is-equal(unit, 10), is-equal(unit, 13))
+          or(is-equal(unit, 8232), is-equal(unit, 8233))
+
+    case ended
+      flex line, units-text(units, from, at)
+
+      case import-line(line, with-package)
+        lines.push(line)
+
+      save from, add(at, 1)
+
+    save at, add(at, 1)
+
+  case is-above(lines.length, 0)
+    back '{join(lines, '\n')}\n\n'
+
+  back ''
+
+task import-line
+  take line, like text
+  take with-package, like boolean
+  like boolean
+  mark private
+
+  case
+    and
+      starts-with(line, 'import ')
+      is-above(line.length, 7)
+
+    back true
+  case with-package
+    back
+      and
+        starts-with(line, 'package ')
+        is-above(line.length, 8)
+
+  back false

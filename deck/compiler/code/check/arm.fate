@@ -1,0 +1,1094 @@
+# The locals a `fork case` / `sift` arm brings into scope.
+#
+# - No `link` lines: every declared field of the variant, by its own name.
+# - Single-field variants (`fields.length == 1`): `link <local>` is unambiguous shorthand
+#   for binding that sole field to `<local>`, and `link <field>, name <local>` also binds
+#   it when `<field>` matches the declared field name.
+# - Multi-field variants (`fields.length > 1`): strictly by declared field name! Every
+#   `link` must match a declared field (`link <field>`) or explicitly rename one
+#   (`link <field>, name <local>`). Unknown field names NEVER fall back to positional
+#   destructuring (the checker emits hard error `unknown-arm-field`).
+# The checker types the locals and all four emitters declare
+# them from this one answer.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find rune-count
+  find rune-code-at
+
+form arm-local
+  link field, like text
+  link local, like text
+
+# parse a positional arm-field marker (`#0`, `#1`, ...) into its
+# 0-based field index, or -1 for an ordinary declared field name
+task positional-bind-index
+  take field-spec, like text
+  like number
+
+  case not(starts-with(field-spec, '#'))
+    back -1
+
+  firm total, rune-count(field-spec)
+
+  case is-below(total, 2)
+    back -1
+
+  flex index, 1
+  flex value, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(field-spec, index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back -1
+
+    save value, add(multiply(value, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  back value
+
+# whether a name is one of the fields
+task has-field, mark private
+  take fields, like list, like text
+  take name, like text
+  like boolean
+
+  walk fields
+    take field
+
+    case is-equal(field, name)
+      back true
+
+  back false
+
+# resolve the declared field name for bind index `index`:
+# expands positional markers (`#0`, `#1`, ...) against `fields`
+# in declaration order, otherwise uses `bind-fields` when
+# provided and non-empty, falling back to the local name itself
+task declared-field-at, mark private
+  take fields, like list, like text
+  take binds, like list, like text
+  take bind-fields, like list, like text
+  take index, like number
+  like text
+
+  case is-below(index, bind-fields.length)
+    firm given, get(bind-fields, index)
+
+    case is-present(given)
+      firm positional, positional-bind-index(given)
+
+      case is-minimum(positional, 0)
+        case is-below(positional, fields.length)
+          back get(fields, positional)
+
+        back given
+
+      back given
+
+  back get(binds, index)
+
+# the locals an arm brings into scope, carrying explicit
+# `link <field>, name <local>` mappings in `bind-fields`
+# parallel to `binds`
+task arm-locals-mapped
+  # the variant's field names, in declaration order
+  take fields, like list, like text
+  # the arm's local variable names, in source order, empty when
+  # it wrote none
+  take binds, like list, like text
+  # the declared field names parallel to `binds`, empty when no
+  # explicit aliases
+  take bind-fields, like list, like text
+  like list, like arm-local
+
+  flex out, make list
+
+  # no `link` lines: every field, by its own name
+  case is-empty(binds)
+    walk fields
+      take field
+      out.push
+        make arm-local
+          bind field, field
+          bind local, field
+
+    back out
+
+  # single-field variant shorthand: one `link <local>`
+  # unambiguously binds the sole field unless an explicit
+  # `link <wrong-field>, name <local>` named another field
+  case
+    and
+      is-equal(fields.length, 1)
+      is-equal(binds.length, 1)
+
+    firm sole-field, get(fields, 0)
+    firm local-name, get(binds, 0)
+    firm field-name, declared-field-at(fields, binds, bind-fields, 0)
+    firm explicit-alias, is-unequal(field-name, local-name)
+
+    case
+      or
+        not(explicit-alias)
+        is-equal(field-name, sole-field)
+
+      out.push
+        make arm-local
+          bind field, sole-field
+          bind local, local-name
+
+    back out
+
+  # multi-field and zero-field variants (and >1 links on a
+  # 1-field variant): strictly match declared field names, NEVER
+  # silent positional fallback. When an arm writes explicit
+  # `link <field>, name <local>` renames (e.g.
+  # `link name, name record-name` to avoid shadowing an outer
+  # variable), every remaining unmentioned declared field stays
+  # bound by its own name unless shadowed by one of the chosen
+  # local names; pure selection (`link a`, `link b` with no
+  # `name` alias) selects only the listed fields.
+  flex index, 0
+  flex has-alias, false
+  flex bound-fields, make list
+  flex bound-locals, make list
+
+  walk binds
+    take local-name
+    firm field-name, declared-field-at(fields, binds, bind-fields, index)
+    case is-unequal(field-name, local-name)
+      save has-alias, true
+
+    case has-field(fields, field-name)
+      out.push
+        make arm-local
+          bind field, field-name
+          bind local, local-name
+      bound-fields.push(field-name)
+      bound-locals.push(local-name)
+
+    save index, add(index, 1)
+
+  case has-alias
+    walk fields
+      take field
+
+      case
+        and
+          not(has-field(bound-fields, field))
+          not(has-field(bound-locals, field))
+
+        out.push
+          make arm-local
+            bind field, field
+            bind local, field
+
+  back out
+
+task arm-locals
+  # the variant's field names, in declaration order
+  take fields, like list, like text
+  # the arm's `link` names, in source order, empty when it wrote
+  # none
+  take binds, like list, like text
+  like list, like arm-local
+
+  flex empty-fields, make list
+  back arm-locals-mapped(fields, binds, empty-fields)
+
+# report any `link` field names on an arm that do not match any
+# declared field
+task unknown-arm-fields
+  take fields, like list, like text
+  take binds, like list, like text
+  take bind-fields, like list, like text
+  like list, like text
+
+  flex bad, like list, like text
+    make list
+
+  case is-empty(binds)
+    back bad
+
+  case
+    and
+      is-equal(fields.length, 1)
+      is-equal(binds.length, 1)
+
+    firm sole-field, get(fields, 0)
+    firm local-name, get(binds, 0)
+    firm field-name, declared-field-at(fields, binds, bind-fields, 0)
+    firm explicit-alias, is-unequal(field-name, local-name)
+
+    case
+      and
+        explicit-alias
+        is-unequal(field-name, sole-field)
+
+      bad.push(field-name)
+
+    back bad
+
+  flex index, 0
+
+  walk binds
+    take local-name
+    firm field-name, declared-field-at(fields, binds, bind-fields, index)
+    case not(has-field(fields, field-name))
+      bad.push(field-name)
+
+    save index, add(index, 1)
+
+  back bad
+
+# ---- A12: Maranget-style nested pattern-matrix exhaustiveness & reachability ----
+# Supports nested constructors (`maybe<maybe<number>>` ->
+# witness `some(none)`), booleans, literal patterns, and
+# `guard-strict` guarded arms (guarded arms never count toward
+# unconditional exhaustiveness coverage).
+form match-pattern
+  case wildcard
+  case constructor
+    link tag, like text
+    link subpatterns, like list, like match-pattern
+  case literal
+    link value, like text
+  case guarded
+    link inner, like match-pattern
+
+form constructor-shape
+  link tag, like text
+  link field-types, like list, like pattern-type-shape
+
+form pattern-type-shape
+  case variants
+    link constructors, like list, like constructor-shape
+  case boolean-shape
+  case infinite-shape
+
+form pattern-matrix-report
+  link exhaustive, like boolean
+  link missing-witnesses, like list, like text
+  link unreachable-arms, like list, like number
+
+task make-wildcard-row, mark private
+  take count, like number
+  like list, like match-pattern
+
+  flex row, like list, like match-pattern
+    make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    row.push(make match-pattern.wildcard)
+
+    save index, add(index, 1)
+
+  back row
+
+task tail-patterns, mark private
+  take row, like list, like match-pattern
+  like list, like match-pattern
+
+  flex out, like list, like match-pattern
+    make list
+  flex index, 1
+
+  walk case, is-below(index, row.length)
+    out.push(get(row, index))
+
+    save index, add(index, 1)
+
+  back out
+
+task tail-shapes, mark private
+  take shapes, like list, like pattern-type-shape
+  like list, like pattern-type-shape
+
+  flex out, like list, like pattern-type-shape
+    make list
+  flex index, 1
+
+  walk case, is-below(index, shapes.length)
+    out.push(get(shapes, index))
+
+    save index, add(index, 1)
+
+  back out
+
+task concat-patterns, mark private
+  take first, like list, like match-pattern
+  take second, like list, like match-pattern
+  like list, like match-pattern
+
+  flex out, like list, like match-pattern
+    make list
+
+  walk first
+    take item
+    out.push(item)
+
+  walk second
+    take item
+    out.push(item)
+
+  back out
+
+task concat-shapes, mark private
+  take first, like list, like pattern-type-shape
+  take second, like list, like pattern-type-shape
+  like list, like pattern-type-shape
+
+  flex out, like list, like pattern-type-shape
+    make list
+
+  walk first
+    take item
+    out.push(item)
+
+  walk second
+    take item
+    out.push(item)
+
+  back out
+
+task unwrap-guarded-pattern, mark private
+  take pattern, like match-pattern
+  like match-pattern
+
+  sift pattern
+    case guarded
+      take inner
+      back unwrap-guarded-pattern(inner)
+    miss back pattern
+
+task is-guarded-pattern, mark private
+  take pattern, like match-pattern
+  like boolean
+
+  sift pattern
+    case guarded
+      back true
+    miss back false
+
+task shape-constructors, mark private
+  take shape, like pattern-type-shape
+  like list, like constructor-shape
+
+  flex out, like list, like constructor-shape
+    make list
+
+  sift shape
+    case variants
+      take constructors
+      back constructors
+
+    case boolean-shape
+      flex empty-fields, like list, like pattern-type-shape
+        make list
+
+      out.push
+        make constructor-shape
+          bind tag, 'true'
+          bind field-types, empty-fields
+      out.push
+        make constructor-shape
+          bind tag, 'false'
+          bind field-types, empty-fields
+
+      back out
+
+    case infinite-shape
+      back out
+
+task shape-is-finite, mark private
+  take shape, like pattern-type-shape
+  like boolean
+
+  sift shape
+    case variants
+      # every algebraic variant form is finite, including empty
+      # 0-variant uninhabited forms (which are exhausted by a
+      # 0-arm `sift`)
+      back true
+    case boolean-shape
+      back true
+    case infinite-shape
+      back false
+
+task constructor-field-shapes, mark private
+  take shape, like pattern-type-shape
+  take tag, like text
+  like list, like pattern-type-shape
+
+  walk shape-constructors(shape)
+    take ctor
+
+    case is-equal(ctor.tag, tag)
+      back ctor.field-types
+
+  back make list
+
+# specialize a pattern matrix on constructor `tag` of `arity`
+task specialize-matrix, mark private
+  take matrix, like list, like list, like match-pattern
+  take tag, like text
+  take arity, like number
+  like list, like list, like match-pattern
+
+  flex out, like list, like list, like match-pattern
+    make list
+
+  walk matrix
+    take row
+
+    case is-equal(row.length, 0)
+      turn next
+
+    firm head, unwrap-guarded-pattern(get(row, 0))
+    firm rest, tail-patterns(row)
+
+    sift head
+      case wildcard
+        out.push(concat-patterns(make-wildcard-row(arity), rest))
+
+      case constructor
+        take tag, name head-tag
+        take subpatterns
+
+        case is-equal(head-tag, tag)
+          flex padded, like list, like match-pattern
+            make list
+          flex idx, 0
+
+          walk case, is-below(idx, arity)
+            fork
+              case is-below(idx, subpatterns.length)
+                padded.push(get(subpatterns, idx))
+              miss
+                padded.push(make match-pattern.wildcard)
+
+            save idx, add(idx, 1)
+
+          out.push(concat-patterns(padded, rest))
+
+      case literal
+        take value
+
+        case is-equal(value, tag)
+          out.push(concat-patterns(make-wildcard-row(arity), rest))
+      case guarded
+        turn next
+
+  back out
+
+# default matrix keeping rows whose first column is a wildcard
+task default-matrix, mark private
+  take matrix, like list, like list, like match-pattern
+  like list, like list, like match-pattern
+
+  flex out, like list, like list, like match-pattern
+    make list
+
+  walk matrix
+    take row
+
+    case is-equal(row.length, 0)
+      turn next
+
+    firm head, unwrap-guarded-pattern(get(row, 0))
+
+    sift head
+      case wildcard
+        out.push(tail-patterns(row))
+      miss turn next
+
+  back out
+
+# collect distinct constructor/literal tags appearing in column
+# 0 of `matrix`
+task head-tags-in-matrix, mark private
+  take matrix, like list, like list, like match-pattern
+  like list, like text
+
+  flex tags, like list, like text
+    make list
+
+  walk matrix
+    take row
+
+    case is-equal(row.length, 0)
+      turn next
+
+    firm head, unwrap-guarded-pattern(get(row, 0))
+
+    sift head
+      case constructor
+        take tag
+
+        case not(has-field(tags, tag))
+          tags.push(tag)
+      case literal
+        take value
+
+        case not(has-field(tags, value))
+          tags.push(value)
+      miss turn next
+
+  back tags
+
+# Maranget usefulness predicate: whether `vector` matches at
+# least one value not already covered by any row in `matrix`
+task pattern-useful
+  take matrix, like list, like list, like match-pattern
+  take vector, like list, like match-pattern
+  take shapes, like list, like pattern-type-shape
+  like boolean
+
+  case is-equal(vector.length, 0)
+    back is-equal(matrix.length, 0)
+  case is-equal(matrix.length, 0)
+    back true
+
+  firm head, unwrap-guarded-pattern(get(vector, 0))
+  firm rest-vector, tail-patterns(vector)
+  flex head-shape, make pattern-type-shape.infinite-shape
+
+  case is-above(shapes.length, 0)
+    save head-shape, get(shapes, 0)
+
+  firm rest-shapes, tail-shapes(shapes)
+
+  sift head
+    case constructor
+      take tag
+      take subpatterns
+      firm field-shapes, constructor-field-shapes(head-shape, tag)
+      flex arity, field-shapes.length
+
+      case is-above(subpatterns.length, arity)
+        save arity, subpatterns.length
+
+      flex padded, like list, like match-pattern
+        make list
+      flex idx, 0
+
+      walk case, is-below(idx, arity)
+        fork
+          case is-below(idx, subpatterns.length)
+            padded.push(get(subpatterns, idx))
+          miss
+            padded.push(make match-pattern.wildcard)
+
+        save idx, add(idx, 1)
+
+      firm sub-matrix, specialize-matrix(matrix, tag, arity)
+
+      back
+        pattern-useful sub-matrix
+          concat-patterns(padded, rest-vector)
+          concat-shapes(field-shapes, rest-shapes)
+
+    case literal
+      take value
+      firm sub-matrix, specialize-matrix(matrix, value, 0)
+
+      back pattern-useful(sub-matrix, rest-vector, rest-shapes)
+
+    case wildcard
+      case shape-is-finite(head-shape)
+        firm constructors, shape-constructors(head-shape)
+        firm present-tags, head-tags-in-matrix(matrix)
+        flex complete, true
+
+        walk constructors
+          take ctor
+
+          case not(has-field(present-tags, ctor.tag))
+            save complete, false
+
+        case complete
+          walk constructors
+            take ctor
+            flex arity, ctor.field-types.length
+            firm sub-matrix, specialize-matrix(matrix, ctor.tag, arity)
+            firm expanded-vec
+              concat-patterns(make-wildcard-row(arity), rest-vector)
+            firm expanded-shapes, concat-shapes(ctor.field-types, rest-shapes)
+
+            case pattern-useful(sub-matrix, expanded-vec, expanded-shapes)
+              back true
+
+          back false
+
+      back pattern-useful(default-matrix(matrix), rest-vector, rest-shapes)
+
+    case guarded
+      back true
+
+task render-constructor-witness, mark private
+  take tag, like text
+  take child-witnesses, like list, like text
+  like text
+
+  case is-equal(child-witnesses.length, 0)
+    back tag
+
+  back '{tag}({join(child-witnesses, ', ')})'
+
+# synthesize one concrete missing witness vector (as formatted
+# strings per column) if `matrix` does not exhaust `shapes`
+task find-missing-vector, mark private
+  take matrix, like list, like list, like match-pattern
+  take shapes, like list, like pattern-type-shape
+  like maybe, like list, like text
+
+  case is-equal(shapes.length, 0)
+    case is-equal(matrix.length, 0)
+      flex empty-witness, like list, like text
+        make list
+
+      back make some, empty-witness
+
+    back make none
+
+  flex head-shape, get(shapes, 0)
+  firm rest-shapes, tail-shapes(shapes)
+
+  case shape-is-finite(head-shape)
+    firm constructors, shape-constructors(head-shape)
+
+    walk constructors
+      take ctor
+      flex arity, ctor.field-types.length
+      firm sub-matrix, specialize-matrix(matrix, ctor.tag, arity)
+      firm sub-shapes, concat-shapes(ctor.field-types, rest-shapes)
+
+      sift find-missing-vector(sub-matrix, sub-shapes)
+        case some
+          take sub-witness
+          flex child-parts, like list, like text
+            make list
+          flex tail-parts, like list, like text
+            make list
+          flex idx, 0
+
+          walk sub-witness
+            take part
+
+            fork
+              case is-below(idx, arity)
+                child-parts.push(part)
+              miss
+                tail-parts.push(part)
+
+            save idx, add(idx, 1)
+
+          flex result, like list, like text
+            make list
+
+          result.push(render-constructor-witness(ctor.tag, child-parts))
+
+          walk tail-parts
+            take tail-part
+            result.push(tail-part)
+
+          back make some, result
+
+        case none
+          turn next
+
+    back make none
+
+  # infinite domain (`number`, `text`, open literals): covered
+  # only by default wildcard rows
+  sift find-missing-vector(default-matrix(matrix), rest-shapes)
+    case some
+      take rest-witness
+      flex result, like list, like text
+        make list
+
+      result.push('_')
+
+      walk rest-witness
+        take item
+        result.push(item)
+
+      back make some, result
+
+    case none
+      back make none
+
+# check a list of single-subject match arms against
+# `root-shape`:
+#
+# - reports exact unreachable arm indices (0-based)
+# - enforces `guard-strict` (guarded arms never satisfy unconditional coverage)
+# - synthesizes concrete missing witness strings (e.g. `some(none)`) when non-exhaustive
+task check-pattern-matrix
+  take arms, like list, like match-pattern
+  take root-shape, like pattern-type-shape
+  like pattern-matrix-report
+
+  flex unconditional-matrix, like list, like list, like match-pattern
+    make list
+  flex unreachable, like list, like number
+    make list
+  flex root-shapes, like list, like pattern-type-shape
+    make list
+
+  root-shapes.push(root-shape)
+
+  flex arm-index, 0
+
+  walk arms
+    take arm
+    firm guarded, is-guarded-pattern(arm)
+    flex row, like list, like match-pattern
+      make list
+
+    row.push(unwrap-guarded-pattern(arm))
+
+    case not(pattern-useful(unconditional-matrix, row, root-shapes))
+      unreachable.push(arm-index)
+
+    # under `guard-strict`, only unconditional arms extend
+    # coverage
+    case not(guarded)
+      unconditional-matrix.push(row)
+
+    save arm-index, add(arm-index, 1)
+
+  flex missing, like list, like text
+    make list
+
+  sift find-missing-vector(unconditional-matrix, root-shapes)
+    case some
+      take witness-vector
+
+      case is-above(witness-vector.length, 0)
+        missing.push(get(witness-vector, 0))
+    case none
+      firm covered, 0
+
+  # also enumerate any additional top-level missing constructors
+  # for clearer diagnostics
+  case
+    and
+      is-above(missing.length, 0)
+      shape-is-finite(root-shape)
+
+    walk shape-constructors(root-shape)
+      take ctor
+      flex arity, ctor.field-types.length
+      firm sub-matrix, specialize-matrix(unconditional-matrix, ctor.tag, arity)
+
+      sift find-missing-vector(sub-matrix, ctor.field-types)
+        case some
+          take child-witness
+          firm candidate, render-constructor-witness(ctor.tag, child-witness)
+
+          case not(has-field(missing, candidate))
+            missing.push(candidate)
+
+        case none
+          turn next
+
+  back
+    make pattern-matrix-report
+      bind exhaustive, is-equal(missing.length, 0)
+      bind missing-witnesses, missing
+      bind unreachable-arms, unreachable
+
+# high-level `sift` arm specification for wiring Maranget nested
+# exhaustiveness directly from checker call sites
+form sift-arm-spec
+  link label, like text
+  link guarded, like boolean
+  link subpatterns, like list, like match-pattern
+
+# convert one `sift` arm into its `match-pattern`, preserving
+# nested subpatterns and wrapping guarded arms so multiple
+# guarded arms on the same variant remain reachable while never
+# granting unconditional coverage
+task sift-arm-to-pattern
+  take arm, like sift-arm-spec
+  like match-pattern
+
+  flex base
+    make match-pattern.constructor
+      bind tag, arm.label
+      bind subpatterns, arm.subpatterns
+
+  case arm.guarded
+    back make match-pattern.guarded, bind inner, base
+
+  back base
+
+# run Maranget exhaustiveness & reachability on a `sift` over
+# `root-shape`:
+#
+# - supports `0`-arm `sift` (exhaustive ONLY on uninhabited
+#   0-variant forms or with `miss`, non-exhaustive on non-empty
+#   variants, booleans, and infinite domains)
+# - allows multiple guarded arms on the same variant without
+#   false duplicate/unreachable errors
+# - refuses unconditional coverage (`exhaustive == false`) when
+#   a variant is covered only by guarded arms and no `miss`
+#   fallback is present
+task check-sift-exhaustiveness
+  take arms, like list, like sift-arm-spec
+  take root-shape, like pattern-type-shape
+  take has-otherwise, like boolean
+  like pattern-matrix-report
+
+  flex patterns, like list, like match-pattern
+    make list
+
+  walk arms
+    take arm
+    patterns.push(sift-arm-to-pattern(arm))
+
+  case has-otherwise
+    patterns.push(make match-pattern.wildcard)
+
+  back check-pattern-matrix(patterns, root-shape)
+
+# whether a `sift` without `miss` is unconditionally closed
+# (never true when any variant is covered solely by guarded
+# arms; true on 0-arm `sift` over an uninhabited 0-variant form)
+task sift-is-unconditionally-closed
+  take arms, like list, like sift-arm-spec
+  take root-shape, like pattern-type-shape
+  take has-otherwise, like boolean
+  like boolean
+
+  case has-otherwise
+    back false
+
+  firm report, check-sift-exhaustiveness(arms, root-shape, false)
+  back report.exhaustive
+
+task render-witness-vector, mark private
+  take witness, like list, like text
+  like text
+
+  case is-equal(witness.length, 1)
+    back get(witness, 0)
+
+  back '({join(witness, ', ')})'
+
+task is-guarded-row, mark private
+  take row, like list, like match-pattern
+  like boolean
+
+  walk row
+    take pattern
+
+    case is-guarded-pattern(pattern)
+      back true
+
+  back false
+
+task unwrap-guarded-row, mark private
+  take row, like list, like match-pattern
+  like list, like match-pattern
+
+  flex clean, make list
+  walk row
+    take pattern
+    clean.push(unwrap-guarded-pattern(pattern))
+
+  back clean
+
+# check a multi-scrutinee pattern matrix (N columns of
+# `match-pattern` against N `pattern-type-shape`s): reports
+# unreachable row indices and synthesizes missing multi-column
+# witness tuples such as `(vnil, vcons(_, _, _))`
+task check-multi-pattern-matrix
+  take rows, like list, like list, like match-pattern
+  take shapes, like list, like pattern-type-shape
+  like pattern-matrix-report
+
+  flex unconditional-matrix, make list
+  flex unreachable, make list
+  flex row-index, 0
+
+  walk rows
+    take raw-row
+    firm guarded, is-guarded-row(raw-row)
+    firm row, unwrap-guarded-row(raw-row)
+
+    case not(pattern-useful(unconditional-matrix, row, shapes))
+      unreachable.push(row-index)
+
+    case not(guarded)
+      unconditional-matrix.push(row)
+
+    save row-index, add(row-index, 1)
+
+  flex missing, make list
+
+  sift find-missing-vector(unconditional-matrix, shapes)
+    case some
+      take witness-vector
+
+      case is-above(witness-vector.length, 0)
+        missing.push(render-witness-vector(witness-vector))
+    case none
+      firm covered, 0
+
+  back
+    make pattern-matrix-report
+      bind exhaustive, is-equal(missing.length, 0)
+      bind missing-witnesses, missing
+      bind unreachable-arms, unreachable
+
+# check a dependent multi-scrutinee pattern matrix where
+# `impossible-rows` (pattern tuples refuted by index
+# unification, such as `(vnil, vcons)` on two `vecnat n`
+# vectors) are seeded as vacuously covered before checking
+# exhaustiveness, while reachability of user-written rows is
+# still checked strictly against earlier reachable arms
+task check-dependent-pattern-matrix
+  take rows, like list, like list, like match-pattern
+  take shapes, like list, like pattern-type-shape
+  take impossible-rows, like list, like list, like match-pattern
+  like pattern-matrix-report
+
+  flex user-matrix, make list
+  flex coverage-matrix, make list
+  flex unreachable, make list
+
+  walk impossible-rows
+    take refuted-row
+    coverage-matrix.push(unwrap-guarded-row(refuted-row))
+
+  flex row-index, 0
+
+  walk rows
+    take raw-row
+    firm guarded, is-guarded-row(raw-row)
+    firm row, unwrap-guarded-row(raw-row)
+
+    case not(pattern-useful(user-matrix, row, shapes))
+      unreachable.push(row-index)
+
+    case not(guarded)
+      user-matrix.push(row)
+      coverage-matrix.push(row)
+
+    save row-index, add(row-index, 1)
+
+  flex missing, make list
+
+  sift find-missing-vector(coverage-matrix, shapes)
+    case some
+      take witness-vector
+
+      case is-above(witness-vector.length, 0)
+        missing.push(render-witness-vector(witness-vector))
+    case none
+      firm covered, 0
+
+  back
+    make pattern-matrix-report
+      bind exhaustive, is-equal(missing.length, 0)
+      bind missing-witnesses, missing
+      bind unreachable-arms, unreachable
+
+# ---- A12: Mutation-aware flow-sensitive narrowing invalidation ----
+form narrowing-fact
+  link path, like text
+  link root-binding, like text
+  link is-shared, like boolean
+  link narrowed-to, like text
+
+form mutation-event
+  case direct-assign
+    link path, like text
+  case mutating-call
+    link target-paths, like list, like text
+    link impure-shared-write, like boolean
+  case shared-alias-write
+    link form-name, like text
+
+# whether two dotted field paths overlap (identical, or one is a
+# strict field prefix of the other, e.g. `user` and
+# `user.profile`)
+task narrowing-paths-overlap
+  take left, like text
+  take right, like text
+  like boolean
+
+  case is-equal(left, right)
+    back true
+  case starts-with(left, '{right}.')
+    back true
+
+  back starts-with(right, '{left}.')
+
+# filter `facts` keeping only narrowings still sound after
+# `event`:
+#
+# - `direct-assign(path)` drops any narrowing whose path overlaps `path`
+# - `mutating-call(target-paths, impure-shared-write)` drops any narrowing whose
+#   path overlaps a mutated argument AND drops every `is-shared` narrowing when
+#   the callee can perform an impure write to aliased `mark shared` state
+# - `shared-alias-write` drops every `is-shared` narrowing conservatively
+task invalidate-narrowings-on-mutation
+  take facts, like list, like narrowing-fact
+  take event, like mutation-event
+  like list, like narrowing-fact
+
+  flex remaining, like list, like narrowing-fact
+    make list
+
+  sift event
+    case direct-assign
+      take path, name mutated-path
+
+      walk facts
+        take fact
+
+        case not(narrowing-paths-overlap(fact.path, mutated-path))
+          remaining.push(fact)
+
+      back remaining
+
+    case mutating-call
+      take target-paths
+      take impure-shared-write
+
+      walk facts
+        take fact
+        flex invalidated, and(impure-shared-write, fact.is-shared)
+
+        walk target-paths
+          take target-path
+
+          case narrowing-paths-overlap(fact.path, target-path)
+            save invalidated, true
+
+        case not(invalidated)
+          remaining.push(fact)
+
+      back remaining
+
+    case shared-alias-write
+      walk facts
+        take fact
+
+        case not(fact.is-shared)
+          remaining.push(fact)
+
+      back remaining

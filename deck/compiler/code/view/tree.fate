@@ -1,0 +1,455 @@
+# View / dock emit to Seed (.tree). Takes the compile AST the
+# mill produced for a `zone` or `dock` and emits the `.tree`
+# source that calls the render runtime in site.tree
+# (zone/render, zone/reactive, dom/dom). A `zone` becomes a
+# `task` that builds its view; a `dock` becomes a route
+# descriptor. This is the canonical, backend-agnostic lowering:
+# the emitted `.tree` itself compiles to every target (the DOM
+# work is delegated to native per env). Pure / browser-safe.
+#
+# Ported from view/tree.ts (self-hosting, 2026-10-05). The
+# counter that names each fresh local is a `mark shared` record,
+# since every step of the emit takes the next name from it.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/text/string
+  find repeat
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find binary-op
+  find closure-param
+  find dock-route
+  find expression
+  find statement
+  find type
+  find view-node
+
+# the names handed out so far
+form fresh-names, mark shared
+  link count, like number
+
+task pad, mark private
+  take depth, like number
+  like text
+
+  back repeat('  ', depth)
+
+task fresh, mark private
+  take names, like fresh-names
+  take base, like text
+  like text
+
+  save names.count, add(names.count, 1)
+  firm count, names.count
+
+  back '{base}-{count}'
+
+task op-name, mark private
+  take op, like binary-op
+  like text
+
+  sift op
+    case plus
+      back 'add'
+    case minus
+      back 'subtract'
+    case times
+      back 'multiply'
+    case divide
+      back 'divide'
+    case remainder
+      back 'modulo'
+    case above
+      back 'is-above'
+    case below
+      back 'is-below'
+    case equal
+      back 'is-equal'
+    case unequal
+      back 'is-unequal'
+    case at-least
+      back 'is-minimum'
+    case at-most
+      back 'is-maximum'
+    case both
+      back 'and'
+    case either
+      back 'or'
+
+task type-name, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take one
+
+      sift one
+        case string
+          back 'text'
+        case boolean
+          back 'boolean'
+        case number
+          back 'number'
+        case named
+          back name
+        miss back 'text'
+
+    case none
+      back 'text'
+
+# a member chain back to a dot path: member(member(var a, b), c)
+# -> a.b.c
+task member-path, mark private
+  take value, like expression
+  like text
+
+  sift value
+    case variable
+      back name
+    case member
+      firm head, member-path(target)
+      back '{head}.{name}'
+    miss back 'self'
+
+task add-all, mark private
+  take out, like list, like text
+  take more, like list, like text
+  like list, like text
+
+  walk more
+    take line
+    out.push(line)
+
+  back out
+
+task one-line, mark private
+  take line, like text
+  like list, like text
+
+  flex out, make list
+  out.push(line)
+
+  back out
+
+# an expression to `.tree` value lines at the given depth
+task value-lines, mark private
+  take value, like expression
+  take depth, like number
+  like list, like text
+
+  firm p, pad(depth)
+
+  sift value
+    case integer
+      back one-line('{p}mark {value}')
+    case float
+      back one-line('{p}mark {value}')
+    case boolean
+      back one-line('{p}wave {value}')
+    case string
+      back one-line('{p}text \'{value}\'')
+    case unit
+      back one-line('{p}mark 0')
+    case variable
+      back one-line('{p}read {name}')
+    case member
+      firm path, member-path(value)
+      back one-line('{p}read {path}')
+    case binary
+      firm named, op-name(op)
+      flex out, one-line('{p}call {named}')
+      save out, add-all(out, value-lines(left, add(depth, 1)))
+
+      back add-all(out, value-lines(right, add(depth, 1)))
+
+    case call
+      flex callee-name, 'call'
+
+      sift callee
+        case variable
+          save callee-name, name
+        case member
+          save callee-name, member-path(callee)
+        miss save callee-name, 'call'
+
+      flex out, one-line('{p}call {callee-name}')
+
+      walk args
+        take arg
+        save out, add-all(out, value-lines(arg, add(depth, 1)))
+
+      back out
+
+    case await
+      back value-lines(expr, depth)
+    miss back one-line('{p}mark 0')
+
+# emit the `.tree` that builds one zone node and appends it
+# under `host`
+task zone-node, mark private
+  take node, like view-node
+  take host, like text
+  take depth, like number
+  take names, like fresh-names
+  like list, like text
+
+  flex out, make list
+  firm p, pad(depth)
+  firm p1, pad(add(depth, 1))
+  firm p2, pad(add(depth, 2))
+  firm p3, pad(add(depth, 3))
+  firm p4, pad(add(depth, 4))
+  firm p5, pad(add(depth, 5))
+
+  sift node
+    case element
+      firm self, fresh(names, name)
+
+      out.push('{p}firm {self}')
+      out.push('{p1}call element')
+      out.push('{p2}bind tag, text \'{name}\'')
+
+      walk attributes
+        take attribute
+
+        fork
+          case attribute.event
+            firm handler, fresh(names, 'on')
+
+            out.push('{p}call event')
+            out.push('{p1}bind node, read {self}')
+            out.push('{p1}bind name, text \'{attribute.name}\'')
+            out.push('{p1}bind handler')
+            out.push('{p2}task {handler}')
+
+            save out, add-all(out, value-lines(attribute.value, add(depth, 3)))
+          miss
+            out.push('{p}call attribute')
+            out.push('{p1}bind node, read {self}')
+            out.push('{p1}bind name, text \'{attribute.name}\'')
+            out.push('{p1}bind value')
+
+            save out, add-all(out, value-lines(attribute.value, add(depth, 2)))
+
+      walk props
+        take prop
+        out.push('{p}call attribute')
+        out.push('{p1}bind node, read {self}')
+        out.push('{p1}bind name, text \'{prop.name}\'')
+        out.push('{p1}bind value')
+
+        save out, add-all(out, value-lines(prop.value, add(depth, 2)))
+
+      walk children
+        take child
+        save out, add-all(out, zone-node(child, self, depth, names))
+
+      out.push('{p}call append')
+      out.push('{p1}bind parent, read {host}')
+      out.push('{p1}bind child, read {self}')
+
+      back out
+
+    case text
+      out.push('{p}call append')
+      out.push('{p1}bind parent, read {host}')
+      out.push('{p1}bind child')
+      out.push('{p2}call text')
+      out.push('{p3}bind value, text \'{value}\'')
+
+      back out
+
+    case read
+      firm getter, fresh(names, 'get')
+
+      out.push('{p}call append')
+      out.push('{p1}bind parent, read {host}')
+      out.push('{p1}bind child')
+      out.push('{p2}call dynamic')
+      out.push('{p3}bind get')
+      out.push('{p4}task {getter}')
+      out.push('{p5}send back')
+
+      back add-all(out, value-lines(value, add(depth, 6)))
+
+    case save
+      out.push('{p}firm {name}')
+      back add-all(out, value-lines(value, add(depth, 1)))
+    case slot
+      # the children outlet: append the passed-in children node
+      out.push('{p}call append')
+      out.push('{p1}bind parent, read {host}')
+      out.push('{p1}bind child, read children')
+
+      back out
+
+    case fork
+      firm when, fresh(names, 'when')
+      firm then, fresh(names, 'then')
+      firm other, fresh(names, 'else')
+
+      out.push('{p}call show')
+      out.push('{p1}bind host, read {host}')
+      out.push('{p1}bind when')
+      out.push('{p2}task {when}')
+      out.push('{p3}send back')
+
+      fork
+        case is-above(branches.length, 0)
+          firm first, get(branches, 0)
+          save out, add-all(out, value-lines(first.cond, add(depth, 4)))
+
+          out.push('{p1}bind then')
+          out.push('{p2}task {then}')
+
+          save out, add-all(out, fragment(first.body, add(depth, 3), names))
+        miss
+          out.push('{pad(add(depth, 4))}wave false')
+          out.push('{p1}bind then')
+          out.push('{p2}task {then}')
+
+          flex none-yet, make list
+          save out, add-all(out, fragment(none-yet, add(depth, 3), names))
+
+      out.push('{p1}bind other')
+      out.push('{p2}task {other}')
+
+      # a `need false` list, copied where it is read: handed to
+      # a call it was written into the view node
+      flex last, make list
+      walk otherwise
+        take inner
+        last.push(inner)
+
+      back add-all(out, fragment(last, add(depth, 3), names))
+
+    case walk
+      firm build, fresh(names, 'build')
+
+      out.push('{p}call each')
+      out.push('{p1}bind host, read {host}')
+      out.push('{p1}bind items')
+
+      save out, add-all(out, value-lines(iterable, add(depth, 2)))
+
+      out.push('{p1}bind build')
+      out.push('{p2}task {build}')
+      out.push('{p3}take {item}, like node')
+
+      back add-all(out, fragment(body, add(depth, 3), names))
+
+    miss back out
+
+# build a list of nodes into a fresh container and return it
+# (used where a single node must be returned)
+task fragment, mark private
+  take nodes, like list, like view-node
+  take depth, like number
+  take names, like fresh-names
+  like list, like text
+
+  firm box, fresh(names, 'box')
+  firm p, pad(depth)
+  flex out, make list
+
+  out.push('{p}firm {box}')
+  out.push('{pad(add(depth, 1))}call element')
+  out.push('{pad(add(depth, 2))}bind tag, text \'span\'')
+
+  walk nodes
+    take one
+    save out, add-all(out, zone-node(one, box, depth, names))
+
+  out.push('{p}send back, read {box}')
+  back out
+
+# emit a `zone` definition as a `task` that builds its view
+# through the render runtime
+task emit-zone-tree
+  take zone, like statement
+  like text
+
+  sift zone
+    case view
+      firm names, make fresh-names, bind count, 0
+      flex out, make list
+
+      out.push('task {name}')
+      out.push('  take host, like node')
+
+      walk params
+        take param
+        firm shown, type-name(param.type)
+
+        out.push('  take {param.name}, like {shown}')
+
+      walk body
+        take one
+        save out, add-all(out, zone-node(one, 'host', 1, names))
+
+      firm joined, join(out, '\n')
+      back '{joined}\n'
+
+    miss back ''
+
+# emit a `dock` route as a descriptor record (path,
+# methods/component/handlers) the router consumes
+task emit-dock-tree
+  take dock, like statement
+  like text
+
+  sift dock
+    case dock
+      firm joined, join(route-lines(route, 0), '\n')
+      back '{joined}\n'
+    miss back ''
+
+task route-lines, mark private
+  take node, like dock-route
+  take depth, like number
+  like list, like text
+
+  firm p, pad(depth)
+  firm p1, pad(add(depth, 1))
+  firm p2, pad(add(depth, 2))
+  firm p3, pad(add(depth, 3))
+  flex out, make list
+
+  out.push('{p}make route')
+  out.push('{p1}bind path, text \'{node.path}\'')
+
+  walk node.methods
+    take method
+    out.push('{p1}bind method')
+    out.push('{p2}make handler')
+    out.push('{p3}bind verb, text \'{method.name}\'')
+
+    walk method.calls
+      take one-call
+      out.push('{p3}bind call, text \'{one-call.name}\'')
+
+  walk node.calls
+    take one-call
+    out.push('{p1}bind call, text \'{one-call.name}\'')
+
+  sift node.component
+    case some
+      take component
+      out.push('{p1}bind view, text \'{component.name}\'')
+    case none
+      firm nothing, 0
+
+  walk node.children
+    take child
+    out.push('{p1}bind child')
+
+    save out, add-all(out, route-lines(child, add(depth, 2)))
+
+  back out

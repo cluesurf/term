@@ -1,8 +1,8 @@
 #!/bin/sh
-# Pure POSIX native Term formatter and linter (zero Node, zero npx, zero prettier/eslint).
+# Pure POSIX native Fate formatter and linter (zero Node, zero npx, zero prettier/eslint).
 #
 # Usage:
-#   sh task/lint.sh           format and lint all Term sources under deck, task, test, case
+#   sh task/lint.sh           format and lint all Fate sources under deck, task, test, case
 #   sh task/lint.sh --check   write nothing; exit 1 if any file is unformatted or has lint issues
 set -eu
 
@@ -35,28 +35,28 @@ for dir in deck task test case; do
 done
 
 if [ -z "$TARGETS" ]; then
-  echo "task/lint.sh: no Term source directories found under $ROOT" >&2
+  echo "task/lint.sh: no Fate source directories found under $ROOT" >&2
   exit 0
 fi
 
 if [ "$CHECK" = "1" ]; then
-  echo "== term format --check: nothing written =="
+  echo "== fate format --check: nothing written =="
 else
-  echo "== term format: formatting Term sources =="
+  echo "== fate format: formatting Fate sources =="
 fi
 
 for dir in $TARGETS; do
   FORMAT_ALL=$((FORMAT_ALL + 1))
   printf '  format %-10s ... ' "$dir"
   if [ "$CHECK" = "1" ]; then
-    if sh "$ROOT/task/term.sh" format --check "$dir" >/dev/null 2>&1; then
+    if sh "$ROOT/task/fate.sh" format --check "$dir" >/dev/null 2>&1; then
       echo "clean"
     else
       FORMAT_BAD=$((FORMAT_BAD + 1))
       echo "unformatted"
     fi
   else
-    if sh "$ROOT/task/term.sh" format "$dir" >/dev/null 2>&1; then
+    if sh "$ROOT/task/fate.sh" format "$dir" >/dev/null 2>&1; then
       echo "formatted"
     else
       FORMAT_BAD=$((FORMAT_BAD + 1))
@@ -66,15 +66,15 @@ for dir in $TARGETS; do
 done
 
 if [ "$CHECK" = "1" ]; then
-  echo "== term lint: checking Term sources =="
+  echo "== fate lint: checking Fate sources =="
 else
-  echo "== term lint: auditing Term sources =="
+  echo "== fate lint: auditing Fate sources =="
 fi
 
 for dir in $TARGETS; do
   LINT_ALL=$((LINT_ALL + 1))
   printf '  lint   %-10s ... ' "$dir"
-  if sh "$ROOT/task/term.sh" lint "$dir" >/dev/null 2>&1; then
+  if sh "$ROOT/task/fate.sh" lint "$dir" >/dev/null 2>&1; then
     echo "clean"
   else
     LINT_BAD=$((LINT_BAD + 1))

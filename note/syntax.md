@@ -136,17 +136,17 @@ bind read-dir-list
 
 ### Grammar literals
 
-Grammar literals delegate parsing to declarative `mine`/`mint` mills under `@term/grammar/text/*`:
+Grammar literals delegate parsing to declarative `mine`/`mint` mills under `@fate/grammar/text/*`:
 
 | Syntax | Grammar | Notes |
 | --- | --- | --- |
-| `math(x^2 + 2x + 1)` or `$x^2$` | `@term/grammar/text/math` | Math notation, Unicode symbols (`α`, `β`), `{expr}` interpolation, `\{...\}` set braces |
-| `pattern([0-9]{2,4})` | `@term/grammar/text/pattern` | Regular expression preserving numeric quantifiers `{n}` / `{n,m}` alongside `{expr}` interpolation |
-| `glob(**/*.(ts|js))` | `@term/grammar/text/glob` | Zsh-style path glob |
-| `query(select * from users where id = {{user-id}})` | `@term/grammar/text/query` | Structured query literal |
-| `schedule(0 9 * * 1-5)` | `@term/grammar/text/schedule` | Cron schedule literal |
+| `math(x^2 + 2x + 1)` or `$x^2$` | `@fate/grammar/text/math` | Math notation, Unicode symbols (`α`, `β`), `{expr}` interpolation, `\{...\}` set braces |
+| `pattern([0-9]{2,4})` | `@fate/grammar/text/pattern` | Regular expression preserving numeric quantifiers `{n}` / `{n,m}` alongside `{expr}` interpolation |
+| `glob(**/*.(ts|js))` | `@fate/grammar/text/glob` | Zsh-style path glob |
+| `query(select * from users where id = {{user-id}})` | `@fate/grammar/text/query` | Structured query literal |
+| `schedule(0 9 * * 1-5)` | `@fate/grammar/text/schedule` | Cron schedule literal |
 
-There is no `decimal` literal or `like decimal` type. Exact base-10 arithmetic uses `big-decimal` from `@term/base/decimal`.
+There is no `decimal` literal or `like decimal` type. Exact base-10 arithmetic uses `big-decimal` from `@fate/base/decimal`.
 
 ## Declarations and statements
 
@@ -265,7 +265,7 @@ walk items
 ### Exceptions (`halt`, `mark unsafe`, `halt take`)
 
 ```term
-load @term/base/exception
+load @fate/base/exception
   find excess
 
 form port-excess
@@ -305,11 +305,11 @@ task safe-port
 - Mark async tasks with `mark async` (spreads up call graphs automatically). Calls to Term `mark async` tasks await automatically with nothing written.
 - Unmarked host module calls returning promises require `wait fs.read-file(p)` (or `mark async` under `dock load` / `load <mod>` / `find <fn>`).
 - `tick f(x)` in statement position fires and forgets without making the caller async or propagating exceptions.
-- `tick f(x)` in value position requires `load @term/base/task` (`find spawn`) and returns a job handle (`h.wait()` awaits result and surfaces exceptions). `gather` runs a list of async closures concurrently with sibling cancellation on error.
+- `tick f(x)` in value position requires `load @fate/base/task` (`find spawn`) and returns a job handle (`h.wait()` awaits result and surfaces exceptions). `gather` runs a list of async closures concurrently with sibling cancellation on error.
 
 ### Modules (`load`, `find`, `bear`)
 
-- `load @term/base/list` with indented `find length` and `find get, name list-get` (never `find X as Y`).
+- `load @fate/base/list` with indented `find length` and `find get, name list-get` (never `find X as Y`).
 - Module path lookup order for `./foo` or `@scope/pkg/foo`: `code/foo.term`, `code/foo/base.term`, `code/foo/note.term`, then same at package root (override with `base <root-subdir>` under `load`).
 - `bear ./sub` re-exports `./sub`'s public symbols.
 - `mark private` restricts tasks to their declaring file (and package `test/` files).
@@ -359,6 +359,6 @@ All Term identifiers, files, and directories use `kebab-case` (`term lint` check
 10. **`bind` vs `slot` construction**: `form` fields declared with `link` reject positional `make`, and `slot` fields reject named `bind`.
 11. **`walk size` upper bound and step**: `bind head` is exclusive, and `bind step, 0` is refused.
 12. **Construct variants by case name**: write `make circle, bind radius, 2`, never `make shape`.
-13. **Value-position `tick`**: `firm h, tick f()` requires `load @term/base/task` with `find spawn`, awaited via `h.wait()`.
+13. **Value-position `tick`**: `firm h, tick f()` requires `load @fate/base/task` with `find spawn`, awaited via `h.wait()`.
 14. **Numeric literals cannot receive methods**: write `subtract(24, x)` or `add(n, 1)`, never `24.subtract(x)`.
 15. **Multi-branch chains keep `hook test`**: `hold` and `miss` drop `hook`, while `else if` arms write `hook test`.

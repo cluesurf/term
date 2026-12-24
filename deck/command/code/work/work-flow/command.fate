@@ -1,0 +1,332 @@
+# CLI command handlers for declarative `work` task runner and CI pipelines:
+#   - `run-work-list`: list workflows, topological stages, schedules, and tasks
+#   - `run-work-run`: validate and execute stages (or print plan with `--dry-run`)
+#   - `run-work-export`: emit GitHub Actions YAML or JSON to stdout or `--output`
+
+load @fate/base/file/blocking
+  find exists, name work-flow-cli-path-exists
+  find read, name work-flow-cli-read-text
+  find write-path, name work-flow-cli-write-path
+
+load @fate/base/file/create
+  find make-folder, name work-flow-cli-make-folder
+
+load @fate/base/lace/sink
+  find finish-text, name work-flow-cli-finish-text
+  find make-text-sink, name work-flow-cli-make-sink
+  find write-line, name work-flow-cli-write-line
+  find write-text, name work-flow-cli-write-text
+
+load @fate/base/list
+  find join, name work-flow-cli-join
+  find list
+
+load @fate/base/path
+  find directory, name work-flow-cli-path-directory
+
+load @fate/base/text
+  find to-lower-case, name work-flow-cli-lower
+
+load @fate/command/work/small/tool-asking
+  find ask-tool-said, name work-flow-cli-ask-tool
+
+load @fate/compiler/compile/work-flow
+  find extract-work-flows-from-source
+  find select-work-stage-plan
+  find validate-work-flow
+  find work-flow-spec
+  find work-stage-spec
+  find work-task-spec
+  find work-validation-result
+
+load @fate/compiler/compile/work-flow-github
+  find emit-github-actions-workflow
+  find emit-work-flow-json
+
+# Structured result returned by `run-work-list`, `run-work-run`, and `run-work-export`.
+form work-command-result
+  link exit-code, like number
+  link output, like text
+  link errors, like list, like text
+
+form work-cli-error-bag, mark shared
+  link errors, like list, like text
+
+task work-flow-cli-load-workflows, mark private
+  mark roam
+  take file-path, like text
+  take bag, like work-cli-error-bag
+  like list, like work-flow-spec
+
+  flex empty-workflows, like list, like work-flow-spec
+    make list
+
+  case not(work-flow-cli-path-exists(file-path))
+    bag.errors.push('work file not found: {file-path}')
+    back empty-workflows
+
+  firm source-text, work-flow-cli-read-text(file-path)
+  firm workflows, extract-work-flows-from-source(source-text, file-path)
+
+  case is-equal(workflows.length, 0)
+    bag.errors.push('no `work <name>` blocks found in {file-path}')
+    back empty-workflows
+
+  back workflows
+
+task work-flow-cli-format-command, mark private
+  take task-entry, like work-task-spec
+  like text
+
+  firm sink, work-flow-cli-make-sink()
+  case is-present(task-entry.command)
+    work-flow-cli-write-text(sink, task-entry.command)
+    walk task-entry.arguments
+      take argument-text
+      work-flow-cli-write-text(sink, ' ')
+      work-flow-cli-write-text(sink, argument-text)
+    back work-flow-cli-finish-text(sink)
+
+  case is-above(task-entry.calls.length, 0)
+    work-flow-cli-write-text(sink, 'term run ')
+    work-flow-cli-write-text(sink, task-entry.calls.get(0))
+    back work-flow-cli-finish-text(sink)
+
+  back 'noop'
+
+task work-flow-cli-record-validation-errors, mark private
+  take validation, like work-validation-result
+  take bag, like work-cli-error-bag
+  like void
+
+  walk validation.issues
+    take issue
+    bag.errors.push('[{issue.code}] {issue.subject}: {issue.message}')
+
+# List all `work <name>` pipelines and their topologically ordered flows.
+task run-work-list
+  mark roam
+  take file-path, like text
+  take format, like text
+    fall 'text'
+  like work-command-result
+
+  firm bag
+    make work-cli-error-bag
+      bind errors, make list
+
+  firm workflows, work-flow-cli-load-workflows(file-path, bag)
+  case is-above(bag.errors.length, 0)
+    back
+      make work-command-result
+        bind exit-code, 1
+        bind output, ''
+        bind errors, bag.errors
+
+  firm normalized-format, work-flow-cli-lower(format.trim())
+  firm sink, work-flow-cli-make-sink()
+
+  fork
+    case is-equal(normalized-format, 'json')
+      work-flow-cli-write-text(sink, '[')
+      flex workflow-index, 0
+      walk workflows
+        take workflow
+        case is-above(workflow-index, 0)
+          work-flow-cli-write-text(sink, ',')
+        work-flow-cli-write-text(sink, emit-work-flow-json(workflow))
+        save workflow-index, add(workflow-index, 1)
+      work-flow-cli-write-text(sink, ']')
+    miss
+      walk workflows
+        take workflow
+        firm validation, validate-work-flow(workflow)
+        work-flow-cli-record-validation-errors(validation, bag)
+
+        work-flow-cli-write-text(sink, 'work {workflow.title}')
+        case is-present(workflow.summary)
+          work-flow-cli-write-text(sink, ' — {workflow.summary}')
+        work-flow-cli-write-line(sink)
+
+        case is-above(workflow.schedules.length, 0)
+          firm schedule-summary, work-flow-cli-join(workflow.schedules, ', ')
+          work-flow-cli-write-text(sink, '  schedule: {schedule-summary}')
+          work-flow-cli-write-line(sink)
+
+        case is-above(validation.worn-hosts.length, 0)
+          firm wear-summary, work-flow-cli-join(validation.worn-hosts, ', ')
+          work-flow-cli-write-text(sink, '  wear: {wear-summary}')
+          work-flow-cli-write-line(sink)
+
+        firm ordered-plan, select-work-stage-plan(workflow, validation.ordered-stages, '')
+        walk ordered-plan
+          take stage
+          work-flow-cli-write-text(sink, '  flow {stage.title}')
+          case is-above(stage.dependencies.length, 0)
+            firm dependency-summary, work-flow-cli-join(stage.dependencies, ', ')
+            work-flow-cli-write-text(sink, ' (needs: {dependency-summary})')
+          work-flow-cli-write-line(sink)
+          walk stage.tasks
+            take task-entry
+            work-flow-cli-write-text(sink, '    task {task-entry.title}: {work-flow-cli-format-command(task-entry)}')
+            work-flow-cli-write-line(sink)
+
+  firm rendered, work-flow-cli-finish-text(sink)
+  flex exit-code, 0
+  case is-above(bag.errors.length, 0)
+    save exit-code, 1
+
+  back
+    make work-command-result
+      bind exit-code, exit-code
+      bind output, rendered
+      bind errors, bag.errors
+
+# Validate and execute `work` flows in topological order (or plan with `--dry-run`).
+task run-work-run
+  mark roam
+  take file-path, like text
+  take flow-name, like text
+    fall ''
+  take dry-run, like boolean
+    fall false
+  like work-command-result
+
+  firm bag
+    make work-cli-error-bag
+      bind errors, make list
+
+  firm workflows, work-flow-cli-load-workflows(file-path, bag)
+  case is-above(bag.errors.length, 0)
+    back
+      make work-command-result
+        bind exit-code, 1
+        bind output, ''
+        bind errors, bag.errors
+
+  firm sink, work-flow-cli-make-sink()
+
+  walk workflows
+    take workflow
+    firm validation, validate-work-flow(workflow)
+    work-flow-cli-record-validation-errors(validation, bag)
+
+    case not(validation.ok)
+      turn next
+
+    firm plan, select-work-stage-plan(workflow, validation.ordered-stages, flow-name)
+    case and(is-present(flow-name), is-equal(plan.length, 0))
+      bag.errors.push('flow `{flow-name}` not found in work `{workflow.title}`')
+      turn next
+
+    walk plan
+      take stage
+      work-flow-cli-write-text(sink, '[flow:{stage.title}]')
+      work-flow-cli-write-line(sink)
+
+      walk stage.tasks
+        take task-entry
+        firm rendered-command, work-flow-cli-format-command(task-entry)
+        fork
+          case dry-run
+            work-flow-cli-write-text(sink, '  [dry-run] {task-entry.title}: {rendered-command}')
+            work-flow-cli-write-line(sink)
+          miss
+            case is-present(task-entry.command)
+              firm said, work-flow-cli-ask-tool(task-entry.command, task-entry.arguments)
+              work-flow-cli-write-text(sink, '  [run] {task-entry.title}: exit={said.code}')
+              work-flow-cli-write-line(sink)
+              case and(or(not(said.started), is-unequal(said.code, 0)), not(task-entry.continue-on-error))
+                bag.errors.push('task `{task-entry.title}` failed (exit {said.code}): {said.error}')
+
+  firm rendered, work-flow-cli-finish-text(sink)
+  flex exit-code, 0
+  case is-above(bag.errors.length, 0)
+    save exit-code, 1
+
+  back
+    make work-command-result
+      bind exit-code, exit-code
+      bind output, rendered
+      bind errors, bag.errors
+
+# Export a `work` file as GitHub Actions YAML (`github-actions`) or JSON (`json`),
+# writing to `output-path` when provided.
+task run-work-export
+  mark roam
+  take file-path, like text
+  take format, like text
+    fall 'github-actions'
+  take output-path, like text
+    fall ''
+  like work-command-result
+
+  firm bag
+    make work-cli-error-bag
+      bind errors, make list
+
+  firm workflows, work-flow-cli-load-workflows(file-path, bag)
+  case is-above(bag.errors.length, 0)
+    back
+      make work-command-result
+        bind exit-code, 1
+        bind output, ''
+        bind errors, bag.errors
+
+  firm normalized-format, work-flow-cli-lower(format.trim())
+  firm is-known-format
+    or
+      is-equal(normalized-format, 'github-actions')
+      is-equal(normalized-format, 'json')
+
+  case not(is-known-format)
+    bag.errors.push('unsupported export format `{format}` (expected `github-actions` or `json`)')
+    back
+      make work-command-result
+        bind exit-code, 1
+        bind output, ''
+        bind errors, bag.errors
+
+  firm sink, work-flow-cli-make-sink()
+  flex workflow-index, 0
+
+  walk workflows
+    take workflow
+    firm validation, validate-work-flow(workflow)
+    work-flow-cli-record-validation-errors(validation, bag)
+    case not(validation.ok)
+      turn next
+
+    fork
+      case is-equal(normalized-format, 'json')
+        case is-above(workflow-index, 0)
+          work-flow-cli-write-line(sink)
+        work-flow-cli-write-text(sink, emit-work-flow-json(workflow))
+      miss
+        case is-above(workflow-index, 0)
+          work-flow-cli-write-text(sink, '---')
+          work-flow-cli-write-line(sink)
+        work-flow-cli-write-text(sink, emit-github-actions-workflow(workflow))
+
+    save workflow-index, add(workflow-index, 1)
+
+  case is-above(bag.errors.length, 0)
+    back
+      make work-command-result
+        bind exit-code, 1
+        bind output, ''
+        bind errors, bag.errors
+
+  firm rendered, work-flow-cli-finish-text(sink)
+
+  case is-unequal(output-path.trim(), '')
+    firm parent-directory, work-flow-cli-path-directory(output-path)
+    case and(is-present(parent-directory), not(work-flow-cli-path-exists(parent-directory)))
+      work-flow-cli-make-folder(parent-directory)
+    work-flow-cli-write-path(output-path, rendered)
+
+  back
+    make work-command-result
+      bind exit-code, 0
+      bind output, rendered
+      bind errors, bag.errors

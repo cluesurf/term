@@ -1,6 +1,6 @@
 // ECDSA over java.security (NIST P-256, P-384, P-521, and secp256k1).
 // Fully qualified (no top-level imports) so the file can be prepended as a runtime prelude.
-// Reached only through @term/base/cryptography/ecdsa.
+// Reached only through @fate/base/cryptography/ecdsa.
 object ecdsa {
     private fun decodePem(pem: String): ByteArray {
         val body = pem.lines().filter { !it.startsWith("-----") && it.isNotBlank() }.joinToString("")

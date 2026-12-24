@@ -1,0 +1,1609 @@
+# Full Linear Temporal Logic (LTL) to Buchi Automaton compiler
+# and Courcoubetis-Vardi-Wolper-Yannakakis nested-DFS liveness
+# model checker.
+#
+# Pipeline:
+#
+# - Full LTL AST (true, false, atom, not, and, or, next X,
+#   until U, release R, finally F, globally G, implies, iff)
+# - Negation Normal Form (NNF) normalization expanding F/G and
+#   pushing negations strictly onto atomic propositions
+# - Gerth-Peled-Vardi-Wolper (GPVW) tableau construction emitting
+#   a Generalized Buchi Automaton (GBA) with one acceptance set
+#   per Until subformula
+# - Counter degeneralization from GBA to standard Buchi Automaton
+# - Synchronous product with a Kripke structure and iterative
+#   Courcoubetis-Vardi-Wolper-Yannakakis nested DFS detecting
+#   accepting lassos (prefix + cycle) with independent verification
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/ordering
+  find from-texts
+  find is-greater
+
+# ---- LTL abstract syntax tree ----
+
+form ltl-formula
+  mark tag, name kind
+  case ltl-true
+  case ltl-false
+  case ltl-atom
+    link name, like text
+  case ltl-not
+    link operand, like ltl-formula
+  case ltl-and
+    link left, like ltl-formula
+    link right, like ltl-formula
+  case ltl-or
+    link left, like ltl-formula
+    link right, like ltl-formula
+  case ltl-next
+    link operand, like ltl-formula
+  case ltl-until
+    link left, like ltl-formula
+    link right, like ltl-formula
+  case ltl-release
+    link left, like ltl-formula
+    link right, like ltl-formula
+  case ltl-finally
+    link operand, like ltl-formula
+  case ltl-globally
+    link operand, like ltl-formula
+
+# ---- automaton and Kripke structure forms ----
+
+form buchi-state-label
+  link positive-atoms, like list, like text
+  link negative-atoms, like list, like text
+
+form generalized-buchi-automaton
+  link state-count, like number
+  link initial-states, like list, like number
+  link transitions, like list, like list, like number
+  link labels, like list, like buchi-state-label
+  link acceptance-sets, like list, like list, like number
+
+form buchi-automaton
+  link state-count, like number
+  link initial-states, like list, like number
+  link transitions, like list, like list, like number
+  link labels, like list, like buchi-state-label
+  link accepting-states, like list, like boolean
+
+form kripke-state
+  link identifier, like number
+  link name, like text
+  link atoms, like list, like text
+  link successors, like list, like number
+
+form kripke-structure
+  link name, like text
+  link states, like list, like kripke-state
+  link initial-states, like list, like number
+
+form ltl-check-result
+  link holds, like boolean
+  link buchi-state-count, like number
+  link product-state-count, like number
+  link prefix-states, like list, like number
+  link cycle-states, like list, like number
+  link prefix-names, like list, like text
+  link cycle-names, like list, like text
+  link lasso-verified, like boolean
+  link reason, like text
+
+# ---- internal tableau and product forms ----
+
+form tableau-node
+  link identifier, like number
+  link incoming, like list, like number
+  link now-keys, like list, like text
+  link next-keys, like list, like text
+  link new-keys, like list, like text
+
+form until-obligation
+  link formula-key, like text
+  link fulfillment-key, like text
+
+form subformula-registry, mark shared
+  link formula-table
+    like hash
+      like text
+      like ltl-formula
+  link until-list, like list, like until-obligation
+  link until-seen
+    like hash
+      like text
+      like boolean
+
+form product-state-entry
+  link kripke-index, like number
+  link buchi-index, like number
+  link accepting, like boolean
+
+form nested-dfs-lasso
+  link found, like boolean
+  link prefix-product-indices, like list, like number
+  link cycle-product-indices, like list, like number
+
+# ---- public LTL and Kripke constructors ----
+
+task make-ltl-true
+  like ltl-formula
+
+  back make ltl-true
+
+task make-ltl-false
+  like ltl-formula
+
+  back make ltl-false
+
+task make-ltl-atom
+  take name, like text
+  like ltl-formula
+
+  back make ltl-atom, bind name, name
+
+task make-ltl-not
+  take operand, like ltl-formula
+  like ltl-formula
+
+  back make ltl-not, bind operand, operand
+
+task make-ltl-and
+  take left, like ltl-formula
+  take right, like ltl-formula
+  like ltl-formula
+
+  back
+    make ltl-and
+      bind left, left
+      bind right, right
+
+task make-ltl-or
+  take left, like ltl-formula
+  take right, like ltl-formula
+  like ltl-formula
+
+  back
+    make ltl-or
+      bind left, left
+      bind right, right
+
+task make-ltl-next
+  take operand, like ltl-formula
+  like ltl-formula
+
+  back make ltl-next, bind operand, operand
+
+task make-ltl-until
+  take left, like ltl-formula
+  take right, like ltl-formula
+  like ltl-formula
+
+  back
+    make ltl-until
+      bind left, left
+      bind right, right
+
+task make-ltl-release
+  take left, like ltl-formula
+  take right, like ltl-formula
+  like ltl-formula
+
+  back
+    make ltl-release
+      bind left, left
+      bind right, right
+
+task make-ltl-finally
+  take operand, like ltl-formula
+  like ltl-formula
+
+  back make ltl-finally, bind operand, operand
+
+task make-ltl-globally
+  take operand, like ltl-formula
+  like ltl-formula
+
+  back make ltl-globally, bind operand, operand
+
+task make-ltl-implies
+  take antecedent, like ltl-formula
+  take consequent, like ltl-formula
+  like ltl-formula
+
+  back make-ltl-or(make-ltl-not(antecedent), consequent)
+
+task make-ltl-iff
+  take left, like ltl-formula
+  take right, like ltl-formula
+  like ltl-formula
+
+  back make-ltl-and(make-ltl-implies(left, right), make-ltl-implies(right, left))
+
+task make-kripke-state
+  take identifier, like number
+  take name, like text
+  take atoms, like list, like text
+  take successors, like list, like number
+  like kripke-state
+
+  back
+    make kripke-state
+      bind identifier, identifier
+      bind name, name
+      bind atoms, atoms
+      bind successors, successors
+
+task make-kripke-structure
+  take name, like text
+  take states, like list, like kripke-state
+  take initial-states, like list, like number
+  like kripke-structure
+
+  back
+    make kripke-structure
+      bind name, name
+      bind states, states
+      bind initial-states, initial-states
+
+# ---- NNF normalization and canonical keys ----
+
+task normalize-nnf-internal
+  mark private
+  mark roam
+  take formula, like ltl-formula
+  take negated, like boolean
+  like ltl-formula
+
+  sift formula
+    case ltl-true
+      case negated
+        back make ltl-false
+
+      back make ltl-true
+    case ltl-false
+      case negated
+        back make ltl-true
+
+      back make ltl-false
+
+    case ltl-atom
+      take name
+
+      case negated
+        back make ltl-not, bind operand, make ltl-atom, bind name, name
+
+      back make ltl-atom, bind name, name
+
+    case ltl-not
+      take operand
+      back normalize-nnf-internal(operand, not(negated))
+
+    case ltl-and
+      take left
+      take right
+      firm norm-left, normalize-nnf-internal(left, negated)
+      firm norm-right, normalize-nnf-internal(right, negated)
+
+      case negated
+        back make-ltl-or(norm-left, norm-right)
+
+      back make-ltl-and(norm-left, norm-right)
+
+    case ltl-or
+      take left
+      take right
+      firm norm-left, normalize-nnf-internal(left, negated)
+      firm norm-right, normalize-nnf-internal(right, negated)
+
+      case negated
+        back make-ltl-and(norm-left, norm-right)
+
+      back make-ltl-or(norm-left, norm-right)
+
+    case ltl-next
+      take operand
+      back make-ltl-next(normalize-nnf-internal(operand, negated))
+
+    case ltl-until
+      take left
+      take right
+      firm norm-left, normalize-nnf-internal(left, negated)
+      firm norm-right, normalize-nnf-internal(right, negated)
+
+      case negated
+        back make-ltl-release(norm-left, norm-right)
+
+      back make-ltl-until(norm-left, norm-right)
+
+    case ltl-release
+      take left
+      take right
+      firm norm-left, normalize-nnf-internal(left, negated)
+      firm norm-right, normalize-nnf-internal(right, negated)
+
+      case negated
+        back make-ltl-until(norm-left, norm-right)
+
+      back make-ltl-release(norm-left, norm-right)
+
+    case ltl-finally
+      take operand
+      firm expanded, make-ltl-until(make-ltl-true(), operand)
+
+      back normalize-nnf-internal(expanded, negated)
+    case ltl-globally
+      take operand
+      firm expanded, make-ltl-release(make-ltl-false(), operand)
+
+      back normalize-nnf-internal(expanded, negated)
+
+task ltl-to-nnf
+  take formula, like ltl-formula
+  like ltl-formula
+
+  back normalize-nnf-internal(formula, false)
+
+task ltl-formula-key, mark roam
+  take formula, like ltl-formula
+  like text
+
+  sift formula
+    case ltl-true
+      back 'T'
+    case ltl-false
+      back 'F'
+    case ltl-atom
+      take name
+      back 'A({name})'
+    case ltl-not
+      take operand
+      firm inner, ltl-formula-key(operand)
+
+      back '!({inner})'
+
+    case ltl-and
+      take left
+      take right
+      firm left-key, ltl-formula-key(left)
+      firm right-key, ltl-formula-key(right)
+
+      back '({left-key}&{right-key})'
+
+    case ltl-or
+      take left
+      take right
+      firm left-key, ltl-formula-key(left)
+      firm right-key, ltl-formula-key(right)
+
+      back '({left-key}|{right-key})'
+
+    case ltl-next
+      take operand
+      firm inner, ltl-formula-key(operand)
+
+      back 'X({inner})'
+
+    case ltl-until
+      take left
+      take right
+      firm left-key, ltl-formula-key(left)
+      firm right-key, ltl-formula-key(right)
+
+      back '({left-key}U{right-key})'
+
+    case ltl-release
+      take left
+      take right
+      firm left-key, ltl-formula-key(left)
+      firm right-key, ltl-formula-key(right)
+
+      back '({left-key}R{right-key})'
+
+    case ltl-finally
+      take operand
+      firm inner, ltl-formula-key(operand)
+
+      back 'F({inner})'
+    case ltl-globally
+      take operand
+      firm inner, ltl-formula-key(operand)
+
+      back 'G({inner})'
+
+# ---- set and list utilities ----
+
+task text-list-contains, mark private
+  take items, like list, like text
+  take target, like text
+  like boolean
+
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    case is-equal(get(items, index), target)
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task number-list-contains, mark private
+  take items, like list, like number
+  take target, like number
+  like boolean
+
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    case is-equal(get(items, index), target)
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task copy-text-list, mark private
+  take items, like list, like text
+  like list, like text
+
+  flex copied, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    copied.push(get(items, index))
+
+    save index, add(index, 1)
+
+  back copied
+
+task copy-number-list, mark private
+  take items, like list, like number
+  like list, like number
+
+  flex copied, like list, like number
+    make list
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    copied.push(get(items, index))
+
+    save index, add(index, 1)
+
+  back copied
+
+task sort-text-list, mark private
+  take items, like list, like text
+  like list, like text
+
+  flex sorted, copy-text-list(items)
+  flex outer, 1
+
+  walk case, is-below(outer, sorted.length)
+    firm key-text, get(sorted, outer)
+    flex inner, subtract(outer, 1)
+
+    walk case
+      and
+        is-minimum(inner, 0)
+        is-greater(from-texts(get(sorted, inner), key-text))
+
+      sorted.splice(add(inner, 1), 1, get(sorted, inner))
+
+      save inner, subtract(inner, 1)
+
+    sorted.splice(add(inner, 1), 1, key-text)
+
+    save outer, add(outer, 1)
+
+  back sorted
+
+task join-sorted-keys, mark private
+  take items, like list, like text
+  like text
+
+  firm sorted, sort-text-list(items)
+
+  flex joined, ''
+  flex index, 0
+
+  walk case, is-below(index, sorted.length)
+    firm item, get(sorted, index)
+
+    fork
+      case is-equal(index, 0)
+        save joined, item
+      miss
+        save joined, '{joined};{item}'
+
+    save index, add(index, 1)
+
+  back joined
+
+task register-subformulas
+  mark private
+  mark roam
+  take formula, like ltl-formula
+  take registry, like subformula-registry
+
+  firm key, ltl-formula-key(formula)
+
+  registry.formula-table.set(key, formula)
+
+  sift formula
+    case ltl-true
+      back
+    case ltl-false
+      back
+    case ltl-atom
+      take name
+      back
+    case ltl-not
+      take operand
+      register-subformulas(operand, registry)
+    case ltl-and
+      take left
+      take right
+      register-subformulas(left, registry)
+      register-subformulas(right, registry)
+    case ltl-or
+      take left
+      take right
+      register-subformulas(left, registry)
+      register-subformulas(right, registry)
+    case ltl-next
+      take operand
+      register-subformulas(operand, registry)
+
+    case ltl-until
+      take left
+      take right
+      register-subformulas(left, registry)
+      register-subformulas(right, registry)
+
+      case not(registry.until-seen.has(key))
+        registry.until-seen.set(key, true)
+        registry.until-list.push
+          make until-obligation
+            bind formula-key, key
+            bind fulfillment-key, ltl-formula-key(right)
+
+    case ltl-release
+      take left
+      take right
+      register-subformulas(left, registry)
+      register-subformulas(right, registry)
+    case ltl-finally
+      take operand
+      register-subformulas(operand, registry)
+    case ltl-globally
+      take operand
+      register-subformulas(operand, registry)
+
+# ---- GPVW tableau: LTL -> Generalized Buchi Automaton (GBA) ----
+
+task ltl-to-gba, mark roam
+  take formula, like ltl-formula
+  like generalized-buchi-automaton
+
+  firm nnf, ltl-to-nnf(formula)
+  firm registry
+    make subformula-registry
+      bind formula-table, make hash
+      bind until-list, make list
+      bind until-seen, make hash
+
+  register-subformulas(nnf, registry)
+
+  firm formula-table, registry.formula-table
+  firm until-obligations, registry.until-list
+
+  # Finished nodes are 1-based; index 0 is a dummy init
+  # sentinel.
+  flex finished-nodes, like list, like tableau-node
+    make list
+
+  finished-nodes.push
+    make tableau-node
+      bind identifier, 0
+      bind incoming, make list
+      bind now-keys, make list
+      bind next-keys, make list
+      bind new-keys, make list
+
+  flex signature-to-id
+    like hash
+      like text
+      like number
+    make hash
+  flex initial-incoming, like list, like number
+    make list
+
+  initial-incoming.push(0)
+
+  flex initial-new, like list, like text
+    make list
+
+  initial-new.push(ltl-formula-key(nnf))
+
+  flex worklist, like list, like tableau-node
+    make list
+
+  worklist.push
+    make tableau-node
+      bind identifier, 0
+      bind incoming, initial-incoming
+      bind now-keys, make list
+      bind next-keys, make list
+      bind new-keys, initial-new
+
+  walk case, is-above(worklist.length, 0)
+    firm current, worklist.pop()
+
+    fork
+      case is-equal(current.new-keys.length, 0)
+        firm now-sig, join-sorted-keys(current.now-keys)
+        firm next-sig, join-sorted-keys(current.next-keys)
+        firm signature, '{now-sig}||{next-sig}'
+
+        fork
+          case signature-to-id.has(signature)
+            firm existing-id, signature-to-id.get(signature)
+            firm existing-node, get(finished-nodes, existing-id)
+            flex merged-incoming, copy-number-list(existing-node.incoming)
+            flex inc-index, 0
+
+            walk case, is-below(inc-index, current.incoming.length)
+              firm source-id, get(current.incoming, inc-index)
+
+              case not(number-list-contains(merged-incoming, source-id))
+                merged-incoming.push(source-id)
+
+              save inc-index, add(inc-index, 1)
+
+            finished-nodes.splice existing-id
+              1
+              make tableau-node
+                bind identifier, existing-node.identifier
+                bind incoming, merged-incoming
+                bind now-keys, existing-node.now-keys
+                bind next-keys, existing-node.next-keys
+                bind new-keys, existing-node.new-keys
+          miss
+            firm assigned-id, finished-nodes.length
+
+            signature-to-id.set(signature, assigned-id)
+            finished-nodes.push
+              make tableau-node
+                bind identifier, assigned-id
+                bind incoming, current.incoming
+                bind now-keys, current.now-keys
+                bind next-keys, current.next-keys
+                bind new-keys, make list
+
+            flex succ-incoming, like list, like number
+              make list
+
+            succ-incoming.push(assigned-id)
+            worklist.push
+              make tableau-node
+                bind identifier, 0
+                bind incoming, succ-incoming
+                bind now-keys, make list
+                bind next-keys, make list
+                bind new-keys, copy-text-list(current.next-keys)
+      miss
+        flex remaining-new, copy-text-list(current.new-keys)
+        firm eta-key, remaining-new.pop()
+
+        fork
+          case text-list-contains(current.now-keys, eta-key)
+            worklist.push
+              make tableau-node
+                bind identifier, current.identifier
+                bind incoming, current.incoming
+                bind now-keys, current.now-keys
+                bind next-keys, current.next-keys
+                bind new-keys, remaining-new
+          miss
+            firm eta, formula-table.get(eta-key)
+            flex contradictory, false
+
+            sift eta
+              case ltl-false
+                save contradictory, true
+
+              case ltl-atom
+                take name
+                firm negated-key, '!(A({name}))'
+
+                case text-list-contains(current.now-keys, negated-key)
+                  save contradictory, true
+
+              case ltl-not
+                take operand
+                firm positive-key, ltl-formula-key(operand)
+
+                case text-list-contains(current.now-keys, positive-key)
+                  save contradictory, true
+
+              miss save contradictory, false
+
+            case not(contradictory)
+              flex updated-now, copy-text-list(current.now-keys)
+
+              updated-now.push(eta-key)
+
+              sift eta
+                case ltl-true
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, current.incoming
+                      bind now-keys, updated-now
+                      bind next-keys, current.next-keys
+                      bind new-keys, remaining-new
+
+                case ltl-false
+                  # Already discarded above.
+                  save contradictory, true
+
+                case ltl-atom
+                  take name
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, current.incoming
+                      bind now-keys, updated-now
+                      bind next-keys, current.next-keys
+                      bind new-keys, remaining-new
+
+                case ltl-not
+                  take operand
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, current.incoming
+                      bind now-keys, updated-now
+                      bind next-keys, current.next-keys
+                      bind new-keys, remaining-new
+
+                case ltl-and
+                  take left
+                  take right
+                  firm left-key, ltl-formula-key(left)
+                  firm right-key, ltl-formula-key(right)
+                  flex next-new, copy-text-list(remaining-new)
+
+                  case not(text-list-contains(updated-now, left-key))
+                    next-new.push(left-key)
+
+                  case not(text-list-contains(updated-now, right-key))
+                    next-new.push(right-key)
+
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, current.incoming
+                      bind now-keys, updated-now
+                      bind next-keys, current.next-keys
+                      bind new-keys, next-new
+
+                case ltl-or
+                  take left
+                  take right
+                  firm left-key, ltl-formula-key(left)
+                  firm right-key, ltl-formula-key(right)
+                  flex left-new, copy-text-list(remaining-new)
+
+                  case not(text-list-contains(updated-now, left-key))
+                    left-new.push(left-key)
+
+                  flex right-new, copy-text-list(remaining-new)
+
+                  case not(text-list-contains(updated-now, right-key))
+                    right-new.push(right-key)
+
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, copy-number-list(current.incoming)
+                      bind now-keys, copy-text-list(updated-now)
+                      bind next-keys, copy-text-list(current.next-keys)
+                      bind new-keys, left-new
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, copy-number-list(current.incoming)
+                      bind now-keys, copy-text-list(updated-now)
+                      bind next-keys, copy-text-list(current.next-keys)
+                      bind new-keys, right-new
+
+                case ltl-next
+                  take operand
+                  firm operand-key, ltl-formula-key(operand)
+                  flex updated-next, copy-text-list(current.next-keys)
+
+                  case not(text-list-contains(updated-next, operand-key))
+                    updated-next.push(operand-key)
+
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, current.incoming
+                      bind now-keys, updated-now
+                      bind next-keys, updated-next
+                      bind new-keys, remaining-new
+
+                case ltl-until
+                  take left
+                  take right
+                  firm left-key, ltl-formula-key(left)
+                  firm right-key, ltl-formula-key(right)
+
+                  # Branch 1 (fulfill later): hold left now,
+                  # defer until to next.
+                  flex later-new, copy-text-list(remaining-new)
+
+                  case not(text-list-contains(updated-now, left-key))
+                    later-new.push(left-key)
+
+                  flex later-next, copy-text-list(current.next-keys)
+
+                  case not(text-list-contains(later-next, eta-key))
+                    later-next.push(eta-key)
+
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, copy-number-list(current.incoming)
+                      bind now-keys, copy-text-list(updated-now)
+                      bind next-keys, later-next
+                      bind new-keys, later-new
+
+                  # Branch 2 (fulfill now): hold right now.
+                  flex now-branch-new, copy-text-list(remaining-new)
+
+                  case not(text-list-contains(updated-now, right-key))
+                    now-branch-new.push(right-key)
+
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, copy-number-list(current.incoming)
+                      bind now-keys, copy-text-list(updated-now)
+                      bind next-keys, copy-text-list(current.next-keys)
+                      bind new-keys, now-branch-new
+
+                case ltl-release
+                  take left
+                  take right
+                  firm left-key, ltl-formula-key(left)
+                  firm right-key, ltl-formula-key(right)
+
+                  # Branch 1 (release now): both left and
+                  # right hold now.
+                  flex release-new, copy-text-list(remaining-new)
+
+                  case not(text-list-contains(updated-now, left-key))
+                    release-new.push(left-key)
+
+                  case not(text-list-contains(updated-now, right-key))
+                    release-new.push(right-key)
+
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, copy-number-list(current.incoming)
+                      bind now-keys, copy-text-list(updated-now)
+                      bind next-keys, copy-text-list(current.next-keys)
+                      bind new-keys, release-new
+
+                  # Branch 2 (hold and continue): right
+                  # holds now, release in next.
+                  flex cont-new, copy-text-list(remaining-new)
+
+                  case not(text-list-contains(updated-now, right-key))
+                    cont-new.push(right-key)
+
+                  flex cont-next, copy-text-list(current.next-keys)
+
+                  case not(text-list-contains(cont-next, eta-key))
+                    cont-next.push(eta-key)
+
+                  worklist.push
+                    make tableau-node
+                      bind identifier, current.identifier
+                      bind incoming, copy-number-list(current.incoming)
+                      bind now-keys, copy-text-list(updated-now)
+                      bind next-keys, cont-next
+                      bind new-keys, cont-new
+
+                case ltl-finally
+                  take operand
+                  save contradictory, true
+                case ltl-globally
+                  take operand
+                  save contradictory, true
+
+  # Assemble GBA states (0 .. state-count - 1).
+  firm state-count, subtract(finished-nodes.length, 1)
+
+  flex initial-states, like list, like number
+    make list
+  flex transitions, like list, like list, like number
+    make list
+  flex labels, like list, like buchi-state-label
+    make list
+  flex init-idx, 0
+
+  walk case, is-below(init-idx, state-count)
+    transitions.push(make list)
+
+    save init-idx, add(init-idx, 1)
+
+  flex node-index, 1
+
+  walk case, is-below(node-index, finished-nodes.length)
+    firm node, get(finished-nodes, node-index)
+    firm state-index, subtract(node-index, 1)
+
+    # Extract positive and negative atomic guards from
+    # node.now-keys.
+    flex positive-atoms, like list, like text
+      make list
+    flex negative-atoms, like list, like text
+      make list
+    flex key-index, 0
+
+    walk case, is-below(key-index, node.now-keys.length)
+      firm sub-key, get(node.now-keys, key-index)
+      firm sub-formula, formula-table.get(sub-key)
+
+      sift sub-formula
+        case ltl-atom
+          take name
+
+          case not(text-list-contains(positive-atoms, name))
+            positive-atoms.push(name)
+
+        case ltl-not
+          take operand
+
+          sift operand
+            case ltl-atom
+              take name
+
+              case not(text-list-contains(negative-atoms, name))
+                negative-atoms.push(name)
+            miss save key-index, key-index
+
+        miss save key-index, key-index
+
+      save key-index, add(key-index, 1)
+
+    labels.push
+      make buchi-state-label
+        bind positive-atoms, positive-atoms
+        bind negative-atoms, negative-atoms
+
+    # Populate incoming transitions and initial states.
+    flex inc-index, 0
+
+    walk case, is-below(inc-index, node.incoming.length)
+      firm source-id, get(node.incoming, inc-index)
+
+      fork
+        case is-equal(source-id, 0)
+          case not(number-list-contains(initial-states, state-index))
+            initial-states.push(state-index)
+        miss
+          firm source-state, subtract(source-id, 1)
+          flex out-edges, get(transitions, source-state)
+
+          case not(number-list-contains(out-edges, state-index))
+            out-edges.push(state-index)
+            transitions.splice(source-state, 1, out-edges)
+
+      save inc-index, add(inc-index, 1)
+
+    save node-index, add(node-index, 1)
+
+  # Build one acceptance set per Until subformula.
+  flex acceptance-sets, like list, like list, like number
+    make list
+  flex obligation-index, 0
+
+  walk case, is-below(obligation-index, until-obligations.length)
+    firm obligation, get(until-obligations, obligation-index)
+    flex accepting-for-until, like list, like number
+      make list
+    flex scan-node, 1
+
+    walk case, is-below(scan-node, finished-nodes.length)
+      firm node, get(finished-nodes, scan-node)
+      firm has-until, text-list-contains(node.now-keys, obligation.formula-key)
+      firm has-fulfillment
+        text-list-contains(node.now-keys, obligation.fulfillment-key)
+
+      case or(not(has-until), has-fulfillment)
+        accepting-for-until.push(subtract(scan-node, 1))
+
+      save scan-node, add(scan-node, 1)
+
+    acceptance-sets.push(accepting-for-until)
+
+    save obligation-index, add(obligation-index, 1)
+
+  back
+    make generalized-buchi-automaton
+      bind state-count, state-count
+      bind initial-states, initial-states
+      bind transitions, transitions
+      bind labels, labels
+      bind acceptance-sets, acceptance-sets
+
+# ---- degeneralization: GBA -> standard Buchi Automaton (BA) ----
+
+task gba-to-ba
+  take gba, like generalized-buchi-automaton
+  like buchi-automaton
+
+  firm set-count, gba.acceptance-sets.length
+
+  # Zero acceptance sets: every state is accepting.
+  case is-equal(set-count, 0)
+    flex all-accepting, like list, like boolean
+      make list
+    flex idx, 0
+
+    walk case, is-below(idx, gba.state-count)
+      all-accepting.push(true)
+
+      save idx, add(idx, 1)
+
+    back
+      make buchi-automaton
+        bind state-count, gba.state-count
+        bind initial-states, gba.initial-states
+        bind transitions, gba.transitions
+        bind labels, gba.labels
+        bind accepting-states, all-accepting
+
+  # Single acceptance set: direct copy.
+  case is-equal(set-count, 1)
+    firm single-set, get(gba.acceptance-sets, 0)
+    flex flags, like list, like boolean
+      make list
+    flex idx, 0
+
+    walk case, is-below(idx, gba.state-count)
+      flags.push(number-list-contains(single-set, idx))
+
+      save idx, add(idx, 1)
+
+    back
+      make buchi-automaton
+        bind state-count, gba.state-count
+        bind initial-states, gba.initial-states
+        bind transitions, gba.transitions
+        bind labels, gba.labels
+        bind accepting-states, flags
+
+  # Multi-set counter construction: (q, track) -> id = track * N +
+  # q.
+  firm total-states, multiply(gba.state-count, set-count)
+
+  flex initial-states, like list, like number
+    make list
+  flex init-index, 0
+
+  walk case, is-below(init-index, gba.initial-states.length)
+    initial-states.push(get(gba.initial-states, init-index))
+
+    save init-index, add(init-index, 1)
+
+  flex transitions, like list, like list, like number
+    make list
+  flex labels, like list, like buchi-state-label
+    make list
+  flex accepting-states, like list, like boolean
+    make list
+  flex track, 0
+
+  walk case, is-below(track, set-count)
+    firm track-acceptance, get(gba.acceptance-sets, track)
+    flex state-index, 0
+
+    walk case, is-below(state-index, gba.state-count)
+      labels.push(get(gba.labels, state-index))
+
+      firm in-track-accepting, number-list-contains(track-acceptance, state-index)
+
+      accepting-states.push(and(is-equal(track, 0), in-track-accepting))
+
+      flex next-track, track
+
+      case in-track-accepting
+        save next-track, modulo(add(track, 1), set-count)
+
+      firm gba-edges, get(gba.transitions, state-index)
+      flex ba-edges, like list, like number
+        make list
+      flex edge-index, 0
+
+      walk case, is-below(edge-index, gba-edges.length)
+        firm target-q, get(gba-edges, edge-index)
+
+        ba-edges.push(add(multiply(next-track, gba.state-count), target-q))
+
+        save edge-index, add(edge-index, 1)
+
+      transitions.push(ba-edges)
+
+      save state-index, add(state-index, 1)
+
+    save track, add(track, 1)
+
+  back
+    make buchi-automaton
+      bind state-count, total-states
+      bind initial-states, initial-states
+      bind transitions, transitions
+      bind labels, labels
+      bind accepting-states, accepting-states
+
+task ltl-to-buchi
+  take formula, like ltl-formula
+  like buchi-automaton
+
+  back gba-to-ba(ltl-to-gba(formula))
+
+# ---- synchronous product and Courcoubetis-Vardi-Wolper-Yannakakis nested DFS ----
+
+task state-matches-buchi-label, mark private
+  take kripke-atoms, like list, like text
+  take label, like buchi-state-label
+  like boolean
+
+  flex pos-index, 0
+
+  walk case, is-below(pos-index, label.positive-atoms.length)
+    case not(text-list-contains(kripke-atoms, get(label.positive-atoms, pos-index)))
+      back false
+
+    save pos-index, add(pos-index, 1)
+
+  flex neg-index, 0
+
+  walk case, is-below(neg-index, label.negative-atoms.length)
+    case text-list-contains(kripke-atoms, get(label.negative-atoms, neg-index))
+      back false
+
+    save neg-index, add(neg-index, 1)
+
+  back true
+
+task nested-dfs-search
+  mark private
+  mark roam
+  take initial-indices, like list, like number
+  take adjacency, like list, like list, like number
+  take accepting-flags, like list, like boolean
+  like nested-dfs-lasso
+
+  flex blue-visited
+    like hash
+      like number
+      like boolean
+    make hash
+  flex red-visited
+    like hash
+      like number
+      like boolean
+    make hash
+  flex root-index, 0
+
+  walk case, is-below(root-index, initial-indices.length)
+    firm start-node, get(initial-indices, root-index)
+
+    case not(blue-visited.has(start-node))
+      flex outer-stack, like list, like number
+        make list
+      flex outer-cursor, like list, like number
+        make list
+      flex on-outer-stack
+        like hash
+          like number
+          like boolean
+        make hash
+
+      blue-visited.set(start-node, true)
+      on-outer-stack.set(start-node, true)
+      outer-stack.push(start-node)
+      outer-cursor.push(0)
+
+      walk case, is-above(outer-stack.length, 0)
+        firm top-pos, subtract(outer-stack.length, 1)
+        firm current, get(outer-stack, top-pos)
+        firm edge-pos, get(outer-cursor, top-pos)
+        firm edges, get(adjacency, current)
+
+        fork
+          case is-below(edge-pos, edges.length)
+            outer-cursor.splice(top-pos, 1, add(edge-pos, 1))
+
+            firm neighbor, get(edges, edge-pos)
+
+            case not(blue-visited.has(neighbor))
+              blue-visited.set(neighbor, true)
+              on-outer-stack.set(neighbor, true)
+              outer-stack.push(neighbor)
+              outer-cursor.push(0)
+          miss
+            # Post-order of `current`: launch inner DFS if
+            # accepting.
+            case get(accepting-flags, current)
+              flex inner-stack, like list, like number
+                make list
+              flex inner-cursor, like list, like number
+                make list
+
+              inner-stack.push(current)
+              inner-cursor.push(0)
+
+              walk case, is-above(inner-stack.length, 0)
+                firm in-top, subtract(inner-stack.length, 1)
+                firm in-node, get(inner-stack, in-top)
+                firm in-pos, get(inner-cursor, in-top)
+                firm in-edges, get(adjacency, in-node)
+
+                fork
+                  case is-below(in-pos, in-edges.length)
+                    inner-cursor.splice(in-top, 1, add(in-pos, 1))
+
+                    firm next-node, get(in-edges, in-pos)
+
+                    case on-outer-stack.has(next-node)
+                      # Found accepting cycle closing
+                      # back onto `next-node`!
+                      flex loop-start, 0
+                      flex find-idx, 0
+
+                      walk case, is-below(find-idx, outer-stack.length)
+                        case is-equal(get(outer-stack, find-idx), next-node)
+                          save loop-start, find-idx
+
+                        save find-idx, add(find-idx, 1)
+
+                      flex prefix, like list, like number
+                        make list
+                      flex p-idx, 0
+
+                      walk case, is-below(p-idx, loop-start)
+                        prefix.push(get(outer-stack, p-idx))
+
+                        save p-idx, add(p-idx, 1)
+
+                      flex cycle, like list, like number
+                        make list
+                      flex c-idx, loop-start
+
+                      walk case, is-below(c-idx, outer-stack.length)
+                        cycle.push(get(outer-stack, c-idx))
+
+                        save c-idx, add(c-idx, 1)
+
+                      flex tail-idx, 1
+
+                      walk case, is-below(tail-idx, inner-stack.length)
+                        cycle.push(get(inner-stack, tail-idx))
+
+                        save tail-idx, add(tail-idx, 1)
+
+                      back
+                        make nested-dfs-lasso
+                          bind found, true
+                          bind prefix-product-indices, prefix
+                          bind cycle-product-indices, cycle
+
+                    case not(red-visited.has(next-node))
+                      red-visited.set(next-node, true)
+                      inner-stack.push(next-node)
+                      inner-cursor.push(0)
+                  miss
+                    inner-stack.pop()
+                    inner-cursor.pop()
+
+            outer-stack.pop()
+            outer-cursor.pop()
+            on-outer-stack.remove(current)
+
+    save root-index, add(root-index, 1)
+
+  back
+    make nested-dfs-lasso
+      bind found, false
+      bind prefix-product-indices, make list
+      bind cycle-product-indices, make list
+
+task verify-product-lasso, mark private
+  take kripke, like kripke-structure
+  take automaton, like buchi-automaton
+  take product-states, like list, like product-state-entry
+  take prefix-indices, like list, like number
+  take cycle-indices, like list, like number
+  like boolean
+
+  case is-equal(cycle-indices.length, 0)
+    back false
+
+  # Flatten full lasso sequence `prefix + cycle`.
+  flex combined, like list, like number
+    make list
+  flex p-idx, 0
+
+  walk case, is-below(p-idx, prefix-indices.length)
+    combined.push(get(prefix-indices, p-idx))
+
+    save p-idx, add(p-idx, 1)
+
+  flex c-idx, 0
+
+  walk case, is-below(c-idx, cycle-indices.length)
+    combined.push(get(cycle-indices, c-idx))
+
+    save c-idx, add(c-idx, 1)
+
+  # Check initial state membership.
+  firm first-entry, get(product-states, get(combined, 0))
+
+  case not(number-list-contains(kripke.initial-states, first-entry.kripke-index))
+    back false
+  case not(number-list-contains(automaton.initial-states, first-entry.buchi-index))
+    back false
+
+  # Check label agreement at every state and transition validity
+  # at every edge.
+  flex step-idx, 0
+
+  walk case, is-below(step-idx, combined.length)
+    firm entry, get(product-states, get(combined, step-idx))
+    firm k-state, get(kripke.states, entry.kripke-index)
+    firm b-label, get(automaton.labels, entry.buchi-index)
+
+    case not(state-matches-buchi-label(k-state.atoms, b-label))
+      back false
+
+    case is-below(add(step-idx, 1), combined.length)
+      firm next-entry, get(product-states, get(combined, add(step-idx, 1)))
+
+      case not(number-list-contains(k-state.successors, next-entry.kripke-index))
+        back false
+
+      firm b-edges, get(automaton.transitions, entry.buchi-index)
+
+      case not(number-list-contains(b-edges, next-entry.buchi-index))
+        back false
+
+    save step-idx, add(step-idx, 1)
+
+  # Verify cycle closing edge from last cycle state back to
+  # first cycle state.
+  firm cycle-last
+    get(product-states, get(cycle-indices, subtract(cycle-indices.length, 1)))
+  firm cycle-first, get(product-states, get(cycle-indices, 0))
+  firm last-k-state, get(kripke.states, cycle-last.kripke-index)
+
+  case not(number-list-contains(last-k-state.successors, cycle-first.kripke-index))
+    back false
+
+  firm last-b-edges, get(automaton.transitions, cycle-last.buchi-index)
+
+  case not(number-list-contains(last-b-edges, cycle-first.buchi-index))
+    back false
+
+  # Verify at least one state on the cycle is accepting in the
+  # Buchi automaton.
+  flex has-accepting, false
+  flex acc-idx, 0
+
+  walk case, is-below(acc-idx, cycle-indices.length)
+    firm entry, get(product-states, get(cycle-indices, acc-idx))
+
+    case get(automaton.accepting-states, entry.buchi-index)
+      save has-accepting, true
+
+    save acc-idx, add(acc-idx, 1)
+
+  back has-accepting
+
+task check-ltl-kripke, mark roam
+  take kripke, like kripke-structure
+  take property, like ltl-formula
+  like ltl-check-result
+
+  # Compile Buchi automaton for the negation of the LTL
+  # property.
+  firm negated-property, make-ltl-not(property)
+  firm automaton, ltl-to-buchi(negated-property)
+
+  # Build reachable synchronous product K x B_{!property}.
+  flex product-states, like list, like product-state-entry
+    make list
+  flex product-adjacency, like list, like list, like number
+    make list
+  flex product-accepting, like list, like boolean
+    make list
+  flex product-initials, like list, like number
+    make list
+  flex pair-to-index
+    like hash
+      like text
+      like number
+    make hash
+  flex bfs-queue, like list, like number
+    make list
+  flex k-init-idx, 0
+
+  walk case, is-below(k-init-idx, kripke.initial-states.length)
+    firm k-id, get(kripke.initial-states, k-init-idx)
+    firm k-state, get(kripke.states, k-id)
+    flex b-init-idx, 0
+
+    walk case, is-below(b-init-idx, automaton.initial-states.length)
+      firm b-id, get(automaton.initial-states, b-init-idx)
+      firm b-label, get(automaton.labels, b-id)
+
+      case state-matches-buchi-label(k-state.atoms, b-label)
+        firm pair-key, '{k-id}:{b-id}'
+
+        case not(pair-to-index.has(pair-key))
+          firm prod-id, product-states.length
+
+          pair-to-index.set(pair-key, prod-id)
+
+          firm acc, get(automaton.accepting-states, b-id)
+
+          product-states.push
+            make product-state-entry
+              bind kripke-index, k-id
+              bind buchi-index, b-id
+              bind accepting, acc
+          product-adjacency.push(make list)
+          product-accepting.push(acc)
+          product-initials.push(prod-id)
+          bfs-queue.push(prod-id)
+
+      save b-init-idx, add(b-init-idx, 1)
+
+    save k-init-idx, add(k-init-idx, 1)
+
+  flex queue-head, 0
+
+  walk case, is-below(queue-head, bfs-queue.length)
+    firm prod-id, get(bfs-queue, queue-head)
+    save queue-head, add(queue-head, 1)
+    firm entry, get(product-states, prod-id)
+    firm k-state, get(kripke.states, entry.kripke-index)
+    firm b-edges, get(automaton.transitions, entry.buchi-index)
+    flex out-edges, like list, like number
+      make list
+    flex k-succ-idx, 0
+
+    walk case, is-below(k-succ-idx, k-state.successors.length)
+      firm next-k, get(k-state.successors, k-succ-idx)
+      firm next-k-state, get(kripke.states, next-k)
+      flex b-succ-idx, 0
+
+      walk case, is-below(b-succ-idx, b-edges.length)
+        firm next-b, get(b-edges, b-succ-idx)
+        firm next-b-label, get(automaton.labels, next-b)
+
+        case state-matches-buchi-label(next-k-state.atoms, next-b-label)
+          firm next-key, '{next-k}:{next-b}'
+          flex next-prod, 0
+
+          fork
+            case pair-to-index.has(next-key)
+              save next-prod, pair-to-index.get(next-key)
+            miss
+              save next-prod, product-states.length
+
+              pair-to-index.set(next-key, next-prod)
+
+              firm acc, get(automaton.accepting-states, next-b)
+
+              product-states.push
+                make product-state-entry
+                  bind kripke-index, next-k
+                  bind buchi-index, next-b
+                  bind accepting, acc
+              product-adjacency.push(make list)
+              product-accepting.push(acc)
+              bfs-queue.push(next-prod)
+
+          case not(number-list-contains(out-edges, next-prod))
+            out-edges.push(next-prod)
+
+        save b-succ-idx, add(b-succ-idx, 1)
+
+      save k-succ-idx, add(k-succ-idx, 1)
+
+    product-adjacency.splice(prod-id, 1, out-edges)
+
+  # Run nested DFS on synchronous product.
+  firm lasso
+    nested-dfs-search
+      bind initial-indices, product-initials
+      bind adjacency, product-adjacency
+      bind accepting-flags, product-accepting
+
+  case not(lasso.found)
+    back
+      make ltl-check-result
+        bind holds, true
+        bind buchi-state-count, automaton.state-count
+        bind product-state-count, product-states.length
+        bind prefix-states, make list
+        bind cycle-states, make list
+        bind prefix-names, make list
+        bind cycle-names, make list
+        bind lasso-verified, false
+        bind reason, 'no accepting lasso in Kripke x Buchi(!property)'
+
+  firm verified
+    verify-product-lasso
+      bind kripke, kripke
+      bind automaton, automaton
+      bind product-states, product-states
+      bind prefix-indices, lasso.prefix-product-indices
+      bind cycle-indices, lasso.cycle-product-indices
+
+  flex prefix-states, like list, like number
+    make list
+  flex prefix-names, like list, like text
+    make list
+  flex p-idx, 0
+
+  walk case, is-below(p-idx, lasso.prefix-product-indices.length)
+    firm entry, get(product-states, get(lasso.prefix-product-indices, p-idx))
+    firm k-state, get(kripke.states, entry.kripke-index)
+
+    prefix-states.push(k-state.identifier)
+    prefix-names.push(k-state.name)
+
+    save p-idx, add(p-idx, 1)
+
+  flex cycle-states, like list, like number
+    make list
+  flex cycle-names, like list, like text
+    make list
+  flex c-idx, 0
+
+  walk case, is-below(c-idx, lasso.cycle-product-indices.length)
+    firm entry, get(product-states, get(lasso.cycle-product-indices, c-idx))
+    firm k-state, get(kripke.states, entry.kripke-index)
+
+    cycle-states.push(k-state.identifier)
+    cycle-names.push(k-state.name)
+
+    save c-idx, add(c-idx, 1)
+
+  back
+    make ltl-check-result
+      bind holds, false
+      bind buchi-state-count, automaton.state-count
+      bind product-state-count, product-states.length
+      bind prefix-states, prefix-states
+      bind cycle-states, cycle-states
+      bind prefix-names, prefix-names
+      bind cycle-names, cycle-names
+      bind lasso-verified, verified
+      bind reason, 'nested DFS found an accepting counterexample lasso'

@@ -1,0 +1,749 @@
+# End-to-end verification suite for formatter polish,
+# comment-attachment preservation, L056-L060 autofixers, L061
+# crammed `role <lang>` expansion, L062 nested `or`/`and`
+# staircase flattening, and double-pass
+# `format(format(x)) == format(x)` idempotence.
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find split
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/lint/lint-lines
+  find lint-setting
+  find lint-finding
+  find apply-fixes
+
+load @fate/compiler/lint/rule/check
+  find expand-crammed-role-code
+  find no-note-comment
+
+load @fate/compiler/lint/rule/check-dispatch
+  find lint-program
+  find list-lint-catalog
+
+load @fate/compiler/format/layout
+  find layout-options
+  find verify-format-preserves-ast
+  find verify-format-preserves-comments
+
+load @fate/compiler/format/milled-meaning
+  find format-checked
+  find program-of
+
+load ../support/reading
+  find all-with, name with-field
+
+bind count-items
+  take items, like dynamic
+  like number
+
+  case node
+    role typescript
+      {items}.length
+
+task lean-layout-options, mark private
+  like layout-options
+
+  firm no-wrap, like maybe, like boolean
+    make none
+  firm no-stack, like list, like text
+    make list
+  firm no-calls, like maybe, like boolean
+    make none
+  firm lean-enabled, make some, true
+  firm no-role, like maybe, like text
+    make none
+  firm no-dialect, like maybe, like boolean
+    make none
+
+  back
+    make layout-options
+      bind wrap, no-wrap
+      bind stack, no-stack
+      bind calls, no-calls
+      bind lean, lean-enabled
+      bind role, no-role
+      bind dialect, no-dialect
+
+task format-source, mark private
+  take source-text, like text
+  like text
+
+  firm report, format-checked('verify.term', source-text, lean-layout-options())
+  back report.text
+
+task is-idempotent-and-safe, mark private
+  take source-text, like text
+  like boolean
+
+  firm report, format-checked('verify.term', source-text, lean-layout-options())
+
+  sift report.refused
+    case some
+      take reason
+      back false
+    case none
+      firm nothing, 0
+
+  firm once, report.text
+  firm twice, format-source(once)
+  firm ast-check, verify-format-preserves-ast(source-text, once)
+  firm comment-check, verify-format-preserves-comments(source-text, once)
+
+  fork test, not(ast-check.equivalent)
+    hold back false
+  fork test, not(comment-check.equivalent)
+    hold back false
+
+  back is-equal(once, twice)
+
+task mill-source, mark private
+  take source-text, like text
+  take lean-mode, like boolean
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, 'verify.term'
+        bind text, source-text
+
+  fork test, not(parsed.ok)
+    hold halt 'parse failed'
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, 'verify.term', no-role, lean-mode)
+
+  fork test, not(built.ok)
+    hold halt 'mill failed'
+
+  back built.program
+
+task lint-source, mark private
+  take source-text, like text
+  take lean-mode, like boolean
+  like list, like lint-finding
+
+  firm program, mill-source(source-text, lean-mode)
+  firm setting, make lint-setting, bind lean, make some, lean-mode
+
+  back lint-program(program, 'verify.term', source-text, setting)
+
+task count-rule-code, mark private
+  take source-text, like text
+  take rule-code, like text
+  take lean-mode, like boolean
+  like number
+
+  back count-items(with-field(lint-source(source-text, lean-mode), 'code', rule-code))
+
+task apply-rule-code-fix, mark private
+  take source-text, like text
+  take rule-code, like text
+  take lean-mode, like boolean
+  like text
+
+  flex matching, like list, like lint-finding
+    make list
+
+  walk lint-source(source-text, lean-mode)
+    take finding
+
+    fork test, is-equal(finding.code, rule-code)
+      hold
+        push(matching, finding)
+
+  back apply-fixes(source-text, matching)
+
+task same-milled-program, mark private
+  take before-text, like text
+  take after-text, like text
+  take lean-mode, like boolean
+  like boolean
+
+  firm before-parsed
+    parse-tree
+      make token-source
+        bind file, 'check.term'
+        bind text, before-text
+  firm after-parsed
+    parse-tree
+      make token-source
+        bind file, 'check.term'
+        bind text, after-text
+
+  fork test, or(not(before-parsed.ok), not(after-parsed.ok))
+    hold back false
+
+  back
+    is-equal program-of(before-parsed.tree, 'check.term', lean-mode)
+      program-of(after-parsed.tree, 'check.term', lean-mode)
+
+# ---- Catalog registration for L056..L062 ----
+test 'catalog marks L056 fixable and registers L061 and L062 with fixes'
+  flex catalog, list-lint-catalog()
+  flex found-l056-fixable, false
+  flex found-l061, false
+  flex found-l062, false
+
+  walk catalog
+    take entry
+
+    fork test, is-equal(entry.code, 'L056')
+      hold
+        save found-l056-fixable, entry.fixable
+
+    fork test, is-equal(entry.code, 'L061')
+      hold
+        save found-l061
+          and
+            is-equal(entry.name, 'no-crammed-role-block')
+            entry.fixable
+
+    fork test, is-equal(entry.code, 'L062')
+      hold
+        save found-l062
+          and
+            is-equal(entry.name, 'flat-boolean-chain')
+            entry.fixable
+
+  want found-l056-fixable
+  want found-l061
+  want found-l062
+
+# ---- L056: escaped multiline strings -> text / role term blocks ----
+firm escaped-prose-fixture
+  role term
+    task greeting
+      like text
+
+      back 'line one\\nline two\\nline three'
+
+firm escaped-prose-expected
+  role term
+    task greeting
+      like text
+
+      back
+        text
+          line one
+          line two
+          line three
+
+firm escaped-term-fixture
+  role term
+    firm sample-program, 'task double\\n  take value, like number\\n  like number\\n  back multiply(value, 2)'
+
+firm escaped-term-expected
+  role term
+    firm sample-program
+      role term
+        task double
+          take value, like number
+          like number
+          back multiply(value, 2)
+
+firm escaped-interpolated-fixture
+  role term
+    task render-message
+      take user-name, like text
+      like text
+
+      back 'hello \{user-name\}, this is a very long interpolated multi-line template string that crosses the one hundred sixty character threshold\\nsecond line for \{user-name\}\\nthird line for \{user-name\}\\nfourth line'
+
+firm escaped-trailing-space-fixture
+  role term
+    task trailing-sensitive
+      like text
+
+      back 'line one \\nline two\\nline three'
+
+firm escaped-tab-fixture
+  role term
+    task binary-escape-sensitive
+      like text
+
+      back 'column-a\\tcolumn-b\\nrow-1\\tvalue-1\\nrow-2\\tvalue-2'
+
+test 'L056 autofixes plain escaped multiline strings into text blocks with exact milled equivalence'
+  firm source-text, '{escaped-prose-fixture}\n'
+
+  want is-equal(count-rule-code(source-text, 'L056', true), 1)
+
+  firm fixed, apply-rule-code-fix(source-text, 'L056', true)
+
+  want is-equal(count-rule-code(fixed, 'L056', true), 0)
+  want is-equal(fixed, '{escaped-prose-expected}\n')
+  want same-milled-program(source-text, fixed, true)
+  want is-idempotent-and-safe(fixed)
+
+test 'L056 autofixes Term code strings into role term blocks with exact milled equivalence'
+  firm source-text, '{escaped-term-fixture}\n'
+
+  want is-equal(count-rule-code(source-text, 'L056', true), 1)
+
+  firm fixed, apply-rule-code-fix(source-text, 'L056', true)
+
+  want is-equal(count-rule-code(fixed, 'L056', true), 0)
+  want is-equal(fixed, '{escaped-term-expected}\n')
+  want same-milled-program(source-text, fixed, true)
+  want is-idempotent-and-safe(fixed)
+
+test 'L056 safely skips autofix on interpolated, trailing-whitespace, and binary-escape strings'
+  firm interpolated-source, '{escaped-interpolated-fixture}\n'
+  firm trailing-source, '{escaped-trailing-space-fixture}\n'
+  firm tab-source, '{escaped-tab-fixture}\n'
+
+  want is-equal(count-rule-code(interpolated-source, 'L056', true), 1)
+  want
+    is-equal apply-rule-code-fix(interpolated-source, 'L056', true), interpolated-source
+  want is-equal(count-rule-code(trailing-source, 'L056', true), 1)
+  want
+    is-equal(apply-rule-code-fix(trailing-source, 'L056', true), trailing-source)
+  want is-equal(count-rule-code(tab-source, 'L056', true), 1)
+  want is-equal(apply-rule-code-fix(tab-source, 'L056', true), tab-source)
+
+# ---- L057: late mark hoisted to child 0 and inlined cleanly by term format ----
+firm late-mark-fixture
+  role term
+    # Lookup helper
+    task find-label
+      take key, like text
+      like text
+
+      mark private
+
+      back key
+
+firm late-mark-formatted-expected
+  role term
+    # Lookup helper
+    task find-label, mark private
+      take key, like text
+      like text
+
+      back key
+
+test 'L057 hoists late mark private to child 0 and term format inlines singleton idempotently'
+  firm source-text, '{late-mark-fixture}\n'
+
+  want is-equal(count-rule-code(source-text, 'L057', true), 1)
+
+  firm fixed, apply-rule-code-fix(source-text, 'L057', true)
+
+  want is-equal(count-rule-code(fixed, 'L057', true), 0)
+  want same-milled-program(source-text, fixed, true)
+
+  firm formatted, format-source(fixed)
+
+  want is-equal(formatted, '{late-mark-formatted-expected}\n')
+  want is-idempotent-and-safe(fixed)
+
+# ---- L058: make(...) and make <name>(...) -> open make ----
+firm parenthesized-make-fixture
+  role term
+    form record-pair
+      link left, like number
+      link right, like number
+
+    task build-pair
+      like record-pair
+
+      back make(record-pair, bind left, 1)
+
+firm stacked-call-make-fixture
+  role term
+    form item-box
+      link value, like number
+
+    task collect-item
+      take items, like list, like item-box
+
+      items.push(make(item-box, bind value, 7))
+
+firm stacked-call-make-expected
+  role term
+    form item-box
+      link value, like number
+
+    task collect-item
+      take items, like list, like item-box
+
+      items.push
+        make item-box, bind value, 7
+
+test 'L058 unwraps make(...) inline and stacks sole-argument call make(...) cleanly'
+  firm inline-source, '{parenthesized-make-fixture}\n'
+
+  want is-equal(count-rule-code(inline-source, 'L058', true), 1)
+
+  firm inline-fixed, apply-rule-code-fix(inline-source, 'L058', true)
+
+  want is-equal(count-rule-code(inline-fixed, 'L058', true), 0)
+  want contains(inline-fixed, 'back make record-pair, bind left, 1')
+  want same-milled-program(inline-source, inline-fixed, true)
+  want is-idempotent-and-safe(inline-fixed)
+
+  firm call-source, '{stacked-call-make-fixture}\n'
+
+  want is-equal(count-rule-code(call-source, 'L058', true), 1)
+
+  firm call-fixed, apply-rule-code-fix(call-source, 'L058', true)
+
+  want is-equal(count-rule-code(call-fixed, 'L058', true), 0)
+  want is-equal(call-fixed, '{stacked-call-make-expected}\n')
+  want same-milled-program(call-source, call-fixed, true)
+  want is-idempotent-and-safe(call-fixed)
+
+# ---- L059: note '...' -> # ... while leaving @fate/grammar/text/note untouched ----
+firm note-doc-escaped-fixture
+  role term
+    note 'Don\\'t forget the header'
+
+    task answer
+      note 'Returns forty-two'
+      back 42
+
+firm note-grammar-fixture
+  role term
+    load @fate/grammar/text/note
+      find note
+
+    task compose
+      take value, like number
+      like number
+
+      note 'raw grammar note'
+      back value
+
+test 'L059 converts note doc statements to clean # comments and ignores imported note grammar'
+  firm doc-source, '{note-doc-escaped-fixture}\n'
+
+  want is-equal(count-rule-code(doc-source, 'L059', true), 2)
+
+  firm doc-fixed, apply-rule-code-fix(doc-source, 'L059', true)
+
+  want is-equal(count-rule-code(doc-fixed, 'L059', true), 0)
+  want contains(doc-fixed, '# Don\'t forget the header')
+  want contains(doc-fixed, '  # Returns forty-two')
+  want is-idempotent-and-safe(doc-fixed)
+
+  firm grammar-source, '{note-grammar-fixture}\n'
+  firm grammar-parsed
+    parse-tree
+      make token-source
+        bind file, 'note-grammar.term'
+        bind text, grammar-source
+
+  want grammar-parsed.ok
+  want
+    is-equal(count-items(no-note-comment(grammar-parsed.tree, grammar-source)), 0)
+
+# ---- L060: 30+ dense lines warning (ignoring multiline text blocks) ----
+task build-dense-body, mark private
+  take count, like number
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  push(lines, 'task dense-work')
+  push(lines, '  flex total, 0')
+
+  flex index, 1
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      push(lines, '  save total, add(total, 1)')
+
+      save index, add(index, 1)
+
+  push(lines, '')
+  back join(lines, '\n')
+
+task build-long-text-block-task, mark private
+  like text
+
+  flex lines, like list, like text
+    make list
+
+  push(lines, 'task long-fixture')
+  push(lines, '  like text')
+  push(lines, '')
+  push(lines, '  back')
+  push(lines, '    text')
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, 35)
+    hook hold
+      push(lines, '      line-{index}')
+
+      save index, add(index, 1)
+
+  push(lines, '')
+  back join(lines, '\n')
+
+test 'L060 warns at 30 consecutive code lines and ignores multiline text blocks'
+  want is-equal(count-rule-code(build-dense-body(29), 'L060', true), 0)
+  want is-equal(count-rule-code(build-dense-body(30), 'L060', true), 1)
+  want is-equal(count-rule-code(build-long-text-block-task(), 'L060', true), 0)
+
+# ---- L061: crammed single-line multi-statement role <lang> expansion ----
+firm crammed-typescript-role-fixture
+  role code
+    bind probe-endpoint, take endpoint-url, like text
+      like number
+      case node
+        role typescript
+          (await new Promise((done) => { const request = http.get({endpoint-url}); request.on("error", () => done(0)) }))
+
+firm expanded-typescript-role-expected
+  role code
+    bind probe-endpoint, take endpoint-url, like text
+      like number
+      case node
+        role typescript
+          (await new Promise((done) => {
+            const request = http.get({endpoint-url});
+            request.on("error", () => done(0))
+          }))
+
+firm crammed-rust-role-fixture
+  role code
+    bind advance-clock, take milliseconds, like number
+      like void
+      case rust
+        role rust
+          if term_deterministic::is_enabled() { term_deterministic::clock_advance({milliseconds}); } else { __term_sleep({milliseconds}).await; }
+
+firm expanded-rust-role-expected
+  role code
+    bind advance-clock, take milliseconds, like number
+      like void
+      case rust
+        role rust
+          if term_deterministic::is_enabled() {
+            term_deterministic::clock_advance({milliseconds});
+          } else {
+            __term_sleep({milliseconds}).await;
+          }
+
+firm clean-single-line-role-fixture
+  role code
+    bind text-size, take value, like text
+      like number
+      case node
+        role typescript
+          {value}.length
+
+test 'L061 expands crammed role typescript and role rust blocks preserving {slot} placeholders'
+  firm ts-source, '{crammed-typescript-role-fixture}\n'
+
+  want is-equal(count-rule-code(ts-source, 'L061', true), 1)
+
+  firm ts-fixed, apply-rule-code-fix(ts-source, 'L061', true)
+
+  want is-equal(count-rule-code(ts-fixed, 'L061', true), 0)
+  want is-equal(ts-fixed, '{expanded-typescript-role-expected}\n')
+  want is-idempotent-and-safe(ts-fixed)
+
+  firm rust-source, '{crammed-rust-role-fixture}\n'
+
+  want is-equal(count-rule-code(rust-source, 'L061', true), 1)
+
+  firm rust-fixed, apply-rule-code-fix(rust-source, 'L061', true)
+
+  want is-equal(count-rule-code(rust-fixed, 'L061', true), 0)
+  want is-equal(rust-fixed, '{expanded-rust-role-expected}\n')
+  want is-idempotent-and-safe(rust-fixed)
+
+  firm clean-source, '{clean-single-line-role-fixture}\n'
+
+  want is-equal(count-rule-code(clean-source, 'L061', true), 0)
+
+firm raw-for-fixture
+  role term
+    (() => \{ let sum = 0; for (let i = 0; i < \{limit\}; i++) \{ sum += i; \} return sum; \})()
+
+firm expanded-for-expected
+  role term
+    (() => \{
+      let sum = 0;
+      for (let i = 0; i < \{limit\}; i++) \{
+        sum += i;
+      \}
+      return sum;
+    \})()
+
+test 'expand-crammed-role-code keeps for-loop headers and object literals intact'
+  firm expanded-for, expand-crammed-role-code(raw-for-fixture, 'typescript')
+
+  want is-equal(expanded-for, expanded-for-expected)
+
+# ---- L062 + Formatter: nested or/and staircase -> flat variadic or/and block ----
+firm nested-or-staircase-fixture
+  role term
+    task any-match
+      take a, like boolean
+      take b, like boolean
+      take c, like boolean
+      take d, like boolean
+      like boolean
+
+      back
+        or a
+          or b
+            or(c, d)
+
+firm nested-fork-and-fixture
+  role term
+    task all-match
+      take a, like boolean
+      take b, like boolean
+      take c, like boolean
+      like boolean
+
+      fork test, and(a, and(b, c))
+        hold back true
+
+      back false
+
+firm nested-fork-and-expected
+  role term
+    task all-match
+      take a, like boolean
+      take b, like boolean
+      take c, like boolean
+      like boolean
+
+      fork test
+        and
+          a
+          b
+          c
+        hold back true
+
+      back false
+
+firm mixed-boolean-fixture
+  role term
+    task mixed-check
+      take a, like boolean
+      take b, like boolean
+      take c, like boolean
+      like boolean
+
+      back or(a, and(b, c))
+
+firm flat-variadic-expected
+  role term
+    task any-match
+      take a, like boolean
+      take b, like boolean
+      take c, like boolean
+      take d, like boolean
+      like boolean
+
+      back
+        or
+          a
+          b
+          c
+          d
+
+test 'L062 flattens nested or/and staircases into flat variadic blocks with idempotent formatting'
+  firm or-source, '{nested-or-staircase-fixture}\n'
+
+  want is-equal(count-rule-code(or-source, 'L062', true), 1)
+
+  firm or-fixed, apply-rule-code-fix(or-source, 'L062', true)
+
+  want is-equal(count-rule-code(or-fixed, 'L062', true), 0)
+  want is-equal(format-source(or-fixed), '{flat-variadic-expected}\n')
+  want is-idempotent-and-safe(or-fixed)
+
+  firm and-source, '{nested-fork-and-fixture}\n'
+
+  want is-equal(count-rule-code(and-source, 'L062', true), 1)
+
+  firm and-fixed, apply-rule-code-fix(and-source, 'L062', true)
+
+  want is-equal(count-rule-code(and-fixed, 'L062', true), 0)
+  want is-equal(format-source(and-fixed), '{nested-fork-and-expected}\n')
+  want is-idempotent-and-safe(and-fixed)
+
+  firm mixed-source, '{mixed-boolean-fixture}\n'
+
+  want is-equal(count-rule-code(mixed-source, 'L062', true), 0)
+
+# ---- Comment attachment preservation + flat variadic formatting ----
+firm comment-list-and-variadic-fixture
+  role term
+    # Check all allowed statuses:
+    # - 200 ok
+    # - 201 created
+    task is-success
+      take status, like number
+      like boolean
+
+      # lint off L003
+      fork test
+        or
+          is-equal(status, 200)
+          is-equal(status, 201)
+          is-equal(status, 204)
+        hold back true
+
+      back false
+
+firm comment-list-and-variadic-expected
+  role term
+    # Check all allowed statuses:
+    #
+    # - 200 ok
+    # - 201 created
+    task is-success
+      take status, like number
+      like boolean
+
+      # lint off L003
+      fork test
+        or
+          is-equal(status, 200)
+          is-equal(status, 201)
+          is-equal(status, 204)
+        hold back true
+
+      back false
+
+test 'formatter preserves comment lists, lint-off attachment, and flat variadic blocks idempotently'
+  firm source-text, '{comment-list-and-variadic-fixture}\n'
+  firm formatted, format-source(source-text)
+
+  want is-equal(formatted, '{comment-list-and-variadic-expected}\n')
+  want is-idempotent-and-safe(source-text)

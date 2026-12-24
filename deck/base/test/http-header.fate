@@ -1,0 +1,350 @@
+# Headers reach the server, the same on every backend. Ported from
+# http-header.ts by statement, and moved off node:http: the port
+# docked node:http, node:events and node:stream/consumers for its
+# server, and its binds had a node case only, so the rust, swift
+# and kotlin builds refused the docks and the page read every test
+# as an error.
+#
+# Each request goes through the public `request` of
+# @fate/base/network/http to a raw TCP listener on 127.0.0.1, on a
+# port draw-port picks (never a fixed one). The listener reads the
+# whole request, its head and a body of the length the test sent,
+# and answers it back as the body, so each test reads what
+# arrived: a header line by its name (any case, as the wire
+# allows), and the body after the blank line. Held by `pnpm
+# term:base-gate`; a page has no listener, so not in the browser.
+# One test per check of the original, in its order.
+
+load @fate/base/network/http
+  find request
+
+load @fate/base/network/tcp
+  find listen
+  find listener
+
+load @fate/base/text
+  find rune-count
+  find index-of
+  find split
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/task
+  find spawn
+  find handle
+
+load @fate/base/random
+  find integer, name draw-integer
+
+# a port for the listener, drawn at random below every system's
+# ephemeral range (32768 on Linux, 49152 on macOS and Windows),
+# never a fixed one: a fixed port collides with any other run of
+# this file at the same moment
+task draw-port
+  like number
+
+  back draw-integer(20000, 32767)
+
+# whether `got` holds a whole request: its head ended by a blank
+# line, then at least `size` characters of body
+task is-whole
+  take got, like text
+  take size, like number
+  like boolean
+
+  firm end, index-of(got, '\r\n\r\n')
+
+  case is-below(end, 0)
+    back false
+
+  firm body, substring(got, add(end, 4))
+  back not(is-below(rune-count(body), read size))
+
+# one connection on `server`: the request read until it is whole
+# (or the peer ends it), then answered as the body of a 200 with
+# no `content-length`, and closed. Everything it meets is caught
+# here, so the client's answer is still read
+task serve, mark async
+  take server, like listener
+  take size, like number
+  like void
+
+  fork
+    mark unsafe
+    firm peer, call server.accept, wait true
+    flex got, ''
+    flex done, false
+    flex k, 0
+    walk test, down call subtract, code(64), read k
+      hook test, and(is-below(k, 64), not(done))
+      hook step
+        firm chunk, call peer.read, wait true
+        save got, '{got}{chunk}'
+        save done, or(is-absent(chunk), is-whole(got, read size))
+        save k, add(k, 1)
+    firm written
+      peer.write 'HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n{got}'
+        wait true
+    call peer.close, wait true
+
+  halt take
+    take problem
+
+# what `request` answered for `method` and `body` to the
+# listener on `port`, with `header` when `given`: `<status>
+# <body>`, or `unopened` when it raised. A job of its own, so it catches everything
+task client-said, mark async
+  take port, like number
+  take method, like text
+  take body, like text
+  take given, like boolean
+  take header
+    like hash
+      like text
+      like text
+  like text
+
+  fork
+    mark unsafe
+    fork test
+      hook test, given
+      hold
+        flex got, request(method, 'http://127.0.0.1:{port}/', body, header, wait true)
+        back '{got.status} {got.body}'
+    flex got, request(method, 'http://127.0.0.1:{port}/', body, wait true)
+    back '{got.status} {got.body}'
+
+  halt take
+    take problem
+    back 'unopened'
+
+# what client-said answered against a listener on a drawn port,
+# or `unanswered` when it took past 20 s. The client is the job:
+# it runs to its first wait, the request on its way, and the
+# listener here then answers it. The swift and kotlin listeners'
+# accept, read and write block the program's one thread, so a
+# server in a job would hold it before the client ever sent
+task served-said, mark async
+  take method, like text
+  take body, like text
+  take given, like boolean
+  take header
+    like hash
+      like text
+      like text
+  like text
+
+  firm port, draw-port()
+  firm server, listen(port, '127.0.0.1', wait true)
+  firm job, tick client-said(port, method, body, given, header)
+
+  serve server, rune-count(body)
+
+  flex said, 'unanswered'
+
+  fork
+    mark unsafe
+    save said, job.wait-within(20000, wait true)
+
+  halt take
+    take problem
+
+  call server.close, wait true
+  back said
+
+# what one request answered: its status, and the request the
+# listener received, as it came over the wire
+form exchange
+  link status, like number
+  link echo, like text
+
+# `<status> <echo>` read apart. A status of 0 is an answer that
+# never came (`unopened`, `unanswered`)
+task exchange-of
+  take said, like text
+  like exchange
+
+  firm gap, index-of(said, ' ')
+
+  flex status, 0
+  flex echo, ''
+
+  fork test
+    hook test, not(is-below(gap, 0))
+    hold
+      fork test
+        hook test, is-equal(substring(said, 0, gap), '200')
+        hold
+          save status, 200
+
+      save echo, substring(said, add(gap, 1))
+
+  back
+    make exchange
+      bind status, status
+      bind echo, echo
+
+task exchange-with, mark async
+  take method, like text
+  take body, like text
+  take header
+    like hash
+      like text
+      like text
+  like exchange
+
+  flex said, served-said(method, body, true, header)
+  back exchange-of(said)
+
+# the same with no header map at all, which is what every
+# existing caller passes
+task exchange-bare, mark async
+  take method, like text
+  take body, like text
+  like exchange
+
+  flex said, served-said(method, body, false, make hash)
+  back exchange-of(said)
+
+# the header `name` in the request `echo`, as `=<value>`, or the
+# empty text when none came. Its head is all before the blank
+# line, each line after the first `<name>: <value>`, the name in
+# any case (the wire's names are not cased)
+task header-line
+  take echo, like text
+  take name, like text
+  like text
+
+  firm end, index-of(echo, '\r\n\r\n')
+
+  case is-below(end, 0)
+    back ''
+
+  flex found, ''
+  flex first, true
+
+  walk split(substring(echo, 0, end), '\r\n')
+    take site, name line
+
+    fork
+      case first
+        save first, false
+      miss
+        firm colon, index-of(line, ':')
+
+        fork test
+          hook test
+            and
+              is-above(colon, 0)
+              is-equal(to-lower-case(trim(substring(line, 0, colon))), read name)
+          hold
+            save found, trim(substring(line, add(colon, 1)))
+            save found, '={found}'
+
+  back found
+
+# the value of the header `name` in the request `echo`, the
+# empty text when none came
+task header-seen
+  take echo, like text
+  take name, like text
+  like text
+
+  flex found, header-line(echo, read name)
+
+  case is-absent(found)
+    back ''
+
+  back substring(found, 1)
+
+# whether the request `echo` held the header `name` at all
+task header-held
+  take echo, like text
+  take name, like text
+  like boolean
+
+  back is-present(header-line(echo, read name))
+
+# the body the request `echo` carried: all after its blank line
+task header-got
+  take echo, like text
+  like text
+
+  firm end, index-of(echo, '\r\n\r\n')
+
+  case is-below(end, 0)
+    back ''
+
+  back substring(echo, add(end, 4))
+
+task one-header
+  like hash
+    like text
+    like text
+
+  flex header, make hash
+
+  header.set('authorization', 'Bearer probe-token')
+  back header
+
+task two-headers
+  like hash
+    like text
+    like text
+
+  flex header, make hash
+
+  header.set('authorization', 'Bearer two')
+  header.set('content-type', 'application/json')
+
+  back header
+
+task no-headers
+  like hash
+    like text
+    like text
+
+  flex header, make hash
+  back header
+
+# 1. a header is sent
+test 'the header reached the server'
+  flex one, exchange-with('POST', '\{"a":1\}', one-header())
+
+  want is-equal(header-seen(one.echo, 'authorization'), 'Bearer probe-token')
+
+test 'the response came back'
+  flex one, exchange-with('POST', '\{"a":1\}', one-header())
+
+  want is-equal(one.status, 200)
+
+# the listener answers the request it read, so the body comes
+# back as it was sent
+test 'the body was sent too'
+  flex one, exchange-with('POST', '\{"a":1\}', one-header())
+
+  want is-equal(header-got(one.echo), '\{"a":1\}')
+
+# 2. several headers
+test 'a second header reached the server'
+  flex two, exchange-with('POST', '\{\}', two-headers())
+
+  want is-equal(header-seen(two.echo, 'content-type'), 'application/json')
+
+# 3. NO headers, which is what every existing caller passes
+test 'no header is sent when none is given'
+  flex bare, exchange-bare('GET', '')
+
+  want is-equal(bare.status, 200)
+  want not(header-held(bare.echo, 'authorization'))
+
+# 4. an empty map behaves as none
+test 'an empty map sends no header'
+  flex empty, exchange-with('GET', '', no-headers())
+
+  want is-equal(empty.status, 200)
+  want not(header-held(empty.echo, 'authorization'))

@@ -58,7 +58,7 @@ Use modern Term bindings and declarative structures everywhere:
 - `suit` declares a type parameter inside `task`, `form`, `mask`, or `rule` signatures.
 - `mark hide` marks a private `form` whose constructor is restricted to its declaring file, and `mark private` marks a private `task`. Place every declaration `mark` before `take` and `like`.
 - Write open constructor calls `make <name>, ...` or stacked `make <name>` over `bind` fields, never parenthesized `make(...)` or `make <name>(...)`.
-- Write `#` comments for documentation instead of `note '...'` statements (leaving `load @term/grammar/text/note` grammar scopes untouched). Always put a blank `#` line between preceding prose and any bulleted or numbered list inside a comment block.
+- Write `#` comments for documentation instead of `note '...'` statements (leaving `load @fate/grammar/text/note` grammar scopes untouched). Always put a blank `#` line between preceding prose and any bulleted or numbered list inside a comment block.
 - Write flat variadic `or` and `and` blocks instead of right-nested staircases:
 
 ```term
@@ -94,7 +94,7 @@ bind probe-url, take url, like text
 | `L056` | `no-escaped-code-blob` | Yes | Converts clean non-interpolated `\n`-escaped multi-line strings into indented `text` or `role term` blocks (skipping `{expr}` interpolations, trailing-whitespace-sensitive lines, and binary escapes) |
 | `L057` | `mark-order` | Yes | Hoists late declaration `mark` children to child `0` while verifying `program-of` milled equivalence and comment attachment |
 | `L058` | `no-parenthesized-make` | Yes | Unwraps `make(...)` and fixes `make <name>(...)` to open `make <name>, ...` or stacked `make` |
-| `L059` | `no-note-comment` | Yes | Converts non-grammar `note '...'` doc statements into `#` comments while leaving `load @term/grammar/text/note` untouched |
+| `L059` | `no-note-comment` | Yes | Converts non-grammar `note '...'` doc statements into `#` comments while leaving `load @fate/grammar/text/note` untouched |
 | `L060` | `dense-statement-run` | No | Warns on `30` or more consecutive non-blank code lines in a `task` or `test` body without inventing arbitrary blank lines |
 | `L061` | `no-crammed-role-block` | Yes | Expands crammed single-line multi-statement `role <lang>` blocks into readable multi-line indented code while preserving exact `{slot}` placeholders |
 | `L062` | `flat-boolean-chain` | Yes | Flattens nested `or` and `and` staircases into flat variadic `or` and `and` blocks while preserving exact left-to-right short-circuit order |

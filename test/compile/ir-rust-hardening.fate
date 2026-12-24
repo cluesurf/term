@@ -1,0 +1,1557 @@
+# IR, optimizer, Perceus, reuse, monomorphization, pruning,
+# main-entry, and Rust backend hardening
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find emit-text
+
+load ../support/running
+  find run-text
+  find ran-program
+
+load ../support/temp
+  find temp-folder
+
+load ../support/judging
+  find read-field
+  find read-at
+
+load ../support/reading
+  find any-with
+
+load @fate/base/list
+  find list
+  find get
+  find contains, name list-contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find contains, name text-contains
+  find index-of
+  find substring
+
+load @fate/base/text/util
+  find join
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find binary-op
+  find assign-op
+  find field-value
+  find number-type
+  find float-type
+  find boolean-type
+  find dynamic-type
+  find expression-type
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/checker-switches
+  find switches-from-env
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/ir/simplifying
+  find simplify
+
+load @fate/compiler/ir/prune
+  find prune-console
+
+load @fate/compiler/ir/monomorphize
+  find monomorphize
+
+load @fate/compiler/ir/reuse
+  find analyze-ast-reuse
+  find ast-reuse-result
+
+load @fate/compiler/ir/perceus
+  find value
+  find inst
+  find perceus
+  find show-inst
+
+load @fate/compiler/ir/egraph-arith
+  find egraph-arith
+
+load @fate/compiler/compile/rust/executor
+  find executor-text
+
+load @fate/compiler/compile/rust/assemble
+  find rust-runtime-crate-source
+
+load @fate/compiler/compile/main-entry
+  find entry-stack-bytes
+  find entry-of
+  find entry-of-program
+  find native-main
+  find native-main-for-program
+
+# ---- shared helpers ----
+
+firm work-directory, temp-folder('term-ir-rust-hardening-')
+
+task empty-span
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+  firm file-name, make some, bind value, 'hardening.term'
+
+  back
+    make span
+      bind file, file-name
+      bind start, origin
+      bind end, origin
+
+task some-roots
+  take names, like list, like text
+  like maybe, like list, like text
+
+  back make some, bind value, names
+
+task no-foreign
+  take given, like statement
+  like boolean
+
+  back false
+
+task parse-and-mill
+  take source-text, like text
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, 'hardening.term'
+        bind text, source-text
+
+  case not(parsed.ok)
+    halt 'parse failed in ir-rust-hardening'
+
+  firm no-role, make none
+  firm built, mint-mill(parsed.tree, 'hardening.term', no-role, false)
+
+  case not(built.ok)
+    halt 'mill failed in ir-rust-hardening'
+
+  back built.program
+
+task parse-resolve-infer
+  take source-text, like text
+  like list, like statement
+
+  firm program, parse-and-mill(source-text)
+  flex no-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+
+  resolve-program(program, 'hardening.term', no-groups, no-scope, no-only)
+
+  firm no-profile, make none
+  flex infer-groups, make hash
+  firm checked
+    infer-program program
+      'hardening.term'
+      false
+      no-only
+      switches-from-env()
+      no-profile
+      infer-groups
+
+  back checked.program
+
+task emit-rust-source
+  take source-text, like text
+  like text
+
+  firm choice
+    make compile-choice
+      bind file, 'hardening.term'
+      bind stdlib, 'rust'
+      bind env, 'rust'
+      bind lean, true
+  firm compiled, compile-text(source-text, choice)
+
+  case not(compiled.ok)
+    halt 'compile failed for rust emission: {join(compiled.messages, '; ')}'
+
+  back emit-text(compiled, 'rust')
+
+task run-node-text
+  take source-text, like text
+  take case-name, like text
+  like text
+
+  firm outcome, run-text(source-text, 'typescript', work-directory, case-name)
+
+  case is-unequal(outcome.state, 'ran')
+    halt 'node run failed ({outcome.stage}): {outcome.reason}'
+
+  back outcome.output
+
+task run-rust-text
+  take source-text, like text
+  take case-name, like text
+  like ran-program
+
+  back run-text(source-text, 'rust', work-directory, case-name)
+
+task shown-perceus
+  take instructions, like list, like inst
+  like text
+
+  flex parts, make list
+  walk instructions
+    take one
+    parts.push(show-inst(one))
+
+  back join(parts, ' | ')
+
+task first-function-return-expression
+  take program, like list, like statement
+  take target-name, like text
+  like maybe, like expression
+
+  walk program
+    take item
+
+    sift item
+      case function
+        case is-equal(name, target-name)
+          walk body
+            take step
+
+            sift step
+              case return
+                back value
+              miss firm ignored, 0
+
+      miss firm ignored, 0
+
+  back make none
+
+task function-body-length
+  take program, like list, like statement
+  take target-name, like text
+  like number
+
+  walk program
+    take item
+
+    sift item
+      case function
+        case is-equal(name, target-name)
+          back body.length
+      miss firm ignored, 0
+
+  back -1
+
+# =========================================================================
+# 1. S1-C1: x * 0 guard preserves side effects, float/NaN, and integer type
+# =========================================================================
+
+test 'S1-C1: multiply by zero preserves side-effecting operand calls'
+  flex source-code
+    role fate
+      form shared-counter
+        mark shared
+        link count, like number
+
+      host state, make shared-counter, bind count, 0
+
+      task bump
+        like number
+
+        save state.count, add(state.count, 1)
+        back 7
+
+      task run
+        like text
+
+        flex zeroed, multiply(bump(), 0)
+        back '\{state.count\}:\{zeroed\}'
+
+  want is-equal(run-node-text(source-code, 's1-c1-side-effect'), '1:0')
+
+test 'S1-C1: float multiply by zero preserves NaN and is not folded by simplifier'
+  flex source-code
+    role fate
+      load @fate/base/json
+        find parse
+        find field-number
+
+      task run
+        like text
+
+        flex zero, field-number(parse('\\\{"z":0\\\}'), 'z')
+        flex nan-value, divide(zero, zero)
+        flex nan-zero, multiply(nan-value, 0.0)
+        flex is-nan, not(is-equal(nan-zero, nan-zero))
+        back '\{is-nan\}'
+
+  want is-equal(run-node-text(source-code, 's1-c1-float-nan'), 'true')
+
+  flex loc, empty-span()
+  flex flt-ty, make some, float-type()
+  flex flt-var
+    make expression.variable
+      bind name, 'x'
+      bind span, loc
+      bind type, flt-ty
+  flex zero-int
+    make expression.integer
+      bind value, 0
+      bind span, loc
+      bind type, make some, number-type()
+  flex flt-mul-zero
+    make expression.binary
+      bind op, make binary-op.times
+      bind left, flt-var
+      bind right, zero-int
+      bind span, loc
+      bind type, flt-ty
+  flex flt-body, make list
+
+  push flt-body
+    make statement.return
+      bind value, make some, flt-mul-zero
+      bind span, loc
+
+  flex flt-program, make list
+
+  push flt-program
+    make statement.function
+      bind name, 'mul-float-zero'
+      bind params, make list
+      bind body, flt-body
+      bind generics, make list
+      bind span, loc
+
+  flex simplified
+    simplify flt-program
+      some-roots(make list, 'mul-float-zero')
+      no-foreign
+  flex stays-binary, false
+
+  sift first-function-return-expression(simplified, 'mul-float-zero')
+    case some
+      take node
+
+      sift node
+        case binary
+          save stays-binary, true
+        miss flex ignored, 0
+
+    case none
+      flex ignored, 0
+
+  want stays-binary
+
+test 'S1-C1: pure integer multiply by zero preserves integer type metadata'
+  flex source-code
+    role fate
+      task zero-out
+        take value, like number
+
+        like number
+
+        back multiply(value, 0)
+  flex inferred, parse-resolve-infer(source-code)
+  flex simplified
+    simplify inferred
+      some-roots(make list, 'zero-out')
+      no-foreign
+  flex returned, first-function-return-expression(simplified, 'zero-out')
+  flex folded-integer-typed, false
+
+  sift returned
+    case some
+      take node
+
+      sift node
+        case integer
+          case is-equal(value, 0)
+            sift expression-type(node)
+              case some
+                take known
+
+                sift known
+                  case number
+                    save folded-integer-typed, true
+                  miss flex ignored, 0
+
+              case none
+                flex ignored, 0
+
+        miss flex ignored, 0
+
+    case none
+      flex ignored, 0
+
+  want folded-integer-typed
+
+# =========================================================================
+# 2. S1-C2: expression/record.positional preserved across all simplifier passes
+# =========================================================================
+
+test 'S1-C2: dead positional record constructor preserves side effects and match splicing'
+  flex source-code
+    role fate
+      form shared-counter
+        mark shared
+        link count, like number
+
+      host state, make shared-counter, bind count, 0
+
+      form wrapper
+        case box
+          link payload, like number
+        case empty
+
+      task make-payload
+        like number
+
+        save state.count, add(state.count, 1)
+        back 42
+
+      task run
+        like text
+
+        flex unused, make box, make-payload()
+        flex active, make box, make-payload()
+        flex answer, 0
+        sift active
+          case box
+            save answer, payload
+          case empty
+            save answer, -1
+        back '\{state.count\}:\{answer\}'
+
+  want is-equal(run-node-text(source-code, 's1-c2-positional'), '2:42')
+
+test 'S1-C2: local used only in expression/record.positional is not dropped as dead'
+  flex loc, empty-span()
+  flex local-expr
+    make expression.variable
+      bind name, 'kept-value'
+      bind span, loc
+      bind type, make some, number-type()
+  flex positional-args, make list
+
+  positional-args.push(local-expr)
+
+  flex record-expr
+    make expression.record
+      bind name, 'box'
+      bind fields, make list
+      bind positional, positional-args
+      bind span, loc
+  flex init-expr
+    make expression.integer
+      bind value, 99
+      bind span, loc
+      bind type, make some, number-type()
+  flex body-statements, make list
+
+  push body-statements
+    make statement.let
+      bind name, 'kept-value'
+      bind init, init-expr
+      bind mutable, false
+      bind span, loc
+      bind type, make some, number-type()
+  push body-statements
+    make statement.return
+      bind value, make some, record-expr
+      bind span, loc
+
+  flex program, make list
+
+  push program
+    make statement.function
+      bind name, 'build-box'
+      bind params, make list
+      bind body, body-statements
+      bind generics, make list
+      bind span, loc
+
+  flex simplified
+    simplify program
+      some-roots(make list, 'build-box')
+      no-foreign
+  flex returned, first-function-return-expression(simplified, 'build-box')
+  flex kept-positional-99, false
+
+  sift returned
+    case some
+      take node
+
+      sift node
+        case record
+          case is-equal(positional.length, 1)
+            sift positional.get(0)
+              case integer
+                case is-equal(value, 99)
+                  save kept-positional-99, true
+              miss flex ignored, 0
+
+        miss flex ignored, 0
+
+    case none
+      flex ignored, 0
+
+  want kept-positional-99
+
+# =========================================================================
+# 3. S1-C3: Copy propagation and substitution respect globals, shadowing,
+#           closures, and match arm implicit bindings
+# =========================================================================
+
+test 'S1-C3: copy propagation never aliases mutable module globals across calls'
+  flex loc, empty-span()
+  flex int-ty, make some, number-type()
+  flex global-init
+    make expression.integer
+      bind value, 1
+      bind span, loc
+      bind type, int-ty
+  flex global-var
+    make expression.variable
+      bind name, 'global-counter'
+      bind span, loc
+      bind type, int-ty
+  flex snap-var
+    make expression.variable
+      bind name, 'snapshot'
+      bind span, loc
+      bind type, int-ty
+  flex ninety-nine
+    make expression.integer
+      bind value, 99
+      bind span, loc
+      bind type, int-ty
+  flex bump-body, make list
+
+  push bump-body
+    make statement.assign
+      bind target, global-var
+      bind op, make assign-op.set
+      bind value, ninety-nine
+      bind span, loc
+
+  flex bump-callee
+    make expression.variable
+      bind name, 'bump-counter'
+      bind span, loc
+  flex bump-call
+    make expression.call
+      bind callee, bump-callee
+      bind args, make list
+      bind span, loc
+  flex run-body, make list
+
+  push run-body
+    make statement.let
+      bind name, 'snapshot'
+      bind init, global-var
+      bind mutable, false
+      bind span, loc
+      bind type, int-ty
+  push run-body
+    make statement.expression
+      bind expr, bump-call
+      bind span, loc
+  push run-body
+    make statement.return
+      bind value, make some, snap-var
+      bind span, loc
+
+  flex program, make list
+
+  push program
+    make statement.let
+      bind name, 'global-counter'
+      bind init, global-init
+      bind mutable, true
+      bind span, loc
+      bind type, int-ty
+  push program
+    make statement.function
+      bind name, 'bump-counter'
+      bind params, make list
+      bind body, bump-body
+      bind generics, make list
+      bind span, loc
+  push program
+    make statement.function
+      bind name, 'run'
+      bind params, make list
+      bind body, run-body
+      bind generics, make list
+      bind span, loc
+
+  flex simplified
+    simplify program
+      some-roots(make list, 'run')
+      no-foreign
+  flex kept-snapshot, false
+
+  sift first-function-return-expression(simplified, 'run')
+    case some
+      take node
+
+      sift node
+        case variable
+          save kept-snapshot, is-equal(name, 'snapshot')
+        miss flex ignored, 0
+
+    case none
+      flex ignored, 0
+
+  want kept-snapshot
+
+test 'S1-C3: shadowing let invalidates prior copies of the shadowed binding'
+  flex source-code
+    role fate
+      task pick
+        take input, like number
+
+        like number
+
+        flex x, input
+        flex y, x
+        save x, 10
+        back y
+
+      task run
+        like text
+
+        back '\{pick(5)\}'
+
+  want is-equal(run-node-text(source-code, 's1-c3-shadow-let'), '5')
+
+test 'S1-C3: closure parameter shadowing does not capture substituted outer copy'
+  flex source-code
+    role fate
+      task read-outer
+        take input, like number
+
+        like number
+
+        flex x, input
+        flex y, x
+        flex reader
+          task
+            take x, like number
+            like number
+            back add(y, x)
+        back reader(100)
+
+      task run
+        like text
+
+        back '\{read-outer(7)\}'
+
+  want is-equal(run-node-text(source-code, 's1-c3-closure-shadow'), '107')
+
+# =========================================================================
+# 4. S1-C4: Trapping ops purity, BigInt precision past 2^53, typed == true
+# =========================================================================
+
+test 'S1-C4: integers past 2^53 are never folded equal by constant folding'
+  flex source-code
+    role fate
+      task compare-large
+        like boolean
+
+        back is-equal(9007199254740992, 9007199254740993)
+  flex inferred, parse-resolve-infer(source-code)
+  flex simplified
+    simplify inferred
+      some-roots(make list, 'compare-large')
+      no-foreign
+  flex returned, first-function-return-expression(simplified, 'compare-large')
+  flex folded-to-true, false
+
+  sift returned
+    case some
+      take node
+
+      sift node
+        case boolean
+          case value
+            save folded-to-true, true
+        miss flex ignored, 0
+
+    case none
+      flex ignored, 0
+
+  want not(folded-to-true)
+
+test 'S1-C4: trapping division is not eliminated as a dead pure binding'
+  flex source-code
+    role fate
+      task divide-trap
+        take x, like number
+
+        like number
+
+        flex unused-quotient, divide(x, 0)
+        back 1
+  flex inferred, parse-resolve-infer(source-code)
+  flex simplified
+    simplify inferred
+      some-roots(make list, 'divide-trap')
+      no-foreign
+
+  want is-minimum(function-body-length(simplified, 'divide-trap'), 2)
+
+test 'S1-C4: x == true does not collapse to x unless x is proven boolean'
+  flex loc, empty-span()
+  flex dynamic-var
+    make expression.variable
+      bind name, 'value'
+      bind span, loc
+      bind type, make some, dynamic-type()
+  flex bool-var
+    make expression.variable
+      bind name, 'flag'
+      bind span, loc
+      bind type, make some, boolean-type()
+  flex true-lit
+    make expression.boolean
+      bind value, true
+      bind span, loc
+      bind type, make some, boolean-type()
+  flex dyn-eq
+    make expression.binary
+      bind op, make binary-op.equal
+      bind left, dynamic-var
+      bind right, true-lit
+      bind span, loc
+      bind type, make some, boolean-type()
+  flex bool-eq
+    make expression.binary
+      bind op, make binary-op.equal
+      bind left, bool-var
+      bind right, true-lit
+      bind span, loc
+      bind type, make some, boolean-type()
+  flex dyn-body, make list
+
+  push dyn-body
+    make statement.return
+      bind value, make some, dyn-eq
+      bind span, loc
+
+  flex bool-body, make list
+
+  push bool-body
+    make statement.return
+      bind value, make some, bool-eq
+      bind span, loc
+
+  flex program, make list
+
+  push program
+    make statement.function
+      bind name, 'check-dynamic'
+      bind params, make list
+      bind body, dyn-body
+      bind generics, make list
+      bind span, loc
+  push program
+    make statement.function
+      bind name, 'check-boolean'
+      bind params, make list
+      bind body, bool-body
+      bind generics, make list
+      bind span, loc
+
+  flex roots, make list
+
+  roots.push('check-dynamic')
+  roots.push('check-boolean')
+
+  flex simplified, simplify(program, some-roots(roots), no-foreign)
+  flex dyn-stays-binary, false
+
+  sift first-function-return-expression(simplified, 'check-dynamic')
+    case some
+      take node
+
+      sift node
+        case binary
+          save dyn-stays-binary, true
+        miss flex ignored, 0
+
+    case none
+      flex ignored, 0
+
+  flex bool-folds-to-var, false
+
+  sift first-function-return-expression(simplified, 'check-boolean')
+    case some
+      take node
+
+      sift node
+        case variable
+          save bool-folds-to-var, is-equal(name, 'flag')
+        miss flex ignored, 0
+
+    case none
+      flex ignored, 0
+
+  want dyn-stays-binary
+  want bool-folds-to-var
+
+# =========================================================================
+# 5. S1-C5: Monomorphization encodes recursive named.args and substitutes them
+# =========================================================================
+
+test 'S1-C5: monomorphize keeps distinct specializations for generic wrappers'
+  flex source-code
+    role fate
+      form box
+        head item
+        link value, like item
+
+      task keep-box
+        head t
+        take value, like t
+
+        like t
+
+        back value
+
+      task unwrap-box
+        head inner
+        take target, like box
+          head inner
+
+        like inner
+
+        back target.value
+
+      task run-number
+        like number
+
+        flex boxed, make box, bind value, 42
+        flex kept, keep-box(boxed)
+        back unwrap-box(kept)
+
+      task run-text
+        like text
+
+        flex boxed, make box, bind value, 'ok'
+        flex kept, keep-box(boxed)
+        back unwrap-box(kept)
+  flex inferred, parse-resolve-infer(source-code)
+  flex specialized, monomorphize(inferred)
+  flex keep-num-name, ''
+  flex keep-str-name, ''
+  flex unwrap-num-resolved, false
+  flex unwrap-str-resolved, false
+
+  walk specialized
+    take item
+
+    sift item
+      case function
+        fork test, text-contains(name, 'keep-box__box')
+          hold
+            fork test, text-contains(name, 'number')
+              hold
+                save keep-num-name, name
+
+            fork test, text-contains(name, 'string')
+              hold
+                save keep-str-name, name
+
+        case is-equal(name, 'unwrap-box__number')
+          case is-above(params.length, 0)
+            sift params.get(0).type
+              case some
+                take param-type
+
+                sift param-type
+                  case named
+                    case is-above(args.length, 0)
+                      sift args.get(0)
+                        case number
+                          save unwrap-num-resolved, true
+                        miss flex ignored, 0
+
+                  miss flex ignored, 0
+
+              case none
+                flex ignored, 0
+
+        case is-equal(name, 'unwrap-box__string')
+          case is-above(params.length, 0)
+            sift params.get(0).type
+              case some
+                take param-type
+
+                sift param-type
+                  case named
+                    case is-above(args.length, 0)
+                      sift args.get(0)
+                        case string
+                          save unwrap-str-resolved, true
+                        miss flex ignored, 0
+
+                  miss flex ignored, 0
+
+              case none
+                flex ignored, 0
+
+      miss flex ignored, 0
+
+  want is-present(keep-num-name)
+  want is-present(keep-str-name)
+  want is-unequal(keep-num-name, keep-str-name)
+  want unwrap-num-resolved
+  want unwrap-str-resolved
+
+# =========================================================================
+# 6. S1-C6: prune-console tracks lexical scopes so shadowed locals keep globals
+# =========================================================================
+
+test 'S1-C6: prune-console retains top-level helper when caller shadows its name'
+  flex source-code
+    role fate
+      task helper
+        take n, like number
+
+        like number
+
+        back add(n, 1)
+
+      task dead-helper
+        like number
+
+        back 9
+
+      task entry
+        like number
+
+        flex helper, helper(10)
+        back helper
+  flex program, parse-and-mill(source-code)
+  flex kept
+    prune-console program, make list, 'entry'
+
+  want any-with(kept, 'name', 'entry')
+  want any-with(kept, 'name', 'helper')
+  want not(any-with(kept, 'name', 'dead-helper'))
+
+# =========================================================================
+# 7. S1-C7: Rust parallel walk uses monotonic AtomicU64 gen key + panic unwind
+# =========================================================================
+
+test 'S1-C7: Rust parallel walk avoids pointer-ABA cache key and propagates panics'
+  flex source-code
+    role fate
+      load @fate/base/list
+        find list
+        find push
+
+      task run
+        like number
+
+        flex scale, 3
+        flex items, make list
+        flex output, make list
+        push(items, 1)
+        push(items, 2)
+        push(output, 0)
+        push(output, 0)
+        walk items, mark parallel
+          take item
+          take at
+          save output.\{at\}, multiply(item, scale)
+        back output.length
+  flex rust-code, emit-rust-source(source-code)
+
+  want text-contains(rust-code, '__TERM_PARALLEL_GEN')
+  want text-contains(rust-code, '__cap_gen: u64')
+  want not(text-contains(rust-code, '__cap_bytes.as_ptr()'))
+  want text-contains(rust-code, 'std::panic::resume_unwind(payload)')
+  want not(text-contains(rust-code, 'let _ = handle.join();'))
+
+# =========================================================================
+# 8. S1-C8: Rust async executor per-thread wake ring, poison check, kqueue & Windows
+# =========================================================================
+
+test 'S1-C8: Rust executor uses per-thread wake ring, checks poison and kevent, supports non-unix'
+  flex executor, executor-text()
+
+  want text-contains(executor, '__TERM_LOCAL_RING')
+  want not(text-contains(executor, 'static __TERM_RING: std::sync::OnceLock'))
+  want text-contains(executor, 'term worker pool mutex poisoned')
+  want text-contains(executor, 'if answer < 0')
+  want text-contains(executor, 'if removed >= 0')
+  want text-contains(executor, '#[cfg(not(unix))]')
+  want text-contains(executor, '__TERM_LOCAL_SIGNAL')
+  want not(text-contains(executor, 'unimplemented!'))
+
+# =========================================================================
+# 9. S1-C9 + Beautiful Codegen: 0-instance traits, concrete params, PascalCase generics
+# =========================================================================
+
+test 'S1-C9: zero-instance mask emits full trait methods and preserves concrete parameter types'
+  flex source-code
+    role fate
+      mask scaler
+        task scale-by
+          take self
+          take factor, like number
+
+          like number
+
+      task run
+        like number
+
+        back 1
+  flex rust-code, emit-rust-source(source-code)
+
+  want text-contains(rust-code, 'trait Scaler')
+  want text-contains(rust-code, 'fn scale_by(self, arg1: i64) -> i64;')
+  want not(text-contains(rust-code, 'arg1: Self'))
+
+test 'S1-C9: multi-letter generic forms use PascalCase, omit unused TermHash lets, and compile under rustc'
+  flex source-code
+    role fate
+      form pair
+        head left
+        head right
+        link first, like left
+        link second, like right
+
+      task swap-pair
+        head left
+        head right
+        take input, like pair
+          head left
+          head right
+
+        like pair
+          head right
+          head left
+
+        back
+          make pair
+            bind first, input.second
+            bind second, input.first
+
+      task run
+        like text
+
+        flex initial
+          make pair
+            bind first, 10
+            bind second, 'ten'
+        flex swapped, swap-pair(initial)
+        back '\{swapped.first\}:\{swapped.second\}'
+  flex rust-code, emit-rust-source(source-code)
+
+  want text-contains(rust-code, 'struct Pair<Left, Right>')
+  want not(text-contains(rust-code, '<LEFT, RIGHT>'))
+  want not(text-contains(rust-code, 'PhantomData<LEFT>'))
+  want not(text-contains(rust-code, 'PhantomData<RIGHT>'))
+
+  flex ran, run-rust-text(source-code, 's1-c9-pascal-generics')
+
+  case is-equal(ran.state, 'skipped')
+    skip ran.reason
+
+  want is-equal(ran.state, 'ran')
+  want is-equal(ran.output, 'ten:10')
+
+# =========================================================================
+# 10. S1-C10 + S1-m1: Reuse generic/nested/collection safety & Perceus double-read
+# =========================================================================
+
+test 'S1-C10: ir/reuse tracks multi-letter generics and nested function outer captures'
+  flex source-code
+    role fate
+      form node
+        case leaf
+        case link-node
+          link value, like number
+          link next, like node
+
+      task dup-generic
+        head item
+        take value, like item
+
+        like item
+
+        flex first, value
+        flex second, value
+        back first
+
+      task outer-capture
+        take root, like node
+
+        like number
+
+        flex reader
+          task
+            like node
+            back root
+        flex first, reader()
+        flex second, reader()
+        sift first
+          case leaf
+            back 0
+          case link-node
+            sift second
+              case leaf
+                back value
+              case link-node
+                back value
+  flex inferred, parse-resolve-infer(source-code)
+  flex analysis, analyze-ast-reuse(inferred)
+
+  want list-contains(analysis.aliased, 'node')
+
+test 'S1-C10 + S1-m1: Perceus duplicates straight-line double-read and drops shadowed overwrites'
+  flex double-read, make list
+
+  push double-read
+    make inst.let
+      bind name, 'pair'
+      bind value
+        make value.make
+          bind ctor, 'Pair'
+          bind args, make list, 'x', 'x'
+          bind reuse, ''
+  push double-read, make inst.return, bind name, 'pair'
+
+  flex double-out
+    shown-perceus
+      perceus
+        make list, 'x'
+        double-read
+
+  want text-contains(double-out, 'dup x')
+
+  flex shadow-overwrite, make list
+
+  push shadow-overwrite
+    make inst.let
+      bind name, 'slot'
+      bind value
+        make value.make
+          bind ctor, 'Box1'
+          bind args, make list, 'a'
+          bind reuse, ''
+  push shadow-overwrite
+    make inst.let
+      bind name, 'slot'
+      bind value
+        make value.make
+          bind ctor, 'Box2'
+          bind args, make list, 'a', 'b'
+          bind reuse, ''
+  push shadow-overwrite, make inst.return, bind name, 'slot'
+
+  flex shadow-out
+    shown-perceus
+      perceus
+        make list, 'a', 'b'
+        shadow-overwrite
+
+  want text-contains(shadow-out, 'drop slot')
+  want not(text-contains(shadow-out, 'reuse slot'))
+
+# =========================================================================
+# 11. S1-M1, S1-M2, S1-M3, S1-M4, S3-C1, S6-M3
+# =========================================================================
+
+test 'S1-M1: Rust local-spare rewriting skips functions containing closures and compiles cleanly'
+  flex source-code
+    role fate
+      form tree
+        case leaf
+        case branch
+          link value, like number
+          link next, like tree
+
+      task apply-twice
+        take transform
+          like task
+            take x, like number
+            like number
+        take value, like number
+
+        like number
+
+        back transform(transform(value))
+
+      task bump-tree
+        take node, like tree
+        take delta, like number
+
+        like tree
+
+        flex add-delta
+          task
+            take x, like number
+            like number
+            back add(x, delta)
+        sift node
+          case leaf
+            back make leaf
+          case branch
+            back
+              make branch
+                bind value, apply-twice(add-delta, value)
+                bind next, next
+
+      task run
+        like number
+
+        flex root
+          make branch
+            bind value, 5
+            bind next, make leaf
+        flex updated, bump-tree(root, 7)
+        sift updated
+          case leaf
+            back 0
+          case branch
+            back value
+  flex rust-code, emit-rust-source(source-code)
+  flex bump-start, index-of(rust-code, 'fn bump_tree(')
+  flex run-start, index-of(rust-code, 'fn run(')
+
+  want is-minimum(bump-start, 0)
+  want is-above(run-start, bump-start)
+
+  flex bump-body, substring(rust-code, bump-start, run-start)
+
+  want not(text-contains(bump-body, 'term_open_local_tree'))
+  want not(text-contains(bump-body, '__spare_tree'))
+
+  flex ran, run-rust-text(source-code, 's1-m1-closure-spare')
+
+  case is-equal(ran.state, 'skipped')
+    skip ran.reason
+
+  want is-equal(ran.state, 'ran')
+  want is-equal(ran.output, '19')
+
+test 'S1-M2: Rust TermMap uses OS-seeded RandomState and safe RefCell TermHash'
+  flex source-code
+    role fate
+      load @fate/base/hash
+        find hash
+
+      task run
+        like number
+
+        flex table, make hash
+        table.set('alpha', 1)
+        back table.get('alpha')
+  flex rust-code, emit-rust-source(source-code)
+
+  want text-contains(rust-code, 'std::collections::hash_map::RandomState')
+  want not(text-contains(rust-code, 'BuildHasherDefault<FxHasher>'))
+  want text-contains(rust-code, 'self.try_borrow()')
+  want text-contains(rust-code, 'std::ptr::eq(self, other)')
+
+test 'S1-M3: Rust mixed int-float comparison is exact above 2^53 and string formatting uses term_number'
+  flex source-code
+    role fate
+      load @fate/base/json
+        find parse
+        find field-number
+
+      task run
+        like text
+
+        flex big-integer, 9007199254740993
+        flex near-float, field-number(parse('\\\{"n":9007199254740992\\\}'), 'n')
+        flex equal-result, is-equal(near-float, big-integer)
+        flex above-result, is-above(big-integer, near-float)
+        flex exact-equal, is-equal(near-float, 9007199254740992)
+        flex ratio, field-number(parse('\\\{"r":1.5\\\}'), 'r')
+        flex label, 'ratio=\{ratio\}'
+        back '\{equal-result\}:\{above-result\}:\{exact-equal\}:\{label\}'
+  flex rust-code, emit-rust-source(source-code)
+
+  want text-contains(rust-code, 'term_eq_int_float')
+  want text-contains(rust-code, 'term_cmp_int_float')
+  want text-contains(rust-code, 'term_number(')
+
+  flex ran, run-rust-text(source-code, 's1-m3-int-float-exact')
+
+  case is-equal(ran.state, 'skipped')
+    skip ran.reason
+
+  want is-equal(ran.state, 'ran')
+  want is-equal(ran.output, 'false:true:true:ratio=1.5')
+
+test 'S1-M4: egraph-arith preserves type metadata and refuses compound or indexed cancellation'
+  flex loc, empty-span()
+  flex int-ty, make some, number-type()
+  flex var-a
+    make expression.variable
+      bind name, 'a'
+      bind span, loc
+      bind type, int-ty
+  flex var-b
+    make expression.variable
+      bind name, 'b'
+      bind span, loc
+      bind type, int-ty
+  flex simple-cancel
+    make expression.binary
+      bind op, make binary-op.minus
+      bind left, var-a
+      bind right, var-a
+      bind span, loc
+      bind type, int-ty
+  flex reduced-simple, egraph-arith(simple-cancel)
+  flex simple-typed-zero, false
+
+  sift reduced-simple
+    case integer
+      case is-equal(value, 0)
+        sift expression-type(reduced-simple)
+          case some
+            take known
+
+            sift known
+              case number
+                save simple-typed-zero, true
+              miss flex ignored, 0
+
+          case none
+            flex ignored, 0
+
+    miss flex ignored, 0
+
+  want simple-typed-zero
+
+  flex sum-ab
+    make expression.binary
+      bind op, make binary-op.plus
+      bind left, var-a
+      bind right, var-b
+      bind span, loc
+      bind type, int-ty
+  flex compound-cancel
+    make expression.binary
+      bind op, make binary-op.minus
+      bind left, sum-ab
+      bind right, sum-ab
+      bind span, loc
+      bind type, int-ty
+  flex reduced-compound, egraph-arith(compound-cancel)
+  flex compound-kept, false
+
+  sift reduced-compound
+    case binary
+      save compound-kept, true
+    miss flex ignored, 0
+
+  want compound-kept
+
+  flex arr-var
+    make expression.variable
+      bind name, 'items'
+      bind span, loc
+  flex idx-i-var
+    make expression.variable
+      bind name, 'i'
+      bind span, loc
+      bind type, int-ty
+  flex idx-j-var
+    make expression.variable
+      bind name, 'j'
+      bind span, loc
+      bind type, int-ty
+  flex idx-i
+    make expression.member
+      bind target, arr-var
+      bind name, 'i'
+      bind index, make some, idx-i-var
+      bind span, loc
+      bind type, int-ty
+  flex idx-j
+    make expression.member
+      bind target, arr-var
+      bind name, 'j'
+      bind index, make some, idx-j-var
+      bind span, loc
+      bind type, int-ty
+  flex indexed-sub
+    make expression.binary
+      bind op, make binary-op.minus
+      bind left, idx-i
+      bind right, idx-j
+      bind span, loc
+      bind type, int-ty
+  flex reduced-indexed, egraph-arith(indexed-sub)
+  flex indexed-kept, false
+
+  sift reduced-indexed
+    case binary
+      save indexed-kept, true
+    miss flex ignored, 0
+
+  want indexed-kept
+
+test 'S1-M4 + S3-C1 + S6-M3: main-entry uses 16 MiB stack, Sendable Swift box, clean console fast-path, and AST/comment-safe detection'
+  want is-equal(entry-stack-bytes(), 16777216)
+
+  flex rust-emitted
+    role rust
+      // fn run() -> () {}
+      fn run() -> String { "hi".to_string() }
+  flex rust-main, native-main('rust', rust-emitted, 'run', true)
+
+  want text-contains(rust-main, 'stack_size(16777216)')
+  want not(text-contains(rust-main, '.unwrap().join()'))
+  want text-contains(rust-main, 'fn __term_entry_run()')
+
+  flex user-console-with-hook
+    role rust
+      fn before_console() {}
+      fn run() { console_decide("mytool", "1.2.3"); }
+  flex hooked-main, native-main('rust', user-console-with-hook, 'run', true)
+
+  want not(text-contains(hooked-main, 'TERM_NEED_SWITCH'))
+  want not(text-contains(hooked-main, 'deck.term'))
+  want not(text-contains(hooked-main, 'need @fate/code'))
+
+  flex plain-console
+    role rust
+      fn run() { console_decide("mytool", "1.2.3"); }
+  flex plain-main, native-main('rust', plain-console, 'run', true)
+
+  want text-contains(plain-main, '"--version"')
+  want text-contains(plain-main, '1.2.3')
+
+  flex swift-emitted
+    role swift
+      func run() -> String { return "hi" }
+  flex swift-main, native-main('swift', swift-emitted, 'run', true)
+
+  want text-contains(swift-main, '@unchecked Sendable')
+  want text-contains(swift-main, 'NSLock()')
+  want text-contains(swift-main, 'stackSize = 16777216')
+  want not(text-contains(swift-main, 'var __termAnswer'))
+
+  flex comment-only-entry
+    role rust
+      // fn run() {}
+      let fake = "fn run() {}";
+  flex none-name, make none
+  flex comment-entry-absent, false
+
+  sift entry-of('rust', comment-only-entry, none-name)
+    case some
+      save comment-entry-absent, false
+    case none
+      save comment-entry-absent, true
+
+  want comment-entry-absent
+
+  flex ast-source
+    role fate
+      task run
+        like text
+
+        back 'ok'
+  flex ast-program, parse-and-mill(ast-source)
+  flex ast-entry-found, false
+
+  sift entry-of-program('rust', ast-program, none-name)
+    case some
+      take found-name
+      save ast-entry-found, is-equal(found-name, 'run')
+    case none
+      flex ignored, 0
+
+  want ast-entry-found
+
+  flex ast-main, native-main-for-program('rust', ast-program, rust-emitted, 'run', true)
+
+  want text-contains(ast-main, 'format!("{}"')
+
+# =========================================================================
+# Round-2 Staff Panel A (Seat 1) Rust & IR Hardening Regressions
+# =========================================================================
+
+test 'R2-S1: Rust runtime crate removes unsafe impl Send on __TermUnwind and encapsulates TermKeyInner'
+  flex runtime-source, rust-runtime-crate-source()
+
+  want not(text-contains(runtime-source, 'unsafe impl Send for __TermUnwind'))
+  want text-contains(runtime-source, 'pub struct TermSendRaised')
+  want
+    text-contains(runtime-source, 'pub struct __TermUnwind(pub TermSendRaised)')
+  want text-contains(runtime-source, 'enum TermKeyInner')
+  want text-contains(runtime-source, 'pub struct TermKey(TermKeyInner)')
+  want not(text-contains(runtime-source, 'pub enum TermKey'))
+
+test 'R2-S1: Rust executor restores __TERM_CATCHING via Drop guard in spawn and step'
+  flex executor-source, executor-text()
+
+  want text-contains(executor-source, 'struct __TermCatchGuard(bool)')
+  want text-contains(executor-source, 'impl Drop for __TermCatchGuard')
+  want text-contains(executor-source, 'let _catch_guard = __TermCatchGuard')
+
+test 'R2-S1: Rust parallel walk commit guards slot index bounds with term_defect_at'
+  flex source-code
+    role fate
+      task bump-one
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task fill-parallel
+        take items, like list, like number
+        like list, like number
+
+        flex out, make list(0, 0)
+        walk items, mark parallel
+          take item
+          take idx
+          save out.\{idx\}, bump-one(item)
+        back out
+  flex emitted, emit-rust-source(source-code)
+
+  want text-contains(emitted, 'if __p_at < __p_target.len()')
+  want text-contains(emitted, 'term_defect_at(')
+  want text-contains(emitted, '"a list write at"')

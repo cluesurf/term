@@ -1,0 +1,747 @@
+# Shared pure-Term binary primitives for the 4-format suite
+# (`term/slab`, `term/rack`, `term/beam`, `term/roll`):
+#   - Exact portable 64-bit unsigned arithmetic (`word-64` = low/high u32)
+#   - ZigZag64 bijective signed-to-unsigned codec (explicit unsigned shifts)
+#   - XXH64(seed=0) via `@fate/base/zstd` returning exact `word-64`
+#   - Canonical ULEB128 encode/decode (<= 5 bytes, rejects overlongs)
+#   - Normative 32-byte Split-Block XXH64 Kirsch-Mitzenmacher Bloom filter
+#   - Big-endian 8/16-byte sortable key encoding via `lace, mark bytes`
+#   - Safe non-bitwise alignment & single-frame RFC 8878 Zstd guard
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find allocate
+  find byte-at-or
+  find bytes
+  find concat
+  find from-byte-list
+  find from-hex
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u32-le
+  find write-u8
+
+load @fate/base/list
+  find list
+
+load @fate/base/zstd
+  find unzstd-within
+  find xxhash-64
+  find zstd
+
+# Portable exact 64-bit unsigned integer represented as two u32 halves.
+form word-64
+  link high, like number
+  link low, like number
+
+# Decoded canonical ULEB128 value with next cursor position and status.
+form uleb128-decode-result
+  link valid, like boolean
+  link value, like number
+  link next-offset, like number
+  link message, like text
+
+# Split-Block 32-byte XXH64 Bloom filter.
+form split-block-bloom
+  link hash-count, like number
+  link blocks, like bytes
+
+# Bounded Zstd decompression result (fail-closed, zero uncaught panics on framing errors).
+form zstd-checked-result
+  link valid, like boolean
+  link payload, like bytes
+  link message, like text
+
+# Declarative `lace, mark bytes` emitters for portable 64-bit words & big-endian keys.
+lace word-64-le-bytes, mark bytes
+  take high, like number
+  take low, like number
+
+  u32-le low
+  u32-le high
+
+lace be-key-8-bytes, mark bytes
+  take high, like number
+  take low, like number
+
+  u32-be high
+  u32-be low
+
+lace be-key-16-bytes, mark bytes
+  take high-upper, like number
+  take high-lower, like number
+  take low-upper, like number
+  take low-lower, like number
+
+  u32-be high-upper
+  u32-be high-lower
+  u32-be low-upper
+  u32-be low-lower
+
+# Mask a number cleanly into unsigned 32-bit range [0, 4294967295].
+task mask-u32
+  take value, like number
+  like number
+
+  back bitwise-and(value, 4294967295)
+
+# Construct a normalized `word-64` from `(high, low)` u32 halves.
+task make-word-64
+  take high, like number
+  take low, like number
+  like word-64
+
+  back
+    make word-64
+      bind high, mask-u32(high)
+      bind low, mask-u32(low)
+
+# Construct a `word-64` from a non-negative safe integer (< 2^53).
+task word-64-from-number
+  take value, like number
+  like word-64
+
+  firm high-part, divide(value, 4294967296)
+  firm low-part, subtract(value, multiply(high-part, 4294967296))
+
+  back make-word-64(high-part, low-part)
+
+# Convert a `word-64` to a safe integer when `value <= 2^53 - 1`, else return -1.
+task word-64-to-safe-number
+  take value, like word-64
+  like number
+
+  # 2^53 - 1 has high = 2097151 (0x1FFFFF), low = 4294967295 (0xFFFFFFFF).
+  case is-above(value.high, 2097151)
+    back -1
+
+  back add(multiply(value.high, 4294967296), value.low)
+
+# Exact equality of two `word-64` values.
+task word-64-equal
+  take left, like word-64
+  take right, like word-64
+  like boolean
+
+  back and(is-equal(left.high, right.high), is-equal(left.low, right.low))
+
+# Exact unsigned comparison of two `word-64` values (-1, 0, +1).
+task word-64-compare
+  take left, like word-64
+  take right, like word-64
+  like number
+
+  fork
+    case is-below(left.high, right.high)
+      back -1
+    case is-above(left.high, right.high)
+      back 1
+    case is-below(left.low, right.low)
+      back -1
+    case is-above(left.low, right.low)
+      back 1
+    miss
+      back 0
+
+# Wrapping 64-bit unsigned addition (`mod 2^64`).
+task word-64-add
+  take left, like word-64
+  take right, like word-64
+  like word-64
+
+  firm low-sum, add(left.low, right.low)
+  flex carry, 0
+
+  case is-minimum(low-sum, 4294967296)
+    save carry, 1
+
+  firm low-part, mask-u32(low-sum)
+  firm high-sum, add(add(left.high, right.high), carry)
+  firm high-part, mask-u32(high-sum)
+
+  back make-word-64(high-part, low-part)
+
+# Wrapping 64-bit unsigned subtraction (`mod 2^64`).
+task word-64-subtract
+  take left, like word-64
+  take right, like word-64
+  like word-64
+
+  flex borrow, 0
+  flex low-diff, subtract(left.low, right.low)
+
+  case is-below(low-diff, 0)
+    save borrow, 1
+    save low-diff, add(low-diff, 4294967296)
+
+  flex high-diff, subtract(subtract(left.high, right.high), borrow)
+
+  case is-below(high-diff, 0)
+    save high-diff, add(high-diff, 4294967296)
+
+  back make-word-64(high-diff, low-diff)
+
+# Bitwise XOR of two `word-64` values.
+task word-64-xor
+  take left, like word-64
+  take right, like word-64
+  like word-64
+
+  back
+    make-word-64
+      bitwise-exclusive-or(left.high, right.high)
+      bitwise-exclusive-or(left.low, right.low)
+
+# Exact 64-bit unsigned left shift by 1 bit.
+task word-64-shift-left-one
+  take value, like word-64
+  like word-64
+
+  firm carry-bit, unsigned-shift-right(value.low, 31)
+  firm next-low, mask-u32(shift-left(value.low, 1))
+  firm next-high, mask-u32(bitwise-or(shift-left(value.high, 1), carry-bit))
+
+  back make-word-64(next-high, next-low)
+
+# Exact 64-bit unsigned logical right shift by 1 bit.
+task word-64-shift-right-one
+  take value, like word-64
+  like word-64
+
+  firm borrow-bit, shift-left(bitwise-and(value.high, 1), 31)
+  firm next-high, unsigned-shift-right(value.high, 1)
+  firm next-low, mask-u32(bitwise-or(unsigned-shift-right(value.low, 1), borrow-bit))
+
+  back make-word-64(next-high, next-low)
+
+# Normative ZigZag64 using explicit unsigned logical right shift:
+# `zigzag64(u) = (u << 1) ^ (0u64.wrapping_sub(u >> 63))`.
+task zigzag-encode-64
+  take value, like word-64
+  like word-64
+
+  firm shifted, word-64-shift-left-one(value)
+  firm sign-bit, unsigned-shift-right(value.high, 31)
+  flex mask, make-word-64(0, 0)
+
+  case is-equal(sign-bit, 1)
+    save mask, make-word-64(4294967295, 4294967295)
+
+  back word-64-xor(shifted, mask)
+
+# Normative inverse ZigZag64:
+# `unzigzag64(z) = (z >> 1) ^ (0u64.wrapping_sub(z & 1))`.
+task zigzag-decode-64
+  take value, like word-64
+  like word-64
+
+  firm shifted, word-64-shift-right-one(value)
+  firm low-bit, bitwise-and(value.low, 1)
+  flex mask, make-word-64(0, 0)
+
+  case is-equal(low-bit, 1)
+    save mask, make-word-64(4294967295, 4294967295)
+
+  back word-64-xor(shifted, mask)
+
+# Read little-endian unsigned integers from `bytes` (zero-copy bounds-safe).
+task read-u8
+  take data, like bytes
+  take offset, like number
+  like number
+
+  back byte-at-or(data, offset, 0)
+
+task read-u16-le
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-0, read-u8(data, offset)
+  firm byte-1, read-u8(data, add(offset, 1))
+
+  back bitwise-or(byte-0, shift-left(byte-1, 8))
+
+task read-u32-le
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-0, read-u8(data, offset)
+  firm byte-1, read-u8(data, add(offset, 1))
+  firm byte-2, read-u8(data, add(offset, 2))
+  firm byte-3, read-u8(data, add(offset, 3))
+  firm low-16, bitwise-or(byte-0, shift-left(byte-1, 8))
+  firm high-16, bitwise-or(byte-2, shift-left(byte-3, 8))
+
+  back add(low-16, multiply(high-16, 65536))
+
+task read-u32-be
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-0, read-u8(data, offset)
+  firm byte-1, read-u8(data, add(offset, 1))
+  firm byte-2, read-u8(data, add(offset, 2))
+  firm byte-3, read-u8(data, add(offset, 3))
+  firm high-16, bitwise-or(shift-left(byte-0, 8), byte-1)
+  firm low-16, bitwise-or(shift-left(byte-2, 8), byte-3)
+
+  back add(low-16, multiply(high-16, 65536))
+
+task read-u64-le
+  take data, like bytes
+  take offset, like number
+  like word-64
+
+  firm low-part, read-u32-le(data, offset)
+  firm high-part, read-u32-le(data, add(offset, 4))
+
+  back make-word-64(high-part, low-part)
+
+# Write `word-64` in little-endian wire order (low u32 then high u32).
+task write-u64-le
+  take sink, like byte-sink
+  take value, like word-64
+
+  write-bytes(sink, lace word-64-le-bytes(value.high, value.low))
+
+# Write `count` zero bytes (`0x00`) to `sink`.
+task write-zero-bytes
+  take sink, like byte-sink
+  take count, like number
+
+  case is-above(count, 0)
+    write-bytes(sink, allocate(count))
+
+# Safe non-bitwise power-of-two alignment helper valid past 4 GiB (up to 2^53 - 1).
+task align-up-safe
+  take offset, like number
+  take alignment, like number
+  like number
+
+  firm quotient, divide(offset, alignment)
+  firm remainder, subtract(offset, multiply(quotient, alignment))
+
+  case is-equal(remainder, 0)
+    back offset
+
+  back add(offset, subtract(alignment, remainder))
+
+# Power of two for `shift` in `0..=20`.
+task power-of-two-small
+  take shift, like number
+  like number
+
+  flex result, 1
+  flex step, 0
+
+  walk case, is-below(step, shift)
+    save result, multiply(result, 2)
+    save step, add(step, 1)
+
+  back result
+
+# Verify every byte in `[start, start + count)` is strictly `0x00`.
+task are-bytes-zero
+  take data, like bytes
+  take start, like number
+  take count, like number
+  like boolean
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, count)
+    case is-unequal(read-u8(data, add(start, cursor)), 0)
+      back false
+
+    save cursor, add(cursor, 1)
+
+  back true
+
+# Compute exact `XXH64(data, seed = 0)` as a `word-64` using `@fate/base/zstd`.
+task compute-xxh64
+  take data, like bytes
+  like word-64
+
+  firm hex-digest, xxhash-64(data)
+  firm raw-be, from-hex(hex-digest)
+  firm high-part, read-u32-be(raw-be, 0)
+  firm low-part, read-u32-be(raw-be, 4)
+
+  back make-word-64(high-part, low-part)
+
+# Canonical XXH64(empty, seed = 0) = 0xEF46DB3751D8E999.
+task empty-xxh64
+  like word-64
+
+  back make-word-64(4014398263, 1373170073)
+
+# Verify exact 4-byte ASCII magic at `offset`.
+task has-magic-4
+  take data, like bytes
+  take offset, like number
+  take byte-0, like number
+  take byte-1, like number
+  take byte-2, like number
+  take byte-3, like number
+  like boolean
+
+  case is-below(bytes-length(data), add(offset, 4))
+    back false
+
+  back
+    and
+      and
+        is-equal(read-u8(data, offset), byte-0)
+        is-equal(read-u8(data, add(offset, 1)), byte-1)
+      and
+        is-equal(read-u8(data, add(offset, 2)), byte-2)
+        is-equal(read-u8(data, add(offset, 3)), byte-3)
+
+# Encode unsigned integer `value` (`0..=u32::MAX`) as canonical ULEB128 (1..5 bytes).
+task write-uleb128-u32
+  take sink, like byte-sink
+  take value, like number
+
+  flex remaining, mask-u32(value)
+  flex continuing, true
+
+  walk case, continuing
+    firm low-seven, bitwise-and(remaining, 127)
+    firm shifted, unsigned-shift-right(remaining, 7)
+
+    fork
+      case is-above(shifted, 0)
+        write-u8(sink, bitwise-or(low-seven, 128))
+        save remaining, shifted
+      miss
+        write-u8(sink, low-seven)
+        save continuing, false
+
+# Decode canonical ULEB128 (`<= 5` bytes, `<= u32::MAX`, rejects overlong encodings).
+task decode-uleb128-u32
+  take data, like bytes
+  take start, like number
+  take limit, like number
+  like uleb128-decode-result
+
+  flex cursor, start
+  flex total, 0
+  flex multiplier, 1
+  flex byte-count, 0
+
+  walk case, is-below(byte-count, 5)
+    case is-minimum(cursor, limit)
+      back
+        make uleb128-decode-result
+          bind valid, false
+          bind value, 0
+          bind next-offset, cursor
+          bind message, 'Truncated ULEB128'
+
+    firm octet, read-u8(data, cursor)
+    firm payload-bits, bitwise-and(octet, 127)
+    firm has-more, is-unequal(bitwise-and(octet, 128), 0)
+
+    # 5th byte of a u32 ULEB128 may carry at most 4 bits (<= 0x0F) and no continuation bit.
+    case and(is-equal(byte-count, 4), or(has-more, is-above(payload-bits, 15)))
+      back
+        make uleb128-decode-result
+          bind valid, false
+          bind value, 0
+          bind next-offset, cursor
+          bind message, 'ULEB128 overflows u32'
+
+    # Reject non-canonical overlong encoding (trailing zero payload byte when byte-count > 0).
+    case and(is-above(byte-count, 0), and(not(has-more), is-equal(payload-bits, 0)))
+      back
+        make uleb128-decode-result
+          bind valid, false
+          bind value, 0
+          bind next-offset, cursor
+          bind message, 'Non-canonical overlong ULEB128'
+
+    save total, add(total, multiply(payload-bits, multiplier))
+    save cursor, add(cursor, 1)
+    save byte-count, add(byte-count, 1)
+
+    case not(has-more)
+      back
+        make uleb128-decode-result
+          bind valid, true
+          bind value, total
+          bind next-offset, cursor
+          bind message, ''
+
+    save multiplier, multiply(multiplier, 128)
+
+  back
+    make uleb128-decode-result
+      bind valid, false
+      bind value, 0
+      bind next-offset, cursor
+      bind message, 'ULEB128 exceeds 5 bytes'
+
+# Validate `(key-kind, key-bytes)` pairing per `.rack` / `.roll` v1 Section 1.3.
+task is-valid-key-kind-pairing
+  take key-kind, like number
+  take key-bytes, like number
+  like boolean
+
+  fork
+    case is-equal(key-kind, 0)
+      back is-equal(key-bytes, 8)
+    case is-equal(key-kind, 1)
+      back or(is-equal(key-bytes, 8), is-equal(key-bytes, 16))
+    case is-equal(key-kind, 2)
+      back is-equal(key-bytes, 8)
+    case is-equal(key-kind, 3)
+      back is-equal(key-bytes, 16)
+    case is-equal(key-kind, 4)
+      back is-equal(key-bytes, 8)
+    case is-equal(key-kind, 5)
+      back is-equal(key-bytes, 8)
+    case is-equal(key-kind, 6)
+      back is-equal(key-bytes, 16)
+    miss
+      back false
+
+# Lexicographic unsigned byte comparison of two fixed-width big-endian keys (-1, 0, +1).
+task compare-bytes-lex
+  take left, like bytes
+  take right, like bytes
+  like number
+
+  firm left-length, bytes-length(left)
+  firm right-length, bytes-length(right)
+  flex minimum-length, left-length
+
+  case is-below(right-length, minimum-length)
+    save minimum-length, right-length
+
+  flex index, 0
+
+  walk case, is-below(index, minimum-length)
+    firm left-byte, read-u8(left, index)
+    firm right-byte, read-u8(right, index)
+
+    fork
+      case is-below(left-byte, right-byte)
+        back -1
+      case is-above(left-byte, right-byte)
+        back 1
+
+    save index, add(index, 1)
+
+  fork
+    case is-below(left-length, right-length)
+      back -1
+    case is-above(left-length, right-length)
+      back 1
+    miss
+      back 0
+
+# Encode a `word-64` into an 8-byte big-endian sortable key via `lace`.
+task encode-be-key-8
+  take value, like word-64
+  like bytes
+
+  firm encoded, lace be-key-8-bytes(value.high, value.low)
+  back encoded
+
+# Encode a 128-bit key `(high-64, low-64)` into a 16-byte big-endian sortable key via `lace`.
+task encode-be-key-16
+  take high-64, like word-64
+  take low-64, like word-64
+  like bytes
+
+  firm encoded, lace be-key-16-bytes(high-64.high, high-64.low, low-64.high, low-64.low)
+  back encoded
+
+# Compute Lemire fast-range block index `u32((u64(h1) * u64(num-blocks)) >> 32)`.
+# Uses 16-bit split multiplication so intermediate products stay strictly < 2^48.
+task lemire-block-index, mark private
+  take h1, like number
+  take block-count, like number
+  like number
+
+  firm h1-low, bitwise-and(h1, 65535)
+  firm h1-high, unsigned-shift-right(h1, 16)
+  firm bc-low, bitwise-and(block-count, 65535)
+  firm bc-high, unsigned-shift-right(block-count, 16)
+
+  firm p0, multiply(h1-low, bc-low)
+  firm p1, multiply(h1-low, bc-high)
+  firm p2, multiply(h1-high, bc-low)
+  firm p3, multiply(h1-high, bc-high)
+
+  firm mid, add(add(divide(p0, 65536), p1), p2)
+
+  back add(p3, divide(mid, 65536))
+
+# Create an empty normative 32-byte Split-Block XXH64 Bloom filter.
+task make-split-block-bloom
+  take block-count, like number
+  take hash-count, like number
+  like split-block-bloom
+
+  flex safe-blocks, block-count
+
+  case is-below(safe-blocks, 1)
+    save safe-blocks, 1
+
+  flex safe-hashes, hash-count
+
+  case is-below(safe-hashes, 1)
+    save safe-hashes, 1
+
+  case is-above(safe-hashes, 8)
+    save safe-hashes, 8
+
+  back
+    make split-block-bloom
+      bind hash-count, safe-hashes
+      bind blocks, allocate(multiply(safe-blocks, 32))
+
+# Build a normative Split-Block XXH64 Bloom filter from a list of byte keys (`roll.md §4.2`).
+task build-split-block-bloom
+  take keys, like list, like bytes
+  take block-count, like number
+  take hash-count, like number
+  like split-block-bloom
+
+  firm empty-bloom, make-split-block-bloom(block-count, hash-count)
+  firm total-bytes, bytes-length(empty-bloom.blocks)
+  firm effective-blocks, divide(total-bytes, 32)
+  flex octets, to-byte-list(empty-bloom.blocks)
+
+  walk keys
+    take item-key
+
+    firm digest, compute-xxh64(item-key)
+    firm h1, digest.low
+    firm h2, mask-u32(bitwise-or(digest.high, 1))
+    firm block-index, lemire-block-index(h1, effective-blocks)
+    firm block-base, multiply(block-index, 32)
+
+    flex hash-step, 0
+
+    walk case, is-below(hash-step, empty-bloom.hash-count)
+      firm product, mask-u32(multiply(hash-step, h2))
+      firm bit-position, bitwise-and(mask-u32(add(h1, product)), 255)
+      firm byte-offset, add(block-base, unsigned-shift-right(bit-position, 3))
+      firm bit-mask, shift-left(1, bitwise-and(bit-position, 7))
+      firm updated, bitwise-or(octets.get(byte-offset), bit-mask)
+
+      octets.set(byte-offset, updated)
+      save hash-step, add(hash-step, 1)
+
+  back
+    make split-block-bloom
+      bind hash-count, empty-bloom.hash-count
+      bind blocks, from-byte-list(octets)
+
+# Query whether `item-key` may be present in a normative 32-byte Split-Block Bloom filter.
+task split-block-bloom-contains
+  take filter, like split-block-bloom
+  take item-key, like bytes
+  like boolean
+
+  firm total-bytes, bytes-length(filter.blocks)
+
+  case or(is-equal(total-bytes, 0), is-unequal(subtract(total-bytes, multiply(divide(total-bytes, 32), 32)), 0))
+    back false
+
+  case or(is-below(filter.hash-count, 1), is-above(filter.hash-count, 8))
+    back false
+
+  firm block-count, divide(total-bytes, 32)
+  firm digest, compute-xxh64(item-key)
+  firm h1, digest.low
+  firm h2, mask-u32(bitwise-or(digest.high, 1))
+  firm block-index, lemire-block-index(h1, block-count)
+  firm block-base, multiply(block-index, 32)
+
+  flex hash-step, 0
+
+  walk case, is-below(hash-step, filter.hash-count)
+    firm product, mask-u32(multiply(hash-step, h2))
+    firm bit-position, bitwise-and(mask-u32(add(h1, product)), 255)
+    firm byte-offset, add(block-base, unsigned-shift-right(bit-position, 3))
+    firm bit-mask, shift-left(1, bitwise-and(bit-position, 7))
+
+    case is-equal(bitwise-and(read-u8(filter.blocks, byte-offset), bit-mask), 0)
+      back false
+
+    save hash-step, add(hash-step, 1)
+
+  back true
+
+# Deterministic single-segment RFC 8878 Zstd compression via `@fate/base/zstd`.
+task compress-zstd-canonical
+  take data, like bytes
+  like bytes
+
+  back zstd(data)
+
+# Fail-closed single-frame Zstd pre-check + exact-length bounded decompression.
+# Rejects skippable frames (`0x184D2A50..5F`), invalid magic, and length mismatches.
+task decompress-zstd-exact
+  take compressed, like bytes
+  take expected-length, like number
+  take max-allowed-length, like number
+  like zstd-checked-result
+
+  case or(is-below(expected-length, 0), is-above(expected-length, max-allowed-length))
+    back
+      make zstd-checked-result
+        bind valid, false
+        bind payload, allocate(0)
+        bind message, 'Expected uncompressed length exceeds cap'
+
+  case is-below(bytes-length(compressed), 4)
+    back
+      make zstd-checked-result
+        bind valid, false
+        bind payload, allocate(0)
+        bind message, 'Truncated Zstd frame'
+
+  # RFC 8878 Zstd magic: 0xFD2FB528 LE = [40, 181, 47, 253].
+  case not(has-magic-4(compressed, 0, 40, 181, 47, 253))
+    back
+      make zstd-checked-result
+        bind valid, false
+        bind payload, allocate(0)
+        bind message, 'Invalid Zstd frame magic (skippable or corrupted frame rejected)'
+
+  firm decoded, unzstd-within(compressed, expected-length)
+
+  case is-unequal(bytes-length(decoded), expected-length)
+    back
+      make zstd-checked-result
+        bind valid, false
+        bind payload, allocate(0)
+        bind message, 'Decoded Zstd length does not match declared uncompressed length'
+
+  back
+    make zstd-checked-result
+      bind valid, true
+      bind payload, decoded
+      bind message, ''

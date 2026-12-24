@@ -1,0 +1,410 @@
+# single-file shebang stripping, term run capability and dry-run
+# flag parsing, capability sandbox mapping, roll capability
+# escalation, and proof bundle round-trip
+
+load @fate/base/list
+  find list
+  find get
+  find join
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find contains, name text-contains
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name parent-directory
+  find resolve-path
+
+load @fate/base/environment
+  find current-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find write-path
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/bytes
+  find to-text
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/command/work/build/input
+  find strip-shebang
+
+load @fate/command/work/sandbox/os-sandbox
+  find capability-grant
+  find os-sandbox-policy
+  find default-os-sandbox-policy
+  find parse-capability-allow-spec
+  find os-sandbox-policy-with-capabilities
+
+load @fate/command/roll/delta
+  find roll-entry
+  find roll-lists
+  find roll-diff
+  find diff-rolls
+  find capability-gains
+  find reach-gains
+
+load @fate/compiler/check/cert-tcb
+  find replay-artifact
+
+load @fate/compiler/check/proof-bundle
+  find assurance-obligations
+  find assurance-ledger
+  find assurance-lean
+  find build-assurance-manifest
+  find build-deck-proof-bundle
+  find encode-deck-proof-bundle
+  find verify-deck-proof-bundle
+  find build-spec-lock-manifest
+  find verify-spec-lock
+
+task has-text-item
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, wanted)
+      back true
+
+  back false
+
+task maybe-text-or
+  take value, like maybe, like text
+  take fallback, like text
+  like text
+
+  sift value
+    case some
+      take text-value
+      back text-value
+    case none
+      back fallback
+
+task join-lines
+  take lines, like list, like text
+  like text
+
+  back join(lines, '\n')
+
+test 'strip-shebang replaces leading #! line with # while preserving line numbers'
+  flex script
+    role fate
+      #!/usr/bin/env term
+      task run
+        back 0
+  flex expected
+    role fate
+      #
+      task run
+        back 0
+  flex plain-lines, like list, like text
+    make list
+
+  plain-lines.push('task run')
+  plain-lines.push('  back 0')
+
+  flex plain, join-lines(plain-lines)
+  flex stripped, strip-shebang(script)
+  flex only-shebang, '#!/usr/bin/env term'
+
+  want is-equal(stripped, expected)
+  want is-equal(strip-shebang(plain), plain)
+  want is-equal(strip-shebang(only-shebang), '#')
+
+task find-repository-root
+  like text
+
+  flex current, current-directory()
+  flex steps, 0
+
+  walk case, is-below(steps, 12)
+    case path-exists(path-join(current, 'host/line.js'))
+      back current
+
+    firm parent, parent-directory(current)
+
+    case is-equal(parent, current)
+      back current
+
+    save current, parent
+    save steps, add(steps, 1)
+
+  back current
+
+test 'term run parses single-file script with --allow, --dry-run, --record, and forwarded args'
+  flex repo-root, find-repository-root()
+  flex folder, temp-folder('term-single-file-dry-run-')
+  flex script-path, path-join(folder, 'hello.term')
+  firm script-source
+    role fate
+      #!/usr/bin/env term
+      task run
+        like number
+        back 0
+  write-path(script-path, script-source)
+
+  flex cli-args, like list, like text
+    make list
+
+  cli-args.push(path-join(repo-root, 'host/line.js'))
+  cli-args.push('--format')
+  cli-args.push('json')
+  cli-args.push('run')
+  cli-args.push(script-path)
+  cli-args.push('--allow')
+  cli-args.push('file/read:./data')
+  cli-args.push('--allow')
+  cli-args.push('model')
+  cli-args.push('--dry-run')
+  cli-args.push('--record')
+  cli-args.push('./recording')
+  cli-args.push('--')
+  cli-args.push('first-argument')
+
+  flex ran, run-wait('node', cli-args, '', repo-root)
+  flex out, to-text(ran.output)
+
+  want is-equal(ran.code, 0)
+  want text-contains(out, '"dry_run":true')
+  want text-contains(out, 'file/read:./data')
+  want text-contains(out, '"model"')
+  want text-contains(out, '"record_directory"')
+  want text-contains(out, 'recording')
+
+test 'os-sandbox-policy-with-capabilities maps capability grants into roots, network, and TERM_ALLOWED_CAPABILITIES'
+  flex parsed-read, parse-capability-allow-spec('file/read:./data')
+  flex parsed-model, parse-capability-allow-spec('model:claude')
+  flex grants, like list, like text
+    make list
+
+  grants.push('file/read:./data')
+  grants.push('file/write:./out')
+  grants.push('net/http')
+  grants.push('env:API_KEY')
+  grants.push('model')
+
+  flex policy
+    os-sandbox-policy-with-capabilities
+      bind policy, default-os-sandbox-policy('auto')
+      bind allow-capabilities, grants
+      bind root, '/workspace/demo'
+
+  want is-equal(parsed-read.token, 'file/read')
+  want is-equal(parsed-read.scope, './data')
+  want is-equal(parsed-model.token, 'model')
+  want is-equal(parsed-model.scope, 'claude')
+  want has-text-item(policy.read-roots, resolve-path('/workspace/demo', './data'))
+  want has-text-item(policy.write-roots, resolve-path('/workspace/demo', './out'))
+  want policy.allow-net
+  want has-text-item(policy.allow-env, 'API_KEY')
+  want
+    has-text-item policy.allow-env
+      'TERM_ALLOWED_CAPABILITIES=file/read:./data,file/write:./out,net/http,env:API_KEY,model'
+
+test 'roll-delta flags newly gained task capabilities for term list --diff --strict'
+  flex before-caps, like list, like text
+    make list
+
+  before-caps.push('file/read')
+
+  flex after-caps, like list, like text
+    make list
+
+  after-caps.push('file/read')
+  after-caps.push('net/http')
+
+  flex no-items, like list, like text
+    make list
+  flex before-entry
+    make roll-entry
+      bind host, '@demo/app'
+      bind name, 'fetch-report'
+      bind site, 'code/report.term:10'
+      bind reach, make some, no-items
+      bind halt, no-items
+      bind async, false
+      bind capabilities, make some, before-caps
+  flex after-entry
+    make roll-entry
+      bind host, '@demo/app'
+      bind name, 'fetch-report'
+      bind site, 'code/report.term:10'
+      bind reach, make some, no-items
+      bind halt, no-items
+      bind async, false
+      bind capabilities, make some, after-caps
+  flex before-tasks, like list, like roll-entry
+    make list
+
+  before-tasks.push(before-entry)
+
+  flex after-tasks, like list, like roll-entry
+    make list
+
+  after-tasks.push(after-entry)
+
+  flex empty-entries, like list, like roll-entry
+    make list
+  flex before-roll
+    make roll-lists
+      bind task, before-tasks
+      bind exception, empty-entries
+      bind dock, empty-entries
+  flex after-roll
+    make roll-lists
+      bind task, after-tasks
+      bind exception, empty-entries
+      bind dock, empty-entries
+  flex diff, diff-rolls('HEAD', before-roll, after-roll, '@demo/app')
+  flex unchanged, diff-rolls('HEAD', before-roll, before-roll, '@demo/app')
+
+  want diff.capabilities
+  want is-equal(capability-gains(diff), 1)
+  want is-equal(reach-gains(diff), 1)
+  want is-equal(capability-gains(unchanged), 0)
+  want is-equal(reach-gains(unchanged), 0)
+
+test 'proof-bundle offline replay verifies intact bundle and detects source file hash drift'
+  flex source-text
+    role fate
+      task add-one
+        take value, like number
+        have is-minimum(value, 0)
+        must is-above(back, 0)
+        back add(value, 1)
+  flex file-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  file-hashes.set('code/math.term', digest-sha256-text(source-text))
+
+  flex empty-texts, like list, like text
+    make list
+  flex empty-text-map
+    like hash
+      like text
+      like text
+    make hash
+  flex empty-capabilities
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex empty-artifacts, like list, like replay-artifact
+    make list
+  flex manifest
+    build-assurance-manifest '3.6.0'
+      file-hashes
+      make assurance-obligations
+        bind total, 1
+        bind proven, 1
+        bind baselined, 0
+        bind failed, 0
+        bind open, empty-texts
+      make assurance-ledger
+        bind native, empty-texts
+        bind axioms, empty-texts
+        bind unending, empty-texts
+        bind roaming, empty-texts
+      make assurance-lean
+        bind checked, 0
+        bind refused, 0
+        bind hygiene-ok, true
+        bind hygiene-findings, empty-texts
+        bind definition-hashes, empty-text-map
+        bind theorem-signatures, empty-text-map
+      empty-capabilities
+      empty-artifacts
+  flex bundle, build-deck-proof-bundle(manifest)
+  flex encoded, encode-deck-proof-bundle(bundle)
+  flex valid, verify-deck-proof-bundle(encoded, file-hashes)
+  flex drifted-lines, like list, like text
+    make list
+
+  drifted-lines.push('task add-one')
+  drifted-lines.push('  back 0')
+
+  flex drifted-hashes
+    like hash
+      like text
+      like text
+    make hash
+
+  drifted-hashes.set('code/math.term', digest-sha256-text(join-lines(drifted-lines)))
+
+  flex drifted, verify-deck-proof-bundle(encoded, drifted-hashes)
+
+  want valid.ok
+  want is-equal(valid.errors.length, 0)
+  want not(drifted.ok)
+  want is-above(drifted.errors.length, 0)
+
+test 'spec-lock manifest verifies unchanged have/must contracts and fails closed on drift'
+  flex original-lines, like list, like text
+    make list
+
+  original-lines.push('task add-one')
+  original-lines.push('  take value, like number')
+  original-lines.push('  have is-minimum(value, 0)')
+  original-lines.push('  must is-above(back, 0)')
+  original-lines.push('  back add(value, 1)')
+
+  flex locked-sources
+    like hash
+      like text
+      like text
+    make hash
+
+  locked-sources.set('code/math.term', join-lines(original-lines))
+
+  flex empty-text-map
+    like hash
+      like text
+      like text
+    make hash
+  flex lock-json
+    build-spec-lock-manifest(locked-sources, empty-text-map, empty-text-map)
+  flex intact
+    verify-spec-lock(lock-json, locked-sources, empty-text-map, empty-text-map)
+  flex changed-lines, like list, like text
+    make list
+
+  changed-lines.push('task add-one')
+  changed-lines.push('  take value, like number')
+  changed-lines.push('  have is-minimum(value, 0)')
+  changed-lines.push('  must is-minimum(back, 0)')
+  changed-lines.push('  back add(value, 1)')
+
+  flex modified-sources
+    like hash
+      like text
+      like text
+    make hash
+
+  modified-sources.set('code/math.term', join-lines(changed-lines))
+
+  flex drifted
+    verify-spec-lock(lock-json, modified-sources, empty-text-map, empty-text-map)
+
+  want intact.ok
+  want is-above(intact.locked-count, 0)
+  want not(drifted.ok)
+  want is-above(drifted.drifts.length, 0)

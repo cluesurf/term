@@ -1,0 +1,473 @@
+# Canonical `@fate/base/loan` borrows, `@fate/base/file/handle`
+# `mark sole` + `mark hide` single-use `sole-file` handles, and
+# default-pipeline NLL `borrow-lifetime` enforcement (without `--deep`).
+
+load @fate/base/loan
+  find loan
+  find loan-mutable
+  find reborrow
+
+load @fate/base/loan/downgrade
+  find downgrade-loan
+
+load @fate/base/file/handle
+  find sole-file
+  find open-options
+  find open-sole-file
+  find sole-file-path
+  find read-sole-file
+  find write-sole-file
+  find close-sole-file
+
+load @fate/compiler/check/frontier/borrow-lifetime
+  find make-borrow-environment
+  find make-lifetime-id
+  find make-active-borrow
+  find borrow-mutability
+  find borrow-place
+  find borrow-check-verdict
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find refused-as
+  find refused-saying
+
+task compile-for-environment
+  take source, like text
+  take target-environment, like text
+  like compile-outcome
+
+  back
+    compile-text source
+      make compile-choice
+        bind env, target-environment
+
+task preview-direct-loan-text
+  take borrowed, like loan, like text
+  like text
+
+  firm reborrowed, reborrow(borrowed)
+  back reborrowed.value
+
+task preview-downgraded-loan-text
+  take borrowed, like loan-mutable, like text
+  like text
+
+  firm shared-view, downgrade-loan(borrowed)
+  back shared-view.value
+
+# ---- 1. Direct `@fate/base/loan` usage (zero hand-declared prelude) ----
+
+test 'direct @fate/base/loan import supports shared loans, mutable loans, reborrow, and downgrade'
+  firm label, 'sole-handle-direct'
+  firm shared-loan
+    make loan
+      bind value, label
+
+  want is-equal(preview-direct-loan-text(shared-loan), 'sole-handle-direct')
+
+  firm mutable-loan
+    make loan-mutable
+      bind value, label
+
+  want is-equal(preview-downgraded-loan-text(mutable-loan), 'sole-handle-direct')
+
+# ---- 2. `@fate/base/file/handle` `sole-file`: borrow via loan/loan-mutable and consume via close ----
+
+test 'sole-file borrows cleanly via @fate/base/loan and closes once across default check'
+  firm source
+    role fate
+      load @fate/base/loan
+        find loan
+        find loan-mutable
+        find reborrow
+
+      load @fate/base/loan/downgrade
+        find downgrade-loan
+
+      load @fate/base/file/handle
+        find sole-file
+        find open-options
+        find open-sole-file
+        find sole-file-path
+        find read-sole-file
+        find write-sole-file
+        find close-sole-file
+
+      task inspect-and-close
+        take path, like text
+        like text
+
+        firm options
+          make open-options
+            bind read, true
+            bind write, true
+            bind create, true
+        firm handle, open-sole-file(path, options)
+
+        firm shared-first
+          make loan
+            bind value, handle
+        firm shared-second, reborrow(shared-first)
+        firm label, sole-file-path(shared-second)
+        firm chunk, read-sole-file(shared-first, 64)
+
+        firm mutable-loan
+          make loan-mutable
+            bind value, handle
+        firm written, write-sole-file(mutable-loan, chunk)
+        firm downgraded, downgrade-loan(mutable-loan)
+        firm check-path, sole-file-path(downgraded)
+
+        close-sole-file(handle)
+        case is-above(written, 0)
+          back check-path
+        back label
+
+  firm outcome, compile-text(source)
+  want outcome.ok
+
+# ---- 3. Compile-time refusal on double-close and use-after-close ----
+
+test 'sole-file refuses double-close across all four backends'
+  firm source
+    role fate
+      load @fate/base/file/handle
+        find open-sole-file
+        find close-sole-file
+
+      task close-twice
+        take path, like text
+        like void
+
+        firm handle, open-sole-file(path)
+        close-sole-file(handle)
+        close-sole-file(handle)
+
+  flex targets, make list
+  targets.push('node')
+  targets.push('rust')
+  targets.push('swift')
+  targets.push('kotlin')
+
+  walk targets
+    take target-environment
+    firm outcome, compile-for-environment(source, target-environment)
+    want refused-as(outcome, 'sole-reused')
+
+test 'sole-file refuses use-after-close via loan read across all four backends'
+  firm source
+    role fate
+      load @fate/base/loan
+        find loan
+
+      load @fate/base/file/handle
+        find open-sole-file
+        find read-sole-file
+        find close-sole-file
+
+      task read-after-close
+        take path, like text
+        like text
+
+        firm handle, open-sole-file(path)
+        close-sole-file(handle)
+
+        firm late-loan
+          make loan
+            bind value, handle
+
+        back read-sole-file(late-loan, 16)
+
+  flex targets, make list
+  targets.push('node')
+  targets.push('rust')
+  targets.push('swift')
+  targets.push('kotlin')
+
+  walk targets
+    take target-environment
+    firm outcome, compile-for-environment(source, target-environment)
+    want refused-as(outcome, 'sole-reused')
+
+test 'sole-file refuses closing while a scoped loan is still active'
+  firm source
+    role fate
+      load @fate/base/loan
+        find loan
+
+      load @fate/base/file/handle
+        find open-sole-file
+        find sole-file-path
+        find close-sole-file
+
+      task close-while-borrowed
+        take path, like text
+        like text
+
+        firm handle, open-sole-file(path)
+        firm active
+          make loan
+            bind value, handle
+        close-sole-file(handle)
+        back sole-file-path(active)
+
+  firm outcome, compile-text(source)
+  want refused-as(outcome, 'sole-reused')
+
+# ---- 4. `mark hide` unforgeability: external `make sole-file` and `unknown` cast ----
+
+test 'sole-file refuses external make sole-file forgery across all four backends'
+  firm source
+    role fate
+      load @fate/base/file/synchronous
+        find synchronous-file
+        find open, name open-sync
+
+      load @fate/base/file/handle
+        find sole-file
+        find close-sole-file
+
+      task forge-handle
+        take path, like text
+        like void
+
+        firm raw, open-sync(path)
+        firm forged
+          make sole-file
+            bind inner, raw
+            bind path, path
+        close-sole-file(forged)
+
+  flex targets, make list
+  targets.push('node')
+  targets.push('rust')
+  targets.push('swift')
+  targets.push('kotlin')
+
+  walk targets
+    take target-environment
+    firm outcome, compile-for-environment(source, target-environment)
+    want refused-as(outcome, 'hidden-make')
+
+test 'sole-file refuses unknown value cast into sole-file parameter or binding'
+  firm source
+    role fate
+      load @fate/base/file/handle
+        find sole-file
+        find close-sole-file
+
+      task smuggle-unknown
+        take raw, like unknown
+        like void
+
+        close-sole-file(raw)
+
+  firm outcome, compile-text(source)
+  want refused-as(outcome, 'hidden-make')
+
+# ---- 5. Default-pipeline NLL `borrow-lifetime` enforcement (without `--deep`) ----
+
+test 'default check refuses returning a local loan of sole-file'
+  firm source
+    role fate
+      load @fate/base/loan
+        find loan
+
+      load @fate/base/file/handle
+        find sole-file
+        find open-sole-file
+
+      task dangling-return
+        take path, like text
+        like loan, like sole-file
+
+        firm handle, open-sole-file(path)
+        back
+          make loan
+            bind value, handle
+
+  firm outcome, compile-text(source)
+  want refused-as(outcome, 'sole-reused')
+
+test 'default check refuses inner-scope loan escaping into outer binding'
+  firm source
+    role fate
+      load @fate/base/loan
+        find loan
+
+      load @fate/base/file/handle
+        find sole-file
+        find open-sole-file
+        find sole-file-path
+
+      task escape-inner-scope
+        take flag, like boolean
+        take fallback, like loan, like sole-file
+        like text
+
+        flex holder, fallback
+
+        case flag
+          firm inner, open-sole-file('/tmp/inner-escape.txt')
+          firm inner-loan
+            make loan
+              bind value, inner
+          save holder, inner-loan
+
+        back sole-file-path(holder)
+
+  firm outcome, compile-text(source)
+  want refused-saying(outcome, 'sole-reused', 'dangling borrow escape')
+
+test 'default check refuses overlapping mutable loans and accepts sequential NLL mutable loans'
+  firm conflicting-source
+    role fate
+      load @fate/base/loan
+        find loan-mutable
+
+      load @fate/base/file/handle
+        find open-sole-file
+        find write-sole-file
+        find close-sole-file
+
+      task alias-mutable-loans
+        take path, like text
+        like size
+
+        firm handle, open-sole-file(path)
+        firm first-loan
+          make loan-mutable
+            bind value, handle
+        firm second-loan
+          make loan-mutable
+            bind value, handle
+        firm first-count, write-sole-file(first-loan, 'a')
+        firm second-count, write-sole-file(second-loan, 'b')
+        close-sole-file(handle)
+        back add(first-count, second-count)
+
+  firm conflict-outcome, compile-text(conflicting-source)
+  want refused-as(conflict-outcome, 'sole-reused')
+
+  firm sequential-source
+    role fate
+      load @fate/base/loan
+        find loan-mutable
+
+      load @fate/base/file/handle
+        find open-sole-file
+        find write-sole-file
+        find close-sole-file
+
+      task sequential-mutable-loans
+        take path, like text
+        like size
+
+        firm handle, open-sole-file(path)
+        firm first-loan
+          make loan-mutable
+            bind value, handle
+        firm first-count, write-sole-file(first-loan, 'a')
+        firm second-loan
+          make loan-mutable
+            bind value, handle
+        firm second-count, write-sole-file(second-loan, 'b')
+        close-sole-file(handle)
+        back add(first-count, second-count)
+
+  firm sequential-outcome, compile-text(sequential-source)
+  want sequential-outcome.ok
+
+test 'default check accepts forwarding a borrowed loan parameter and normal non-loan functions'
+  firm valid-source
+    role fate
+      load @fate/base/loan
+        find loan
+        find reborrow
+
+      load @fate/base/file/handle
+        find sole-file
+        find sole-file-path
+
+      task forward-borrowed-file
+        take borrowed, like loan, like sole-file
+        like loan, like sole-file
+
+        back reborrow(borrowed)
+
+      task plain-computation
+        take left, like number
+        take right, like number
+        like number
+
+        back add(left, right)
+
+      task inspect-forwarded
+        take borrowed, like loan, like sole-file
+        like text
+
+        firm forwarded, forward-borrowed-file(borrowed)
+        firm total, plain-computation(2, 3)
+        case is-above(total, 0)
+          back sole-file-path(forwarded)
+        back ''
+
+  firm valid-outcome, compile-text(valid-source)
+  want valid-outcome.ok
+
+test 'borrow-lifetime NLL engine allows disjoint sibling field mutable borrows and rejects overlapping borrows'
+  firm environment, make-borrow-environment()
+  firm scope-life, make-lifetime-id('scope-2', 2)
+  firm left-borrow
+    make-active-borrow
+      bind place-path, 'record.left'
+      bind lifetime, scope-life
+      bind mutability, make borrow-mutability.mutable
+      bind start-point, 1
+      bind end-point, 4
+  firm right-borrow
+    make-active-borrow
+      bind place-path, 'record.right'
+      bind lifetime, scope-life
+      bind mutability, make borrow-mutability.mutable
+      bind start-point, 2
+      bind end-point, 5
+  firm parent-borrow
+    make-active-borrow
+      bind place-path, 'record'
+      bind lifetime, scope-life
+      bind mutability, make borrow-mutability.mutable
+      bind start-point, 3
+      bind end-point, 6
+
+  firm left-verdict, borrow-place(environment, left-borrow)
+  firm right-verdict, borrow-place(environment, right-borrow)
+  firm parent-verdict, borrow-place(environment, parent-borrow)
+
+  flex left-ok, false
+  sift left-verdict
+    case borrow-allowed
+      save left-ok, true
+    miss
+      save left-ok, false
+
+  flex right-ok, false
+  sift right-verdict
+    case borrow-allowed
+      save right-ok, true
+    miss
+      save right-ok, false
+
+  flex parent-conflicted, false
+  sift parent-verdict
+    case borrow-conflict
+      save parent-conflicted, true
+    miss
+      save parent-conflicted, false
+
+  want left-ok
+  want right-ok
+  want parent-conflicted

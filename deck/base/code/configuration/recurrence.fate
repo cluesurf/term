@@ -1,0 +1,912 @@
+# Cron 5-field schedule parser and RFC 5545 RRULE recurrence
+# parser/evaluator with pure-Term Gregorian calendar arithmetic.
+mark stable
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find push, name list-push
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find rune-count
+  find rune-code-at
+  find index-of
+  find split
+  find substring
+  find trim
+  find to-upper-case
+  find starts-with
+
+# Gregorian UTC wall-clock timestamp at minute granularity.
+form calendar-stamp
+  link year, like number
+  link month, like number
+  link day, like number
+  link hour, like number
+  link minute, like number
+
+# Parsed 5-field cron schedule (`minute hour dom month dow`).
+form cron-schedule
+  link minutes, like list, like number
+  link hours, like list, like number
+  link days-of-month, like list, like number
+  link months, like list, like number
+  link days-of-week, like list, like number
+  link day-of-month-wildcard, like boolean
+  link day-of-week-wildcard, like boolean
+
+# RFC 5545 recurrence frequency.
+form rrule-frequency
+  case daily
+  case weekly
+  case monthly
+  case yearly
+
+# Parsed RFC 5545 RRULE schedule.
+form recurrence-rule
+  link frequency, like rrule-frequency
+  link interval, like number
+  link count
+    like maybe
+      like number
+  link until
+    like maybe
+      like calendar-stamp
+  link by-weekday, like list, like number
+  link by-month-day, like list, like number
+  link by-month, like list, like number
+
+# Gregorian leap year predicate.
+task is-leap-year, mark private
+  take year, like number
+  like boolean
+
+  back
+    or
+      is-equal(modulo(year, 400), 0)
+      and
+        is-equal(modulo(year, 4), 0)
+        is-unequal(modulo(year, 100), 0)
+
+# Number of days in Gregorian `year`/`month` (1..12).
+task days-in-month, mark private
+  take year, like number
+  take month, like number
+  like number
+
+  fork
+    case is-equal(month, 2)
+      fork
+        case is-leap-year(year)
+          back 29
+        miss
+          back 28
+    case or(is-equal(month, 4), is-equal(month, 6), is-equal(month, 9), is-equal(month, 11))
+      back 30
+    miss
+      back 31
+
+# Tomohiko Sakamoto day-of-week algorithm (`0 = Sunday .. 6 = Saturday`).
+task weekday-of, mark private
+  take year, like number
+  take month, like number
+  take day, like number
+  like number
+
+  flex adjusted-year, year
+
+  case is-below(month, 3)
+    save adjusted-year, subtract(adjusted-year, 1)
+
+  firm month-offset
+    fork
+      case is-equal(month, 1)
+        0
+      case is-equal(month, 2)
+        3
+      case is-equal(month, 3)
+        2
+      case is-equal(month, 4)
+        5
+      case is-equal(month, 5)
+        0
+      case is-equal(month, 6)
+        3
+      case is-equal(month, 7)
+        5
+      case is-equal(month, 8)
+        1
+      case is-equal(month, 9)
+        4
+      case is-equal(month, 10)
+        6
+      case is-equal(month, 11)
+        2
+      miss
+        4
+
+  firm total
+    add
+      add
+        subtract(add(adjusted-year, divide(adjusted-year, 4)), divide(adjusted-year, 100))
+        add(divide(adjusted-year, 400), month-offset)
+      day
+
+  back modulo(total, 7)
+
+# Advance a `calendar-stamp` by 1 calendar day keeping hour and minute.
+task add-one-day, mark private
+  take stamp, like calendar-stamp
+  like calendar-stamp
+
+  firm limit, days-in-month(stamp.year, stamp.month)
+
+  case is-below(stamp.day, limit)
+    back
+      make calendar-stamp
+        bind year, stamp.year
+        bind month, stamp.month
+        bind day, add(stamp.day, 1)
+        bind hour, stamp.hour
+        bind minute, stamp.minute
+
+  case is-below(stamp.month, 12)
+    back
+      make calendar-stamp
+        bind year, stamp.year
+        bind month, add(stamp.month, 1)
+        bind day, 1
+        bind hour, stamp.hour
+        bind minute, stamp.minute
+
+  back
+    make calendar-stamp
+      bind year, add(stamp.year, 1)
+      bind month, 1
+      bind day, 1
+      bind hour, stamp.hour
+      bind minute, stamp.minute
+
+# Advance a `calendar-stamp` by 1 minute.
+task add-one-minute, mark private
+  take stamp, like calendar-stamp
+  like calendar-stamp
+
+  case is-below(stamp.minute, 59)
+    back
+      make calendar-stamp
+        bind year, stamp.year
+        bind month, stamp.month
+        bind day, stamp.day
+        bind hour, stamp.hour
+        bind minute, add(stamp.minute, 1)
+
+  case is-below(stamp.hour, 23)
+    back
+      make calendar-stamp
+        bind year, stamp.year
+        bind month, stamp.month
+        bind day, stamp.day
+        bind hour, add(stamp.hour, 1)
+        bind minute, 0
+
+  firm next-day, add-one-day(stamp)
+
+  back
+    make calendar-stamp
+      bind year, next-day.year
+      bind month, next-day.month
+      bind day, next-day.day
+      bind hour, 0
+      bind minute, 0
+
+# Compare two calendar stamps (`< 0`, `0`, `> 0`).
+task compare-stamps, mark private
+  take left, like calendar-stamp
+  take right, like calendar-stamp
+  like number
+
+  fork
+    case is-unequal(left.year, right.year)
+      back subtract(left.year, right.year)
+    case is-unequal(left.month, right.month)
+      back subtract(left.month, right.month)
+    case is-unequal(left.day, right.day)
+      back subtract(left.day, right.day)
+    case is-unequal(left.hour, right.hour)
+      back subtract(left.hour, right.hour)
+    miss
+      back subtract(left.minute, right.minute)
+
+# Test whether `items` contains integer `target`.
+task list-contains-number, mark private
+  take items, like list, like number
+  take target, like number
+  like boolean
+
+  flex index, 0
+
+  walk case, is-below(index, items.length)
+    case is-equal(list-get(items, index), target)
+      back true
+    save index, add(index, 1)
+
+  back false
+
+# Parse a non-negative ASCII integer.
+task parse-unsigned-int, mark private
+  take piece, like text
+  like result
+    like number
+    like text
+
+  firm clean, trim(piece)
+  firm total, rune-count(clean)
+
+  case is-equal(total, 0)
+    back make error, bind value, 'empty integer field'
+
+  flex acc, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(clean, index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back make error, bind value, 'expected digits in schedule field'
+
+    save acc, add(multiply(acc, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  back make okay, bind value, acc
+
+# Map RFC 5545 / cron weekday abbreviations (`SU`/`SUN`..`SA`/`SAT`) to `0..6`.
+task parse-weekday-name, mark private
+  take raw, like text
+  like result
+    like number
+    like text
+
+  firm upper, to-upper-case(trim(raw))
+
+  fork
+    case or(is-equal(upper, 'SU'), is-equal(upper, 'SUN'))
+      back make okay, bind value, 0
+    case or(is-equal(upper, 'MO'), is-equal(upper, 'MON'))
+      back make okay, bind value, 1
+    case or(is-equal(upper, 'TU'), is-equal(upper, 'TUE'))
+      back make okay, bind value, 2
+    case or(is-equal(upper, 'WE'), is-equal(upper, 'WED'))
+      back make okay, bind value, 3
+    case or(is-equal(upper, 'TH'), is-equal(upper, 'THU'))
+      back make okay, bind value, 4
+    case or(is-equal(upper, 'FR'), is-equal(upper, 'FRI'))
+      back make okay, bind value, 5
+    case or(is-equal(upper, 'SA'), is-equal(upper, 'SAT'))
+      back make okay, bind value, 6
+    miss
+      back make error, bind value, 'unknown weekday name'
+
+# Parse a single cron value or range endpoint.
+task parse-cron-atom, mark private
+  take token, like text
+  take minimum-value, like number
+  take maximum-value, like number
+  take is-dow, like boolean
+  like result
+    like number
+    like text
+
+  case is-dow
+    sift parse-weekday-name(token)
+      case okay
+        take value, name weekday-num
+        back make okay, bind value, weekday-num
+      case error
+        save token, token
+
+  sift parse-unsigned-int(token)
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name parsed
+      flex normalized, parsed
+
+      case and(is-dow, is-equal(normalized, 7))
+        save normalized, 0
+
+      case or(is-below(normalized, minimum-value), is-above(normalized, maximum-value))
+        back make error, bind value, 'cron value out of range'
+
+      back make okay, bind value, normalized
+
+# Parse a single cron field (`*`, `*/5`, `1-5`, `1,3,5`).
+task parse-cron-field, mark private
+  take field-text, like text
+  take minimum-value, like number
+  take maximum-value, like number
+  take is-dow, like boolean
+  like result
+    like list, like number
+    like text
+
+  firm segments, split(trim(field-text), ',')
+  flex values, make list
+  flex seg-index, 0
+
+  walk case, is-below(seg-index, segments.length)
+    firm seg, trim(list-get(segments, seg-index))
+    firm slash-at, index-of(seg, '/', 0)
+    flex range-part, seg
+    flex step-value, 1
+
+    case is-minimum(slash-at, 0)
+      save range-part, substring(seg, 0, slash-at)
+      firm step-raw, substring(seg, add(slash-at, 1), rune-count(seg))
+
+      sift parse-unsigned-int(step-raw)
+        case error
+          take value, name message
+          back make error, bind value, message
+        case okay
+          take value, name parsed-step
+          case is-maximum(parsed-step, 0)
+            back make error, bind value, 'cron step must be positive'
+          save step-value, parsed-step
+
+    flex start-val, minimum-value
+    flex end-val, maximum-value
+
+    fork
+      case is-equal(range-part, '*')
+        save start-val, minimum-value
+        save end-val, maximum-value
+      miss
+        firm dash-at, index-of(range-part, '-', 0)
+
+        fork
+          case is-minimum(dash-at, 0)
+            firm left-raw, substring(range-part, 0, dash-at)
+            firm right-raw, substring(range-part, add(dash-at, 1), rune-count(range-part))
+
+            sift parse-cron-atom(left-raw, minimum-value, maximum-value, is-dow)
+              case error
+                take value, name message
+                back make error, bind value, message
+              case okay
+                take value, name v
+                save start-val, v
+
+            sift parse-cron-atom(right-raw, minimum-value, maximum-value, is-dow)
+              case error
+                take value, name message
+                back make error, bind value, message
+              case okay
+                take value, name v
+                save end-val, v
+
+            case is-above(start-val, end-val)
+              back make error, bind value, 'cron range start exceeds end'
+          miss
+            sift parse-cron-atom(range-part, minimum-value, maximum-value, is-dow)
+              case error
+                take value, name message
+                back make error, bind value, message
+              case okay
+                take value, name v
+                save start-val, v
+                save end-val, v
+
+    flex current, start-val
+
+    walk case, is-maximum(current, end-val)
+      case not(list-contains-number(values, current))
+        list-push(values, current)
+      save current, add(current, step-value)
+
+    save seg-index, add(seg-index, 1)
+
+  back make okay, bind value, values
+
+# Parse a standard 5-field cron expression (`minute hour day-of-month month day-of-week`).
+task parse-cron
+  take expression, like text
+  like result
+    like cron-schedule
+    like text
+
+  firm raw-parts, split(trim(expression), ' ')
+  flex fields, make list
+  flex index, 0
+
+  walk case, is-below(index, raw-parts.length)
+    firm part, trim(list-get(raw-parts, index))
+
+    case is-present(part)
+      list-push(fields, part)
+
+    save index, add(index, 1)
+
+  case is-unequal(fields.length, 5)
+    back make error, bind value, 'cron expression must have exactly 5 fields'
+
+  flex minutes, make list
+  flex hours, make list
+  flex doms, make list
+  flex months, make list
+  flex dows, make list
+
+  sift parse-cron-field(list-get(fields, 0), 0, 59, false)
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name parsed
+      save minutes, parsed
+
+  sift parse-cron-field(list-get(fields, 1), 0, 23, false)
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name parsed
+      save hours, parsed
+
+  sift parse-cron-field(list-get(fields, 2), 1, 31, false)
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name parsed
+      save doms, parsed
+
+  sift parse-cron-field(list-get(fields, 3), 1, 12, false)
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name parsed
+      save months, parsed
+
+  sift parse-cron-field(list-get(fields, 4), 0, 6, true)
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name parsed
+      save dows, parsed
+
+  back
+    make okay
+      bind value
+        make cron-schedule
+          bind minutes, minutes
+          bind hours, hours
+          bind days-of-month, doms
+          bind months, months
+          bind days-of-week, dows
+          bind day-of-month-wildcard, is-equal(list-get(fields, 2), '*')
+          bind day-of-week-wildcard, is-equal(list-get(fields, 4), '*')
+
+# Test whether `stamp` satisfies `schedule` (standard Vixie cron DOM/DOW semantics).
+task cron-matches-stamp, mark private
+  take schedule, like cron-schedule
+  take stamp, like calendar-stamp
+  like boolean
+
+  case not(list-contains-number(schedule.months, stamp.month))
+    back false
+
+  case not(list-contains-number(schedule.hours, stamp.hour))
+    back false
+
+  case not(list-contains-number(schedule.minutes, stamp.minute))
+    back false
+
+  firm dom-hit, list-contains-number(schedule.days-of-month, stamp.day)
+  firm dow-hit, list-contains-number(schedule.days-of-week, weekday-of(stamp.year, stamp.month, stamp.day))
+
+  fork
+    case and(not(schedule.day-of-month-wildcard), not(schedule.day-of-week-wildcard))
+      back or(dom-hit, dow-hit)
+    miss
+      back and(dom-hit, dow-hit)
+
+# Find the earliest `calendar-stamp` strictly after `after` matching `schedule`.
+task next-cron-match
+  take schedule, like cron-schedule
+  take after, like calendar-stamp
+  like maybe, like calendar-stamp
+
+  flex candidate, add-one-minute(after)
+  firm max-year, add(after.year, 5)
+  flex guard, 0
+
+  # Fast-forward month, day, hour, and minute to avoid scanning every minute.
+  walk case, and(is-maximum(candidate.year, max-year), is-below(guard, 200000))
+    save guard, add(guard, 1)
+
+    fork
+      case not(list-contains-number(schedule.months, candidate.month))
+        flex next-month, add(candidate.month, 1)
+        flex next-year, candidate.year
+
+        case is-above(next-month, 12)
+          save next-month, 1
+          save next-year, add(next-year, 1)
+
+        save candidate
+          make calendar-stamp
+            bind year, next-year
+            bind month, next-month
+            bind day, 1
+            bind hour, 0
+            bind minute, 0
+      miss
+        firm dom-ok, list-contains-number(schedule.days-of-month, candidate.day)
+        firm dow-ok, list-contains-number(schedule.days-of-week, weekday-of(candidate.year, candidate.month, candidate.day))
+        firm day-ok
+          fork
+            case and(not(schedule.day-of-month-wildcard), not(schedule.day-of-week-wildcard))
+              or(dom-ok, dow-ok)
+            miss
+              and(dom-ok, dow-ok)
+
+        fork
+          case not(day-ok)
+            firm tomorrow, add-one-day(candidate)
+            save candidate
+              make calendar-stamp
+                bind year, tomorrow.year
+                bind month, tomorrow.month
+                bind day, tomorrow.day
+                bind hour, 0
+                bind minute, 0
+          miss
+            fork
+              case not(list-contains-number(schedule.hours, candidate.hour))
+                fork
+                  case is-below(candidate.hour, 23)
+                    save candidate
+                      make calendar-stamp
+                        bind year, candidate.year
+                        bind month, candidate.month
+                        bind day, candidate.day
+                        bind hour, add(candidate.hour, 1)
+                        bind minute, 0
+                  miss
+                    firm tomorrow, add-one-day(candidate)
+                    save candidate
+                      make calendar-stamp
+                        bind year, tomorrow.year
+                        bind month, tomorrow.month
+                        bind day, tomorrow.day
+                        bind hour, 0
+                        bind minute, 0
+              miss
+                fork
+                  case cron-matches-stamp(schedule, candidate)
+                    back make some, bind value, candidate
+                  miss
+                    save candidate, add-one-minute(candidate)
+
+  back make none
+
+# ---- RFC 5545 RRULE ----
+
+# Parse an iCalendar UNTIL timestamp (`YYYYMMDD` or `YYYYMMDDTHHMMSSZ`).
+task parse-rrule-until, mark private
+  take raw, like text
+  like result
+    like calendar-stamp
+    like text
+
+  firm clean, trim(raw)
+  firm total, rune-count(clean)
+
+  case is-below(total, 8)
+    back make error, bind value, 'RRULE UNTIL must start with YYYYMMDD'
+
+  flex year-val, 0
+  flex month-val, 0
+  flex day-val, 0
+  flex hour-val, 23
+  flex minute-val, 59
+
+  sift parse-unsigned-int(substring(clean, 0, 4))
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name v
+      save year-val, v
+
+  sift parse-unsigned-int(substring(clean, 4, 6))
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name v
+      save month-val, v
+
+  sift parse-unsigned-int(substring(clean, 6, 8))
+    case error
+      take value, name message
+      back make error, bind value, message
+    case okay
+      take value, name v
+      save day-val, v
+
+  case is-minimum(total, 13)
+    sift parse-unsigned-int(substring(clean, 9, 11))
+      case error
+        take value, name message
+        back make error, bind value, message
+      case okay
+        take value, name v
+        save hour-val, v
+
+    sift parse-unsigned-int(substring(clean, 11, 13))
+      case error
+        take value, name message
+        back make error, bind value, message
+      case okay
+        take value, name v
+        save minute-val, v
+
+  back
+    make okay
+      bind value
+        make calendar-stamp
+          bind year, year-val
+          bind month, month-val
+          bind day, day-val
+          bind hour, hour-val
+          bind minute, minute-val
+
+# Parse an RFC 5545 RRULE string (with or without leading `RRULE:`).
+task parse-rrule
+  take expression, like text
+  like result
+    like recurrence-rule
+    like text
+
+  flex body, trim(expression)
+
+  case starts-with(to-upper-case(body), 'RRULE:')
+    save body, substring(body, 6, rune-count(body))
+
+  firm parts, split(body, ';')
+  flex has-freq, false
+  flex freq-value, make rrule-frequency.daily
+  flex interval-value, 1
+  flex count-value
+    like maybe
+      like number
+    make none
+  flex until-value
+    like maybe
+      like calendar-stamp
+    make none
+  flex by-weekday, make list
+  flex by-month-day, make list
+  flex by-month, make list
+  flex index, 0
+
+  walk case, is-below(index, parts.length)
+    firm part, trim(list-get(parts, index))
+
+    case is-present(part)
+      firm eq-at, index-of(part, '=', 0)
+
+      case is-below(eq-at, 1)
+        back make error, bind value, 'malformed RRULE clause missing equals'
+
+      firm key, to-upper-case(trim(substring(part, 0, eq-at)))
+      firm raw-val, trim(substring(part, add(eq-at, 1), rune-count(part)))
+
+      fork
+        case is-equal(key, 'FREQ')
+          firm upper-val, to-upper-case(raw-val)
+          save has-freq, true
+
+          fork
+            case is-equal(upper-val, 'DAILY')
+              save freq-value, make rrule-frequency.daily
+            case is-equal(upper-val, 'WEEKLY')
+              save freq-value, make rrule-frequency.weekly
+            case is-equal(upper-val, 'MONTHLY')
+              save freq-value, make rrule-frequency.monthly
+            case is-equal(upper-val, 'YEARLY')
+              save freq-value, make rrule-frequency.yearly
+            miss
+              back make error, bind value, 'unsupported RRULE FREQ value'
+        case is-equal(key, 'INTERVAL')
+          sift parse-unsigned-int(raw-val)
+            case error
+              take value, name message
+              back make error, bind value, message
+            case okay
+              take value, name v
+              case is-maximum(v, 0)
+                back make error, bind value, 'RRULE INTERVAL must be positive'
+              save interval-value, v
+        case is-equal(key, 'COUNT')
+          sift parse-unsigned-int(raw-val)
+            case error
+              take value, name message
+              back make error, bind value, message
+            case okay
+              take value, name v
+              save count-value, make some, bind value, v
+        case is-equal(key, 'UNTIL')
+          sift parse-rrule-until(raw-val)
+            case error
+              take value, name message
+              back make error, bind value, message
+            case okay
+              take value, name parsed-until
+              save until-value, make some, bind value, parsed-until
+        case is-equal(key, 'BYDAY')
+          firm day-tokens, split(raw-val, ',')
+          flex d-idx, 0
+
+          walk case, is-below(d-idx, day-tokens.length)
+            sift parse-weekday-name(list-get(day-tokens, d-idx))
+              case error
+                take value, name message
+                back make error, bind value, message
+              case okay
+                take value, name w
+                list-push(by-weekday, w)
+            save d-idx, add(d-idx, 1)
+        case is-equal(key, 'BYMONTHDAY')
+          firm dom-tokens, split(raw-val, ',')
+          flex m-idx, 0
+
+          walk case, is-below(m-idx, dom-tokens.length)
+            sift parse-unsigned-int(list-get(dom-tokens, m-idx))
+              case error
+                take value, name message
+                back make error, bind value, message
+              case okay
+                take value, name d
+                list-push(by-month-day, d)
+            save m-idx, add(m-idx, 1)
+        case is-equal(key, 'BYMONTH')
+          firm mon-tokens, split(raw-val, ',')
+          flex mo-idx, 0
+
+          walk case, is-below(mo-idx, mon-tokens.length)
+            sift parse-unsigned-int(list-get(mon-tokens, mo-idx))
+              case error
+                take value, name message
+                back make error, bind value, message
+              case okay
+                take value, name mo
+                list-push(by-month, mo)
+            save mo-idx, add(mo-idx, 1)
+
+    save index, add(index, 1)
+
+  case not(has-freq)
+    back make error, bind value, 'RRULE requires FREQ parameter'
+
+  back
+    make okay
+      bind value
+        make recurrence-rule
+          bind frequency, freq-value
+          bind interval, interval-value
+          bind count, count-value
+          bind until, until-value
+          bind by-weekday, by-weekday
+          bind by-month-day, by-month-day
+          bind by-month, by-month
+
+# Generate up to `maximum-occurrences` matching timestamps starting at `start`.
+task next-rrule-occurrences
+  take rule, like recurrence-rule
+  take start, like calendar-stamp
+  take maximum-occurrences, like number
+  like list, like calendar-stamp
+
+  flex cap, maximum-occurrences
+
+  sift rule.count
+    case some
+      take value, name rule-cap
+      case is-below(rule-cap, cap)
+        save cap, rule-cap
+    case none
+      save cap, cap
+
+  flex results, make list
+
+  case is-maximum(cap, 0)
+    back results
+
+  flex cursor, start
+  flex days-elapsed, 0
+  flex start-weekday, weekday-of(start.year, start.month, start.day)
+  flex guard, 0
+
+  walk case, and(is-below(results.length, cap), is-below(guard, 40000))
+    save guard, add(guard, 1)
+
+    # Stop once past UNTIL.
+    sift rule.until
+      case some
+        take value, name until-stamp
+        case is-above(compare-stamps(cursor, until-stamp), 0)
+          back results
+      case none
+        save cursor, cursor
+
+    firm month-ok
+      or
+        is-equal(rule.by-month.length, 0)
+        list-contains-number(rule.by-month, cursor.month)
+    firm dom-ok
+      or
+        is-equal(rule.by-month-day.length, 0)
+        list-contains-number(rule.by-month-day, cursor.day)
+    firm current-dow, weekday-of(cursor.year, cursor.month, cursor.day)
+    firm dow-ok
+      or
+        is-equal(rule.by-weekday.length, 0)
+        list-contains-number(rule.by-weekday, current-dow)
+
+    flex frequency-ok, false
+
+    sift rule.frequency
+      case daily
+        save frequency-ok, is-equal(modulo(days-elapsed, rule.interval), 0)
+      case weekly
+        firm week-index, divide(add(days-elapsed, start-weekday), 7)
+        firm weekday-match
+          fork
+            case is-above(rule.by-weekday.length, 0)
+              dow-ok
+            miss
+              is-equal(current-dow, start-weekday)
+        save frequency-ok, and(is-equal(modulo(week-index, rule.interval), 0), weekday-match)
+      case monthly
+        firm months-elapsed, add(multiply(subtract(cursor.year, start.year), 12), subtract(cursor.month, start.month))
+        firm day-match
+          fork
+            case is-above(rule.by-month-day.length, 0)
+              dom-ok
+            miss
+              is-equal(cursor.day, start.day)
+        save frequency-ok, and(is-equal(modulo(months-elapsed, rule.interval), 0), day-match)
+      case yearly
+        firm years-elapsed, subtract(cursor.year, start.year)
+        firm month-match
+          fork
+            case is-above(rule.by-month.length, 0)
+              month-ok
+            miss
+              is-equal(cursor.month, start.month)
+        firm day-match
+          fork
+            case is-above(rule.by-month-day.length, 0)
+              dom-ok
+            miss
+              is-equal(cursor.day, start.day)
+        save frequency-ok, and(is-equal(modulo(years-elapsed, rule.interval), 0), month-match, day-match)
+
+    case and(frequency-ok, month-ok, dom-ok, dow-ok)
+      list-push(results, cursor)
+
+    save cursor, add-one-day(cursor)
+    save days-elapsed, add(days-elapsed, 1)
+
+  back results

@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 // Kotlin/JVM advisory file lock runtime shim over
 // `java.nio.channels.FileChannel.tryLock` and `ProcessHandle`.
-// Reached only through `@term/base/system/lock`.
+// Reached only through `@fate/base/system/lock`.
 object systemLock {
     private val nextId = AtomicLong(1L)
     private val handles = ConcurrentHashMap<Long, Triple<FileChannel, FileLock, String>>()

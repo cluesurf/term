@@ -1,5 +1,5 @@
-// Thin Kotlin exception downcast shim for `@term/base/error`.
-// Label formatting and cycle checks run in pure Term (`@term/base/error/inspect`).
+// Thin Kotlin exception downcast shim for `@fate/base/error`.
+// Label formatting and cycle checks run in pure Term (`@fate/base/error/inspect`).
 object error {
     fun readExceptionFlow(raised: TermException): MutableList<String> =
         raised.flow.toMutableList()

@@ -1,6 +1,6 @@
 // Thin Web Crypto (`globalThis.crypto.subtle`) DER wrapper for browser RSA.
-// PEM/DER armor encoding and decoding live in pure Term (`@term/base/encoding/pem`).
-// Reached only through `@term/base/cryptography/rsa`.
+// PEM/DER armor encoding and decoding live in pure Term (`@fate/base/encoding/pem`).
+// Reached only through `@fate/base/cryptography/rsa`.
 const rsa = (() => {
   type BrowserRsaBridge = {
     generatePrivatePem?: (size: number) => string

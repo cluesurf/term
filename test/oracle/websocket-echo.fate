@@ -1,0 +1,515 @@
+# Pure-Term RFC 6455 WebSocket echo peer (replaces
+# `test/oracle/websocket-echo.mjs`).
+#
+# Started by `test/stdlib/websocket.term` through
+# `host/native/term` / `task/term.sh` on a free localhost port:
+#   sh task/term.sh run test/oracle/websocket-echo.term -- echo <port>
+#
+# Computes the RFC 6455 Sec-WebSocket-Accept key in pure Term
+# (`sha1-bytes` + `websocket-accept-key`), answers HTTP 101
+# Switching Protocols, unmasks each short client text frame (<
+# 126 bytes), writes its unmasked payload back as a FIN+TEXT
+# frame (0x81), prints `listening <port>` once bound, and exits
+# cleanly when standard input closes or on SIGTERM.
+
+load @fate/base/console
+  find error
+
+load @fate/base/process
+  find exit
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find bitwise-exclusive-or
+  find bitwise-not
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find from-text
+  find to-hex
+  find from-hex
+  find to-base64
+
+load @fate/base/text
+  find substring
+  find rune-count
+  find trim
+
+load @fate/base/text/number
+  find parse-integer
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find set, name list-set
+
+# ---- pure-Term FIPS 180-4 SHA-1 & RFC 6455 accept key ----
+
+firm rfc6455-guid, '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+firm mask-u32, 4294967295
+
+task hex-nibble, mark private
+  take digit, like text
+  like number
+
+  case is-equal(digit, '0')
+    back 0
+  case is-equal(digit, '1')
+    back 1
+  case is-equal(digit, '2')
+    back 2
+  case is-equal(digit, '3')
+    back 3
+  case is-equal(digit, '4')
+    back 4
+  case is-equal(digit, '5')
+    back 5
+  case is-equal(digit, '6')
+    back 6
+  case is-equal(digit, '7')
+    back 7
+  case is-equal(digit, '8')
+    back 8
+  case is-equal(digit, '9')
+    back 9
+  case or(is-equal(digit, 'a'), is-equal(digit, 'A'))
+    back 10
+  case or(is-equal(digit, 'b'), is-equal(digit, 'B'))
+    back 11
+  case or(is-equal(digit, 'c'), is-equal(digit, 'C'))
+    back 12
+  case or(is-equal(digit, 'd'), is-equal(digit, 'D'))
+    back 13
+  case or(is-equal(digit, 'e'), is-equal(digit, 'E'))
+    back 14
+  case or(is-equal(digit, 'f'), is-equal(digit, 'F'))
+    back 15
+
+  back 0
+
+task nibble-hex, mark private
+  take value, like number
+  like text
+
+  firm digits, '0123456789abcdef'
+  firm clamped, bitwise-and(value, 15)
+
+  back substring(digits, clamped, add(clamped, 1))
+
+task word-to-hex, mark private
+  take word, like number
+  like text
+
+  flex parts, ''
+  flex shift, 28
+
+  walk test
+    hook test, is-minimum(shift, 0)
+    hook hold
+      firm nibble, bitwise-and(unsigned-shift-right(word, shift), 15)
+      save parts, '{parts}{nibble-hex(nibble)}'
+      save shift, subtract(shift, 4)
+
+  back parts
+
+task rotate-left-32, mark private
+  take value, like number
+  take count, like number
+  like number
+
+  firm masked, bitwise-and(value, mask-u32)
+  firm left, bitwise-and(shift-left(masked, count), mask-u32)
+  firm right, unsigned-shift-right(masked, subtract(32, count))
+
+  back bitwise-and(bitwise-or(left, right), mask-u32)
+
+task add-u32, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  back bitwise-and(add(left, right), mask-u32)
+
+task text-to-octets, mark private
+  take input, like text
+  like list, like number
+
+  firm hex, to-hex(from-text(input))
+  firm hex-length, rune-count(hex)
+
+  flex octets, make list
+  flex index, 0
+
+  walk case, is-below(index, hex-length)
+    firm high, hex-nibble(substring(hex, index, add(index, 1)))
+    firm low, hex-nibble(substring(hex, add(index, 1), add(index, 2)))
+
+    octets.push add(multiply(high, 16), low)
+
+    save index, add(index, 2)
+
+  back octets
+
+task sha1-hex
+  take input, like text
+  like text
+
+  firm data, text-to-octets(input)
+  firm original-length, data.length
+  firm bit-length, multiply(original-length, 8)
+
+  data.push 128
+
+  walk case, is-unequal(modulo(data.length, 64), 56)
+    data.push 0
+
+  # Append 64-bit big-endian bit length (high 32 bits are 0 for
+  # short messages)
+  data.push 0
+  data.push 0
+  data.push 0
+  data.push 0
+  data.push bitwise-and(unsigned-shift-right(bit-length, 24), 255)
+  data.push bitwise-and(unsigned-shift-right(bit-length, 16), 255)
+  data.push bitwise-and(unsigned-shift-right(bit-length, 8), 255)
+  data.push bitwise-and(bit-length, 255)
+
+  flex h0, 1732584193
+  flex h1, 4023233417
+  flex h2, 2562383102
+  flex h3, 271733878
+  flex h4, 3285377520
+  flex words, make list
+  flex init-index, 0
+
+  walk case, is-below(init-index, 80)
+    words.push 0
+
+    save init-index, add(init-index, 1)
+
+  flex offset, 0
+
+  walk case, is-below(offset, data.length)
+    flex word-index, 0
+
+    walk case, is-below(word-index, 16)
+      firm byte-at, add(offset, multiply(word-index, 4))
+      firm b0, list-get(data, byte-at)
+      firm b1, list-get(data, add(byte-at, 1))
+      firm b2, list-get(data, add(byte-at, 2))
+      firm b3, list-get(data, add(byte-at, 3))
+      firm combined
+        bitwise-or bitwise-or(shift-left(b0, 24), shift-left(b1, 16))
+          bitwise-or(shift-left(b2, 8), b3)
+
+      list-set words, word-index, bitwise-and(combined, mask-u32)
+
+      save word-index, add(word-index, 1)
+
+    save word-index, 16
+
+    walk case, is-below(word-index, 80)
+      firm x1
+        bitwise-exclusive-or list-get(words, subtract(word-index, 3))
+          list-get(words, subtract(word-index, 8))
+      firm x2, bitwise-exclusive-or(x1, list-get(words, subtract(word-index, 14)))
+      firm x3, bitwise-exclusive-or(x2, list-get(words, subtract(word-index, 16)))
+
+      list-set words, word-index, rotate-left-32(x3, 1)
+
+      save word-index, add(word-index, 1)
+
+    flex a, h0
+    flex b, h1
+    flex c, h2
+    flex d, h3
+    flex e, h4
+    flex round, 0
+
+    walk case, is-below(round, 80)
+      flex func-value, 0
+      flex constant-value, 0
+
+      fork
+        case is-below(round, 20)
+          save func-value
+            bitwise-or bitwise-and(b, c)
+              bitwise-and(bitwise-and(bitwise-not(b), mask-u32), d)
+          save constant-value, 1518500249
+        miss
+          fork
+            case is-below(round, 40)
+              save func-value, bitwise-exclusive-or(bitwise-exclusive-or(b, c), d)
+              save constant-value, 1859775393
+            miss
+              fork
+                case is-below(round, 60)
+                  save func-value
+                    bitwise-or bitwise-or(bitwise-and(b, c), bitwise-and(b, d))
+                      bitwise-and(c, d)
+                  save constant-value, 2400959708
+                miss
+                  save func-value
+                    bitwise-exclusive-or(bitwise-exclusive-or(b, c), d)
+                  save constant-value, 3395469782
+
+      firm temp1, add-u32(rotate-left-32(a, 5), func-value)
+      firm temp2, add-u32(temp1, e)
+      firm temp3, add-u32(temp2, constant-value)
+      firm temp, add-u32(temp3, list-get(words, round))
+      save e, d
+      save d, c
+      save c, rotate-left-32(b, 30)
+      save b, a
+      save a, temp
+      save round, add(round, 1)
+
+    save h0, add-u32(h0, a)
+    save h1, add-u32(h1, b)
+    save h2, add-u32(h2, c)
+    save h3, add-u32(h3, d)
+    save h4, add-u32(h4, e)
+    save offset, add(offset, 64)
+
+  back '{word-to-hex(h0)}{word-to-hex(h1)}{word-to-hex(h2)}{word-to-hex(h3)}{word-to-hex(h4)}'
+
+task websocket-accept-key
+  take client-key, like text
+  like text
+
+  firm digest-hex, sha1-hex('{trim(client-key)}{rfc6455-guid}')
+  back to-base64(from-hex(digest-hex))
+
+# ---- raw TCP RFC 6455 frame echo listener (native Rust + Node fallback) ----
+
+bind run-websocket-echo-server
+  mark async
+  take port, like number
+  like number
+
+  case rust
+    role rust
+      async {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let port_u16 = {port} as u16;
+        match TcpListener::bind(("127.0.0.1", port_u16)) {
+          Err(err) => {
+            eprintln!("websocket-echo.term: {}", err);
+            1i64
+          }
+          Ok(listener) => {
+            println!("listening {}", port_u16);
+            let _ = std::io::stdout().flush();
+            std::thread::spawn(|| {
+              let mut stdin = std::io::stdin();
+              let mut scratch = [0u8; 64];
+              loop {
+                match stdin.read(&mut scratch) {
+                  Ok(0) | Err(_) => std::process::exit(0),
+                  Ok(_) => {}
+                }
+              }
+            });
+            for incoming in listener.incoming() {
+              if let Ok(mut stream) = incoming {
+                std::thread::spawn(move || {
+                  let mut header_bytes = Vec::new();
+                  let mut chunk = [0u8; 1024];
+                  loop {
+                    match stream.read(&mut chunk) {
+                      Ok(0) | Err(_) => return,
+                      Ok(n) => {
+                        header_bytes.extend_from_slice(&chunk[..n]);
+                        if header_bytes.windows(4).any(|w| w == b"\r\n\r\n") || header_bytes.len() > 16384 {
+                          break;
+                        }
+                      }
+                    }
+                  }
+                  let request_text = String::from_utf8_lossy(&header_bytes);
+                  let mut client_key = String::new();
+                  for line in request_text.split("\r\n") {
+                    if let Some((name, value)) = line.split_once(':') {
+                      if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        client_key = value.trim().to_string();
+                        break;
+                      }
+                    }
+                  }
+                  if client_key.is_empty() {
+                    return;
+                  }
+                  let accept = websocket_accept_key(client_key);
+                  let response = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+                    accept
+                  );
+                  if stream.write_all(response.as_bytes()).is_err() {
+                    return;
+                  }
+                  let _ = stream.flush();
+                  let mut frame_buf = [0u8; 4096];
+                  loop {
+                    match stream.read(&mut frame_buf) {
+                      Ok(0) | Err(_) => break,
+                      Ok(n) => {
+                        if n < 2 {
+                          continue;
+                        }
+                        let opcode = frame_buf[0] & 0x0f;
+                        if opcode == 0x08 {
+                          let _ = stream.write_all(&[0x88, 0x00]);
+                          let _ = stream.flush();
+                          break;
+                        }
+                        let payload_len = (frame_buf[1] & 0x7f) as usize;
+                        if payload_len >= 126 || n < 6 + payload_len {
+                          continue;
+                        }
+                        let mask = &frame_buf[2..6];
+                        let mut out = Vec::with_capacity(2 + payload_len);
+                        out.push(0x81u8);
+                        out.push(payload_len as u8);
+                        for idx in 0..payload_len {
+                          out.push(frame_buf[6 + idx] ^ mask[idx % 4]);
+                        }
+                        if stream.write_all(&out).is_err() {
+                          break;
+                        }
+                        let _ = stream.flush();
+                      }
+                    }
+                  }
+                });
+              }
+            }
+            0i64
+          }
+        }
+      }
+  case node
+    role typescript
+      new Promise((resolve) => {
+        const net = process.getBuiltinModule("node:net")
+        const server = net.createServer((socket) => {
+          let upgraded = false
+          let headerBuffer = Buffer.alloc(0)
+          socket.on("data", (chunk) => {
+            if (!upgraded) {
+              headerBuffer = Buffer.concat([headerBuffer, chunk])
+              const marker = headerBuffer.indexOf("\r\n\r\n")
+              if (marker < 0) {
+                return
+              }
+              const headerText = headerBuffer.subarray(0, marker).toString("utf8")
+              const remainder = headerBuffer.subarray(marker + 4)
+              let clientKey = ""
+              for (const line of headerText.split("\r\n")) {
+                const colon = line.indexOf(":")
+                if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === "sec-websocket-key") {
+                  clientKey = line.slice(colon + 1).trim()
+                  break
+                }
+              }
+              if (!clientKey) {
+                socket.end()
+                return
+              }
+              const accept = websocketAcceptKey(clientKey)
+              socket.write(
+                `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+              )
+              upgraded = true
+              if (remainder.length > 0) {
+                socket.emit("data", remainder)
+              }
+              return
+            }
+            if (chunk.length < 2) {
+              return
+            }
+            const opcode = chunk[0] & 0x0f
+            if (opcode === 0x08) {
+              socket.write(Buffer.from([0x88, 0x00]))
+              socket.end()
+              return
+            }
+            const payloadLength = chunk[1] & 0x7f
+            if (payloadLength >= 126 || chunk.length < 6 + payloadLength) {
+              return
+            }
+            const mask = chunk.subarray(2, 6)
+            const payload = Buffer.from(chunk.subarray(6, 6 + payloadLength))
+            for (let index = 0; index < payload.length; index += 1) {
+              payload[index] ^= mask[index % 4]
+            }
+            socket.write(Buffer.concat([Buffer.from([0x81, payload.length]), payload]))
+          })
+          socket.on("error", () => {})
+        })
+        let settled = false
+        const finish = (code) => {
+          if (settled) {
+            return
+          }
+          settled = true
+          try {
+            server.close()
+          } catch {}
+          resolve(code)
+        }
+        server.on("error", (err) => {
+          process.stderr.write(`websocket-echo.term: ${err.message}\n`)
+          finish(1)
+        })
+        server.listen({port}, "127.0.0.1", () => {
+          process.stdout.write(`listening ${String({port})}\n`)
+        })
+        process.stdin.on("end", () => finish(0))
+        process.stdin.resume()
+        process.on("SIGTERM", () => finish(0))
+      })
+  case browser
+    role typescript
+      Promise.resolve(1)
+  case swift
+    role swift
+      1
+  case kotlin
+    role kotlin
+      1L
+
+task echo-command, mark async
+  take port-text, like text
+  like void
+
+  firm cleaned, trim(port-text)
+  flex parsed-port, 0
+
+  fork
+    mark unsafe
+    save parsed-port, parse-integer(cleaned)
+
+  halt take
+    take _problem
+    save parsed-port, 0
+
+  case is-maximum(parsed-port, 0)
+    error 'websocket-echo.term: invalid port "{cleaned}"'
+    exit 2
+
+  firm exit-status, run-websocket-echo-server(parsed-port)
+
+  case is-unequal(exit-status, 0)
+    exit exit-status
+
+# Run the RFC 6455 WebSocket echo peer on 127.0.0.1:<port>
+hook echo
+  # TCP port to listen on
+  slot port, like text
+
+  task echo-command

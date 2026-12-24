@@ -1,0 +1,239 @@
+# Programmable tactic combinators (`try-tactic`, `first-tactic`,
+# `sequence-tactics`, `repeat-tactic`, `all-goals`) and the sealed LCF
+# `finalize-proof` boundary that passes the assembled proof term through
+# `kernel-verify` in `kernel/arena.term`.
+#
+# Example custom tactic invoked inside a `show` block:
+#   rule quadratic-nonnegative
+#     take x, like number
+#     take y, like number
+#     hold is-minimum(add(multiply(x, x), multiply(y, y)), 0)
+#     show
+#       hammer-algebra
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/compiler/check/kernel/arena
+  find verified-theorem
+  find kernel-error
+  find make-metavariable-node
+  find kernel-verify
+
+load ./context
+  find goal-handle
+  find proof-state
+  find proof-failure
+  find make-proof-failure
+  find checkpoint
+  find rollback
+  find instantiate-metavariables
+  find remaining-goal-count
+
+# ---- try-tactic: succeeds even if inner tactic fails (rolling back cleanly) ----
+
+task try-tactic
+  take state, like proof-state
+  take tactic
+    like task
+      take input-state, like proof-state
+      like result
+        like proof-state
+        like proof-failure
+  like result
+    like proof-state
+    like proof-failure
+
+  firm mark, checkpoint(state)
+
+  sift call tactic, state
+    case okay
+      back make okay, bind value, value
+    case error
+      rollback state, mark
+      back make okay, bind value, state
+
+# ---- first-tactic: tries candidates in order, rolling back failed attempts ----
+
+task first-tactic
+  take state, like proof-state
+  take candidates
+    like list
+      like task
+        take input-state, like proof-state
+        like result
+          like proof-state
+          like proof-failure
+  like result
+    like proof-state
+    like proof-failure
+
+  flex last-error
+    make-proof-failure('first-tactic-empty', 'No candidate tactics provided', make none)
+  flex idx, 0
+  firm count, candidates.length
+
+  walk case, is-below(idx, count)
+    firm mark, checkpoint(state)
+    firm candidate, candidates.get(idx)
+
+    sift call candidate, state
+      case okay
+        back make okay, bind value, value
+      case error
+        save last-error, value
+        rollback state, mark
+
+    save idx, add(idx, 1)
+
+  back make error, bind value, last-error
+
+# ---- sequence-tactics: atomic transactional sequence of tactics ----
+
+task sequence-tactics
+  take state, like proof-state
+  take steps
+    like list
+      like task
+        take input-state, like proof-state
+        like result
+          like proof-state
+          like proof-failure
+  like result
+    like proof-state
+    like proof-failure
+
+  firm entry-mark, checkpoint(state)
+  flex current-state, state
+  flex idx, 0
+  firm count, steps.length
+
+  walk case, is-below(idx, count)
+    firm step, steps.get(idx)
+
+    sift call step, current-state
+      case okay
+        save current-state, value
+      case error
+        rollback state, entry-mark
+        back make error, bind value, value
+
+    save idx, add(idx, 1)
+
+  back make okay, bind value, current-state
+
+# ---- repeat-tactic: iterates tactic until failure or maximum-iterations ----
+
+task repeat-tactic
+  take state, like proof-state
+  take tactic
+    like task
+      take input-state, like proof-state
+      like result
+        like proof-state
+        like proof-failure
+  take maximum-iterations, like number, fall 256
+  like result
+    like proof-state
+    like proof-failure
+
+  flex current-state, state
+  flex iteration, 0
+  flex running, true
+
+  walk case, and(running, is-below(iteration, maximum-iterations))
+    firm mark, checkpoint(current-state)
+
+    sift call tactic, current-state
+      case okay
+        save current-state, value
+        save iteration, add(iteration, 1)
+      case error
+        rollback current-state, mark
+        save running, false
+
+  back make okay, bind value, current-state
+
+# ---- all-goals: applies tactic to every currently open goal ----
+
+task all-goals
+  take state, like proof-state
+  take tactic
+    like task
+      take input-state, like proof-state
+      like result
+        like proof-state
+        like proof-failure
+  like result
+    like proof-state
+    like proof-failure
+
+  firm entry-mark, checkpoint(state)
+  firm original-goals, state.goals.copy()
+  flex remaining-after-all, like list, like goal-handle
+    make list
+  flex idx, 0
+  firm count, original-goals.length
+
+  walk case, is-below(idx, count)
+    flex single-goal-list, like list, like goal-handle
+      make list
+    single-goal-list.push original-goals.get(idx)
+    save state.goals, single-goal-list
+
+    sift call tactic, state
+      case error
+        rollback state, entry-mark
+        back make error, bind value, value
+      case okay
+        flex sub-idx, 0
+        firm sub-count, state.goals.length
+
+        walk case, is-below(sub-idx, sub-count)
+          remaining-after-all.push state.goals.get(sub-idx)
+          save sub-idx, add(sub-idx, 1)
+
+    save idx, add(idx, 1)
+
+  save state.goals, remaining-after-all
+  back make okay, bind value, state
+
+# ---- LCF kernel trust boundary: finalize-proof ----
+# Assembles the tactic-constructed proof term and verifies it through
+# `kernel-verify`. A buggy or adversarial user tactic can NEVER mint a
+# `verified-theorem`.
+
+task finalize-proof
+  take state, like proof-state
+  take theorem-name, like text
+  like result
+    like verified-theorem
+    like kernel-error
+
+  case is-above(remaining-goal-count(state), 0)
+    back
+      make error
+        bind value
+          make kernel-error
+            bind code, 'unsolved-goals'
+            bind message
+              'Cannot finalize proof with {remaining-goal-count(state)} unsolved goals'
+            bind node-id, state.expected-type-id
+
+  firm root-meta
+    make-metavariable-node(state.context.arena, state.root-goal.metavariable-id)
+  firm assembled-proof, instantiate-metavariables(state.context, root-meta)
+
+  back
+    kernel-verify
+      bind environment, state.context.environment
+      bind arena, state.context.arena
+      bind theorem-name, theorem-name
+      bind proof-id, assembled-proof
+      bind expected-type-id, state.expected-type-id

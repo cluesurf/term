@@ -1,0 +1,863 @@
+# Verification suite for build pipeline speedups and multi-crate
+# native Rust wiring.
+#
+# Pure Term port of test/harness/build-pipeline-speed.test.ts:
+#   1. task/launch.mjs input-keyed bootstrap cache (hit, miss, transitive import &
+#      shim invalidation, TERM_MEMO=off, --no-cache)
+#   2. task/term/bundle-cli.mjs incremental manifest skip, mtime preservation,
+#      per-entry rebuild, and --force
+#   3. host/native/artifact-manifest.json schema parity with task/run.sh under
+#      TERM_VERIFY_STRICT=1 and TERM_REQUIRE_NATIVE=1
+#   4. package.json scripts + launch-only.term TERM_NO_TEST_CACHE
+#   5. launch-only.term live classification
+#   6. port-build.term live stat-before-hash, per-kind fingerprints, 3-namespace LRU
+#   7. rust-multi-crate-workspace + building.term + task/native.term checks
+load @fate/base/list
+  find list
+  find join, name list-join
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find split
+  find trim
+  find ends-with
+  find contains, name text-contains
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find read-bytes
+  find stat, name path-status
+  find write-path
+  find make-folder-link
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/copy
+  find copy-path
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/bytes
+  find to-text, name bytes-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+  find digest-sha256-bytes-text
+
+load @fate/base/uuid
+  find version4
+
+load @fate/base/json
+  find parse, name json-parse
+  find get-field
+  find field-text
+  find field-number
+  find object-keys
+  find make-object
+  find set-field
+  find from-text
+  find from-number
+  find from-boolean
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load @fate/command/launch-only
+  find is-launch-only
+
+load ../../task/lib/root
+  find term-root, name term-base-directory
+
+bind run-stage0-port-build-unit-namespace-probe
+  take repository-base, like text
+  take workspace-directory, like text
+  like text
+  mark async
+
+  case node
+    role typescript
+      (async () => {
+        const fs = require("node:fs")
+        const os = require("node:os")
+        const path = require("node:path")
+        const { pathToFileURL } = require("node:url")
+        const base = {repository-base}
+        const workspace = {workspace-directory}
+        const pin = JSON.parse(fs.readFileSync(path.join(base, "task", "stage0.json"), "utf8"))
+        const bundle = path.join(os.homedir(), ".base", "@term", "code", "stage0", pin.id, "compile.mjs")
+        if (!fs.existsSync(bundle)) return "missing stage0 bundle"
+        const stage0 = await import(pathToFileURL(bundle).href)
+        const wrapperPath = path.join(base, "task", "port-build.term")
+        const previousReport = process.env.TERM_TEST_REPORT
+        const previousTaskProgram = process.env.TERM_TASK_PROGRAM
+        process.env.TERM_STDLIB = path.join(base, "deck", "base")
+        if (!previousReport) process.env.TERM_TEST_REPORT = "1"
+        delete process.env.TERM_TASK_PROGRAM
+        try {
+          const result = stage0.compile(
+            { file: wrapperPath, text: fs.readFileSync(wrapperPath, "utf8") },
+            { resolve: stage0.projectResolver(base), leanOf: stage0.projectLeanOf(base) },
+          )
+          if (!result.ok) return "port-build.term compile failed"
+          for (const hole of ["{previous}", "{filesystem}", "{namespace}"]) {
+            if (result.typescript.includes(hole)) return "unsubstituted bind hole " + hole
+          }
+          const given = new Set()
+          const prelude = stage0.nativePrelude(result.program, "node", (shimPath) => {
+            if (!fs.existsSync(shimPath)) return undefined
+            const st = fs.statSync(shimPath)
+            const key = st.dev + ":" + st.ino
+            if (given.has(key)) return ""
+            given.add(key)
+            return fs.readFileSync(shimPath, "utf8")
+          })
+          const esbuild = require(require.resolve("esbuild", { paths: [base] }))
+          const jsCode = esbuild.transformSync((prelude ? prelude + "\n" : "") + result.typescript, { loader: "ts", format: "esm" }).code
+          const harnessPath = path.join(workspace, "port-build-check.mjs")
+          fs.writeFileSync(harnessPath, jsCode)
+          const mod = await import(pathToFileURL(harnessPath).href)
+          if (typeof mod.unitNamespaceFor !== "function") return "unitNamespaceFor missing"
+          const nsA = mod.unitNamespaceFor("stage0-id", "print-1", { environment: "env1", tsEmit: "emit1" })
+          const nsB = mod.unitNamespaceFor("stage0-id", "print-2", { environment: "env1", tsEmit: "emit1" })
+          const nsC = mod.unitNamespaceFor("stage0-id", "print-2", { environment: "env1", tsEmit: "emit2" })
+          if (nsA.length !== 32 || nsA !== nsB || nsA === nsC) return "namespace rotation mismatch"
+          return "ok"
+        } finally {
+          if (previousReport === undefined) delete process.env.TERM_TEST_REPORT
+          else process.env.TERM_TEST_REPORT = previousReport
+          if (previousTaskProgram === undefined) delete process.env.TERM_TASK_PROGRAM
+          else process.env.TERM_TASK_PROGRAM = previousTaskProgram
+        }
+      })()
+
+bind run-stage0-port-build-lru-probe
+  take repository-base, like text
+  take workspace-directory, like text
+  like text
+  mark async
+
+  case node
+    role typescript
+      (async () => {
+        const fs = require("node:fs")
+        const os = require("node:os")
+        const path = require("node:path")
+        const { pathToFileURL } = require("node:url")
+        const base = {repository-base}
+        const workspace = {workspace-directory}
+        const pin = JSON.parse(fs.readFileSync(path.join(base, "task", "stage0.json"), "utf8"))
+        const bundle = path.join(os.homedir(), ".base", "@term", "code", "stage0", pin.id, "compile.mjs")
+        if (!fs.existsSync(bundle)) return "missing stage0 bundle"
+        const stage0 = await import(pathToFileURL(bundle).href)
+        const probeSource = [
+          "load ./port-build",
+          "  find make-stat-hasher",
+          "  find make-kind-fingerprints",
+          "  find fingerprints-change-reason",
+          "  find prune-namespace-lru",
+          "form probe-result",
+          "  link orch, like dynamic",
+          "  link emit, like dynamic",
+          "  link mill, like dynamic",
+          "  link fast, like dynamic",
+          "  link strict, like dynamic",
+          "task run-probe",
+          "  take base-dir, like text",
+          "  take fs-api, like dynamic",
+          "  take digest-fn, like dynamic",
+          "  like probe-result",
+          "  save base, make-kind-fingerprints('env1', 'orch1', 'mill1', 'check1', 'emit1')",
+          "  save orch-only, make-kind-fingerprints('env1', 'orch2', 'mill1', 'check1', 'emit1')",
+          "  save emit-moved, make-kind-fingerprints('env1', 'orch1', 'mill1', 'check1', 'emit2')",
+          "  save mill-moved, make-kind-fingerprints('env1', 'orch1', 'mill2', 'check1', 'emit1')",
+          "  prune-namespace-lru(base-dir, 'ns-1', fs-api, false, 3)",
+          "  prune-namespace-lru(base-dir, 'ns-2', fs-api, false, 3)",
+          "  prune-namespace-lru(base-dir, 'ns-3', fs-api, false, 3)",
+          "  prune-namespace-lru(base-dir, 'ns-4', fs-api, false, 3)",
+          "  save fast-hasher, make-stat-hasher(fs-api.prev-stats, fs-api, digest-fn, false)",
+          "  save strict-hasher, make-stat-hasher(fs-api.prev-stats, fs-api, digest-fn, true)",
+          "  back",
+          "    make probe-result",
+          "      bind orch, fingerprints-change-reason(base, orch-only)",
+          "      bind emit, fingerprints-change-reason(base, emit-moved)",
+          "      bind mill, fingerprints-change-reason(base, mill-moved)",
+          "      bind fast, fast-hasher",
+          "      bind strict, strict-hasher",
+        ].join("\n")
+        const previousReport = process.env.TERM_TEST_REPORT
+        const previousTaskProgram = process.env.TERM_TASK_PROGRAM
+        process.env.TERM_STDLIB = path.join(base, "deck", "base")
+        if (!previousReport) process.env.TERM_TEST_REPORT = "1"
+        delete process.env.TERM_TASK_PROGRAM
+        try {
+          const virtualFile = path.join(base, "task", "__probe-port-build.term")
+          const result = stage0.compile(
+            { file: virtualFile, text: probeSource },
+            { resolve: stage0.projectResolver(base), leanOf: stage0.projectLeanOf(base) },
+          )
+          if (!result.ok) return "probe compile failed"
+          const given = new Set()
+          const prelude = stage0.nativePrelude(result.program, "node", (shimPath) => {
+            if (!fs.existsSync(shimPath)) return undefined
+            const st = fs.statSync(shimPath)
+            const key = st.dev + ":" + st.ino
+            if (given.has(key)) return ""
+            given.add(key)
+            return fs.readFileSync(shimPath, "utf8")
+          })
+          const esbuild = require(require.resolve("esbuild", { paths: [base] }))
+          const jsCode = esbuild.transformSync((prelude ? prelude + "\n" : "") + result.typescript, { loader: "ts", format: "esm" }).code
+          const probeMjs = path.join(workspace, "probe-port-build.mjs")
+          fs.writeFileSync(probeMjs, jsCode)
+          const mod = await import(pathToFileURL(probeMjs).href)
+          const lruBase = path.join(workspace, "port-unit")
+          for (const ns of ["ns-1", "ns-2", "ns-3", "ns-4"]) {
+            fs.mkdirSync(path.join(lruBase, ns), { recursive: true })
+          }
+          const sampleFile = path.join(workspace, "sample.txt")
+          fs.writeFileSync(sampleFile, "hello-world")
+          const sampleStat = fs.statSync(sampleFile)
+          let readCount = 0
+          const fsProxy = {
+            existsSync: fs.existsSync,
+            statSync: fs.statSync,
+            readdirSync: fs.readdirSync,
+            readFileSync: (p, enc) => {
+              if (p === sampleFile) readCount += 1
+              return fs.readFileSync(p, enc)
+            },
+            writeFileSync: fs.writeFileSync,
+            renameSync: fs.renameSync,
+            rmSync: fs.rmSync,
+            prevStats: { [sampleFile]: [sampleStat.size, sampleStat.mtimeMs, "cached-digest"] },
+          }
+          const out = mod.runProbe(lruBase, fsProxy, (buf) => "len:" + buf.length)
+          if (out.orch !== undefined) return "expected undefined orch change"
+          if (out.emit !== "ts-emit fingerprint moved") return "bad emit reason: " + out.emit
+          if (out.mill !== "mill fingerprint moved") return "bad mill reason: " + out.mill
+          const remaining = fs.readdirSync(lruBase, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name)
+          if (remaining.length > 3 || !remaining.includes("ns-4")) return "LRU eviction failed"
+          if (out.fast(sampleFile) !== "cached-digest" || readCount !== 0) return "fast stat-hasher read disk"
+          if (out.strict(sampleFile) !== "len:11" || readCount !== 1) return "strict stat-hasher did not read disk"
+          return "ok"
+        } finally {
+          if (previousReport === undefined) delete process.env.TERM_TEST_REPORT
+          else process.env.TERM_TEST_REPORT = previousReport
+          if (previousTaskProgram === undefined) delete process.env.TERM_TASK_PROGRAM
+          else process.env.TERM_TASK_PROGRAM = previousTaskProgram
+        }
+      })()
+
+bind run-stage0-multi-crate-layout-probe
+  take repository-base, like text
+  take workspace-directory, like text
+  like text
+  mark async
+
+  case node
+    role typescript
+      (async () => {
+        const fs = require("node:fs")
+        const os = require("node:os")
+        const path = require("node:path")
+        const { pathToFileURL } = require("node:url")
+        const base = {repository-base}
+        const workspace = {workspace-directory}
+        const pin = JSON.parse(fs.readFileSync(path.join(base, "task", "stage0.json"), "utf8"))
+        const bundle = path.join(os.homedir(), ".base", "@term", "code", "stage0", pin.id, "compile.mjs")
+        if (!fs.existsSync(bundle)) return "missing stage0 bundle"
+        const stage0 = await import(pathToFileURL(bundle).href)
+        process.env.TERM_STDLIB = path.join(base, "deck", "base")
+        const compileImport = async (rel) => {
+          const full = path.join(base, rel)
+          const res = stage0.compile(
+            { file: full, text: fs.readFileSync(full, "utf8") },
+            { resolve: stage0.projectResolver(base), leanOf: stage0.projectLeanOf(base) },
+          )
+          if (!res.ok) throw new Error("compile failed: " + rel)
+          const given = new Set()
+          const prelude = stage0.nativePrelude(res.program, "node", (shimPath) => {
+            if (!fs.existsSync(shimPath)) return undefined
+            const st = fs.statSync(shimPath)
+            const key = st.dev + ":" + st.ino
+            if (given.has(key)) return ""
+            given.add(key)
+            return fs.readFileSync(shimPath, "utf8")
+          })
+          const esbuild = require(require.resolve("esbuild", { paths: [base] }))
+          const jsCode = esbuild.transformSync((prelude ? prelude + "\n" : "") + res.typescript, { loader: "ts", format: "esm" }).code
+          const out = path.join(workspace, path.basename(rel, ".term") + ".mjs")
+          fs.writeFileSync(out, jsCode)
+          return import(pathToFileURL(out).href)
+        }
+        const mod = await compileImport("deck/compiler/code/compile/target-source.term")
+        const splitMod = await compileImport("deck/compiler/code/compile/unit/split.term")
+        const markedBefore = [
+          "// __TERM_RUNTIME_START__\npub struct TermStub;\n// __TERM_RUNTIME_END__",
+          splitMod.markUnit("u_base.rs", "struct BaseData { count: i64 }\nfn base_count() -> i64 { BaseData { count: 7 }.count }\n"),
+          splitMod.markUnit("u_leaf.rs", "fn leaf_count() -> i64 { base_count() + 1 }\n"),
+        ].join("\n\n")
+        const markedAfter = [
+          "// __TERM_RUNTIME_START__\npub struct TermStub;\n// __TERM_RUNTIME_END__",
+          splitMod.markUnit("u_base.rs", "struct BaseData { count: i64 }\nfn base_count() -> i64 { BaseData { count: 7 }.count }\n"),
+          splitMod.markUnit("u_leaf.rs", "fn leaf_count() -> i64 { base_count() + 99 }\n"),
+        ].join("\n\n")
+        const before = mod.rustMultiCrateWorkspace(markedBefore, [], "sample_cli", "fn main() { println!(\"{}\", leaf_count()); }")
+        const after = mod.rustMultiCrateWorkspace(markedAfter, [], "sample_cli", "fn main() { println!(\"{}\", leaf_count()); }")
+        if (!before.usesRuntimeCrate || before.crates.length !== 2) return "bad multi-crate count"
+        if (before.crates[0].source !== after.crates[0].source) return "upstream crate changed on leaf edit"
+        if (before.crates[1].source === after.crates[1].source) return "leaf crate did not update"
+        if (!before.workspaceManifest.includes("[workspace]")) return "missing [workspace]"
+        if (!before.mainSource.includes("pub use term_runtime::*;") || !before.mainSource.includes("fn main()")) return "bad mainSource"
+        return "ok"
+      })()
+
+task make-scratch-directory
+  take prefix, like text
+  like text
+
+  firm scratch-base, path-join(term-base-directory(), 'tmp')
+
+  make-folder scratch-base
+
+  firm workspace
+    path-join(scratch-base, '{prefix}{read-current-process().id}-{version4()}')
+
+  make-folder workspace
+  back workspace
+
+task node-executable-path
+  like text
+
+  firm current-executable, read-current-process().executable
+
+  case
+    or
+      ends-with(current-executable, '/node')
+      ends-with(current-executable, 'node.exe')
+
+    back current-executable
+
+  back 'node'
+
+task count-non-empty-lines
+  take file-path, like text
+  like number
+
+  case not(path-exists(file-path))
+    back 0
+
+  flex count, 0
+
+  walk split(trim(read-file(file-path)), '\n')
+    take line
+
+    case is-present(trim(line))
+      save count, add(count, 1)
+
+  back count
+
+# ---------------------------------------------------------------------------
+# 1. task/launch.mjs input-keyed bootstrap cache
+# ---------------------------------------------------------------------------
+test 'launch.mjs caches compiled task by inputs, hits on repeat, invalidates on import/shim edits, and respects TERM_MEMO=off & --no-cache'
+  flex base-directory, term-base-directory()
+  flex launch-script, path-join(base-directory, 'task/launch.mjs')
+  flex workspace, make-scratch-directory('term-launch-cache-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    flex fake-home, path-join(workspace, 'home')
+    flex task-directory, path-join(workspace, 'task')
+    flex shim-directory, path-join(workspace, 'shims')
+    make-folder task-directory
+    make-folder shim-directory
+    make-folder path-join(workspace, 'deck/base')
+    flex source-modules, path-join(base-directory, 'node_modules')
+    case path-exists(source-modules)
+      make-folder-link source-modules, path-join(workspace, 'node_modules')
+    flex compile-log, path-join(workspace, 'compile-count.log')
+    flex helper-file, path-join(task-directory, 'helper.term')
+    flex entry-file, path-join(task-directory, 'sample.term')
+    flex shim-file, path-join(shim-directory, 'runtime.ts')
+    write-path helper-file, 'helper-v1\n'
+    write-path entry-file, 'entry-v1\n'
+    write-path shim-file, 'const SHIM_TAG = "shim-v1"\n'
+    flex stage0-lines, make list
+    stage0-lines.push 'import \{ appendFileSync, readFileSync \} from "node:fs"'
+    stage0-lines.push 'const LOG = "{compile-log}"'
+    stage0-lines.push 'const HELPER = "{helper-file}"'
+    stage0-lines.push 'const SHIM = "{shim-file}"'
+    stage0-lines.push 'export function projectResolver() \{'
+    stage0-lines.push '  return (spec) => spec === "./helper" ? \{ file: HELPER, text: readFileSync(HELPER, "utf8") \} : undefined'
+    stage0-lines.push '\}'
+    stage0-lines.push 'export function projectLeanOf() \{ return () => undefined \}'
+    stage0-lines.push 'export function compile(input, options) \{'
+    stage0-lines.push '  appendFileSync(LOG, "compile\\n")'
+    stage0-lines.push '  const dep = options.resolve("./helper", input.file)'
+    stage0-lines.push '  const label = input.text.trim() + ":" + (dep ? dep.text.trim() : "missing")'
+    stage0-lines.push '  return \{ ok: true, program: [\{ kind: "mock", label \}], typescript: "console.log(" + JSON.stringify(label) + " + \\":\\" + SHIM_TAG + \\":\\" + process.argv.slice(2).join(\\",\\"))\\n", diagnostics: [] \}'
+    stage0-lines.push '\}'
+    stage0-lines.push 'export function nativePrelude(_program, _target, reader) \{ return reader(SHIM) ?? "" \}'
+    stage0-lines.push ''
+    flex mock-stage0, list-join(stage0-lines, '\n')
+    flex stage0-id, digest-sha256-text(mock-stage0)
+    flex stage0-folder, path-join(fake-home, '.base/@fate/code/stage0/{stage0-id}')
+    make-folder stage0-folder
+    write-path path-join(stage0-folder, 'compile.mjs'), mock-stage0
+    write-path path-join(task-directory, 'stage0.json')
+      stringify-indented(set-field(make-object(), 'id', from-text(stage0-id)), 2)
+    flex env-base, make hash
+    env-base.set 'HOME', fake-home
+    env-base.set 'TERM_LAUNCH_TRACE', '1'
+    flex run1
+      run-wait node-executable-path()
+        make list, launch-script, 'sample', 'arg1'
+        ''
+        workspace
+        env-base
+    flex count1, count-non-empty-lines(compile-log)
+    flex manifest-path
+      path-join(workspace, '.base/@fate/code/task/sample/manifest.json')
+    flex manifest, json-parse(read-file(manifest-path))
+    flex run2
+      run-wait node-executable-path()
+        make list, launch-script, 'sample', 'arg2'
+        ''
+        workspace
+        env-base
+    flex count2, count-non-empty-lines(compile-log)
+    flex env-memo-off, make hash
+    env-memo-off.set 'HOME', fake-home
+    env-memo-off.set 'TERM_LAUNCH_TRACE', '1'
+    env-memo-off.set 'TERM_MEMO', 'off'
+    flex run3
+      run-wait node-executable-path()
+        make list, launch-script, 'sample', 'arg3'
+        ''
+        workspace
+        env-memo-off
+    flex count3, count-non-empty-lines(compile-log)
+    flex run4
+      run-wait node-executable-path()
+        make list
+          launch-script
+          '--no-cache'
+          'sample'
+          'arg4'
+        ''
+        workspace
+        env-base
+    flex count4, count-non-empty-lines(compile-log)
+    write-path helper-file, 'helper-v2\n'
+    flex run5
+      run-wait node-executable-path()
+        make list, launch-script, 'sample', 'arg5'
+        ''
+        workspace
+        env-base
+    flex count5, count-non-empty-lines(compile-log)
+    write-path shim-file, 'const SHIM_TAG = "shim-v2"\n'
+    flex run6
+      run-wait node-executable-path()
+        make list, launch-script, 'sample', 'arg6'
+        ''
+        workspace
+        env-base
+    flex count6, count-non-empty-lines(compile-log)
+    flex run7
+      run-wait node-executable-path()
+        make list, launch-script, 'sample', 'arg7'
+        ''
+        workspace
+        env-base
+    flex count7, count-non-empty-lines(compile-log)
+    save passed
+      and
+        is-equal(run1.code, 0)
+        is-equal(trim(bytes-to-text(run1.output)), 'entry-v1:helper-v1:shim-v1:arg1')
+        text-contains(bytes-to-text(run1.error), 'launch: cache miss for sample')
+        is-equal(count1, 1)
+        is-equal(field-number(manifest, 'schema'), 1)
+        is-equal(field-text(manifest, 'stage0Id'), stage0-id)
+        is-equal(run2.code, 0)
+        is-equal(trim(bytes-to-text(run2.output)), 'entry-v1:helper-v1:shim-v1:arg2')
+        text-contains(bytes-to-text(run2.error), 'launch: cache hit for sample')
+        is-equal(count2, 1)
+        is-equal(run3.code, 0)
+        is-equal(count3, 2)
+        is-equal(run4.code, 0)
+        is-equal(count4, 3)
+        is-equal(trim(bytes-to-text(run5.output)), 'entry-v1:helper-v2:shim-v1:arg5')
+        is-equal(count5, 4)
+        is-equal(trim(bytes-to-text(run6.output)), 'entry-v1:helper-v2:shim-v2:arg6')
+        is-equal(count6, 5)
+        is-equal(trim(bytes-to-text(run7.output)), 'entry-v1:helper-v2:shim-v2:arg7')
+        text-contains(bytes-to-text(run7.error), 'launch: cache hit for sample')
+        is-equal(count7, 5)
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 2. task/term/bundle-cli.mjs incremental manifest skip & invalidation
+# ---------------------------------------------------------------------------
+test 'bundle-cli.mjs skips unchanged runs, preserves mtime, and rebuilds only dirty entries on source edit'
+  flex base-directory, term-base-directory()
+  flex bundle-script, path-join(base-directory, 'task/term/bundle-cli.mjs')
+  flex workspace, make-scratch-directory('term-bundle-cli-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    flex source-modules, path-join(base-directory, 'node_modules')
+    case path-exists(source-modules)
+      make-folder-link source-modules, path-join(workspace, 'node_modules')
+    make-folder path-join(workspace, 'task')
+    make-folder path-join(workspace, '.base/@fate/code')
+    make-folder path-join(workspace, 'deck/command/host/port/code/line')
+    make-folder path-join(workspace, 'deck/command/host/port/code/work/hook')
+    make-folder path-join(workspace, 'deck/command/host/port/code/work/need')
+    make-folder path-join(workspace, 'deck/command/host/port/code/work/workers')
+    write-path path-join(workspace, 'package.json')
+      '\{"name":"bundle-fixture","type":"module"\}\n'
+    write-path path-join(workspace, 'tsconfig.json')
+      '\{"compilerOptions":\{"target":"ES2022","module":"ESNext"\}\}\n'
+    write-path path-join(workspace, 'task/stage0.json')
+      '\{"id":"stage0fixture000000000000000000000000000000000000000000000000000"\}\n'
+    write-path path-join(workspace, '.base/@fate/code/port-build.json')
+      '\{"schema":3,"stage0":"fixture","fingerprint":"fp1","table":[],"units":\{\},"shims":\{\}\}\n'
+    write-path path-join(workspace, 'deck/command/host/port/code/shared.ts')
+      'export const SHARED_VERSION = "v1"\n'
+    write-path path-join(workspace, 'deck/command/host/port/code/line/base-run.ts')
+      role javascript
+        import { SHARED_VERSION } from "../shared"
+        console.log("line:" + SHARED_VERSION)
+    write-path path-join(workspace, 'deck/command/host/port/code/work/hook/running.ts')
+      'export const dock = "dock-v1"\n'
+    write-path
+      path-join(workspace, 'deck/command/host/port/code/work/need/version/dispatch.ts')
+      'export const need = "need-v1"\n'
+    write-path
+      path-join(workspace, 'deck/command/host/port/code/work/need/choice-report.ts')
+      'export const needHand = "hand-v1"\n'
+    write-path
+      path-join(workspace, 'deck/command/host/port/code/work/workers/file/worker.ts')
+      'export const fileWorker = "fw-v1"\n'
+    write-path
+      path-join(workspace, 'deck/command/host/port/code/work/workers/unit/worker.ts')
+      'export const unitWorker = "uw-v1"\n'
+    flex first
+      run-wait node-executable-path()
+        make list, bundle-script
+        ''
+        workspace
+    flex manifest-path, path-join(workspace, 'host/artifact-manifest.json')
+    flex manifest1, json-parse(read-file(manifest-path))
+    flex line-mtime1, path-status(path-join(workspace, 'host/line.js')).changed
+    flex dock-mtime1, path-status(path-join(workspace, 'host/dock.mjs')).changed
+    flex second
+      run-wait node-executable-path()
+        make list, bundle-script
+        ''
+        workspace
+    flex line-mtime2, path-status(path-join(workspace, 'host/line.js')).changed
+    flex dock-mtime2, path-status(path-join(workspace, 'host/dock.mjs')).changed
+    write-path path-join(workspace, 'deck/command/host/port/code/work/hook/running.ts')
+      'export const dock = "dock-v2"\n'
+    flex third
+      run-wait node-executable-path()
+        make list, bundle-script
+        ''
+        workspace
+    flex manifest3, json-parse(read-file(manifest-path))
+    flex line-mtime3, path-status(path-join(workspace, 'host/line.js')).changed
+    flex dock-mtime3, path-status(path-join(workspace, 'host/dock.mjs')).changed
+    flex fourth
+      run-wait node-executable-path()
+        make list, bundle-script, '--force'
+        ''
+        workspace
+    flex dock-mtime4, path-status(path-join(workspace, 'host/dock.mjs')).changed
+    flex outputs1, get-field(manifest1, 'outputHashes')
+    flex outputs3, get-field(manifest3, 'outputHashes')
+    save passed
+      and
+        is-equal(first.code, 0)
+        text-contains bytes-to-text(first.output), 'bundled 6/6 CLI entries (6 written)'
+        is-equal(field-number(manifest1, 'schema'), 1)
+        is-equal(field-text(manifest1, 'target'), 'node-cli')
+        is-equal(object-keys(outputs1).length, 6)
+        is-equal(second.code, 0)
+        text-contains(bytes-to-text(second.output), 'bundled 0/6 CLI entries unchanged')
+        is-equal(line-mtime2, line-mtime1)
+        is-equal(dock-mtime2, dock-mtime1)
+        is-equal(third.code, 0)
+        text-contains bytes-to-text(third.output), 'bundled 1/6 CLI entries (1 written)'
+        is-unequal field-text(manifest3, 'artifactHash')
+          field-text(manifest1, 'artifactHash')
+        is-equal field-text(outputs3, 'host/line.js')
+          field-text(outputs1, 'host/line.js')
+        is-unequal field-text(outputs3, 'host/dock.mjs')
+          field-text(outputs1, 'host/dock.mjs')
+        is-equal(line-mtime3, line-mtime1)
+        is-equal(fourth.code, 0)
+        text-contains bytes-to-text(fourth.output)
+          'bundled 6/6 CLI entries (0 written)'
+        is-equal(dock-mtime4, dock-mtime3)
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 3. host/native/artifact-manifest.json schema parity with task/run.sh
+# ---------------------------------------------------------------------------
+test 'host/native/artifact-manifest.json schema matches task/run.sh strict freshness and fallback checks'
+  flex base-directory, term-base-directory()
+  flex workspace, make-scratch-directory('term-native-manifest-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    make-folder path-join(workspace, 'task')
+    make-folder path-join(workspace, 'host/native')
+    make-folder path-join(workspace, '.base/@fate/code')
+    flex run-destination, path-join(workspace, 'task/run.sh')
+    copy-path path-join(base-directory, 'task/run.sh'), run-destination
+    write-permission run-destination, 493
+    write-path path-join(workspace, 'dummy.term')
+      role text
+        task main
+          back 0
+    flex port-manifest, path-join(workspace, '.base/@fate/code/port-build.json')
+    write-path port-manifest, '\{"schema":3,"revision":"rev-1"\}'
+    flex port-hash, digest-sha256-bytes-text(read-bytes(port-manifest))
+    flex native-binary, path-join(workspace, 'host/native/term')
+    write-path native-binary
+      role shell
+        #!/bin/sh
+        echo "NATIVE_OK"
+    write-permission native-binary, 493
+    flex native-hash, digest-sha256-bytes-text(read-bytes(native-binary))
+    flex node-cli, path-join(workspace, 'host/line.js')
+    write-path node-cli
+      role javascript
+        #!/usr/bin/env node
+        console.log("NODE_OK")
+    write-permission node-cli, 493
+    flex node-hash, digest-sha256-bytes-text(read-bytes(node-cli))
+    flex node-manifest, make-object()
+    save node-manifest, set-field(node-manifest, 'schema', from-number(1))
+    save node-manifest, set-field(node-manifest, 'target', from-text('node-cli'))
+    save node-manifest, set-field(node-manifest, 'stage0Id', from-text('stage0-id'))
+    save node-manifest
+      set-field(node-manifest, 'portManifestHash', from-text(port-hash))
+    save node-manifest, set-field(node-manifest, 'entryHashes', make-object())
+    save node-manifest
+      set-field node-manifest
+        'outputHashes'
+        set-field(make-object(), 'host/line.js', from-text(node-hash))
+    save node-manifest
+      set-field node-manifest
+        'artifactHash'
+        from-text(digest-sha256-text('node:{node-hash}'))
+    save node-manifest
+      set-field(node-manifest, 'builtAt', from-text('2026-12-12T00:00:00.000Z'))
+    save node-manifest, set-field(node-manifest, 'gitHead', from-text('deadbeef'))
+    write-path path-join(workspace, 'host/artifact-manifest.json')
+      stringify-indented(node-manifest, 2)
+    flex native-manifest, make-object()
+    save native-manifest, set-field(native-manifest, 'schema', from-number(1))
+    save native-manifest, set-field(native-manifest, 'target', from-text('native-rust'))
+    save native-manifest, set-field(native-manifest, 'profile', from-text('dev'))
+    save native-manifest, set-field(native-manifest, 'units', from-boolean(true))
+    save native-manifest, set-field(native-manifest, 'stage0Id', from-text('stage0-id'))
+    save native-manifest
+      set-field(native-manifest, 'portManifestHash', from-text(port-hash))
+    save native-manifest
+      set-field native-manifest
+        'entryHashes'
+        set-field(make-object(), 'deck/command/code/line/base.term', from-text(digest-sha256-text('entry')))
+    save native-manifest
+      set-field native-manifest
+        'outputHashes'
+        set-field(make-object(), 'host/native/term', from-text(native-hash))
+    save native-manifest
+      set-field native-manifest
+        'artifactHash'
+        from-text(digest-sha256-text('native:{native-hash}'))
+    save native-manifest
+      set-field(native-manifest, 'builtAt', from-text('1700000000000'))
+    save native-manifest, set-field(native-manifest, 'gitHead', from-text('deadbeef'))
+    write-path path-join(workspace, 'host/native/artifact-manifest.json')
+      stringify-indented(native-manifest, 2)
+    flex strict-env, make hash
+    strict-env.set 'TERM_ROOT', workspace
+    strict-env.set 'TERM_VERIFY_STRICT', '1'
+    flex fresh-run
+      run-wait 'sh'
+        make list, run-destination, 'dummy.term'
+        ''
+        workspace
+        strict-env
+    write-path port-manifest, '\{"schema":3,"revision":"rev-2"\}'
+    flex updated-port-hash, digest-sha256-bytes-text(read-bytes(port-manifest))
+    flex node-manifest2
+      set-field(node-manifest, 'portManifestHash', from-text(updated-port-hash))
+    write-path path-join(workspace, 'host/artifact-manifest.json')
+      stringify-indented(node-manifest2, 2)
+    flex fallback-run
+      run-wait 'sh'
+        make list, run-destination, 'dummy.term'
+        ''
+        workspace
+        strict-env
+    flex require-native-env, make hash
+    require-native-env.set 'TERM_ROOT', workspace
+    require-native-env.set 'TERM_VERIFY_STRICT', '1'
+    require-native-env.set 'TERM_REQUIRE_NATIVE', '1'
+    flex strict-native-run
+      run-wait 'sh'
+        make list, run-destination, 'dummy.term'
+        ''
+        workspace
+        require-native-env
+    save passed
+      and
+        is-equal(fresh-run.code, 0)
+        is-equal(trim(bytes-to-text(fresh-run.output)), 'NATIVE_OK')
+        is-equal(fallback-run.code, 0)
+        is-equal(trim(bytes-to-text(fallback-run.output)), 'NODE_OK')
+        text-contains bytes-to-text(fallback-run.error)
+          'stale relative to .base/@fate/code/port-build.json'
+        is-equal(strict-native-run.code, 3)
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 4. package.json scripts + launch-only.term live classification
+# ---------------------------------------------------------------------------
+test 'package.json exposes make:native:development and make:native:standard and launch-only classifies runner flags'
+  flex base-directory, term-base-directory()
+  flex package-document
+    json-parse(read-file(path-join(base-directory, 'package.json')))
+  flex scripts, get-field(package-document, 'scripts')
+
+  want
+    is-equal field-text(scripts, 'make:native:development')
+      'sh task/run.sh task/native.term -- native --profile dev --units'
+  want
+    is-equal field-text(scripts, 'make:native:standard')
+      'sh task/run.sh task/native.term -- native --profile standard --units'
+  want is-launch-only('TERM_NO_TEST_CACHE')
+  want is-launch-only('TERM_JOBS_BUDGET')
+  want is-launch-only('TERM_VERIFY_STRICT')
+  want not(is-launch-only('TERM_ROOT'))
+
+# ---------------------------------------------------------------------------
+# 5. port-build.term live unit-namespace rotation
+# ---------------------------------------------------------------------------
+test 'port-build.term compiled live via stage0 runs stat-before-hash, per-kind fingerprints, and 3-namespace LRU cleanly'
+  flex workspace, make-scratch-directory('term-port-build-live-')
+  flex outcome, ''
+
+  fork
+    mark unsafe
+    save outcome
+      wait run-stage0-port-build-unit-namespace-probe(term-base-directory(), workspace)
+
+  halt take
+    take problem
+    save outcome, '{problem}'
+
+  remove-all workspace
+
+  want is-equal(outcome, 'ok')
+
+# ---------------------------------------------------------------------------
+# 6. port-build.term 3-namespace LRU and stat-before-hash end-to-end
+# ---------------------------------------------------------------------------
+test 'port-build.term 3-namespace LRU and stat-before-hash execute accurately end-to-end'
+  flex workspace, make-scratch-directory('term-pb-lru-exec-')
+  flex outcome, ''
+
+  fork
+    mark unsafe
+    save outcome, wait run-stage0-port-build-lru-probe(term-base-directory(), workspace)
+
+  halt take
+    take problem
+    save outcome, '{problem}'
+
+  remove-all workspace
+
+  want is-equal(outcome, 'ok')
+
+# ---------------------------------------------------------------------------
+# 7. rust-multi-crate-workspace + building.term + task/native.term structural checks
+# ---------------------------------------------------------------------------
+test 'rust-multi-crate-workspace and building.term multi-crate & profile wiring pass structural and live layout checks'
+  flex base-directory, term-base-directory()
+  flex workspace, make-scratch-directory('term-rust-multi-crate-live-')
+  flex outcome, ''
+
+  fork
+    mark unsafe
+    save outcome, wait run-stage0-multi-crate-layout-probe(base-directory, workspace)
+
+  halt take
+    take problem
+    save outcome, '{problem}'
+
+  remove-all workspace
+
+  want is-equal(outcome, 'ok')
+
+  flex building-source
+    read-file(path-join(base-directory, 'deck/command/code/work/native/building.term'))
+
+  want text-contains(building-source, 'task prepare-rust-multi-crate-plan')
+  want text-contains(building-source, 'rust-multi-crate-workspace')
+  want text-contains(building-source, '[profile.standard]')
+  want text-contains(building-source, 'task partitioned-cargo-target-dir')
+
+  flex native-source, read-file(path-join(base-directory, 'task/native.term'))
+
+  want text-contains(native-source, 'task build-native-artifact-manifest')
+  want text-contains(native-source, 'artifact-manifest.json')
+  want text-contains(native-source, 'take profile, like text')
+  want text-contains(native-source, 'take units, like boolean')

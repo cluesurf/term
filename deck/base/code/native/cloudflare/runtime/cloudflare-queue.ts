@@ -1,5 +1,5 @@
 // Cloudflare Workers Queues runtime shim (`Queue` producer and `Message` consumer).
-// Reached only through `@term/base/native/cloudflare/queue`.
+// Reached only through `@fate/base/native/cloudflare/queue`.
 const cloudflareQueue = {
   sendMessage: async (
     dock: unknown,

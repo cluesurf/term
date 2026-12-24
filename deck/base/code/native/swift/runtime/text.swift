@@ -1,5 +1,5 @@
 // Minimal Swift locale text formatting and casing shim.
-// Code-point counting runs in pure Term (`@term/base/text/unicode`).
+// Code-point counting runs in pure Term (`@fate/base/text/unicode`).
 import Foundation
 
 enum text {

@@ -1,0 +1,317 @@
+# Versioned WebView Cask bridge manifest generator and
+# page-generation invalidation controller derived directly from
+# resolved capability ledger entries across WebKit, Android
+# WebView, WebKitGTK, and WebView2.
+#
+# Fail-closed rules:
+#
+# - Only `implemented` and `conditional` operations enter the generated bridge
+#   command table; `unavailable`, `simulated`, and `test-only` operations are
+#   explicitly rejected and recorded in `rejected-operations`.
+# - Reloading, navigating, cancelling, or closing a WebView advances
+#   `current-generation` so delayed replies from a previous page generation are
+#   dropped cleanly and never reach the new document.
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find replace-all
+  find trim
+
+load @fate/base/json
+  find format, name json-stringify
+  find from-text, name json-from-text
+
+load @fate/base/ordering
+  find from-texts
+
+form webview-host-engine, mark text
+  case webkit
+  case android-webview
+    text 'android-webview'
+  case webkitgtk
+  case webview2
+
+# One resolved capability input fed from the compiler's
+# Capability Resolution Ledger into Cask bridge manifest
+# generation.
+form bridge-capability-input
+  link module, like text
+  link operation, like text
+  link provider-status, like text
+  link scope-kind, like text
+  link requires-user-gesture, like boolean
+
+# One permitted page-to-host command entry inside the generated
+# Cask manifest.
+form bridge-command-entry
+  link command, like text
+  link module, like text
+  link operation, like text
+  link provider-status, like text
+  link scope-kind, like text
+  link requires-user-gesture, like boolean
+
+form cask-bridge-manifest
+  link protocol-version, like text
+  link host-engine, like webview-host-engine
+  link generation, like number
+  link commands, like list, like bridge-command-entry
+  link rejected-operations, like list, like text
+
+# Live WebView bridge session tracking generation invalidation
+# on reload, cancel, navigation, and window close.
+form cask-bridge-session, mark shared
+  link host-engine, like webview-host-engine
+  link protocol-version, like text
+  link current-generation, like number
+  link open, like boolean
+  link last-invalidation-reason, like text
+  link pending-request-generations
+    like hash
+      like text
+      like number
+  link dropped-stale-replies, like number
+
+task make-bridge-capability-input
+  take module, like text
+  take operation, like text
+  take provider-status, like text
+  take scope-kind, like text
+  take requires-user-gesture, like boolean
+  like bridge-capability-input
+
+  back
+    make bridge-capability-input
+      bind module, module
+      bind operation, operation
+      bind provider-status, provider-status
+      bind scope-kind, scope-kind
+      bind requires-user-gesture, requires-user-gesture
+
+# Canonical Cask bridge command name: `<module>_<operation>`
+# with hyphens normalized to underscores.
+task bridge-command-name
+  take module, like text
+  take operation, like text
+  like text
+
+  firm clean-module, replace-all(trim(module), '-', '_')
+  firm clean-operation, replace-all(trim(operation), '-', '_')
+
+  back '{clean-module}_{clean-operation}'
+
+task is-permitted-bridge-status, mark private
+  take provider-status, like text
+  like boolean
+
+  back
+    or
+      is-equal(provider-status, 'implemented')
+      is-equal(provider-status, 'conditional')
+
+# Generate a deterministic, versioned WebView Cask bridge
+# manifest directly from Capability Resolution Ledger entries.
+task generate-cask-bridge-manifest
+  take host-engine, like webview-host-engine
+  take generation, like number
+  take capabilities, like list, like bridge-capability-input
+  like cask-bridge-manifest
+
+  flex commands, like list, like bridge-command-entry
+    make list
+  flex rejected, like list, like text
+    make list
+  flex seen-commands
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk capabilities
+    take entry
+    firm command-name, bridge-command-name(entry.module, entry.operation)
+    fork
+      case is-permitted-bridge-status(entry.provider-status)
+        case not(seen-commands.has(command-name))
+          seen-commands.set(command-name, true)
+
+          firm made
+            make bridge-command-entry
+              bind command, command-name
+              bind module, entry.module
+              bind operation, entry.operation
+              bind provider-status, entry.provider-status
+              bind scope-kind, entry.scope-kind
+              bind requires-user-gesture, entry.requires-user-gesture
+
+          commands.push(made)
+      miss
+        rejected.push('{entry.module}/{entry.operation}:{entry.provider-status}')
+
+  back
+    make cask-bridge-manifest
+      bind protocol-version, '2.0.0'
+      bind host-engine, host-engine
+      bind generation, generation
+      bind commands, commands
+      bind rejected-operations, sort(rejected, from-texts)
+
+task quote-manifest-text, mark private
+  take value, like text
+  like text
+
+  back json-stringify(json-from-text(value))
+
+task boolean-json-text, mark private
+  take flag, like boolean
+  like text
+
+  case flag
+    back 'true'
+
+  back 'false'
+
+# Serialize a `cask-bridge-manifest` to stable, versioned JSON
+# for packaging and runtime handshake verification between page
+# and native host.
+task format-bridge-manifest-json
+  take manifest, like cask-bridge-manifest
+  like text
+
+  flex encoded-commands, like list, like text
+    make list
+
+  walk manifest.commands
+    take entry
+    flex fields, like list, like text
+      make list
+
+    fields.push('"command":{quote-manifest-text(entry.command)}')
+    fields.push('"module":{quote-manifest-text(entry.module)}')
+    fields.push('"operation":{quote-manifest-text(entry.operation)}')
+    fields.push('"provider_status":{quote-manifest-text(entry.provider-status)}')
+    fields.push('"scope_kind":{quote-manifest-text(entry.scope-kind)}')
+    fields.push '"requires_user_gesture":{boolean-json-text(entry.requires-user-gesture)}'
+    encoded-commands.push('\{{fields.join(',')}\}')
+
+  flex encoded-rejected, like list, like text
+    make list
+
+  walk manifest.rejected-operations
+    take reason
+    encoded-rejected.push(quote-manifest-text(reason))
+
+  flex outer, like list, like text
+    make list
+
+  outer.push('"protocol_version":{quote-manifest-text(manifest.protocol-version)}')
+  outer.push('"host_engine":{quote-manifest-text(to-text(manifest.host-engine))}')
+  outer.push('"generation":{manifest.generation}')
+  outer.push('"commands":[{encoded-commands.join(',')}]')
+  outer.push('"rejected_operations":[{encoded-rejected.join(',')}]')
+
+  back '\{{outer.join(',')}\}'
+
+# True when a manifest authorizes `command-name`.
+task manifest-allows-command
+  take manifest, like cask-bridge-manifest
+  take command-name, like text
+  like boolean
+
+  walk manifest.commands
+    take entry
+
+    case is-equal(entry.command, command-name)
+      back true
+
+  back false
+
+# ---------------------------------------------------------------------------
+# WebView generation invalidation (open, reload, cancel, close)
+# ---------------------------------------------------------------------------
+task open-bridge-session
+  take host-engine, like webview-host-engine
+  like cask-bridge-session
+
+  back
+    make cask-bridge-session
+      bind host-engine, host-engine
+      bind protocol-version, '2.0.0'
+      bind current-generation, 1
+      bind open, true
+      bind last-invalidation-reason, ''
+      bind pending-request-generations, make hash
+      bind dropped-stale-replies, 0
+
+# Record an outbound page request tagged with the session's
+# current generation.
+task begin-bridge-request
+  take session, like cask-bridge-session
+  take request-identifier, like text
+  like number
+
+  case not(session.open)
+    back 0
+
+  session.pending-request-generations.set request-identifier, session.current-generation
+  back session.current-generation
+
+# Invalidate the active page generation (on reload, navigation,
+# or cancel): advances `current-generation` and clears pending
+# requests from old pages.
+task invalidate-bridge-generation
+  take session, like cask-bridge-session
+  take reason, like text
+  like number
+
+  save session.current-generation, add(session.current-generation, 1)
+  save session.last-invalidation-reason, reason
+  save session.pending-request-generations, make hash
+
+  back session.current-generation
+
+# Close the WebView bridge session cleanly and invalidate all
+# pending replies.
+task close-bridge-session
+  take session, like cask-bridge-session
+  like void
+
+  save session.open, false
+  save session.current-generation, add(session.current-generation, 1)
+  save session.last-invalidation-reason, 'close'
+  save session.pending-request-generations, make hash
+
+# Accept a native-to-page reply ONLY when the session is open,
+# the request is still pending, and its generation matches
+# `session.current-generation`.
+task accept-bridge-reply
+  take session, like cask-bridge-session
+  take request-identifier, like text
+  take reply-generation, like number
+  like boolean
+
+  case not(session.open)
+    save session.dropped-stale-replies, add(session.dropped-stale-replies, 1)
+    back false
+
+  case is-unequal(reply-generation, session.current-generation)
+    save session.dropped-stale-replies, add(session.dropped-stale-replies, 1)
+    back false
+
+  case not(session.pending-request-generations.has(request-identifier))
+    save session.dropped-stale-replies, add(session.dropped-stale-replies, 1)
+    back false
+
+  firm recorded, session.pending-request-generations.get(request-identifier)
+
+  case is-unequal(recorded, session.current-generation)
+    save session.dropped-stale-replies, add(session.dropped-stale-replies, 1)
+    back false
+
+  session.pending-request-generations.delete(request-identifier)
+  back true

@@ -1,0 +1,399 @@
+# The Zsh-style `glob` reader: runs ./mine.term through the text
+# grammar engine (deck/compiler/code/compile/mine-text.term)
+# from the baked copy in ./grammar.term, shapes the matched tree
+# into `glob-node` values, and lowers them to anchored regular
+# expressions for `glob-match`. Zero ad-hoc character scanning
+# loops.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find starts-with
+  find substring
+  find rune-count
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/base/regex
+  find matches
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @fate/compiler/compile/mine-text
+  find mine-engine
+  find mine-match
+  find make-mine-engine
+  find run-mine
+  find match-text
+  find matches-named
+  find match-named
+
+load ./generated/grammar
+  find glob-grammar-text
+
+load ./form
+  find glob-node
+  find glob-problem
+  find glob-read
+
+# module-level caches: the compiled mine engine is built once
+# and compiled regexes are memoized per pattern
+firm glob-engine-cache
+  like hash
+    like text
+    like mine-engine
+  make hash
+
+firm glob-regex-cache
+  like hash
+    like text
+    like text
+  make hash
+
+# Build the text grammar engine for `./mine.term`.
+task glob-engine
+  like mine-engine
+
+  firm source
+    make token-source
+      bind file, '@fate/grammar/text/glob/mine.term'
+      bind text, glob-grammar-text()
+  firm parsed, parse(source)
+  firm rules, read-feed-mine-grammar(parsed.tree)
+
+  back make-mine-engine(rules, make hash)
+
+task cached-glob-engine, mark private
+  like mine-engine
+
+  case glob-engine-cache.has('default')
+    back glob-engine-cache.get('default')
+
+  firm engine, glob-engine()
+
+  glob-engine-cache.set('default', engine)
+  back engine
+
+# Parse a Zsh-style glob pattern into a structured `glob-node`
+# tree via the `glob` mine mill.
+task read-glob
+  take pattern, like text
+  like glob-read
+
+  firm engine, cached-glob-engine()
+
+  case is-above(engine.refused.length, 0)
+    flex problems, make list
+
+    problems.push
+      make glob-problem
+        bind at, 0
+        bind message, get(engine.refused, 0)
+        bind hint, 'check @fate/grammar/text/glob/mine.term'
+
+    back
+      make glob-read
+        bind source, pattern
+        bind node, make none
+        bind problems, problems
+
+  firm outcome, run-mine(engine, 'glob', pattern)
+
+  sift outcome.match
+    case none
+      flex problems, make list
+
+      problems.push
+        make glob-problem
+          bind at, outcome.at
+          bind message, 'glob pattern could not be parsed'
+          bind hint, 'check syntax around position {outcome.at}'
+
+      back
+        make glob-read
+          bind source, pattern
+          bind node, make none
+          bind problems, problems
+
+    case some
+      take root
+      firm seq, only-named(root, 'sequence')
+      firm node, shape-sequence(pattern, seq)
+
+      back
+        make glob-read
+          bind source, pattern
+          bind node, make some, node
+          bind problems, make list
+
+# Compile a Zsh-style glob pattern to an anchored regular
+# expression string (`^...$`).
+task glob-source
+  take pattern, like text
+  like text
+
+  case glob-regex-cache.has(pattern)
+    back glob-regex-cache.get(pattern)
+
+  firm parsed, read-glob(pattern)
+  firm dot, line-dot()
+  flex body, ''
+
+  sift parsed.node
+    case some
+      take root-node
+      save body, emit-node(root-node, dot)
+    case none
+      save body, escape-regex(pattern)
+
+  firm compiled, '^{body}$'
+
+  glob-regex-cache.set(pattern, compiled)
+  back compiled
+
+# Whether a file path matches a Zsh-style glob pattern.
+task glob-match
+  take pattern, like text
+  take path, like text
+  like boolean
+
+  back matches(glob-source(pattern), path)
+
+# ---- shaping mine matches into glob-node ----
+task only-named, mark private
+  take match, like mine-match
+  take rule, like text
+  like mine-match
+
+  sift match-named(match, rule)
+    case some
+      back value
+    case none
+      back match
+
+task shape-sequence, mark private
+  take source, like text
+  take match, like mine-match
+  like glob-node
+
+  flex items, make list
+
+  walk match.children
+    take child
+
+    case
+      or
+        is-equal(child.rule, 'item')
+        is-equal(child.rule, 'group-item')
+
+      case is-above(child.children.length, 0)
+        items.push(shape-item(source, get(child.children, 0)))
+
+  back
+    make glob-sequence
+      bind start, match.start
+      bind end, match.end
+      bind items, items
+
+task shape-item, mark private
+  take source, like text
+  take match, like mine-match
+  like glob-node
+
+  firm rule, match.rule
+
+  case is-equal(rule, 'escape')
+    firm raw, match-text(match, source)
+    flex ch, '\\'
+
+    case is-above(rune-count(raw), 1)
+      save ch, substring(raw, 1)
+
+    back
+      make glob-literal
+        bind start, match.start
+        bind end, match.end
+        bind value, ch
+
+  case is-equal(rule, 'globstar-slash')
+    back
+      make glob-globstar
+        bind start, match.start
+        bind end, match.end
+        bind trailing-slash, true
+  case is-equal(rule, 'globstar')
+    back
+      make glob-globstar
+        bind start, match.start
+        bind end, match.end
+        bind trailing-slash, false
+  case is-equal(rule, 'star')
+    back
+      make glob-star
+        bind start, match.start
+        bind end, match.end
+  case is-equal(rule, 'any-char')
+    back
+      make glob-any-char
+        bind start, match.start
+        bind end, match.end
+
+  case is-equal(rule, 'group')
+    flex branches, make list
+    walk matches-named(match, 'group-branch')
+      take branch
+      branches.push(shape-sequence(source, branch))
+
+    flex quant, ''
+
+    sift match-named(match, 'quantifier')
+      case some
+        take q-match
+        save quant, match-text(q-match, source)
+      case none
+        save quant, ''
+
+    back
+      make glob-group
+        bind start, match.start
+        bind end, match.end
+        bind branches, branches
+        bind quantifier, quant
+
+  case is-equal(rule, 'char-class')
+    flex negated, false
+
+    sift match-named(match, 'class-negate')
+      case some
+        save negated, true
+      case none
+        save negated, false
+
+    flex parts, make list
+
+    sift match-named(match, 'class-leading-close')
+      case some
+        parts.push('\\]')
+      case none
+        firm nothing, 0
+
+    walk matches-named(match, 'class-entry')
+      take entry
+      parts.push(match-text(entry, source))
+
+    back
+      make glob-char-class
+        bind start, match.start
+        bind end, match.end
+        bind negated, negated
+        bind body, join(parts, '')
+
+  back
+    make glob-literal
+      bind start, match.start
+      bind end, match.end
+      bind value, match-text(match, source)
+
+# ---- lowering glob-node to regex ----
+task rune-among, mark private
+  take rune, like number
+  take among, like text
+  like boolean
+
+  walk to-runes(among)
+    take one
+
+    case is-equal(one, rune)
+      back true
+
+  back false
+
+task escape-regex, mark private
+  take value, like text
+  like text
+
+  flex out, make list
+
+  walk to-runes(value)
+    take rune
+
+    case rune-among(rune, '.*+?^$\{\}()|[]\\')
+      out.push(92)
+
+    out.push(rune)
+
+  back from-runes(out)
+
+# JavaScript's `.`: any character except LF, CR, U+2028, and
+# U+2029
+task line-dot, mark private
+  like text
+
+  flex ends, make list
+
+  ends.push(8232)
+  ends.push(8233)
+
+  back '[^\\n\\r{from-runes(ends)}]'
+
+task emit-node, mark private
+  take node, like glob-node
+  take dot, like text
+  like text
+
+  sift node
+    case glob-sequence
+      flex out, make list
+      walk items
+        take item
+        out.push(emit-node(item, dot))
+
+      back join(out, '')
+
+    case glob-literal
+      back escape-regex(value)
+    case glob-star
+      back '[^/]*'
+    case glob-globstar
+      case trailing-slash
+        back '(?:{dot}+/)?'
+
+      back '{dot}*'
+    case glob-any-char
+      back '[^/]'
+
+    case glob-char-class
+      case negated
+        flex safe-body, body
+
+        case starts-with(safe-body, '-')
+          save safe-body, '\\-{substring(safe-body, 1)}'
+
+        back '[^/{safe-body}]'
+
+      back '[{body}]'
+
+    case glob-group
+      flex parts, make list
+      walk branches
+        take branch
+        parts.push(emit-node(branch, dot))
+
+      back '(?:{join(parts, '|')}){quantifier}'

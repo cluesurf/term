@@ -1,0 +1,3207 @@
+# Trait checking: masks are records of method signatures,
+# instances (wear/suit) are dictionaries implementing them. This
+# pass checks the two real correctness properties: an instance
+# implements every method its mask declares, and every `need`
+# bound and instance refers to a mask that exists. This is the
+# dictionary-passing trait model (structural, no
+# orphan-coherence machinery). See
+# note/project/term/archive/computation/plans/04-typecheck.md.
+#
+# Ported from check/traits.ts (self-hosting, 2026-10-05). Its
+# maps of masks are two lists, a mask's name and its methods at
+# one index, the LAST mask of a name kept, as a map keyed by
+# name kept it.
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find index-of
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+  find nearest
+  find diagnostic-name
+
+load @fate/compiler/compile/node
+  find expression
+  find form-field
+  find statement
+  find type
+  find mask-task
+  find generic-param
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load ./unfolding
+  find scope-noted
+
+load ./type/relations
+  find type-comparison
+  find effect-mode
+  find comparison-equal
+  find comparison-unequal
+  find comparison-blocked
+  find comparison-is-equal
+  find comparison-is-blocked
+  find comparison-reason
+  find is-poisoned-error
+  find is-gradual-type
+  find number-width-of
+  find normalize-type
+  find effects-compatible
+  find value-args-compare
+  find resolve-associated-projection
+  find split-associated-projection
+
+load ./instance-search
+  find build-search-table
+  find mask-ancestors
+  find mask-has-cycle
+  find all-generic-bounds
+  find type-key
+  find effective-priority
+  find instance-meta
+  find instances-overlap
+  find instantiate-pattern
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find join-texts
+
+# the place of the last mask of this name, or -1
+task mask-at
+  take names, like list, like text
+  take name, like text
+  like number
+  mark private
+
+  flex found, -1
+
+  walk names
+    take one
+    take at
+
+    case is-equal(one, name)
+      save found, at
+
+  back found
+
+# `did you mean "<name>"?` for the nearest mask, or none
+task suggestion
+  take name, like text
+  take known, like list, like text
+  like maybe, like text
+  mark private
+
+  # the nearest mask, or none, reads every mask in scope: told
+  # to the trace (item term-self-host-001-1639)
+  flex told, scope-noted()
+  flex near, nearest(name, known)
+
+  case is-absent(near)
+    back make none
+
+  back make some, 'did you mean "{near}"?'
+
+task refusal
+  take name, like diagnostic-name
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like maybe, like text
+  like diagnostic
+  mark private
+
+  flex input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+      bind hint, hint
+
+  back diagnose(name, input)
+
+task file-or
+  take at, like span
+  take fallback, like text
+  like text
+  mark private
+
+  sift at.file
+    case some
+      take named-file
+      back named-file
+    case none
+      back fallback
+
+task normalize-trait-type
+  take ty, like type
+  take aliases
+    like hash
+      like text
+      like type
+  like type
+  mark private
+
+  back normalize-type(ty, aliases)
+
+# one reversible write to `trait-pattern-bindings` for
+# transactional rollback (A4)
+form trait-binding-trail-entry
+  case pattern-written
+    link name, like text
+    link previous, like maybe, like type
+  case variable-written
+    link id, like number
+    link previous, like maybe, like type
+  case impl-written
+    link name, like text
+    link previous, like maybe, like type
+
+# shared substitution table threaded across every parameter and
+# the return type of a trait method so repeated generic pattern
+# variables, implementation generics, and inferred HM type
+# variables bind consistently and roll back cleanly
+form trait-pattern-bindings, mark shared
+  link bindings
+    like hash
+      like text
+      like type
+  link variable-bindings
+    like hash
+      like number
+      like type
+  link impl-bindings
+    like hash
+      like text
+      like type
+  link trail, like list, like trait-binding-trail-entry
+
+task new-trait-pattern-bindings
+  like trait-pattern-bindings
+
+  back
+    make trait-pattern-bindings
+      bind bindings, make hash
+      bind variable-bindings, make hash
+      bind impl-bindings, make hash
+      bind trail, make list
+
+task write-trait-pattern-binding
+  take pattern-bindings, like trait-pattern-bindings
+  take name, like text
+  take value, like type
+  mark private
+
+  flex previous, make none
+
+  case pattern-bindings.bindings.has(name)
+    save previous, make some, pattern-bindings.bindings.get(name)
+
+  pattern-bindings.trail.push
+    make trait-binding-trail-entry.pattern-written
+      bind name, name
+      bind previous, previous
+
+  save pattern-bindings.bindings.{name}, value
+
+task write-trait-variable-binding
+  take pattern-bindings, like trait-pattern-bindings
+  take id, like number
+  take value, like type
+  mark private
+
+  flex previous, make none
+
+  case pattern-bindings.variable-bindings.has(id)
+    save previous, make some, pattern-bindings.variable-bindings.get(id)
+
+  pattern-bindings.trail.push
+    make trait-binding-trail-entry.variable-written
+      bind id, id
+      bind previous, previous
+
+  save pattern-bindings.variable-bindings.{id}, value
+
+task write-trait-impl-binding
+  take pattern-bindings, like trait-pattern-bindings
+  take name, like text
+  take value, like type
+  mark private
+
+  flex previous, make none
+
+  case pattern-bindings.impl-bindings.has(name)
+    save previous, make some, pattern-bindings.impl-bindings.get(name)
+
+  pattern-bindings.trail.push
+    make trait-binding-trail-entry.impl-written
+      bind name, name
+      bind previous, previous
+
+  save pattern-bindings.impl-bindings.{name}, value
+
+task rollback-trait-bindings
+  take pattern-bindings, like trait-pattern-bindings
+  take mark-index, like number
+  mark private
+  mark roam
+
+  walk case, is-above(pattern-bindings.trail.length, mark-index)
+    flex entry, pattern-bindings.trail.pop()
+
+    sift entry
+      case pattern-written
+        take name
+        take previous
+
+        sift previous
+          case some
+            take old-type
+            save pattern-bindings.bindings.{name}, old-type
+          case none
+            pattern-bindings.bindings.remove(name)
+
+      case variable-written
+        take id
+        take previous
+
+        sift previous
+          case some
+            take old-type
+            save pattern-bindings.variable-bindings.{id}, old-type
+          case none
+            pattern-bindings.variable-bindings.remove(id)
+
+      case impl-written
+        take name
+        take previous
+
+        sift previous
+          case some
+            take old-type
+            save pattern-bindings.impl-bindings.{name}, old-type
+          case none
+            pattern-bindings.impl-bindings.remove(name)
+
+# shared set of pattern variable names collected from a mask
+# method signature
+form trait-name-set, mark shared
+  link names
+    like hash
+      like text
+      like boolean
+
+# one item on the iterative comparison worklist (eliminates
+# depth-32 cutoffs)
+form trait-compare-item
+  link expected, like type
+  link actual, like type
+  link strict-equal, like boolean
+  link invariant, like boolean
+
+task is-gradual-trait-type
+  take given, like type
+  like boolean
+  mark private
+
+  back is-gradual-type(given)
+
+# cycle-safe iterative variable chain resolution (no depth-32
+# cutoff)
+task resolve-trait-variable
+  take given, like type
+  take pattern-bindings, like trait-pattern-bindings
+  like type
+  mark private
+  mark roam
+
+  flex current, given
+  flex seen, make hash
+
+  walk case, true
+    flex advanced, false
+
+    sift current
+      case variable
+        take variable-id
+
+        case
+          and
+            pattern-bindings.variable-bindings.has(variable-id)
+            not(seen.has(variable-id))
+
+          save seen.{variable-id}, true
+          save current, pattern-bindings.variable-bindings.get(variable-id)
+          save advanced, true
+
+      miss save current, current
+
+    case not(advanced)
+      back current
+
+  back current
+
+# iterative fail-closed occurs check on HM variables in trait
+# checking: returns `true` if `target-id` appears OR if step
+# budget is exceeded
+task trait-variable-occurs-in
+  take target-id, like number
+  take given, like type
+  take pattern-bindings, like trait-pattern-bindings
+  like boolean
+  mark roam
+
+  flex stack, make list
+  stack.push(given)
+
+  flex visited-variables, make hash
+  flex steps, 0
+  flex budget, 10000
+
+  walk case, is-above(stack.length, 0)
+    # fail closed: if budget exceeded, refuse binding rather
+    # than allowing cycles
+    case is-above(steps, budget)
+      back true
+
+    save steps, add(steps, 1)
+    flex resolved, resolve-trait-variable(stack.pop(), pattern-bindings)
+
+    sift resolved
+      case variable
+        take variable-id
+
+        case is-equal(variable-id, target-id)
+          back true
+
+        case not(visited-variables.has(variable-id))
+          save visited-variables.{variable-id}, true
+
+      case named
+        take name, name named-text
+        take args, name named-arguments
+
+        walk named-arguments
+          take argument-type
+          stack.push(argument-type)
+
+      case array
+        stack.push(element)
+      case map
+        stack.push(key)
+        stack.push(value)
+      case function
+        walk params
+          take parameter-type
+          stack.push(parameter-type)
+
+        stack.push(result)
+      miss save steps, steps
+
+  back false
+
+task bind-trait-variable
+  take variable-id, like number
+  take target-type, like type
+  take pattern-bindings, like trait-pattern-bindings
+  like boolean
+  mark private
+  mark roam
+
+  flex resolved-target, resolve-trait-variable(target-type, pattern-bindings)
+
+  sift resolved-target
+    case variable
+      take other-id
+
+      case is-equal(variable-id, other-id)
+        back true
+    miss save resolved-target, resolved-target
+
+  case trait-variable-occurs-in(variable-id, resolved-target, pattern-bindings)
+    back false
+
+  write-trait-variable-binding(pattern-bindings, variable-id, resolved-target)
+  back true
+
+task is-builtin-type-name
+  take name, like text
+  like boolean
+  mark private
+
+  case
+    or
+      is-equal(name, 'number')
+      or(is-equal(name, 'integer'), is-equal(name, 'natural'))
+
+    back true
+  case
+    or
+      is-equal(name, 'u8')
+      or
+        is-equal(name, 'u16')
+        or(is-equal(name, 'u32'), or(is-equal(name, 'u64'), is-equal(name, 'u128')))
+
+    back true
+  case
+    or
+      is-equal(name, 'i8')
+      or
+        is-equal(name, 'i16')
+        or(is-equal(name, 'i32'), or(is-equal(name, 'i64'), is-equal(name, 'i128')))
+
+    back true
+  case
+    or
+      is-equal(name, 'size')
+      or
+        is-equal(name, 'usize')
+        or(is-equal(name, 'isize'), or(is-equal(name, 'float'), or(is-equal(name, 'f32'), is-equal(name, 'f64'))))
+
+    back true
+  case
+    or
+      is-equal(name, 'text')
+      or(is-equal(name, 'string'), is-equal(name, 'rune'))
+
+    back true
+  case
+    or
+      is-equal(name, 'boolean')
+      is-equal(name, 'void')
+
+    back true
+  case
+    or
+      is-equal(name, 'unit')
+      or(is-equal(name, 'bytes'), is-equal(name, 'buffer'))
+
+    back true
+  case
+    or
+      is-equal(name, 'list')
+      or(is-equal(name, 'hash'), is-equal(name, 'json'))
+
+    back true
+  case
+    or
+      is-equal(name, 'self')
+      or(is-equal(name, 'unknown'), or(is-equal(name, 'any'), is-equal(name, 'never')))
+
+    back true
+  case
+    or
+      is-equal(name, 'dynamic')
+      or(is-equal(name, 'hold'), is-equal(name, 'task'))
+
+    back true
+  case
+    or
+      is-equal(name, 'byte-index')
+      or(is-equal(name, 'rune-index'), or(is-equal(name, 'grapheme-index'), is-equal(name, 'utf16-index')))
+
+    back true
+  case
+    or
+      is-equal(name, 'Prop')
+      is-equal(name, 'prop')
+
+    back true
+
+  back false
+
+task collect-known-type-names
+  take program, like list, like statement
+  like hash
+    like text
+    like boolean
+  mark private
+
+  flex known-types, make hash
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case record-type
+        save known-types.{name}, true
+      case mask
+        save known-types.{name}, true
+      case native
+        save known-types.{alias}, true
+      miss turn next
+
+  back known-types
+
+task collect-form-params
+  take program, like list, like statement
+  like hash
+    like text
+    like list, like text
+  mark private
+
+  flex form-params-map, make hash
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case record-type
+        flex copied-params, make list
+        walk params
+          take param-name
+          copied-params.push(param-name)
+
+        save form-params-map.{name}, copied-params
+
+      miss turn next
+
+  back form-params-map
+
+# iterative worklist collector for method-level universal type
+# variables (no depth-32 cutoff)
+task collect-method-pattern-variables
+  take given, like type
+  take known-types
+    like hash
+      like text
+      like boolean
+  take substitution-map
+    like hash
+      like text
+      like type
+  take output, like trait-name-set
+  mark private
+  mark roam
+
+  flex stack, make list
+  stack.push(given)
+
+  walk case, is-above(stack.length, 0)
+    flex current, stack.pop()
+
+    sift current
+      case named
+        take name, name named-text
+        take args, name named-arguments
+        take value-args, name named-values
+
+        case
+          and
+            is-equal(named-arguments.length, 0)
+            and
+              is-equal(named-values.length, 0)
+              and
+                not(is-builtin-type-name(named-text))
+                and
+                  not(known-types.has(named-text))
+                  not(substitution-map.has(named-text))
+
+          save output.names.{named-text}, true
+
+        walk named-arguments
+          take argument-type
+          stack.push(argument-type)
+
+      case array
+        stack.push(element)
+      case map
+        stack.push(key)
+        stack.push(value)
+      case function
+        walk params
+          take parameter-type
+          stack.push(parameter-type)
+
+        stack.push(result)
+      miss save current, current
+
+# iterative worklist comparator for trait signatures (A1, A2,
+# A4, A5, A6):
+#
+# - eliminates all depth-32 cutoffs via explicit stack (handles depth 1024+)
+# - fails closed with `type-comparison.blocked` if step budget is exceeded
+# - rolls back partial bindings atomically on any non-equal outcome
+# - enforces numeric width, dependent value-args, function effects, mutable
+#   container invariance, and rigid Skolem vs flexible implementation generics
+task compare-trait-types-with-budget
+  take expected, like type
+  take actual, like type
+  take aliases
+    like hash
+      like text
+      like type
+  take pattern-variables
+    like hash
+      like text
+      like boolean
+  take impl-generics
+    like hash
+      like text
+      like boolean
+  take pattern-bindings, like trait-pattern-bindings
+  take initial-strict, like boolean
+  take initial-invariant, like boolean
+  take max-steps, like number
+  like type-comparison
+  mark roam
+
+  flex mark-index, pattern-bindings.trail.length
+  flex stack, make list
+
+  stack.push
+    make trait-compare-item
+      bind expected, expected
+      bind actual, actual
+      bind strict-equal, initial-strict
+      bind invariant, initial-invariant
+
+  flex steps, 0
+
+  walk case, is-above(stack.length, 0)
+    case is-above(steps, max-steps)
+      rollback-trait-bindings(pattern-bindings, mark-index)
+
+      back
+        comparison-blocked 'trait type comparison exceeded complexity limit of {max-steps} steps'
+
+    save steps, add(steps, 1)
+    flex item, stack.pop()
+    flex x
+      resolve-trait-variable normalize-trait-type(item.expected, aliases)
+        pattern-bindings
+    flex y
+      resolve-trait-variable normalize-trait-type(item.actual, aliases)
+        pattern-bindings
+
+    # poisoned error types suppress secondary cascades without
+    # binding variables
+    case or(is-poisoned-error(x), is-poisoned-error(y))
+      turn next
+    case
+      or
+        is-gradual-trait-type(x)
+        is-gradual-trait-type(y)
+
+      turn next
+
+    # strict structural equality mode (used when checking
+    # repeated bindings)
+    fork
+      case item.strict-equal
+        sift x
+          case variable
+            take left-id
+
+            sift y
+              case variable
+                take right-id
+
+                case is-unequal(left-id, right-id)
+                  rollback-trait-bindings(pattern-bindings, mark-index)
+                  back comparison-unequal('type variables do not match')
+
+                turn next
+
+              miss
+                rollback-trait-bindings(pattern-bindings, mark-index)
+                back comparison-unequal('type variable does not match concrete type')
+
+          miss save x, x
+      miss
+        # directional mode: unbound HM variable on actual side
+        # instantiates consistently
+        sift y
+          case variable
+            take actual-variable-id
+            flex target-expected, x
+
+            sift x
+              case named
+                take name, name x-name
+                take args, name x-args
+                take value-args, name x-values
+
+                case
+                  and
+                    is-equal(x-args.length, 0)
+                    and
+                      is-equal(x-values.length, 0)
+                      and pattern-variables.has(x-name), pattern-bindings.bindings.has(x-name)
+
+                  save target-expected, pattern-bindings.bindings.get(x-name)
+
+              miss save target-expected, target-expected
+
+            case
+              not
+                bind-trait-variable(actual-variable-id, target-expected, pattern-bindings)
+
+              rollback-trait-bindings(pattern-bindings, mark-index)
+
+              back
+                comparison-unequal('cyclic or incompatible type variable binding')
+
+            turn next
+
+          miss save y, y
+
+        # mask-level unbound pattern variable on expected side
+        # binds consistently
+        sift x
+          case named
+            take name, name x-name
+            take args, name x-args
+            take value-args, name x-values
+
+            case
+              and
+                is-equal(x-args.length, 0)
+                and is-equal(x-values.length, 0), pattern-variables.has(x-name)
+
+              case pattern-bindings.bindings.has(x-name)
+                flex bound-type, pattern-bindings.bindings.get(x-name)
+
+                stack.push
+                  make trait-compare-item
+                    bind expected, bound-type
+                    bind actual, y
+                    bind strict-equal, true
+                    bind invariant, true
+
+                turn next
+
+              write-trait-pattern-binding(pattern-bindings, x-name, y)
+              turn next
+
+          miss save x, x
+
+        # flexible implementation generic on actual side
+        # instantiates to rigid Skolem (or expected type)
+        # consistently across the method signature (A5)
+        sift y
+          case named
+            take name, name y-name
+            take args, name y-args
+            take value-args, name y-values
+
+            case
+              and
+                is-equal(y-args.length, 0)
+                and is-equal(y-values.length, 0), impl-generics.has(y-name)
+
+              case pattern-bindings.impl-bindings.has(y-name)
+                flex bound-impl, pattern-bindings.impl-bindings.get(y-name)
+
+                stack.push
+                  make trait-compare-item
+                    bind expected, x
+                    bind actual, bound-impl
+                    bind strict-equal, true
+                    bind invariant, true
+
+                turn next
+
+              write-trait-impl-binding(pattern-bindings, y-name, x)
+              turn next
+
+          miss save y, y
+
+    # structural comparison of resolved normalized heads
+    sift x
+      case number
+        sift y
+          case number
+            case is-unequal(number-width-of(x), number-width-of(y))
+              rollback-trait-bindings(pattern-bindings, mark-index)
+              back comparison-unequal('numeric width mismatch')
+          miss
+            rollback-trait-bindings(pattern-bindings, mark-index)
+            back comparison-unequal('expected number type')
+
+      case named
+        take name, name x-name
+        take args, name x-args
+        take value-args, name x-values
+        take alias, name x-alias
+
+        sift y
+          case named
+            take name, name y-name
+            take args, name y-args
+            take value-args, name y-values
+            take alias, name y-alias
+
+            case is-unequal(x-name, y-name)
+              rollback-trait-bindings(pattern-bindings, mark-index)
+
+              back
+                comparison-unequal 'named type "{x-name}" does not match "{y-name}"'
+
+            flex left-values, make list
+            walk x-values
+              take value-expression
+              left-values.push(value-expression)
+
+            flex right-values, make list
+            walk y-values
+              take value-expression
+              right-values.push(value-expression)
+
+            flex index-verdict, value-args-compare(left-values, right-values)
+
+            case not(comparison-is-equal(index-verdict))
+              rollback-trait-bindings(pattern-bindings, mark-index)
+              back index-verdict
+
+            case is-unequal(x-args.length, y-args.length)
+              rollback-trait-bindings(pattern-bindings, mark-index)
+              back comparison-unequal('type argument count mismatch on "{x-name}"')
+
+            flex reverse-index, subtract(x-args.length, 1)
+
+            walk case, is-minimum(reverse-index, 0)
+              stack.push
+                make trait-compare-item
+                  bind expected, get(x-args, reverse-index)
+                  bind actual, get(y-args, reverse-index)
+                  bind strict-equal, item.strict-equal
+                  bind invariant, item.invariant
+
+              save reverse-index, subtract(reverse-index, 1)
+
+          miss
+            rollback-trait-bindings(pattern-bindings, mark-index)
+            back comparison-unequal('named type "{x-name}" does not match "{y.kind}"')
+
+      case array
+        take x-element
+
+        sift y
+          case array
+            take y-element
+            stack.push
+              make trait-compare-item
+                bind expected, x-element
+                bind actual, y-element
+                bind strict-equal, item.strict-equal
+                bind invariant, true
+
+          miss
+            rollback-trait-bindings(pattern-bindings, mark-index)
+            back comparison-unequal('list type does not match "{y.kind}"')
+
+      case map
+        take key, name x-key
+        take value, name x-value
+
+        sift y
+          case map
+            take key, name y-key
+            take value, name y-value
+            stack.push
+              make trait-compare-item
+                bind expected, x-value
+                bind actual, y-value
+                bind strict-equal, item.strict-equal
+                bind invariant, true
+            stack.push
+              make trait-compare-item
+                bind expected, x-key
+                bind actual, y-key
+                bind strict-equal, item.strict-equal
+                bind invariant, true
+
+          miss
+            rollback-trait-bindings(pattern-bindings, mark-index)
+            back comparison-unequal('hash type does not match "{y.kind}"')
+
+      case function
+        take params, name x-params
+        take result, name x-result
+        take effects, name x-effects
+        take param-names, name x-param-names
+
+        sift y
+          case function
+            take params, name y-params
+            take result, name y-result
+            take effects, name y-effects
+            take param-names, name y-param-names
+
+            case is-unequal(x-params.length, y-params.length)
+              rollback-trait-bindings(pattern-bindings, mark-index)
+              back comparison-unequal('function parameter count mismatch')
+
+            flex expected-effects, make list
+            walk x-effects
+              take effect-name
+              expected-effects.push(effect-name)
+
+            flex actual-effects, make list
+            walk y-effects
+              take effect-name
+              actual-effects.push(effect-name)
+
+            flex effect-relation, make effect-mode.trait-signature
+
+            case or(item.strict-equal, item.invariant)
+              save effect-relation, make effect-mode.invariant
+
+            flex effect-verdict
+              effects-compatible(actual-effects, expected-effects, effect-relation)
+
+            case not(comparison-is-equal(effect-verdict))
+              rollback-trait-bindings(pattern-bindings, mark-index)
+              back effect-verdict
+
+            stack.push
+              make trait-compare-item
+                bind expected, x-result
+                bind actual, y-result
+                bind strict-equal, item.strict-equal
+                bind invariant, item.invariant
+
+            flex reverse-index, subtract(x-params.length, 1)
+
+            walk case, is-minimum(reverse-index, 0)
+              stack.push
+                make trait-compare-item
+                  bind expected, get(x-params, reverse-index)
+                  bind actual, get(y-params, reverse-index)
+                  bind strict-equal, item.strict-equal
+                  bind invariant, true
+
+              save reverse-index, subtract(reverse-index, 1)
+
+          miss
+            rollback-trait-bindings(pattern-bindings, mark-index)
+            back comparison-unequal('function type does not match "{y.kind}"')
+
+      miss
+        case is-unequal(x.kind, y.kind)
+          rollback-trait-bindings(pattern-bindings, mark-index)
+          back comparison-unequal('type "{x.kind}" does not match "{y.kind}"')
+
+  back comparison-equal()
+
+task trait-types-equal
+  take left-type, like type
+  take right-type, like type
+  take aliases
+    like hash
+      like text
+      like type
+  take pattern-bindings, like trait-pattern-bindings
+  like type-comparison
+  mark private
+
+  flex empty-names, make hash
+
+  back
+    compare-trait-types-with-budget left-type
+      right-type
+      aliases
+      empty-names
+      empty-names
+      pattern-bindings
+      true
+      true
+      10000
+
+task trait-types-compatible
+  take expected, like type
+  take actual, like type
+  take aliases
+    like hash
+      like text
+      like type
+  take pattern-variables
+    like hash
+      like text
+      like boolean
+  take impl-generics
+    like hash
+      like text
+      like boolean
+  take pattern-bindings, like trait-pattern-bindings
+  take invariant, like boolean
+  like type-comparison
+  mark private
+
+  back
+    compare-trait-types-with-budget expected
+      actual
+      aliases
+      pattern-variables
+      impl-generics
+      pattern-bindings
+      false
+      invariant
+      10000
+
+task find-worn-function
+  take worn-fns
+    like hash
+      like text
+      like list, like statement
+  take target, like text
+  take method-name, like text
+  take inst-span, like span
+  like maybe, like statement
+  mark private
+
+  flex key, '{target}:{method-name}'
+
+  case not(worn-fns.has(key))
+    back make none
+
+  flex cands, worn-fns.get(key)
+
+  case is-equal(cands.length, 1)
+    flex only-cand, get(cands, 0)
+    back make some, only-cand
+
+  walk cands
+    take cand
+
+    sift cand
+      case function
+        take name, name f-name
+        take params, name f-params
+        take body, name f-body
+        take result, name f-result
+        take result-width, name f-rw
+        take generics, name f-gens
+        flex f-span, cand.span
+
+        case
+          and
+            is-minimum(f-span.start.line, inst-span.start.line)
+            is-maximum(f-span.end.line, inst-span.end.line)
+
+          back make some, cand
+
+      miss flex nothing, 0
+
+  back make none
+
+# check whether an instance method omits any annotation that the
+# mask requires (reads `declared` first because
+# `write-zonked-types` fills `own-params`/`own-result` with
+# inferred types after HM inference finishes)
+task has-omitted-annotation
+  take mask-decl, like mask-task
+  take own-fn, like statement
+  like boolean
+  mark private
+
+  sift own-fn
+    case function
+      take name, name own-name
+      take params, name own-params
+      take body, name own-body
+      take result, name own-result
+
+      case is-unequal(own-params.length, mask-decl.signature.params.length)
+        back false
+
+      sift declared
+        case some
+          take written-signature
+          flex position-index, 0
+
+          walk mask-decl.signature.params
+            take declared-parameter
+
+            sift declared-parameter.type
+              case some
+                fork
+                  case is-below(position-index, written-signature.params.length)
+                    sift get(written-signature.params, position-index).type
+                      case none
+                        back true
+                      case some
+                        flex written-parameter, 0
+                  miss
+                    back true
+
+              case none
+                flex mask-untyped-parameter, 0
+
+            save position-index, add(position-index, 1)
+
+          sift mask-decl.signature.result
+            case some
+              sift written-signature.result
+                case none
+                  back true
+                case some
+                  flex written-result, 0
+
+            case none
+              flex mask-untyped-result, 0
+
+          back false
+
+        case none
+          flex fallback-index, 0
+
+          walk mask-decl.signature.params
+            take declared-parameter
+            flex actual-parameter, get(own-params, fallback-index)
+
+            sift declared-parameter.type
+              case some
+                sift actual-parameter.type
+                  case none
+                    back true
+                  case some
+                    flex annotated-parameter, 0
+
+              case none
+                flex untyped-parameter, 0
+
+            save fallback-index, add(fallback-index, 1)
+
+          sift mask-decl.signature.result
+            case some
+              sift own-result
+                case none
+                  back true
+                case some
+                  flex annotated-result, 0
+
+            case none
+              flex untyped-result, 0
+
+          back false
+
+    miss back false
+
+# extract the inferred type of parameter `position-index` from a
+# function type
+task inferred-parameter-at
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take function-name, like text
+  take position-index, like number
+  like maybe, like type
+  mark private
+
+  case not(inferred-signatures.has(function-name))
+    back make none
+
+  sift inferred-signatures.get(function-name)
+    case function
+      take params, name inferred-parameters
+
+      case is-below(position-index, inferred-parameters.length)
+        back make some, bind value, get(inferred-parameters, position-index)
+
+      back make none
+
+    miss back make none
+
+# extract the inferred return type from a function type
+task inferred-result-of
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take function-name, like text
+  like maybe, like type
+  mark private
+
+  case not(inferred-signatures.has(function-name))
+    back make none
+
+  sift inferred-signatures.get(function-name)
+    case function
+      take params, name inferred-parameters
+      take result, name inferred-result
+      back make some, bind value, inferred-result
+    miss back make none
+
+# extract inferred outer effects from an inferred function
+# signature
+task inferred-effects-of
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take function-name, like text
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  case not(inferred-signatures.has(function-name))
+    back out
+
+  sift inferred-signatures.get(function-name)
+    case function
+      take effects, name inferred-effects
+
+      walk inferred-effects
+        take effect-name
+        out.push(effect-name)
+    miss save out, out
+
+  back out
+
+# collect all outer effects declared on an implementation
+# function plus any inferred effects
+task collect-outer-method-effects
+  take own-async, like boolean
+  take own-raises, like list, like text
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take own-name, like text
+  take use-inferred, like boolean
+  like list, like text
+  mark private
+
+  flex out, make list
+
+  case own-async
+    out.push('async')
+
+  walk own-raises
+    take raised-name
+    out.push('halt {raised-name}')
+
+  case use-inferred
+    walk inferred-effects-of(inferred-signatures, own-name)
+      take effect-name
+
+      case not(has-text(out, effect-name))
+        out.push(effect-name)
+
+  back out
+
+# ---- associated types on `mask` and `wear` ----
+# One associated type member declared on a `mask` via
+# `link <name>, like type` (optionally with
+# `fall <default-type>`) or via an `out`/`semi-out` `head`.
+form associated-type-declaration
+  link mask-name, like text
+  link member-name, like text
+  link default-type, like maybe, like type
+  link from-head, like boolean
+
+# Program-wide table of mask associated type declarations and
+# resolved `wear` bindings.
+form associated-type-table
+  link declarations
+    like hash
+      like text
+      like list, like associated-type-declaration
+  link bindings
+    like hash
+      like text
+      like type
+  link target-bindings
+    like hash
+      like text
+      like type
+
+task is-type-universe
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case named
+      take name
+      take args
+      back
+        and
+          is-equal(args.length, 0)
+          or
+            is-equal(name, 'type')
+            or(is-equal(name, 'hold'), is-equal(name, 'sort'))
+
+    miss back false
+
+# Converts a type-level fallback expression (`fall number`,
+# `fall text`, `fall list(text)`) into a `type`.
+task associated-expression-to-type
+  take value-expression, like expression
+  like maybe, like type
+  mark private
+  mark roam
+
+  sift value-expression
+    case string
+      take value
+
+      # A bare `text` keyword in `fall text` parses via
+      # `seed-text` as an empty string literal.
+      case is-absent(value)
+        back make some, make type.string
+
+      back make none
+    case unit
+      back make some, make type.unit
+
+    case variable
+      take name
+
+      case
+        or
+          is-equal(name, 'number')
+          or(is-equal(name, 'integer'), is-equal(name, 'size'))
+
+        back make some, make type.number
+      case
+        or
+          is-equal(name, 'float')
+          or(is-equal(name, 'f32'), is-equal(name, 'f64'))
+
+        back make some, make type.float
+      case
+        or
+          is-equal(name, 'text')
+          is-equal(name, 'string')
+
+        back make some, make type.string
+      case is-equal(name, 'boolean')
+        back make some, make type.boolean
+      case
+        or
+          is-equal(name, 'unit')
+          is-equal(name, 'void')
+
+        back make some, make type.unit
+      case is-equal(name, 'bytes')
+        back make some, make type.bytes
+
+      back
+        make some
+          make type.named
+            bind name, name
+            bind args, make list
+
+    case call
+      take callee
+      take args
+
+      sift callee
+        case variable
+          take name
+          flex converted, make list
+
+          walk args
+            take argument-expression
+
+            sift associated-expression-to-type(argument-expression)
+              case some
+                take argument-type
+                converted.push(argument-type)
+              case none
+                back make none
+
+          case
+            and
+              is-equal(name, 'list')
+              is-equal(converted.length, 1)
+
+            back make some, make type.array, bind element, get(converted, 0)
+          case
+            and
+              is-equal(name, 'hash')
+              is-equal(converted.length, 2)
+
+            back
+              make some
+                make type.map
+                  bind key, get(converted, 0)
+                  bind value, get(converted, 1)
+
+          back
+            make some
+              make type.named
+                bind name, name
+                bind args, converted
+
+        miss back make none
+
+    miss back make none
+
+# Extracts a returned type expression from a type-level method
+# (`task item / like type / back ...`).
+task extract-method-associated-type
+  take method-fn, like statement
+  like maybe, like type
+  mark private
+
+  sift method-fn
+    case function
+      take result, name method-result
+      take body, name method-body
+
+      sift method-result
+        case some
+          take declared-result
+
+          case not(is-type-universe(declared-result))
+            back make none
+        case none
+          back make none
+
+      walk method-body
+        take body-statement
+
+        sift body-statement
+          case return
+            take value
+
+            sift value
+              case some
+                take returned-expression
+                back associated-expression-to-type(returned-expression)
+              case none
+                back make none
+
+          miss turn next
+
+      back make none
+
+    miss back make none
+
+# Collects every associated type declared on `mask`s and
+# resolves concrete `wear` bindings from `mask-args`, type-level
+# methods, or `mask` defaults.
+task collect-mask-associated-types
+  take program, like list, like statement
+  like associated-type-table
+
+  flex declarations
+    like hash
+      like text
+      like list, like associated-type-declaration
+    make hash
+  flex bindings
+    like hash
+      like text
+      like type
+    make hash
+  flex target-bindings
+    like hash
+      like text
+      like type
+    make hash
+  flex mask-head-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex mask-head-lists
+    like hash
+      like text
+      like list, like generic-param
+    make hash
+  flex method-type-bindings
+    like hash
+      like text
+      like type
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case mask
+        take name, name mask-name
+        take heads, name mask-heads
+        take fields, name mask-fields
+        flex declared-list, make list
+        flex head-copy, make list
+
+        walk mask-heads
+          take head-item
+          head-copy.push(head-item)
+
+          case
+            or
+              is-equal(head-item.mode, 'out')
+              is-equal(head-item.mode, 'semi-out')
+
+            declared-list.push
+              make associated-type-declaration
+                bind mask-name, mask-name
+                bind member-name, head-item.name
+                bind default-type, make none
+                bind from-head, true
+
+        walk mask-fields
+          take field-item
+
+          case is-type-universe(field-item.type)
+            flex default-value, make none
+
+            sift field-item.fallback
+              case some
+                take fallback-expression
+                save default-value, associated-expression-to-type(fallback-expression)
+              case none
+                save default-value, make none
+
+            declared-list.push
+              make associated-type-declaration
+                bind mask-name, mask-name
+                bind member-name, field-item.name
+                bind default-type, default-value
+                bind from-head, false
+
+        save declarations.{mask-name}, declared-list
+        save mask-head-counts.{mask-name}, head-copy.length
+        save mask-head-lists.{mask-name}, head-copy
+
+      case function
+        sift method
+          case some
+            take method-owner
+
+            sift extract-method-associated-type(one)
+              case some
+                take resolved-member-type
+                firm method-key, '{method-owner.form}:{method-owner.name}'
+                save method-type-bindings.{method-key}, resolved-member-type
+              case none
+                flex not-type-method, 0
+
+          case none
+            flex not-method, 0
+
+      miss turn next
+
+  walk program
+    take one
+
+    sift one
+      case instance
+        take mask, name instance-mask
+        take target, name instance-target
+        take mask-args, name instance-mask-args
+
+        case not(declarations.has(instance-mask))
+          turn next
+
+        firm mask-declarations, declarations.get(instance-mask)
+        flex safe-arguments, make list
+        walk instance-mask-args
+          take argument-type
+          safe-arguments.push(argument-type)
+
+        flex head-list, make list
+
+        case mask-head-lists.has(instance-mask)
+          walk mask-head-lists.get(instance-mask)
+            take head-item
+            head-list.push(head-item)
+
+        # Match `head` associated params by head position, then
+        # `link ..., like type` associated fields from any
+        # remaining `mask-args` (or directly from `mask-args`
+        # when the mask has no explicit non-field heads).
+        flex field-offset, 0
+
+        case is-above(head-list.length, 0)
+          fork
+            case is-minimum(safe-arguments.length, head-list.length)
+              save field-offset, head-list.length
+            miss
+              save field-offset, subtract(head-list.length, 1)
+
+        flex field-index, 0
+
+        walk mask-declarations
+          take declaration
+          flex bound-type, make none
+          fork
+            case declaration.from-head
+              flex head-position, 0
+
+              walk head-list
+                take head-item
+
+                case is-equal(head-item.name, declaration.member-name)
+                  fork
+                    case
+                      and
+                        is-above(safe-arguments.length, 0)
+                        is-equal(head-list.length, safe-arguments.length)
+
+                      save bound-type
+                        make some, bind value, get(safe-arguments, head-position)
+                    miss
+                      firm shifted, subtract(head-position, 1)
+
+                      case
+                        and
+                          is-minimum(shifted, 0)
+                          is-below(shifted, safe-arguments.length)
+
+                        save bound-type
+                          make some, bind value, get(safe-arguments, shifted)
+
+                save head-position, add(head-position, 1)
+            miss
+              firm argument-position, add(field-offset, field-index)
+
+              case is-below(argument-position, safe-arguments.length)
+                save bound-type
+                  make some, bind value, get(safe-arguments, argument-position)
+
+              save field-index, add(field-index, 1)
+
+          sift bound-type
+            case none
+              firm method-key, '{instance-target}:{declaration.member-name}'
+
+              case method-type-bindings.has(method-key)
+                save bound-type, make some, method-type-bindings.get(method-key)
+            case some
+              save bound-type, bound-type
+
+          sift bound-type
+            case none
+              save bound-type, declaration.default-type
+            case some
+              save bound-type, bound-type
+
+          sift bound-type
+            case some
+              take resolved-type
+              firm full-key
+                '{instance-mask}:{instance-target}:{declaration.member-name}'
+              firm target-key, '{instance-target}:{declaration.member-name}'
+              save bindings.{full-key}, resolved-type
+              save target-bindings.{target-key}, resolved-type
+
+            case none
+              flex unresolved-member, 0
+
+      miss turn next
+
+  back
+    make associated-type-table
+      bind declarations, declarations
+      bind bindings, bindings
+      bind target-bindings, target-bindings
+
+# Resolves one associated type projection `<mask>.<member>` for
+# `<target>`, falling back to the mask's declared default type
+# when present.
+task resolve-associated-type
+  take table, like associated-type-table
+  take mask-name, like text
+  take target-name, like text
+  take member-name, like text
+  like maybe, like type
+
+  fork
+    case is-present(mask-name)
+      firm full-key, '{mask-name}:{target-name}:{member-name}'
+
+      case table.bindings.has(full-key)
+        back make some, table.bindings.get(full-key)
+    miss
+      firm target-key, '{target-name}:{member-name}'
+
+      case table.target-bindings.has(target-key)
+        back make some, table.target-bindings.get(target-key)
+
+  case
+    and
+      is-present(mask-name)
+      table.declarations.has(mask-name)
+
+    walk table.declarations.get(mask-name)
+      take declaration
+
+      case is-equal(declaration.member-name, member-name)
+        back declaration.default-type
+
+  back make none
+
+# Builds a projection substitution map for one `(mask, target)`
+# wear covering bare member names (`item`), `self.item`,
+# `<mask>.item`, and `<target>.item`.
+task associated-bindings-for-instance
+  take table, like associated-type-table
+  take mask-name, like text
+  take target-name, like text
+  take self-type, like type
+  take aliases
+    like hash
+      like text
+      like type
+  like hash
+    like text
+    like type
+
+  flex out, make hash
+
+  case not(table.declarations.has(mask-name))
+    back out
+
+  flex self-only, make hash
+  firm self-key, 'self'
+  save self-only.{self-key}, self-type
+
+  walk table.declarations.get(mask-name)
+    take declaration
+
+    sift resolve-associated-type(table, mask-name, target-name, declaration.member-name)
+      case some
+        take bound-type
+        firm instantiated
+          normalize-trait-type(instantiate-pattern(bound-type, self-only), aliases)
+        firm bare-key, declaration.member-name
+        firm self-projection, 'self.{declaration.member-name}'
+        firm mask-projection, '{mask-name}.{declaration.member-name}'
+        firm target-projection, '{target-name}.{declaration.member-name}'
+        save out.{bare-key}, instantiated
+        save out.{self-projection}, instantiated
+        save out.{mask-projection}, instantiated
+        save out.{target-projection}, instantiated
+
+      case none
+        flex leave-unbound, 0
+
+  back out
+
+# Normalizes `self.<member>` and `<mask>.<member>` projections
+# to bare `<member>` for unbound associated types so sibling
+# methods share one existential variable.
+task normalize-unbound-projections
+  take given, like type
+  take mask-name, like text
+  take unbound-members
+    like hash
+      like text
+      like boolean
+  like type
+  mark private
+
+  flex projection-map, make hash
+
+  walk unbound-members.keys()
+    take member-name
+    firm member-type
+      make type.named
+        bind name, member-name
+        bind args, make list
+    firm self-key, 'self.{member-name}'
+    firm mask-key, '{mask-name}.{member-name}'
+    save projection-map.{self-key}, member-type
+    save projection-map.{mask-key}, member-type
+
+  back resolve-associated-projection(given, projection-map)
+
+# Standalone associated type consistency check for a program:
+# verifies `wear` argument counts and flags masks with
+# conflicting associated type bindings.
+task check-associated-type-consistency
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  flex out, make list
+  firm table, collect-mask-associated-types(program)
+  flex mask-head-counts, make hash
+
+  walk program
+    take one
+
+    sift one
+      case mask
+        flex head-count, 0
+
+        walk heads
+          take head-item
+          save head-count, add(head-count, 1)
+
+        save mask-head-counts.{name}, head-count
+
+      miss turn next
+
+  walk program
+    take one
+
+    sift one
+      case instance
+        case not(table.declarations.has(mask))
+          turn next
+
+        firm declarations-list, table.declarations.get(mask)
+        flex field-associated-count, 0
+
+        walk declarations-list
+          take declaration
+
+          case not(declaration.from-head)
+            save field-associated-count, add(field-associated-count, 1)
+
+        flex head-count, 0
+
+        case mask-head-counts.has(mask)
+          save head-count, mask-head-counts.get(mask)
+
+        flex actual-argument-count, 0
+
+        walk mask-args
+          take argument-item
+          save actual-argument-count, add(actual-argument-count, 1)
+
+        firm maximum-allowed, add(head-count, field-associated-count)
+
+        case
+          and
+            is-above(actual-argument-count, 0)
+            is-above(actual-argument-count, maximum-allowed)
+
+          out.push
+            refusal
+              make type-mismatch
+              file-or(span, file)
+              span
+              '"{target}" passes {actual-argument-count} type arguments to "{mask}", which declares at most {maximum-allowed}'
+              make none
+
+      miss turn next
+
+  back out
+
+task check-mask-task-signature
+  take target, like text
+  take mask-name, like text
+  take mask-heads, like list, like generic-param
+  take target-args, like list, like type
+  take mask-args, like list, like type
+  take mask-decl, like mask-task
+  take own-fn, like statement
+  take aliases
+    like hash
+      like text
+      like type
+  take known-types
+    like hash
+      like text
+      like boolean
+  take form-params-map
+    like hash
+      like text
+      like list, like text
+  take mask-bindings, like trait-pattern-bindings
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take use-inferred, like boolean
+  take associated-table, like associated-type-table
+  take file, like text
+  take inst-span, like span
+  like list, like diagnostic
+  mark private
+
+  flex diags, make list
+  flex where-file, file-or(inst-span, file)
+
+  sift own-fn
+    case function
+      take name, name own-name
+      take params, name own-params
+      take body, name own-body
+      take result, name own-result
+      take generics, name own-generics
+      take async, name own-async
+      take raises, name own-raises
+      flex wanted, mask-decl.signature.params.length
+      flex actual, own-params.length
+
+      case is-unequal(actual, wanted)
+        flex plural, 's'
+
+        case is-equal(wanted, 1)
+          save plural, ''
+
+        diags.push
+          refusal
+            make type-mismatch
+            where-file
+            inst-span
+            '"{target}" wears "{mask-name}", whose "{mask-decl.name}" takes {wanted} input{plural}, self first, and this "{mask-decl.name}" takes {actual}'
+            make none
+
+        back diags
+
+      # A2: verify outer method effects (sync/pure mask rejects
+      # async or raising implementations)
+      flex own-raises-list, make list
+      walk own-raises
+        take raised-item
+        own-raises-list.push(raised-item)
+
+      flex actual-outer-effects
+        collect-outer-method-effects own-async
+          own-raises-list
+          inferred-signatures
+          own-name
+          use-inferred
+      flex expected-outer-effects, make list
+      flex outer-effect-verdict
+        effects-compatible actual-outer-effects
+          expected-outer-effects
+          make effect-mode.trait-signature
+
+      case not(comparison-is-equal(outer-effect-verdict))
+        diags.push
+          refusal
+            make type-mismatch
+            where-file
+            inst-span
+            '"{target}" wears "{mask-name}", whose "{mask-decl.name}" effect contract is violated: {comparison-reason(outer-effect-verdict)}'
+            make none
+
+      # Build `self`: if `wear` omitted `target-args` on a
+      # generic `form`, seed each declared form parameter as a
+      # fresh pattern variable so strict arity holds while
+      # generic `wear` methods still bind `self` consistently.
+      flex pattern-variable-set, make trait-name-set, bind names, make hash
+      flex effective-target-args, make list
+      walk target-args
+        take target-argument
+        effective-target-args.push(target-argument)
+
+      case
+        and
+          is-equal(effective-target-args.length, 0)
+          form-params-map.has(target)
+
+        walk form-params-map.get(target)
+          take form-parameter-name
+          flex self-parameter-var, '$self-param:{form-parameter-name}'
+          save pattern-variable-set.names.{self-parameter-var}, true
+
+          effective-target-args.push
+            make type.named
+              bind name, self-parameter-var
+              bind args, make list
+
+      flex self-raw
+        make type.named
+          bind name, target
+          bind args, effective-target-args
+      flex self-ty, normalize-trait-type(self-raw, aliases)
+      flex subst, make hash
+      flex self-key, 'self'
+      save subst.{self-key}, self-ty
+
+      fork
+        case
+          and
+            is-above(mask-args.length, 0)
+            is-equal(mask-heads.length, mask-args.length)
+
+          flex hi, 0
+
+          walk mask-heads
+            take mh
+            save subst.{mh.name}, get(mask-args, hi)
+            save hi, add(hi, 1)
+        miss
+          case is-above(mask-heads.length, 0)
+            flex first-head, get(mask-heads, 0)
+            save subst.{first-head.name}, self-ty
+
+          flex mi, 0
+
+          walk mask-args
+            take ma
+            flex hpos, add(mi, 1)
+            case is-below(hpos, mask-heads.length)
+              flex mh, get(mask-heads, hpos)
+              save subst.{mh.name}, ma
+
+            save mi, add(mi, 1)
+
+      # Populate resolved associated type bindings (from
+      # `mask-args`, type methods, or mask defaults) for bare
+      # names and `self.<member>` projections.
+      firm associated-subst
+        associated-bindings-for-instance associated-table
+          mask-name
+          target
+          self-ty
+          aliases
+
+      walk associated-subst.keys()
+        take associated-key
+
+        case not(subst.has(associated-key))
+          save subst.{associated-key}, associated-subst.get(associated-key)
+
+      # A5: Separate mask-level unbound heads and unbound
+      # associated type members (existential pattern variables
+      # bound consistently across sibling methods of a `wear`)
+      # from method-level universal generics (instantiated as
+      # rigid Skolem constants `$skolem:<method>:<name>` so
+      # concrete `(number) -> number` cannot satisfy
+      # `∀a. a -> a`).
+      flex mask-head-names, make hash
+      flex unbound-associated, make hash
+
+      walk mask-heads
+        take mh
+
+        case not(subst.has(mh.name))
+          save pattern-variable-set.names.{mh.name}, true
+          save mask-head-names.{mh.name}, true
+
+      case associated-table.declarations.has(mask-name)
+        walk associated-table.declarations.get(mask-name)
+          take declaration
+
+          case not(subst.has(declaration.member-name))
+            save pattern-variable-set.names.{declaration.member-name}, true
+            save mask-head-names.{declaration.member-name}, true
+            save unbound-associated.{declaration.member-name}, true
+
+      flex method-universal-set, make trait-name-set, bind names, make hash
+
+      walk mask-decl.signature.params
+        take dp
+
+        sift dp.type
+          case some
+            take dt
+            firm normalized-param
+              normalize-unbound-projections(dt, mask-name, unbound-associated)
+
+            collect-method-pattern-variables normalized-param
+              known-types
+              subst
+              method-universal-set
+
+          case none
+            save diags, diags
+
+      sift mask-decl.signature.result
+        case some
+          take dr
+          firm normalized-result
+            normalize-unbound-projections(dr, mask-name, unbound-associated)
+
+          collect-method-pattern-variables normalized-result
+            known-types
+            subst
+            method-universal-set
+
+        case none
+          save diags, diags
+
+      walk method-universal-set.names.keys()
+        take universal-name
+
+        case not(mask-head-names.has(universal-name))
+          flex skolem-name, '$skolem:{mask-decl.name}:{universal-name}'
+          save subst.{universal-name}
+            make type.named
+              bind name, skolem-name
+              bind args, make list
+
+      # collect the implementation method's own declared `head`
+      # generics so polymorphic implementations
+      # (`head t / identity(t) -> t`) subsume rigid Skolemized
+      # mask methods while concrete implementations fail
+      flex impl-generics, make hash
+
+      walk own-generics
+        take own-generic
+        save impl-generics.{own-generic.name}, true
+
+      # start this method's substitution from any bindings
+      # already fixed for mask-level heads on earlier methods of
+      # the same wear
+      flex method-bindings, new-trait-pattern-bindings()
+
+      walk mask-head-names.keys()
+        take head-name
+
+        case mask-bindings.bindings.has(head-name)
+          save method-bindings.bindings.{head-name}
+            mask-bindings.bindings.get(head-name)
+
+      flex at, 0
+
+      walk mask-decl.signature.params
+        take dp
+        flex op, get(own-params, at)
+
+        sift dp.type
+          case some
+            take dt
+            flex actual-parameter-type, op.type
+
+            sift actual-parameter-type
+              case none
+                case use-inferred
+                  save actual-parameter-type
+                    inferred-parameter-at(inferred-signatures, own-name, at)
+              case some
+                save actual-parameter-type, actual-parameter-type
+
+            sift actual-parameter-type
+              case some
+                take ot
+                firm projected-param
+                  normalize-unbound-projections(dt, mask-name, unbound-associated)
+                flex expected
+                  resolve-associated-projection
+                    instantiate-pattern(projected-param, subst)
+                    subst
+
+                # callback parameters require invariant effect
+                # matching
+                flex param-verdict
+                  trait-types-compatible expected
+                    ot
+                    aliases
+                    pattern-variable-set.names
+                    impl-generics
+                    method-bindings
+                    true
+
+                case not(comparison-is-equal(param-verdict))
+                  fork
+                    case comparison-is-blocked(param-verdict)
+                      diags.push
+                        refusal
+                          make type-mismatch
+                          where-file
+                          inst-span
+                          '"{target}" wears "{mask-name}", whose "{mask-decl.name}" parameter "{op.name}" exceeded type-checking complexity limit: {comparison-reason(param-verdict)}'
+                          make none
+                    miss
+                      diags.push
+                        refusal
+                          make type-mismatch
+                          where-file
+                          inst-span
+                          '"{target}" wears "{mask-name}", whose "{mask-decl.name}" takes {display-trait-type(expected)} as "{op.name}", and this one takes {display-trait-type(ot)}'
+                          make none
+
+              case none
+                save diags, diags
+
+          case none
+            save diags, diags
+
+        save at, add(at, 1)
+
+      sift mask-decl.signature.result
+        case some
+          take dr
+          flex actual-result-type, own-result
+
+          sift actual-result-type
+            case none
+              case use-inferred
+                save actual-result-type
+                  inferred-result-of(inferred-signatures, own-name)
+            case some
+              save actual-result-type, actual-result-type
+
+          sift actual-result-type
+            case some
+              take or-ty
+              firm projected-result
+                normalize-unbound-projections(dr, mask-name, unbound-associated)
+              flex expected-ret
+                resolve-associated-projection
+                  instantiate-pattern(projected-result, subst)
+                  subst
+              flex result-verdict
+                trait-types-compatible expected-ret
+                  or-ty
+                  aliases
+                  pattern-variable-set.names
+                  impl-generics
+                  method-bindings
+                  false
+
+              case not(comparison-is-equal(result-verdict))
+                fork
+                  case comparison-is-blocked(result-verdict)
+                    diags.push
+                      refusal
+                        make type-mismatch
+                        where-file
+                        inst-span
+                        '"{target}" wears "{mask-name}", whose "{mask-decl.name}" result exceeded type-checking complexity limit: {comparison-reason(result-verdict)}'
+                        make none
+                  miss
+                    diags.push
+                      refusal
+                        make type-mismatch
+                        where-file
+                        inst-span
+                        '"{target}" wears "{mask-name}", whose "{mask-decl.name}" answers {display-trait-type(expected-ret)}, and this one answers {display-trait-type(or-ty)}'
+                        make none
+
+            case none
+              save diags, diags
+
+        case none
+          save diags, diags
+
+      # persist any mask-level head bindings discovered by this
+      # method across sibling methods of the same (instance,
+      # mask) wear
+      walk mask-head-names.keys()
+        take head-name
+
+        case
+          and
+            not(mask-bindings.bindings.has(head-name))
+            method-bindings.bindings.has(head-name)
+
+          save mask-bindings.bindings.{head-name}
+            method-bindings.bindings.get(head-name)
+
+    miss save diags, diags
+
+  back diags
+
+# resolve instantiated mask arguments for a mask and every
+# inherited parent mask
+task build-mask-substitution
+  take target, like text
+  take target-args, like list, like type
+  take mask-heads, like list, like generic-param
+  take mask-args, like list, like type
+  take aliases
+    like hash
+      like text
+      like type
+  like hash
+    like text
+    like type
+  mark private
+
+  flex self-raw
+    make type.named
+      bind name, target
+      bind args, target-args
+  flex self-ty, normalize-trait-type(self-raw, aliases)
+  flex subst, make hash
+  flex self-key, 'self'
+  save subst.{self-key}, self-ty
+
+  fork
+    case
+      and
+        is-above(mask-args.length, 0)
+        is-equal(mask-heads.length, mask-args.length)
+
+      flex head-index, 0
+
+      walk mask-heads
+        take mask-head
+        save subst.{mask-head.name}, get(mask-args, head-index)
+        save head-index, add(head-index, 1)
+    miss
+      case is-above(mask-heads.length, 0)
+        flex first-head, get(mask-heads, 0)
+        save subst.{first-head.name}, self-ty
+
+      flex mask-arg-index, 0
+
+      walk mask-args
+        take mask-argument
+        flex head-position, add(mask-arg-index, 1)
+        case is-below(head-position, mask-heads.length)
+          flex mask-head, get(mask-heads, head-position)
+          save subst.{mask-head.name}, mask-argument
+
+        save mask-arg-index, add(mask-arg-index, 1)
+
+  back subst
+
+form ancestor-work-item
+  link mask-name, like text
+  link current-args, like list, like type
+
+# iterative worklist traversal of inherited parent-mask
+# arguments (no depth-32 cutoff)
+task resolve-ancestor-mask-args
+  take mask-stmts
+    like hash
+      like text
+      like statement
+  take start-mask, like text
+  take target, like text
+  take target-args, like list, like type
+  take start-args, like list, like type
+  take aliases
+    like hash
+      like text
+      like type
+  like hash
+    like text
+    like list, like type
+  mark private
+  mark roam
+
+  flex resolved, make hash
+  flex copied-start, make list
+  walk start-args
+    take argument-item
+    copied-start.push(argument-item)
+
+  save resolved.{start-mask}, copied-start
+  flex queue, make list
+
+  queue.push
+    make ancestor-work-item
+      bind mask-name, start-mask
+      bind current-args, copied-start
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, queue.length)
+    flex current, get(queue, cursor)
+    save cursor, add(cursor, 1)
+
+    case not(mask-stmts.has(current.mask-name))
+      turn next
+
+    sift mask-stmts.get(current.mask-name)
+      case mask
+        take name, name decl-name
+        take methods, name decl-methods
+        take tasks, name decl-tasks
+        take stub-export, name decl-stub
+        take span, name decl-span
+        take place-row, name decl-row
+        take heads, name decl-heads
+        take parents, name decl-parents
+        flex safe-heads, make list
+        walk decl-heads
+          take head-item
+          safe-heads.push(head-item)
+
+        flex current-subst
+          build-mask-substitution target
+            target-args
+            safe-heads
+            current.current-args
+            aliases
+
+        walk decl-parents
+          take parent-entry
+          flex instantiated-parent-args, make list
+          walk parent-entry.args
+            take parent-arg
+            instantiated-parent-args.push
+              instantiate-pattern(parent-arg, current-subst)
+
+          case not(resolved.has(parent-entry.mask))
+            save resolved.{parent-entry.mask}, instantiated-parent-args
+
+            queue.push
+              make ancestor-work-item
+                bind mask-name, parent-entry.mask
+                bind current-args, instantiated-parent-args
+
+      miss save cursor, cursor
+
+  back resolved
+
+task clean-internal-type-name, mark private
+  take raw-name, like text
+  like text
+
+  case starts-with(raw-name, '$skolem:')
+    firm rest, substring(raw-name, 8, raw-name.length)
+    firm colon, index-of(rest, ':')
+    case is-minimum(colon, 0)
+      back substring(rest, add(colon, 1), rest.length)
+    back rest
+  case starts-with(raw-name, '$self-param:')
+    back substring(raw-name, 12, raw-name.length)
+  back raw-name
+
+task sanitize-trait-type, mark private
+  take given, like type
+  like type
+  mark roam
+
+  sift given
+    case named
+      firm cleaned-name, clean-internal-type-name(name)
+      flex cleaned-args, make list
+      walk args
+        take arg
+        cleaned-args.push(sanitize-trait-type(arg))
+      back
+        make type.named
+          bind name, cleaned-name
+          bind args, cleaned-args
+    case array
+      back make type.array, bind element, sanitize-trait-type(element)
+    case map
+      back
+        make type.map
+          bind key, sanitize-trait-type(key)
+          bind value, sanitize-trait-type(value)
+    case function
+      flex cleaned-params, make list
+      walk params
+        take param
+        cleaned-params.push(sanitize-trait-type(param))
+      back
+        make type.function
+          bind params, cleaned-params
+          bind result, sanitize-trait-type(result)
+    miss back given
+
+task display-trait-type, mark private
+  take given, like type
+  like text
+
+  back show-type(sanitize-trait-type(given))
+
+task instance-pair-key, mark private
+  take mask-name, like text
+  take target-name, like text
+  take target-args, like list, like type
+  like text
+
+  case is-equal(target-args.length, 0)
+    back '{mask-name}:{target-name}'
+
+  flex parts, make list
+  walk target-args
+    take arg
+    parts.push(show-type(arg))
+  back '{mask-name}:{target-name}({join-texts(parts, ',')})'
+
+# whether a worn name resolves directly or through transparent form
+# aliases to a host `record-type` declared with `name '...'`
+task is-host-form-name, mark private
+  take form-name, like text
+  take host-forms
+    like hash
+      like text
+      like boolean
+  take aliases
+    like hash
+      like text
+      like type
+  like boolean
+
+  flex current, form-name
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex step, 0
+
+  walk case, is-below(step, 64)
+    save step, add(step, 1)
+
+    case host-forms.has(current)
+      back true
+
+    firm stop-walk, or(seen.has(current), not(aliases.has(current)))
+
+    case stop-walk
+      back false
+
+    save seen.{current}, true
+
+    sift aliases.get(current)
+      case named
+        take name, name target-name
+        save current, target-name
+      miss back false
+
+  back false
+
+task check-traits
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  flex out, make list
+  flex table, build-search-table(program)
+
+  # every mask and the methods/laws/tasks it declares, plus
+  # transparent form aliases, host forms, and worn method functions
+  flex mask-names, make list
+  flex mask-methods, make list
+  flex mask-laws, make list
+  flex mask-parents-list, make list
+  flex mask-stmts, make hash
+  flex aliases, make hash
+  flex host-forms
+    like hash
+      like text
+      like boolean
+    make hash
+  flex worn-fns, make hash
+  flex known-types, collect-known-type-names(program)
+  flex form-params-map, collect-form-params(program)
+  flex empty-inferred, make hash
+  firm associated-table, collect-mask-associated-types(program)
+
+  walk check-associated-type-consistency(program, file)
+    take associated-diagnostic
+    out.push(associated-diagnostic)
+
+  walk program
+    take one
+
+    sift one
+      case mask
+        mask-names.push(name)
+        mask-methods.push(methods)
+
+        flex l-copy, make list
+        walk laws
+          take lw
+          l-copy.push(lw)
+
+        mask-laws.push(l-copy)
+
+        flex p-copy, make list
+        walk parents
+          take p
+          p-copy.push(p.mask)
+
+        mask-parents-list.push(p-copy)
+
+        save mask-stmts.{name}, one
+
+      case record-type
+        take name, name record-name
+        take host-name, name record-host-name
+        take alias, name record-alias
+
+        case is-present(record-host-name)
+          save host-forms.{record-name}, true
+
+        sift record-alias
+          case some
+            take alias-ty
+            save aliases.{record-name}, alias-ty
+          case none
+            flex nothing, 0
+
+      case function
+        sift method
+          case some
+            take m-of
+            flex w-key, '{m-of.form}:{m-of.name}'
+
+            case not(worn-fns.has(w-key))
+              flex bucket, make list
+              save worn-fns.{w-key}, bucket
+
+            flex list-for-key, worn-fns.get(w-key)
+
+            list-for-key.push(one)
+
+            save worn-fns.{w-key}, list-for-key
+
+          case none
+            flex nothing, 0
+
+      miss turn next
+
+  # the names once each, in first order, for the suggestion
+  flex known, make list
+
+  walk mask-names
+    take one
+
+    case is-equal(has-text(known, one), false)
+      known.push(one)
+
+  # parent mask existence & cycle check
+  walk program
+    take one
+
+    sift one
+      case mask
+        walk parents
+          take p
+
+          case is-below(mask-at(mask-names, p.mask), 0)
+            out.push
+              refusal
+                make unknown-name
+                file-or(span, file)
+                span
+                'the parent trait "{p.mask}" on "{name}" is not defined'
+                suggestion(p.mask, known)
+
+        case mask-has-cycle(table, name)
+          out.push
+            refusal
+              make type-mismatch
+              file-or(span, file)
+              span
+              'the trait "{name}" has a circular parent inheritance cycle'
+              make none
+
+        walk heads
+          take generic
+
+          walk all-generic-bounds(generic)
+            take b
+
+            case is-below(mask-at(mask-names, b.mask), 0)
+              out.push
+                refusal
+                  make unknown-name
+                  file-or(span, file)
+                  span
+                  'the trait bound "{b.mask}" on "{generic.name}" is not a defined trait'
+                  suggestion(b.mask, known)
+
+      miss turn next
+
+  # coherence: a trait is implemented at most once for unifying
+  # heads at equal priority unless one is strictly more specific
+  flex seen-metas, make list
+  flex has-pair, make hash
+  flex inst-idx, 0
+
+  walk program
+    take one
+
+    sift one
+      case instance
+        firm is-host-wear
+          and
+            is-below(mask-at(mask-names, mask), 0)
+            is-host-form-name(mask, host-forms, aliases)
+
+        case is-host-wear
+          turn next
+
+        flex ta-copy, make list
+        walk target-args
+          take a
+          ta-copy.push(a)
+
+        flex pair-key, instance-pair-key(mask, target, ta-copy)
+        save has-pair.{pair-key}, true
+        flex prio, effective-priority(priority)
+        flex g-copy, make list
+        walk generics
+          take g
+          g-copy.push(g)
+
+        flex ma-copy, make list
+        walk mask-args
+          take a
+          ma-copy.push(a)
+
+        flex m-copy, make list
+        walk methods
+          take m
+          m-copy.push(m)
+
+        flex l-copy, make list
+        walk laws
+          take lw
+          l-copy.push(lw)
+
+        flex cur-meta
+          make instance-meta
+            bind mask, mask
+            bind target, target
+            bind generics, g-copy
+            bind target-args, ta-copy
+            bind mask-args, ma-copy
+            bind methods, m-copy
+            bind laws, l-copy
+            bind priority, prio
+            bind order, inst-idx
+        save inst-idx, add(inst-idx, 1)
+        flex overlapped, false
+
+        walk seen-metas
+          take prev-meta
+
+          case instances-overlap(table, prev-meta, cur-meta)
+            save overlapped, true
+
+            fork
+              case
+                and
+                  is-equal(prev-meta.target, target)
+                  and is-equal(prev-meta.target-args.length, 0), is-equal(ta-copy.length, 0)
+
+                out.push
+                  refusal
+                    make duplicate-instance
+                    file-or(span, file)
+                    span
+                    '"{target}" implements "{mask}" more than once'
+                    make none
+              miss
+                out.push
+                  refusal
+                    make duplicate-instance
+                    file-or(span, file)
+                    span
+                    'overlapping "{mask}" instances for "{target}" and "{prev-meta.target}" at equal priority {prio}: their heads unify without either being strictly more specific'
+                    make some
+                      'give one instance a higher `mark priority`, or make their target types disjoint'
+
+            halt
+
+        case not(overlapped)
+          seen-metas.push(cur-meta)
+
+        walk generics
+          take generic
+
+          walk all-generic-bounds(generic)
+            take b
+
+            case is-below(mask-at(mask-names, b.mask), 0)
+              out.push
+                refusal
+                  make unknown-name
+                  file-or(span, file)
+                  span
+                  'the trait bound "{b.mask}" on "{generic.name}" is not a defined trait'
+                  suggestion(b.mask, known)
+
+      miss turn next
+
+  # each instance implements every method and law of its mask
+  # (and inherited parents not already worn separately), and
+  # each implemented method matches the mask's declared arity
+  # and parameter/return type compatibility
+  walk program
+    take one
+
+    sift one
+      case instance
+        flex at, mask-at(mask-names, mask)
+
+        case is-below(at, 0)
+          case is-host-form-name(mask, host-forms, aliases)
+            turn next
+
+          out.push
+            refusal
+              make unknown-name
+              file-or(span, file)
+              span
+              'the trait "{mask}" is not defined'
+              suggestion(mask, known)
+
+          turn next
+
+        flex inst-laws, make list
+        walk laws
+          take lw
+          inst-laws.push(lw)
+
+        flex missing, make list
+
+        walk get(mask-methods, at)
+          take required
+
+          case is-equal(has-text(methods, required), false)
+            missing.push(required)
+
+        walk get(mask-laws, at)
+          take required-law
+
+          case is-equal(has-text(inst-laws, required-law), false)
+            missing.push(required-law)
+
+        # inherited parent requirements (deduplicated across
+        # diamonds; satisfied if target also wears parent
+        # directly with matching target-args or unparameterized)
+        flex ancestors-to-check, make list
+        flex check-target-args, make list
+        walk target-args
+          take check-target-arg
+          check-target-args.push(check-target-arg)
+
+        walk mask-ancestors(table, mask)
+          take ancestor
+
+          case
+            or
+              has-pair.has(instance-pair-key(ancestor, target, check-target-args))
+              has-pair.has('{ancestor}:{target}')
+
+            turn next
+
+          ancestors-to-check.push(ancestor)
+
+          flex anc-at, mask-at(mask-names, ancestor)
+
+          case is-minimum(anc-at, 0)
+            walk get(mask-methods, anc-at)
+              take required
+
+              case
+                and
+                  is-equal(has-text(methods, required), false)
+                  is-equal(has-text(missing, required), false)
+
+                missing.push(required)
+
+            walk get(mask-laws, anc-at)
+              take required-law
+
+              case
+                and
+                  is-equal(has-text(inst-laws, required-law), false)
+                  is-equal(has-text(missing, required-law), false)
+
+                missing.push(required-law)
+
+        case is-above(missing.length, 0)
+          out.push
+            refusal
+              make incomplete-instance
+              file-or(span, file)
+              span
+              '"{target}" implements "{mask}" but is missing: {join-texts(missing, ', ')}'
+              make none
+
+        # verify method arity and parameter/return type
+        # compatibility against the mask and its inherited
+        # parents
+        flex safe-target-args, make list
+        walk target-args
+          take target-argument
+          safe-target-args.push(target-argument)
+
+        flex safe-mask-args, make list
+        walk mask-args
+          take mask-argument
+          safe-mask-args.push(mask-argument)
+
+        flex check-masks, make list
+        check-masks.push(mask)
+
+        walk ancestors-to-check
+          take anc-name
+          check-masks.push(anc-name)
+
+        flex ancestor-mask-args
+          resolve-ancestor-mask-args mask-stmts
+            mask
+            target
+            safe-target-args
+            safe-mask-args
+            aliases
+
+        walk check-masks
+          take m-name
+
+          case not(mask-stmts.has(m-name))
+            turn next
+
+          flex m-stmt, mask-stmts.get(m-name)
+          flex active-mask-args, make list
+
+          case ancestor-mask-args.has(m-name)
+            walk ancestor-mask-args.get(m-name)
+              take mask-argument
+              active-mask-args.push(mask-argument)
+
+          flex wear-bindings, new-trait-pattern-bindings()
+
+          sift m-stmt
+            case mask
+              take name, name m-decl-name
+              take methods, name m-decl-methods
+              take tasks, name m-decl-tasks
+              take stub-export, name m-decl-stub
+              take span, name m-decl-span
+              take place-row, name m-decl-row
+              take heads, name m-decl-heads
+              flex safe-mask-heads, make list
+              walk m-decl-heads
+                take mask-head
+                safe-mask-heads.push(mask-head)
+
+              walk m-decl-tasks
+                take declared
+
+                sift find-worn-function(worn-fns, target, declared.name, span)
+                  case some
+                    take found-fn
+
+                    walk
+                      check-mask-task-signature target
+                        m-name
+                        safe-mask-heads
+                        safe-target-args
+                        active-mask-args
+                        declared
+                        found-fn
+                        aliases
+                        known-types
+                        form-params-map
+                        wear-bindings
+                        empty-inferred
+                        false
+                        associated-table
+                        file
+                        span
+                      take diag
+                      out.push(diag)
+
+                  case none
+                    flex nothing, 0
+
+            miss flex nothing, 0
+
+      miss turn next
+
+  # every `need` bound on a generic refers to a mask that exists
+  # (supports multiple `need`s per `head`)
+  walk program
+    take one
+
+    sift one
+      case function
+        walk generics
+          take generic
+
+          walk all-generic-bounds(generic)
+            take b
+
+            case is-below(mask-at(mask-names, b.mask), 0)
+              out.push
+                refusal
+                  make unknown-name
+                  file-or(span, file)
+                  span
+                  'the trait bound "{b.mask}" on "{generic.name}" is not a defined trait'
+                  suggestion(b.mask, known)
+
+          # `head t, like sizer` reads as a value index of type
+          # `sizer` and bounds nothing, so a call through the
+          # mask built and failed at run time
+          # (`x.size is not a function`, term-compiler-0018). A
+          # mask is a bound
+          case
+            and
+              is-present(generic.index)
+              is-minimum(mask-at(mask-names, generic.index), 0)
+
+            out.push
+              refusal
+                make type-mismatch
+                file-or(span, file)
+                span
+                '"{generic.index}" is a mask, not a type: `head {generic.name}, like {generic.index}` bounds nothing. Write `head {generic.name}, need {generic.index}`'
+                make none
+
+      miss turn next
+
+  back out
+
+# post-inference trait signature check: validates instance
+# methods that omitted parameter or return annotations against
+# their mask (and inherited parent masks) using the zonked
+# inferred signatures from `infer-program`, so omitting
+# annotations never bypasses signature checking
+task check-inferred-trait-signatures
+  take program, like list, like statement
+  take file, like text
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  like list, like diagnostic
+
+  flex out, make list
+  flex table, build-search-table(program)
+  flex mask-stmts, make hash
+  flex aliases, make hash
+  flex worn-fns, make hash
+  flex has-pair, make hash
+  flex known-types, collect-known-type-names(program)
+  flex form-params-map, collect-form-params(program)
+  firm associated-table, collect-mask-associated-types(program)
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case mask
+        save mask-stmts.{name}, statement-node
+
+      case record-type
+        sift alias
+          case some
+            take alias-type
+            save aliases.{name}, alias-type
+          case none
+            flex no-alias, 0
+
+      case instance
+        flex pair-key, '{mask}:{target}'
+        save has-pair.{pair-key}, true
+
+      case function
+        sift method
+          case some
+            take method-owner
+            flex worn-key, '{method-owner.form}:{method-owner.name}'
+
+            case not(worn-fns.has(worn-key))
+              flex bucket, make list
+              save worn-fns.{worn-key}, bucket
+
+            flex bucket-list, worn-fns.get(worn-key)
+
+            bucket-list.push(statement-node)
+
+            save worn-fns.{worn-key}, bucket-list
+
+          case none
+            flex not-method, 0
+
+      miss turn next
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case instance
+        case not(mask-stmts.has(mask))
+          turn next
+
+        flex safe-target-args, make list
+        walk target-args
+          take target-argument
+          safe-target-args.push(target-argument)
+
+        flex safe-mask-args, make list
+        walk mask-args
+          take mask-argument
+          safe-mask-args.push(mask-argument)
+
+        flex check-masks, make list
+        check-masks.push(mask)
+
+        walk mask-ancestors(table, mask)
+          take ancestor
+
+          case has-pair.has('{ancestor}:{target}')
+            turn next
+
+          check-masks.push(ancestor)
+
+        flex ancestor-mask-args
+          resolve-ancestor-mask-args mask-stmts
+            mask
+            target
+            safe-target-args
+            safe-mask-args
+            aliases
+
+        walk check-masks
+          take current-mask-name
+
+          case not(mask-stmts.has(current-mask-name))
+            turn next
+
+          flex mask-statement, mask-stmts.get(current-mask-name)
+          flex active-mask-args, make list
+
+          case ancestor-mask-args.has(current-mask-name)
+            walk ancestor-mask-args.get(current-mask-name)
+              take mask-argument
+              active-mask-args.push(mask-argument)
+
+          flex wear-bindings, new-trait-pattern-bindings()
+
+          sift mask-statement
+            case mask
+              take name, name mask-decl-name
+              take methods, name mask-decl-methods
+              take tasks, name mask-decl-tasks
+              take stub-export, name mask-decl-stub
+              take span, name mask-decl-span
+              take place-row, name mask-decl-row
+              take heads, name mask-decl-heads
+              flex safe-mask-heads, make list
+              walk mask-decl-heads
+                take mask-head
+                safe-mask-heads.push(mask-head)
+
+              walk mask-decl-tasks
+                take declared
+
+                sift find-worn-function(worn-fns, target, declared.name, span)
+                  case some
+                    take found-function
+
+                    case has-omitted-annotation(declared, found-function)
+                      walk
+                        check-mask-task-signature target
+                          current-mask-name
+                          safe-mask-heads
+                          safe-target-args
+                          active-mask-args
+                          declared
+                          found-function
+                          aliases
+                          known-types
+                          form-params-map
+                          wear-bindings
+                          inferred-signatures
+                          true
+                          associated-table
+                          file
+                          span
+                        take diagnostic-item
+                        out.push(diagnostic-item)
+
+                  case none
+                    flex missing-worn-function, 0
+
+            miss flex not-mask-statement, 0
+
+      miss turn next
+
+  back out

@@ -1,0 +1,952 @@
+# Structured Wadler-Lindig document layout engine for emitted
+# target code.
+#
+# Emitters own target syntax, punctuation, operator grouping,
+# and legal break points. This module owns width-aware layout
+# with:
+#
+# - Cached saturated flat-width measurement (`maximum-width + 1`)
+# - Explicit non-recursive work stack (constant call-stack depth on deep trees)
+# - `if-broken` layout choices and `verbatim` raw spans preserved byte-for-byte
+# - Delayed indentation and non-verbatim trailing-whitespace trimming
+# - Dual Unicode scalar column, UTF-16 code-unit column, and UTF-8 byte offset
+#   anchor tracking for writer-owned source maps
+
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/text
+  find contains
+  find rune-code-at
+  find rune-count
+  find substring
+
+load @fate/base/text/unicode
+  find to-runes
+
+firm flat-width-limit, 1000000000
+
+form document
+  mark tag, name kind
+  case empty
+    link flat-width, like number
+    link node-count, like number
+  case text
+    link content, like text
+    link flat-width, like number
+    link node-count, like number
+  case verbatim
+    link content, like text
+    link flat-width, like number
+    link node-count, like number
+  case line-break
+    link flat-width, like number
+    link node-count, like number
+  case soft-break
+    link flat-width, like number
+    link node-count, like number
+  case hard-break
+    link flat-width, like number
+    link node-count, like number
+  case if-broken
+    link broken, like document
+    link flat, like document
+    link flat-width, like number
+    link node-count, like number
+  case sequence
+    link children, like list, like document
+    link flat-width, like number
+    link node-count, like number
+  case group
+    link body, like document
+    link flat-width, like number
+    link node-count, like number
+  case indent
+    link body, like document
+    link flat-width, like number
+    link node-count, like number
+  case anchor
+    link identifier, like text
+    link source-file, like text
+    link source-line, like number
+    link source-column, like number
+    link symbol-name, like text
+    link flat-width, like number
+    link node-count, like number
+
+form rendered-anchor
+  link identifier, like text
+  link source-file, like text
+  link source-line, like number
+  link source-column, like number
+  link symbol-name, like text
+  link generated-line, like number
+  link generated-column, like number
+  link generated-column-utf16, like number
+  link byte-offset, like number
+
+form rendered-document
+  link text, like text
+  link anchors, like list, like rendered-anchor
+
+form render-frame, mark hide
+  link node, like document
+  link indent-depth, like number
+  link is-flat, like boolean
+
+form output-chunk, mark hide
+  link content, like text
+  link is-verbatim, like boolean
+
+form render-state
+  mark shared
+  mark hide
+  link chunks, like list, like output-chunk
+  link anchors, like list, like rendered-anchor
+  link line-index, like number
+  link column, like number
+  link utf16-column, like number
+  link byte-offset, like number
+  link pending-indent, like number
+  link at-line-start, like boolean
+
+# Read the cached flat width of a document node (`-1` means
+# cannot flatten).
+task document-flat-width
+  take node, like document
+  like number
+
+  sift node
+    case empty
+      take flat-width
+      back flat-width
+    case text
+      take flat-width
+      back flat-width
+    case verbatim
+      take flat-width
+      back flat-width
+    case line-break
+      take flat-width
+      back flat-width
+    case soft-break
+      take flat-width
+      back flat-width
+    case hard-break
+      take flat-width
+      back flat-width
+    case if-broken
+      take flat-width
+      back flat-width
+    case sequence
+      take flat-width
+      back flat-width
+    case group
+      take flat-width
+      back flat-width
+    case indent
+      take flat-width
+      back flat-width
+    case anchor
+      take flat-width
+      back flat-width
+
+# Read the cached maximum traversal step count of a document
+# node.
+task document-node-count, mark private
+  take node, like document
+  like number
+
+  sift node
+    case empty
+      take node-count
+      back node-count
+    case text
+      take node-count
+      back node-count
+    case verbatim
+      take node-count
+      back node-count
+    case line-break
+      take node-count
+      back node-count
+    case soft-break
+      take node-count
+      back node-count
+    case hard-break
+      take node-count
+      back node-count
+    case if-broken
+      take node-count
+      back node-count
+    case sequence
+      take node-count
+      back node-count
+    case group
+      take node-count
+      back node-count
+    case indent
+      take node-count
+      back node-count
+    case anchor
+      take node-count
+      back node-count
+
+# Return the node's flat width saturated at `maximum-width + 1`.
+# Un-flattenable nodes (`-1`) saturate to `maximum-width + 1`.
+task saturated-flat-width
+  take node, like document
+  take maximum-width, like number
+  like number
+
+  firm width, document-flat-width(node)
+  firm ceiling, add(maximum-width, 1)
+
+  case
+    or
+      is-below(width, 0)
+      is-above(width, maximum-width)
+
+    back ceiling
+
+  back width
+
+# Return true when a document node is `empty`.
+task is-empty-document
+  take node, like document
+  like boolean
+
+  sift node
+    case empty
+      back true
+    miss back false
+
+task add-saturated-width, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case or(is-below(left, 0), is-below(right, 0))
+    back -1
+
+  firm total, add(left, right)
+
+  case is-above(total, flat-width-limit)
+    back flat-width-limit
+
+  back total
+
+# Construct an empty document of width zero.
+task empty-document
+  like document
+
+  back
+    make empty
+      bind flat-width, 0
+      bind node-count, 1
+
+# Construct a single-line text document. Multiline text falls
+# back to `verbatim`.
+task text-document
+  take content, like text
+  like document
+
+  case is-absent(content)
+    back empty-document()
+  case
+    or
+      contains(content, '\n')
+      contains(content, '\r')
+
+    back verbatim-document(content)
+
+  back
+    make text
+      bind content, content
+      bind flat-width, rune-count(content)
+      bind node-count, 1
+
+# Construct a raw verbatim span that never flattens and keeps
+# whitespace intact.
+task verbatim-document
+  take content, like text
+  like document
+
+  back
+    make verbatim
+      bind content, content
+      bind flat-width, -1
+      bind node-count, 1
+
+# Construct a break that renders as a single space when flat or
+# newline + indent when broken.
+task line-document
+  like document
+
+  back
+    make line-break
+      bind flat-width, 1
+      bind node-count, 1
+
+# Construct a break that renders as empty when flat or newline +
+# indent when broken.
+task soft-line-document
+  like document
+
+  back
+    make soft-break
+      bind flat-width, 0
+      bind node-count, 1
+
+# Construct a mandatory break that always emits newline + indent
+# and prevents flattening.
+task hard-line-document
+  like document
+
+  back
+    make hard-break
+      bind flat-width, -1
+      bind node-count, 1
+
+# Choose `flat` when the enclosing group fits on one line,
+# otherwise `broken`.
+task if-broken-document
+  take broken, like document
+  take flat, like document
+  like document
+
+  firm broken-count, document-node-count(broken)
+  firm flat-count, document-node-count(flat)
+  flex branch-count, broken-count
+
+  case is-above(flat-count, branch-count)
+    save branch-count, flat-count
+
+  back
+    make if-broken
+      bind broken, broken
+      bind flat, flat
+      bind flat-width, document-flat-width(flat)
+      bind node-count, add(1, branch-count)
+
+# Concatenate an ordered list of documents into a sequence,
+# skipping empty nodes.
+task join-documents
+  take items, like list, like document
+  like document
+
+  flex children, like list, like document
+    make list
+  flex total-width, 0
+  flex total-nodes, 1
+
+  walk items
+    take item
+
+    case is-empty-document(item)
+      turn next
+
+    children.push(item)
+
+    save total-width, add-saturated-width(total-width, document-flat-width(item))
+    save total-nodes, add(total-nodes, document-node-count(item))
+
+  case is-equal(children.length, 0)
+    back empty-document()
+  case is-equal(children.length, 1)
+    back get(children, 0)
+
+  back
+    make sequence
+      bind children, children
+      bind flat-width, total-width
+      bind node-count, total-nodes
+
+# Concatenate two documents cleanly.
+task pair-documents
+  take first, like document
+  take second, like document
+  like document
+
+  case is-empty-document(first)
+    back second
+  case is-empty-document(second)
+    back first
+
+  flex items, like list, like document
+    make list
+
+  items.push(first)
+  items.push(second)
+
+  back join-documents(items)
+
+# Mark a group that attempts to render flat if it fits within
+# remaining width.
+task group-document
+  take body, like document
+  like document
+
+  case is-empty-document(body)
+    back body
+
+  back
+    make group
+      bind body, body
+      bind flat-width, document-flat-width(body)
+      bind node-count, add(1, document-node-count(body))
+
+# Increase indentation by one `indent-step` for broken lines
+# inside `body`.
+task indent-document
+  take body, like document
+  like document
+
+  case is-empty-document(body)
+    back body
+
+  back
+    make indent
+      bind body, body
+      bind flat-width, document-flat-width(body)
+      bind node-count, add(1, document-node-count(body))
+
+# Record a zero-width source-map anchor at the exact rendered
+# cursor position.
+task anchor-document
+  take identifier, like text
+  take source-file, like text, fall ''
+  take source-line, like number, fall 0
+  take source-column, like number, fall 0
+  take symbol-name, like text, fall ''
+  like document
+
+  back
+    make anchor
+      bind identifier, identifier
+      bind source-file, source-file
+      bind source-line, source-line
+      bind source-column, source-column
+      bind symbol-name, symbol-name
+      bind flat-width, 0
+      bind node-count, 1
+
+# Interleave `separator` between each element of `items`.
+task separate-documents
+  take items, like list, like document
+  take separator, like document
+  like document
+
+  case is-equal(items.length, 0)
+    back empty-document()
+
+  flex parts, like list, like document
+    make list
+  flex index, 0
+
+  walk items
+    take item
+
+    case is-above(index, 0)
+      parts.push(separator)
+
+    parts.push(item)
+
+    save index, add(index, 1)
+
+  back join-documents(parts)
+
+# Build a grouped call expression
+# `callee(argument1, argument2)suffix`.
+task call-document
+  take callee, like text
+  take arguments, like list, like document
+  take suffix, like text, fall ''
+  like document
+
+  case is-equal(arguments.length, 0)
+    flex empty-parts, like list, like document
+      make list
+
+    empty-parts.push(text-document(callee))
+    empty-parts.push(text-document('()'))
+    empty-parts.push(text-document(suffix))
+
+    back join-documents(empty-parts)
+
+  firm comma-separator, pair-documents(text-document(','), line-document())
+  flex inner-parts, like list, like document
+    make list
+
+  inner-parts.push(soft-line-document())
+  inner-parts.push(separate-documents(arguments, comma-separator))
+
+  flex call-parts, like list, like document
+    make list
+
+  call-parts.push(text-document(callee))
+  call-parts.push(text-document('('))
+  call-parts.push(indent-document(join-documents(inner-parts)))
+  call-parts.push(soft-line-document())
+  call-parts.push(text-document(')'))
+  call-parts.push(text-document(suffix))
+
+  back group-document(join-documents(call-parts))
+
+# Build a grouped delimited list with optional trailing
+# separator when broken.
+task delimited-document
+  take open-text, like text
+  take close-text, like text
+  take items, like list, like document
+  take separator, like document
+  take pad-when-flat, like boolean, fall false
+  take trailing-separator, like document, fall empty-document()
+  like document
+
+  case is-equal(items.length, 0)
+    back pair-documents(text-document(open-text), text-document(close-text))
+
+  flex edge-break, soft-line-document()
+
+  case pad-when-flat
+    save edge-break, line-document()
+
+  flex inner-parts, like list, like document
+    make list
+
+  inner-parts.push(edge-break)
+  inner-parts.push(separate-documents(items, separator))
+
+  case not(is-empty-document(trailing-separator))
+    inner-parts.push(if-broken-document(trailing-separator, empty-document()))
+
+  flex parts, like list, like document
+    make list
+
+  parts.push(text-document(open-text))
+  parts.push(indent-document(join-documents(inner-parts)))
+  parts.push(edge-break)
+  parts.push(text-document(close-text))
+
+  back group-document(join-documents(parts))
+
+# Join non-empty top-level sections with one blank line between
+# them.
+task section-documents
+  take sections, like list, like document
+  like document
+
+  flex non-empty, like list, like document
+    make list
+
+  walk sections
+    take section
+
+    case not(is-empty-document(section))
+      non-empty.push(section)
+
+  firm gap, pair-documents(hard-line-document(), hard-line-document())
+  back separate-documents(non-empty, gap)
+
+task spaces-of-count, mark private
+  take count, like number
+  like text
+
+  case is-maximum(count, 0)
+    back ''
+
+  flex pieces, like list, like text
+    make list
+  flex remaining, count
+
+  walk case, is-minimum(remaining, 8)
+    pieces.push('        ')
+
+    save remaining, subtract(remaining, 8)
+
+  walk case, is-minimum(remaining, 2)
+    pieces.push('  ')
+
+    save remaining, subtract(remaining, 2)
+
+  case is-equal(remaining, 1)
+    pieces.push(' ')
+
+  back join(pieces, '')
+
+task rune-utf8-bytes, mark private
+  take code, like number
+  like number
+
+  case is-maximum(code, 127)
+    back 1
+  case is-maximum(code, 2047)
+    back 2
+  case is-maximum(code, 65535)
+    back 3
+
+  back 4
+
+task rune-utf16-units, mark private
+  take code, like number
+  like number
+
+  case is-above(code, 65535)
+    back 2
+
+  back 1
+
+task flush-pending-indent, mark private
+  take state, like render-state
+
+  case not(state.at-line-start)
+    back
+
+  firm spaces, spaces-of-count(state.pending-indent)
+
+  case is-above(state.pending-indent, 0)
+    state.chunks.push
+      make output-chunk
+        bind content, spaces
+        bind is-verbatim, false
+
+    save state.column, add(state.column, state.pending-indent)
+    save state.utf16-column, add(state.utf16-column, state.pending-indent)
+    save state.byte-offset, add(state.byte-offset, state.pending-indent)
+
+  save state.pending-indent, 0
+  save state.at-line-start, false
+
+task write-single-line-text, mark private
+  take state, like render-state
+  take content, like text
+
+  case is-absent(content)
+    back
+
+  flush-pending-indent(state)
+  state.chunks.push
+    make output-chunk
+      bind content, content
+      bind is-verbatim, false
+
+  firm runes, to-runes(content)
+  firm scalar-delta, runes.length
+
+  flex utf16-delta, 0
+  flex byte-delta, 0
+
+  walk runes
+    take code
+    save utf16-delta, add(utf16-delta, rune-utf16-units(code))
+    save byte-delta, add(byte-delta, rune-utf8-bytes(code))
+
+  save state.column, add(state.column, scalar-delta)
+  save state.utf16-column, add(state.utf16-column, utf16-delta)
+  save state.byte-offset, add(state.byte-offset, byte-delta)
+
+task write-verbatim-text, mark private
+  take state, like render-state
+  take content, like text
+
+  case is-absent(content)
+    back
+
+  flush-pending-indent(state)
+  state.chunks.push
+    make output-chunk
+      bind content, content
+      bind is-verbatim, true
+
+  firm runes, to-runes(content)
+
+  walk runes
+    take code
+    save state.byte-offset, add(state.byte-offset, rune-utf8-bytes(code))
+    fork
+      case is-equal(code, 10)
+        save state.line-index, add(state.line-index, 1)
+        save state.column, 0
+        save state.utf16-column, 0
+      miss
+        save state.column, add(state.column, 1)
+        save state.utf16-column, add(state.utf16-column, rune-utf16-units(code))
+
+task count-trailing-spaces, mark private
+  take content, like text
+  like number
+
+  firm length, rune-count(content)
+
+  flex trailing, 0
+  flex index, 0
+  flex stopped, false
+
+  walk case, and(not(stopped), is-below(index, length))
+    firm code, rune-code-at(content, subtract(subtract(length, 1), index))
+
+    fork
+      case or(is-equal(code, 32), is-equal(code, 9))
+        save trailing, add(trailing, 1)
+      miss
+        save stopped, true
+
+    save index, add(index, 1)
+
+  back trailing
+
+task trim-trailing-spaces-on-line, mark private
+  take state, like render-state
+
+  firm limit, state.chunks.length
+
+  flex step-index, 0
+  flex stopped, false
+
+  walk case, and(not(stopped), is-below(step-index, limit))
+    fork
+      case is-above(state.chunks.length, 0)
+        firm last-index, subtract(state.chunks.length, 1)
+        firm last-chunk, get(state.chunks, last-index)
+
+        fork
+          case
+            or
+              last-chunk.is-verbatim
+              is-equal(last-chunk.content, '\n')
+
+            save stopped, true
+          miss
+            firm removed, count-trailing-spaces(last-chunk.content)
+
+            fork
+              case is-equal(removed, 0)
+                save stopped, true
+              miss
+                firm length, rune-count(last-chunk.content)
+                firm keep, subtract(length, removed)
+                save state.column, subtract(state.column, removed)
+                save state.utf16-column, subtract(state.utf16-column, removed)
+                save state.byte-offset, subtract(state.byte-offset, removed)
+
+                state.chunks.pop()
+
+                case is-above(keep, 0)
+                  state.chunks.push
+                    make output-chunk
+                      bind content, substring(last-chunk.content, 0, keep)
+                      bind is-verbatim, false
+
+                  save stopped, true
+      miss
+        save stopped, true
+
+    save step-index, add(step-index, 1)
+
+task emit-newline, mark private
+  take state, like render-state
+  take indent-depth, like number
+
+  trim-trailing-spaces-on-line(state)
+  state.chunks.push
+    make output-chunk
+      bind content, '\n'
+      bind is-verbatim, false
+
+  save state.line-index, add(state.line-index, 1)
+  save state.column, 0
+  save state.utf16-column, 0
+  save state.byte-offset, add(state.byte-offset, 1)
+  save state.pending-indent, indent-depth
+  save state.at-line-start, true
+
+task effective-column, mark private
+  take state, like render-state
+  like number
+
+  case state.at-line-start
+    back add(state.column, state.pending-indent)
+
+  back state.column
+
+task record-anchor, mark private
+  take state, like render-state
+  take identifier, like text
+  take source-file, like text
+  take source-line, like number
+  take source-column, like number
+  take symbol-name, like text
+
+  flex current-column, state.column
+  flex current-utf16, state.utf16-column
+  flex current-byte, state.byte-offset
+
+  case state.at-line-start
+    save current-column, add(current-column, state.pending-indent)
+    save current-utf16, add(current-utf16, state.pending-indent)
+    save current-byte, add(current-byte, state.pending-indent)
+
+  state.anchors.push
+    make rendered-anchor
+      bind identifier, identifier
+      bind source-file, source-file
+      bind source-line, source-line
+      bind source-column, source-column
+      bind symbol-name, symbol-name
+      bind generated-line, state.line-index
+      bind generated-column, current-column
+      bind generated-column-utf16, current-utf16
+      bind byte-offset, current-byte
+
+# Render `node` to text and writer-owned source-map anchors
+# using an explicit work stack.
+task render-document
+  take node, like document
+  take maximum-width, like number, fall 96
+  take indent-step, like number, fall 2
+  like rendered-document
+
+  flex chunks, like list, like output-chunk
+    make list
+  flex anchors, like list, like rendered-anchor
+    make list
+  firm state
+    make render-state
+      bind chunks, chunks
+      bind anchors, anchors
+      bind line-index, 0
+      bind column, 0
+      bind utf16-column, 0
+      bind byte-offset, 0
+      bind pending-indent, 0
+      bind at-line-start, true
+  flex stack, like list, like render-frame
+    make list
+
+  stack.push
+    make render-frame
+      bind node, node
+      bind indent-depth, 0
+      bind is-flat, false
+
+  firm step-limit, document-node-count(node)
+  flex step-index, 0
+
+  walk case
+    and
+      is-above(stack.length, 0)
+      is-below(step-index, step-limit)
+
+    firm frame, stack.pop()
+
+    sift frame.node
+      case empty
+        save state.column, state.column
+      case text
+        take content
+        write-single-line-text(state, content)
+      case verbatim
+        take content
+        write-verbatim-text(state, content)
+
+      case line-break
+        fork
+          case frame.is-flat
+            write-single-line-text(state, ' ')
+          miss
+            emit-newline(state, frame.indent-depth)
+
+      case soft-break
+        case not(frame.is-flat)
+          emit-newline(state, frame.indent-depth)
+      case hard-break
+        emit-newline(state, frame.indent-depth)
+
+      case if-broken
+        take broken
+        take flat
+
+        fork
+          case frame.is-flat
+            stack.push
+              make render-frame
+                bind node, flat
+                bind indent-depth, frame.indent-depth
+                bind is-flat, true
+          miss
+            stack.push
+              make render-frame
+                bind node, broken
+                bind indent-depth, frame.indent-depth
+                bind is-flat, false
+
+      case sequence
+        take children
+        firm child-count, children.length
+        flex offset, 0
+
+        walk case, is-below(offset, child-count)
+          firm child-index, subtract(subtract(child-count, 1), offset)
+
+          stack.push
+            make render-frame
+              bind node, get(children, child-index)
+              bind indent-depth, frame.indent-depth
+              bind is-flat, frame.is-flat
+
+          save offset, add(offset, 1)
+
+      case group
+        take body
+        flex flat-fits, frame.is-flat
+
+        case not(flat-fits)
+          firm required, saturated-flat-width(body, maximum-width)
+          save flat-fits
+            is-maximum(add(effective-column(state), required), maximum-width)
+
+        stack.push
+          make render-frame
+            bind node, body
+            bind indent-depth, frame.indent-depth
+            bind is-flat, flat-fits
+
+      case indent
+        take body
+        stack.push
+          make render-frame
+            bind node, body
+            bind indent-depth, add(frame.indent-depth, indent-step)
+            bind is-flat, frame.is-flat
+
+      case anchor
+        take identifier
+        take source-file
+        take source-line
+        take source-column
+        take symbol-name
+        record-anchor state
+          bind identifier, identifier
+          bind source-file, source-file
+          bind source-line, source-line
+          bind source-column, source-column
+          bind symbol-name, symbol-name
+
+    save step-index, add(step-index, 1)
+
+  trim-trailing-spaces-on-line(state)
+
+  flex text-pieces, like list, like text
+    make list
+
+  walk state.chunks
+    take chunk
+    text-pieces.push(chunk.content)
+
+  back
+    make rendered-document
+      bind text, join(text-pieces, '')
+      bind anchors, state.anchors

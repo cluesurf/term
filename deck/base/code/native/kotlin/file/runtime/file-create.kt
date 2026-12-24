@@ -1,4 +1,4 @@
-// The two raising disk calls of @term/base/file/create for the kotlin target, over java.nio.file, never suspending.
+// The two raising disk calls of @fate/base/file/create for the kotlin target, over java.nio.file, never suspending.
 // Each answers a list of text, the refusal (refusal.kt: the code name its exception stands for, empty when carried
 // out, the step and the host text), which the public module raises as `failure` worded in Term (term/compiler
 // decision 021 points 2, 4 and 1b).

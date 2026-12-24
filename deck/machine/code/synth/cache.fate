@@ -1,0 +1,528 @@
+# Content-Addressed Verified Rewrite Store
+# (`verified-rewrite-cache`) for proof-carrying CEGIS lowering
+# in `@fate/machine`.
+#
+# Stores `(normalized-spec-hash, target-id) -> verified-entry`
+# keyed with deterministic FNV-1a-32 and SHA-256 digests so
+# subsequent builds replay proved optimal lowerings offline in
+# microseconds with zero AI or proposer calls.
+#
+# Fail-closed invariant: `insert-verified-rewrite` NEVER trusts
+# a caller-supplied certificate. It checks
+# `certificate.verified`, target binding, cryptographic
+# certificate digest integrity, AND independently re-runs
+# `verify-equivalence` before admitting any entry into the
+# store.
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find multiply-32
+  find unsigned-shift-right
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find write-line
+  find write-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-code-at
+  find rune-count
+
+load ./cegis
+  find candidate-proposer
+  find cegis-attempt
+  find cegis-configuration
+  find cegis-result
+  find default-cegis-configuration
+  find proposer-feedback
+  find run-cegis-loop
+
+load ./spec
+  find analyze-parallelism
+  find canonical-spec-text
+  find estimate-hardware-cost
+  find format-math-expr
+  find format-precondition
+  find hardware-cost
+  find math-expr
+  find math-spec
+  find target-profile
+
+load ./verify
+  find compute-certificate-digest
+  find normalize-expr
+  find proof-certificate
+  find proof-kind-name
+  find verify-certificate-integrity
+  find verify-equivalence
+  find verify-result
+
+# ---- Content-addressed store types ----
+
+form verified-entry
+  link cache-key, like text
+  link normalized-spec-hash, like text
+  link fnv-fingerprint, like text
+  link target-id, like text
+  link spec-name, like text
+  link canonical-spec, like text
+  link canonical-candidate, like text
+  link candidate, like math-expr
+  link proof-certificate, like proof-certificate
+  link baseline-cycles, like number
+  link optimized-cycles, like number
+  link speedup-ratio-hundredths, like number
+  link speedup-ratio, like text
+
+form cache-insert-result
+  mark tag, name kind
+  case stored
+    link entry, like verified-entry
+  case rejected
+    link reason, like text
+
+# Shared mutable content-addressed verified rewrite cache.
+form verified-rewrite-cache, mark shared
+  link entries
+    like hash
+      like text
+      like verified-entry
+  link key-order, like list, like text
+  link hits, like number
+  link misses, like number
+  link rejections, like number
+
+# ---- Deterministic FNV-1a-32 and SHA-256 content addressing ----
+
+firm hex-table
+  make list
+    '0'
+    '1'
+    '2'
+    '3'
+    '4'
+    '5'
+    '6'
+    '7'
+    '8'
+    '9'
+    'a'
+    'b'
+    'c'
+    'd'
+    'e'
+    'f'
+
+task format-hex-byte, mark private
+  take value, like number
+  like text
+
+  firm high, bitwise-and(unsigned-shift-right(value, 4), 15)
+  firm low, bitwise-and(value, 15)
+  firm high-char, hex-table.get(high)
+  firm low-char, hex-table.get(low)
+
+  back '{high-char}{low-char}'
+
+task format-hex-u32, mark private
+  take value, like number
+  like text
+
+  firm b3, format-hex-byte(unsigned-shift-right(value, 24))
+  firm b2, format-hex-byte(unsigned-shift-right(value, 16))
+  firm b1, format-hex-byte(unsigned-shift-right(value, 8))
+  firm b0, format-hex-byte(value)
+
+  back '{b3}{b2}{b1}{b0}'
+
+# Deterministic 32-bit FNV-1a hash formatted as 8 lowercase hex
+# digits using exact 32-bit wraparound `multiply-32`.
+task fnv1a-32-hex
+  take input, like text
+  like text
+
+  # Offset basis 0x811c9dc5 (2166136261), prime 0x01000193
+  # (16777619).
+  flex state, 2166136261
+  firm length, rune-count(input)
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, bitwise-and(rune-code-at(input, index), 255)
+    firm mixed, bitwise-exclusive-or(state, code)
+    save state, unsigned-shift-right(multiply-32(mixed, 16777619), 0)
+    save index, add(index, 1)
+
+  back format-hex-u32(state)
+
+# Build canonical normalized specification text so algebraically
+# equivalent source spellings map to the same normalized cache
+# key.
+task canonical-normalized-spec-text
+  take specification, like math-spec
+  like text
+
+  firm normalized-body, normalize-expr(specification.body, specification.preconditions)
+  firm sink, make-text-sink()
+
+  write-text(sink, '(norm-spec bits=')
+  write-text(sink, '{specification.bit-width}')
+  write-text(sink, ' pre=[')
+
+  flex condition-index, 0
+
+  walk specification.preconditions
+    take condition
+
+    case is-above(condition-index, 0)
+      write-text(sink, ',')
+
+    write-text(sink, format-precondition(condition))
+
+    save condition-index, add(condition-index, 1)
+
+  write-text(sink, '] body=')
+  write-text(sink, format-math-expr(normalized-body))
+  write-text(sink, ')')
+
+  back finish-text(sink)
+
+# Compute deterministic content-addressed
+# `(normalized-spec-hash,
+# target-id)` cache key combining FNV-1a-32 and SHA-256.
+task compute-cache-key
+  take specification, like math-spec
+  take target, like target-profile
+  like text
+
+  firm normalized-text, canonical-normalized-spec-text(specification)
+  firm sha-digest, digest-sha256-text(normalized-text)
+  firm fnv-digest, fnv1a-32-hex('{target.target-id}|{normalized-text}')
+
+  back '{target.target-id}:{fnv-digest}:{sha-digest}'
+
+# ---- Speedup ratio formatting ----
+
+task compute-speedup-hundredths, mark private
+  take baseline-score, like number
+  take candidate-score, like number
+  like number
+
+  case is-maximum(baseline-score, 0)
+    back 100
+  case is-maximum(candidate-score, 0)
+    back multiply(baseline-score, 100)
+
+  back divide(multiply(baseline-score, 100), candidate-score)
+
+task format-speedup-ratio, mark private
+  take hundredths, like number
+  like text
+
+  firm whole, divide(hundredths, 100)
+  firm fraction, modulo(hundredths, 100)
+
+  case is-below(fraction, 10)
+    back '{whole}.0{fraction}x'
+
+  back '{whole}.{fraction}x'
+
+# ---- Store operations ----
+
+task make-verified-rewrite-cache
+  like verified-rewrite-cache
+
+  back
+    make verified-rewrite-cache
+      bind entries, make hash
+      bind key-order, make list
+      bind hits, 0
+      bind misses, 0
+      bind rejections, 0
+
+# Verify an existing cache entry's tamper-evident certificate
+# seal before returning it on replay.
+task verify-entry-seal, mark private
+  take entry, like verified-entry
+  take target, like target-profile
+  like boolean
+
+  firm cert, entry.proof-certificate
+
+  case not(cert.verified)
+    back false
+  case is-unequal(entry.target-id, target.target-id)
+    back false
+  case is-unequal(cert.target-id, target.target-id)
+    back false
+
+  firm candidate-hash, digest-sha256-text(format-math-expr(entry.candidate))
+
+  case is-unequal(cert.candidate-hash, candidate-hash)
+    back false
+
+  firm expected-seal
+    compute-certificate-digest
+      bind spec-hash, cert.spec-hash
+      bind candidate-hash, cert.candidate-hash
+      bind target-id, cert.target-id
+      bind kind, cert.kind
+      bind baseline-cost, cert.baseline-cost
+      bind candidate-cost, cert.candidate-cost
+      bind cost-reduction, cert.cost-reduction
+
+  back is-equal(cert.certificate-digest, expected-seal)
+
+# Lookup a verified entry for `(specification, target)`. Returns
+# `none` on cache miss or if the stored entry's seal fails
+# check.
+task lookup-verified-rewrite
+  take cache, like verified-rewrite-cache
+  take specification, like math-spec
+  take target, like target-profile
+  like maybe, like verified-entry
+
+  firm key, compute-cache-key(specification, target)
+
+  case not(cache.entries.has(key))
+    save cache.misses, add(cache.misses, 1)
+    back make none
+
+  firm entry, cache.entries.get(key)
+
+  case not(verify-entry-seal(entry, target))
+    save cache.rejections, add(cache.rejections, 1)
+    back make none
+
+  save cache.hits, add(cache.hits, 1)
+  back make some, bind value, entry
+
+# Fail-closed insertion into the verified rewrite store. Rejects
+# any unverified, target-mismatched, tampered, or unsound entry.
+task insert-verified-rewrite
+  take cache, like verified-rewrite-cache
+  take specification, like math-spec
+  take target, like target-profile
+  take candidate, like math-expr
+  take certificate, like proof-certificate
+  like cache-insert-result
+
+  case not(certificate.verified)
+    save cache.rejections, add(cache.rejections, 1)
+    back make cache-insert-result.rejected, bind reason, 'certificate-not-verified'
+
+  case is-unequal(certificate.target-id, target.target-id)
+    save cache.rejections, add(cache.rejections, 1)
+    back make cache-insert-result.rejected, bind reason, 'target-id-mismatch'
+
+  case not(verify-certificate-integrity(certificate, specification, candidate))
+    save cache.rejections, add(cache.rejections, 1)
+
+    back
+      make cache-insert-result.rejected, bind reason, 'certificate-integrity-failed'
+
+  # Independent fail-closed re-verification against the trusted
+  # gate.
+  firm reverified, verify-equivalence(specification, candidate, target)
+
+  sift reverified
+    case refuted
+      take witness
+      save cache.rejections, add(cache.rejections, 1)
+
+      back
+        make cache-insert-result.rejected
+          bind reason, 'reverification-refuted: {witness.reason}'
+
+    case inconclusive
+      take reason
+      save cache.rejections, add(cache.rejections, 1)
+
+      back
+        make cache-insert-result.rejected
+          bind reason, 'reverification-inconclusive: {reason}'
+
+    case proved
+      take fresh-certificate
+      firm normalized-text, canonical-normalized-spec-text(specification)
+      firm normalized-hash, digest-sha256-text(normalized-text)
+      firm fnv-hash, fnv1a-32-hex('{target.target-id}|{normalized-text}')
+      firm key, '{target.target-id}:{fnv-hash}:{normalized-hash}'
+      firm baseline-profile, estimate-hardware-cost(specification.body, target)
+      firm candidate-profile, estimate-hardware-cost(candidate, target)
+      firm ratio-hundredths
+        compute-speedup-hundredths
+          bind baseline-score, baseline-profile.composite-score
+          bind candidate-score, candidate-profile.composite-score
+      firm entry
+        make verified-entry
+          bind cache-key, key
+          bind normalized-spec-hash, normalized-hash
+          bind fnv-fingerprint, fnv-hash
+          bind target-id, target.target-id
+          bind spec-name, specification.name
+          bind canonical-spec, canonical-spec-text(specification)
+          bind canonical-candidate, format-math-expr(candidate)
+          bind candidate, candidate
+          bind proof-certificate, fresh-certificate
+          bind baseline-cycles, baseline-profile.cycles
+          bind optimized-cycles, candidate-profile.cycles
+          bind speedup-ratio-hundredths, ratio-hundredths
+          bind speedup-ratio, format-speedup-ratio(ratio-hundredths)
+
+      case not(cache.entries.has(key))
+        cache.key-order.push(key)
+
+      cache.entries.set(key, entry)
+      back make cache-insert-result.stored, bind entry, entry
+
+# Offline replay: lookup a proved lowering and confirm its
+# cryptographic seal with zero proposer/AI execution.
+task replay-verified-rewrite
+  take cache, like verified-rewrite-cache
+  take specification, like math-spec
+  take target, like target-profile
+  like maybe, like verified-entry
+
+  back
+    lookup-verified-rewrite
+      bind cache, cache
+      bind specification, specification
+      bind target, target
+
+# ---- Deterministic JSON-free text serialization ----
+
+# Serialize the entire verified rewrite store into a canonical,
+# deterministic, JSON-free line format using
+# `@fate/base/lace/sink`.
+task serialize-verified-cache
+  take cache, like verified-rewrite-cache
+  like text
+
+  firm sink, make-text-sink()
+
+  write-text(sink, 'verified-rewrite-cache v1')
+  write-line(sink)
+  write-text(sink, 'entries {cache.key-order.length}')
+  write-line(sink)
+
+  walk cache.key-order
+    take key
+
+    case cache.entries.has(key)
+      firm entry, cache.entries.get(key)
+      firm cert, entry.proof-certificate
+      firm kind-label, proof-kind-name(cert.kind)
+
+      write-text(sink, 'entry {entry.cache-key}')
+      write-line(sink)
+      write-text(sink, '  spec-name {entry.spec-name}')
+      write-line(sink)
+      write-text(sink, '  target {entry.target-id}')
+      write-line(sink)
+      write-text(sink, '  fnv1a {entry.fnv-fingerprint}')
+      write-line(sink)
+      write-text(sink, '  spec-sha256 {entry.normalized-spec-hash}')
+      write-line(sink)
+      write-text(sink, '  canonical-spec {entry.canonical-spec}')
+      write-line(sink)
+      write-text(sink, '  canonical-candidate {entry.canonical-candidate}')
+      write-line(sink)
+      write-text(sink, '  proof-kind {kind-label}')
+      write-line(sink)
+      write-text(sink, '  speedup {entry.speedup-ratio}')
+      write-line(sink)
+      write-text(sink, '  cycles {entry.baseline-cycles} -> {entry.optimized-cycles}')
+      write-line(sink)
+      write-text(sink, '  cost-reduction {cert.cost-reduction}')
+      write-line(sink)
+      write-text(sink, '  certificate-digest {cert.certificate-digest}')
+      write-line(sink)
+
+  back finish-text(sink)
+
+# Compute the deterministic SHA-256 digest of a serialized cache
+# snapshot for offline build reproducibility verification.
+task serialized-cache-digest
+  take cache, like verified-rewrite-cache
+  like text
+
+  back digest-sha256-text(serialize-verified-cache(cache))
+
+# ---- End-to-end cache-first CEGIS driver ----
+
+# Check the verified rewrite cache first for instant offline
+# replay (zero proposer/AI invocations). On cache miss, execute
+# the CEGIS loop and persist any formally proved optimization
+# fail-closed.
+task cegis-with-cache
+  take cache, like verified-rewrite-cache
+  take specification, like math-spec
+  take target, like target-profile
+  take proposer, like candidate-proposer
+  take configuration, like cegis-configuration
+    fall default-cegis-configuration()
+  like cegis-result
+
+  firm cached, replay-verified-rewrite(cache, specification, target)
+
+  sift cached
+    case some
+      take value, name entry
+      firm baseline-cost, estimate-hardware-cost(specification.body, target)
+      firm best-cost, estimate-hardware-cost(entry.candidate, target)
+      firm parallelism, analyze-parallelism(specification, target)
+      flex empty-attempts, like list, like cegis-attempt
+        make list
+      flex empty-feedback, like list, like proposer-feedback
+        make list
+
+      back
+        make cegis-result
+          bind converged, true
+          bind improved, true
+          bind best-expression, entry.candidate
+          bind baseline-cost, baseline-cost
+          bind best-cost, best-cost
+          bind certificate, make some, bind value, entry.proof-certificate
+          bind parallelism, parallelism
+          bind rounds-run, 0
+          bind attempts, empty-attempts
+          bind rejected-witnesses, empty-feedback
+
+    case none
+      firm result
+        run-cegis-loop
+          bind specification, specification
+          bind target, target
+          bind proposer, proposer
+          bind configuration, configuration
+
+      sift result.certificate
+        case some
+          take value, name certificate
+          insert-verified-rewrite
+            bind cache, cache
+            bind specification, specification
+            bind target, target
+            bind candidate, result.best-expression
+            bind certificate, certificate
+
+          back result
+
+        case none
+          back result

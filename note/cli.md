@@ -15,7 +15,7 @@ deck @alice/tools
   mind 'Alice Example', base 'alice@example.com'
   make 'text'
   boot ./code/boot
-  need @term/code, mark '0.4.x'
+  need @fate/code, mark '0.4.x'
 
   base bob, 'ghcr.io/bobs-place/term'
   link @alice/format, mark '0.2.x'
@@ -30,8 +30,8 @@ deck @alice/tools
 | `line <dir>` | CLI command folder (`<dir>/base.term`) | Compiled on `term publish`, exposed via `term install -g` |
 | `code <dir>` | Source folder (default `./code`) | `@scope/name/x` checks `<code-root>/x.term` before root |
 | `role <path>` | Dialect map file | Defaults to `base/role.term`, then `role.term` |
-| `link <pkg>, mark <range>` | Dependency + SemVer range | `@term/base` is built into the compiler and needs no `link` |
-| `need @term/code, mark <range>` | Pinned Term toolchain constraint | Written by `term use <version>` |
+| `link <pkg>, mark <range>` | Dependency + SemVer range | `@fate/base` is built into the compiler and needs no `link` |
+| `need @fate/code, mark <range>` | Pinned Term toolchain constraint | Written by `term use <version>` |
 | `base <scope>, <oci-url>` | Route one scope to a custom OCI registry | `base` under `mind` is author email |
 | `host <oci-url>` | Group nested `link` entries under one OCI registry | Used for multi-dep custom registries |
 | `head`, `lock`, `site`, `make`, `mind` | Description, license, repo URL, keywords, author | OCI Artifact v2 omits `mind` from signed manifests |
@@ -60,7 +60,7 @@ role code
 ```term
 lock '1'
 
-need @term/code
+need @fate/code
   code '0.4.0'
   hash 'sha256:15b82c51ab61513e6c19e370ff4a57dda24309b2f270443fa7ded431821b8318'
 
@@ -80,14 +80,14 @@ Used at the Term toolchain root to pin the verified stage0 compiler OCI artifact
 ```term
 boot
   code '0.4.0'
-  site 'oci://ghcr.io/cluesurf/term/code@sha256:...'
+  site 'oci://ghcr.io/cluesurf/fate/code@sha256:...'
 ```
 
 ## Project and user layout on disk
 
-- **Committed**: `deck.term`, `role.term`, `lock.term`, `hold.json`, `zone.term`, `laws.term`, `code/`, `test/`, `.base/@term/code/memory/`.
-- **Generated / ignored**: `host/` (`host/code/` compiled project modules, `host/deck/` compiled dependencies + shared `host/deck/term/runtime.ts`, `host/.cache/roll.json` build metadata), `override.term` (uncommitted local toolchain override from `term use --local`), `build/` (web browser bundles), `link/` (installed dependencies), `.base/@term/code/cache/` and `boot/`.
-- **Global store (`~/.base/`)**: `@term/code/code/<ver>/` (hard-linked verified releases with pre-warmed stdlib cache), `@term/code/call/term` (active launcher symlink on `PATH`), `@term/code/base/` (shared cross-project parse/mill/OCI cache), `~/.base/deck.term` and `lock.term` (for `-g` installs).
+- **Committed**: `deck.term`, `role.term`, `lock.term`, `hold.json`, `zone.term`, `laws.term`, `code/`, `test/`, `.base/@fate/code/memory/`.
+- **Generated / ignored**: `host/` (`host/code/` compiled project modules, `host/deck/` compiled dependencies + shared `host/deck/term/runtime.ts`, `host/.cache/roll.json` build metadata), `override.term` (uncommitted local toolchain override from `term use --local`), `build/` (web browser bundles), `link/` (installed dependencies), `.base/@fate/code/cache/` and `boot/`.
+- **Global store (`~/.base/`)**: `@fate/code/code/<ver>/` (hard-linked verified releases with pre-warmed stdlib cache), `@fate/code/call/term` (active launcher symlink on `PATH`), `@fate/code/base/` (shared cross-project parse/mill/OCI cache), `~/.base/deck.term` and `lock.term` (for `-g` installs).
 
 ## Global flags
 
@@ -129,7 +129,7 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 | `term bundle [entry]` | | Bundle SSR app into deployable target (`--target cloudflare`) |
 | `term package` | `pack` | Package native app (`--target` required, `--entry`, `--page`, `--team`, `--link`, `--sign`, `--dmg`, `--output`) |
 | `term release <directory>` | | Build and sign OTA updates for native cask apps (`--channel`, `--target`, `--page`, `--sign`) |
-| `term clean [target]` | | Remove generated artifacts: `deck` (default: `host/`, `make/`, `hold/`, cache), `boot` (`build/`, `work/`, boot runners), `tail` (logs), `base` (`~/.base/@term/code/base/`) |
+| `term clean [target]` | | Remove generated artifacts: `deck` (default: `host/`, `make/`, `hold/`, cache), `boot` (`build/`, `work/`, boot runners), `tail` (logs), `base` (`~/.base/@fate/code/base/`) |
 
 ### Code quality and verification
 
@@ -159,7 +159,7 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 | `term unlink [path]` | | Remove local symlink |
 | `term audit` | | Advisory + integrity audit (`--code` static scan, `--sarif <path>`, `--format <human\|json\|sarif>`, `--fix`) |
 | `term publish` | | Build deterministic gzip ustar archive, sign Ed25519 OCI v2 manifest, push (`--dry-run`, `--registry`) |
-| `term login` / `term logout` | | Authenticate with `term.surf` (`--again`) or clear saved token |
+| `term login` / `term logout` | | Authenticate with `fate.surf` (`--again`) or clear saved token |
 | `term bump [level]` | | Bump `mark` in `deck.term` (`major`, `minor`, `patch`, `rc`, `beta`, `1`/`2`/`3`) |
 | `term trust <key>` | | Add an Ed25519 public key to the scope key set (`--registry`) |
 | `term untrust <key>` | | Remove an Ed25519 public key from the scope key set (`--registry`) |
@@ -191,8 +191,8 @@ Accepted by every `term` command (minimal quiet output by default, or pass `-v` 
 | `term search [range]` | | Query available releases (`--all` for every platform) |
 | `term teach [topic]` | | Write coding-agent skill file to `.claude/skills/term/SKILL.md`, or pass `--print` to print the embedded spec (`syntax`, `proofs`, `dsl`, `stdlib`, `mcp`, `cli`) |
 | `term remember <fact>` | | Save git-tracked project fact (`--name`, `--kind <decision\|convention\|constraint\|reference\|note>`, `--format`) |
-| `term recall [query]` | | List (`--kind`), search, or show one (`--exact` / `-e`) `.base/@term/code/memory/` fact |
-| `term forget <name>` | | Remove a remembered `.base/@term/code/memory/` fact by name |
+| `term recall [query]` | | List (`--kind`), search, or show one (`--exact` / `-e`) `.base/@fate/code/memory/` fact |
+| `term forget <name>` | | Remove a remembered `.base/@fate/code/memory/` fact by name |
 | `term wrap [args...]` | `env` | Manage `zone.term` secrets and inject into child env only |
 | `term complete [shell]` | | Emit `bash`, `zsh`, or `fish` completion script |
 | `term diagnose` | | Verify active install, version rules, native compilers, and project manifests |

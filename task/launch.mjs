@@ -3,15 +3,15 @@
 //
 //   node task/launch.mjs <name> [argument ...]
 //
-// It does this and nothing else, so it holds no decision of the build (an F7 script, task/term/floor.ts HOST_SCRIPTS):
+// It does this and nothing else, so it holds no decision of the build (an F7 script, task/fate/floor.ts HOST_SCRIPTS):
 //
-//   1. reads task/stage0.json and loads the pinned bundle `~/.base/@term/code/stage0/<id>/compile.mjs` (the path
+//   1. reads task/stage0.json and loads the pinned bundle `~/.base/@fate/code/stage0/<id>/compile.mjs` (the path
 //      deck/command/code/home.ts `userHome('stage0', id, 'compile.mjs')` names, held equal by test/call/launch-home.ts).
 //      A missing bundle exits 1 naming the command that installs it
 //   2. compiles `task/<name>.tree` as ONE merged node program with stage0's own names (compile, nativePrelude,
 //      projectResolver, projectLeanOf), never a name stage0 does not already export. A refused compile prints its
 //      first diagnostics and exits 1
-//   3. writes the program, its native prelude in front, to `.base/@term/code/task/<name>/<sha256 of its text>.ts`
+//   3. writes the program, its native prelude in front, to `.base/@fate/code/task/<name>/<sha256 of its text>.ts`
 //      (never over other bytes: the name is the hash) and runs it with the repository's tsx, the arguments after the
 //      name passed on, `TERM_TASK_PROGRAM` set to that file, and exits with its code
 //
@@ -25,12 +25,38 @@ import { dirname, extname, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const ROOT = process.cwd()
+function readBridgeEnv(fateName, termName) {
+  const fateValue = process.env[fateName]
+  if (typeof fateValue === 'string' && fateValue.length > 0) {
+    return fateValue
+  }
+  return process.env[termName]
+}
+
+function isFateWorkspace(rootDirectory) {
+  const fateManifest = join(rootDirectory, 'deck.fate')
+  if (existsSync(fateManifest)) {
+    return true
+  }
+  const termManifest = join(rootDirectory, 'deck.term')
+  if (existsSync(termManifest)) {
+    try {
+      return readFileSync(termManifest, 'utf8').includes('deck @fate/code')
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+const WORKSPACE_CACHE_SCOPE = isFateWorkspace(ROOT) ? '@fate' : '@term'
+
 const launchStartMs = performance.now()
 const rawArguments = process.argv.slice(2)
 let bypassCache = false
-let preferNative = process.env.TERM_LAUNCH_NATIVE === '1'
-let forceNode = process.env.TERM_LAUNCH_ENGINE === 'node'
-let enableCpuProf = process.env.TERM_LAUNCH_CPU_PROF === '1'
+let preferNative = readBridgeEnv('FATE_LAUNCH_NATIVE', 'TERM_LAUNCH_NATIVE') === '1'
+let forceNode = readBridgeEnv('FATE_LAUNCH_ENGINE', 'TERM_LAUNCH_ENGINE') === 'node'
+let enableCpuProf = readBridgeEnv('FATE_LAUNCH_CPU_PROF', 'TERM_LAUNCH_CPU_PROF') === '1'
 let startIndex = 0
 
 while (startIndex < rawArguments.length) {
@@ -74,22 +100,45 @@ let bypassReason = ''
 if (bypassCache || rest.includes('--no-cache')) {
   bypassCache = true
   bypassReason = '--no-cache flag'
+} else if (isCacheDisabledValue(process.env.FATE_MEMO)) {
+  bypassCache = true
+  bypassReason = `FATE_MEMO=${process.env.FATE_MEMO}`
 } else if (isCacheDisabledValue(process.env.TERM_MEMO)) {
   bypassCache = true
   bypassReason = `TERM_MEMO=${process.env.TERM_MEMO}`
+} else if (isCacheDisabledValue(process.env.FATE_LAUNCH_CACHE)) {
+  bypassCache = true
+  bypassReason = `FATE_LAUNCH_CACHE=${process.env.FATE_LAUNCH_CACHE}`
 } else if (isCacheDisabledValue(process.env.TERM_LAUNCH_CACHE)) {
   bypassCache = true
   bypassReason = `TERM_LAUNCH_CACHE=${process.env.TERM_LAUNCH_CACHE}`
 }
 
 const traceCache =
-  process.env.TERM_LAUNCH_TRACE === '1' ||
-  process.env.TERM_LAUNCH_TIMINGS === '1' ||
+  readBridgeEnv('FATE_LAUNCH_TRACE', 'TERM_LAUNCH_TRACE') === '1' ||
+  readBridgeEnv('FATE_LAUNCH_TIMINGS', 'TERM_LAUNCH_TIMINGS') === '1' ||
   rest.includes('--timings')
-const timingsOutputPath = String(process.env.TERM_LAUNCH_TIMINGS_FILE ?? '').trim()
+const timingsOutputPath = String(readBridgeEnv('FATE_LAUNCH_TIMINGS_FILE', 'TERM_LAUNCH_TIMINGS_FILE') ?? '').trim()
 const sha = data => createHash('sha256').update(data).digest('hex')
 
 const NON_BUILD_TERM_ENV_VARS = new Set([
+  'FATE_LAUNCH_TRACE',
+  'FATE_LAUNCH_TIMINGS',
+  'FATE_LAUNCH_TIMINGS_FILE',
+  'FATE_LAUNCH_CACHE',
+  'FATE_LAUNCH_ENGINE',
+  'FATE_LAUNCH_NATIVE',
+  'FATE_LAUNCH_CPU_PROF',
+  'FATE_PORT_METRICS',
+  'FATE_PORT_TIMINGS_FILE',
+  'FATE_REMOTE_CACHE',
+  'FATE_REMOTE_CACHE_TOKEN',
+  'FATE_REMOTE_CACHE_READ_ONLY',
+  'FATE_BINARY_UNIT_CACHE',
+  'FATE_UNIT_CACHE_COMPRESS',
+  'FATE_MEMO',
+  'FATE_TASK_PROGRAM',
+  'FATE_STAGE0',
   'TERM_LAUNCH_TRACE',
   'TERM_LAUNCH_TIMINGS',
   'TERM_LAUNCH_TIMINGS_FILE',
@@ -126,7 +175,7 @@ function captureBuildEnv(env) {
       snapshot[key] = value
       continue
     }
-    if (key.startsWith('TERM_') && !NON_BUILD_TERM_ENV_VARS.has(key)) {
+    if ((key.startsWith('FATE_') || key.startsWith('TERM_')) && !NON_BUILD_TERM_ENV_VARS.has(key)) {
       snapshot[key] = value
     }
   }
@@ -201,7 +250,7 @@ function fileMatchesEntry(filePath, entry, expectedHash) {
 function recordNearestDeckManifests(filePath, recordedInputs, absentProbes) {
   let current = dirname(filePath)
   while (true) {
-    for (const manifestName of ['deck.term', 'deck.tree']) {
+    for (const manifestName of ['deck.fate', 'deck.term', 'deck.tree']) {
       const candidate = join(current, manifestName)
       if (!recordedInputs.has(candidate)) {
         if (existsSync(candidate)) {
@@ -237,9 +286,18 @@ function recordInputFile(filePath, recordedInputs, absentProbes) {
     recordedInputs.set(filePath, makeStatEntry(filePath))
     recordNearestDeckManifests(filePath, recordedInputs, absentProbes)
     if (absentProbes && filePath.endsWith('.tree')) {
+      const fateSibling = `${filePath.slice(0, -'.tree'.length)}.fate`
+      if (!existsSync(fateSibling)) {
+        absentProbes.add(fateSibling)
+      }
       const termSibling = `${filePath.slice(0, -'.tree'.length)}.term`
       if (!existsSync(termSibling)) {
         absentProbes.add(termSibling)
+      }
+    } else if (absentProbes && filePath.endsWith('.term')) {
+      const fateSibling = `${filePath.slice(0, -'.term'.length)}.fate`
+      if (!existsSync(fateSibling)) {
+        absentProbes.add(fateSibling)
       }
     }
   } catch {
@@ -259,8 +317,10 @@ function recordMissingResolverProbes(spec, from, absentProbes) {
   const candidates = extname(rawTarget)
     ? [rawTarget]
     : [
+        `${rawTarget}.fate`,
         `${rawTarget}.term`,
         `${rawTarget}.tree`,
+        join(rawTarget, 'base.fate'),
         join(rawTarget, 'base.term'),
         join(rawTarget, 'base.tree'),
       ]
@@ -371,7 +431,7 @@ function resolveCpuProfileDirectory() {
   if (flagIndex >= 0 && typeof rest[flagIndex + 1] === 'string' && rest[flagIndex + 1]) {
     return resolve(ROOT, rest[flagIndex + 1])
   }
-  return join(ROOT, '.base', '@term', 'code', 'profile')
+  return join(ROOT, '.base', WORKSPACE_CACHE_SCOPE, 'code', 'profile')
 }
 
 function runCompiledTask(programPath, timingState) {
@@ -386,7 +446,7 @@ function runCompiledTask(programPath, timingState) {
   const run = spawnSync(process.execPath, nodeArguments, {
     cwd: ROOT,
     stdio: 'inherit',
-    env: { ...process.env, TERM_TASK_PROGRAM: programPath },
+    env: { ...process.env, FATE_TASK_PROGRAM: programPath, TERM_TASK_PROGRAM: programPath },
   })
   const execMs = Math.round((performance.now() - execStartMs) * 10) / 10
   const totalMs = Math.round((performance.now() - launchStartMs) * 10) / 10
@@ -404,42 +464,66 @@ function runCompiledTask(programPath, timingState) {
   process.exit(run.status ?? 1)
 }
 
+function resolvePortManifestPath() {
+  const fateManifest = join(ROOT, '.base', '@fate', 'code', 'port-build.json')
+  if (existsSync(fateManifest)) {
+    return fateManifest
+  }
+  return join(ROOT, '.base', '@term', 'code', 'port-build.json')
+}
+
 function resolveWorkspaceNativeBinary() {
-  const binaryName = process.platform === 'win32' ? 'term.exe' : 'term'
-  const candidate = join(ROOT, 'host', 'native', binaryName)
+  const binaryCandidates = process.platform === 'win32' ? ['fate.exe', 'term.exe'] : ['fate', 'term']
   const manifestPath = join(ROOT, 'host', 'native', 'artifact-manifest.json')
-  if (!existsSync(candidate) || !existsSync(manifestPath)) {
+  if (!existsSync(manifestPath)) {
     return undefined
   }
+  let manifest
   try {
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    if (manifest?.schema !== 1) {
-      return undefined
-    }
-    const expectedHash =
-      manifest?.outputHashes?.[`host/native/${binaryName}`] ||
-      manifest?.outputHashes?.['host/native/term'] ||
-      ''
-    const actualHash = sha(readFileSync(candidate))
-    if (!expectedHash || expectedHash !== actualHash) {
-      return undefined
-    }
-    const portManifestPath = join(ROOT, '.base', '@term', 'code', 'port-build.json')
-    if (existsSync(portManifestPath) && manifest.portManifestHash) {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+  } catch {
+    return undefined
+  }
+  if (manifest?.schema !== 1) {
+    return undefined
+  }
+  const portManifestPath = resolvePortManifestPath()
+  if (existsSync(portManifestPath) && manifest.portManifestHash) {
+    try {
       const currentPortHash = sha(readFileSync(portManifestPath))
       if (currentPortHash !== manifest.portManifestHash) {
         return undefined
       }
+    } catch {
+      return undefined
     }
-    return { binary: candidate, digest: actualHash }
-  } catch {
-    return undefined
   }
+  for (const binaryName of binaryCandidates) {
+    const candidate = join(ROOT, 'host', 'native', binaryName)
+    if (!existsSync(candidate)) {
+      continue
+    }
+    try {
+      const expectedHash =
+        manifest?.outputHashes?.[`host/native/${binaryName}`] ||
+        manifest?.outputHashes?.['host/native/fate'] ||
+        manifest?.outputHashes?.['host/native/term'] ||
+        ''
+      const actualHash = sha(readFileSync(candidate))
+      if (expectedHash && expectedHash === actualHash) {
+        return { binary: candidate, digest: actualHash }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return undefined
 }
 
 function resolveVerifiedNativeStage0(pin) {
   const platformKey = `${process.platform}-${process.arch}`
   const defaultBinaryName = process.platform === 'win32' ? 'term.exe' : 'term'
+  const fateBinaryName = process.platform === 'win32' ? 'fate.exe' : 'fate'
   const nativeEntry =
     pin.kind === 'native'
       ? (pin.platforms && pin.platforms[platformKey]) || pin
@@ -450,25 +534,42 @@ function resolveVerifiedNativeStage0(pin) {
   if (!nativeEntry || typeof nativeEntry.id !== 'string' || !nativeEntry.id) {
     return undefined
   }
-  const binaryName = nativeEntry.binary || defaultBinaryName
-  const nativeBin = join(homedir(), '.base', '@term', 'code', 'stage0', nativeEntry.id, binaryName)
-  if (existsSync(nativeBin) && sha(readFileSync(nativeBin)) === nativeEntry.id) {
-    return { binary: nativeBin, digest: nativeEntry.id, required: pin.kind === 'native', platformKey }
+  const binaryCandidates = nativeEntry.binary
+    ? [nativeEntry.binary, fateBinaryName, defaultBinaryName]
+    : [fateBinaryName, defaultBinaryName]
+  const uniqueBinaries = [...new Set(binaryCandidates)]
+  for (const scopeDir of ['@fate', '@term']) {
+    for (const binaryName of uniqueBinaries) {
+      const nativeBin = join(homedir(), '.base', scopeDir, 'code', 'stage0', nativeEntry.id, binaryName)
+      if (existsSync(nativeBin) && sha(readFileSync(nativeBin)) === nativeEntry.id) {
+        return { binary: nativeBin, digest: nativeEntry.id, required: pin.kind === 'native', platformKey }
+      }
+    }
   }
+  const primaryBinary = nativeEntry.binary || defaultBinaryName
+  const missingPath = join(homedir(), '.base', WORKSPACE_CACHE_SCOPE, 'code', 'stage0', nativeEntry.id, primaryBinary)
   if (pin.kind === 'native') {
-    return { missing: true, binary: nativeBin, digest: nativeEntry.id, required: true, platformKey }
+    return { missing: true, binary: missingPath, digest: nativeEntry.id, required: true, platformKey }
   }
   return undefined
 }
 
 const resolveTaskFile = taskName => {
+  const fateFile = join(ROOT, 'task', `${taskName}.fate`)
+  if (existsSync(fateFile)) {
+    return fateFile
+  }
   const termFile = join(ROOT, 'task', `${taskName}.term`)
   return existsSync(termFile) ? termFile : join(ROOT, 'task', `${taskName}.tree`)
 }
 
 // the stdlib every task loads is the working tree's: stage0's file sits under the user home, where the compiler's walk
 // up from its own file finds none (the same folder that walk finds from deck/compiler)
-process.env.TERM_STDLIB ??= join(ROOT, 'deck', 'base')
+const resolvedStdlib = readBridgeEnv('FATE_STDLIB', 'TERM_STDLIB') || join(ROOT, 'deck', 'base')
+process.env.TERM_STDLIB ??= resolvedStdlib
+if (process.env.FATE_STDLIB !== undefined) {
+  process.env.FATE_STDLIB = resolvedStdlib
+}
 
 // 1. stage0 (verified native binary fast path when pinned or explicitly requested, else JS stage0 bundle)
 const stage0CheckStartMs = performance.now()
@@ -487,7 +588,7 @@ if (nativeStage0 && !nativeStage0.missing) {
   const run = spawnSync(nativeStage0.binary, ['run', file, '--', ...rest], {
     cwd: ROOT,
     stdio: 'inherit',
-    env: { ...process.env, TERM_STAGE0: nativeStage0.binary },
+    env: { ...process.env, FATE_STAGE0: nativeStage0.binary, TERM_STAGE0: nativeStage0.binary },
   })
   const execMs = Math.round((performance.now() - execStartMs) * 10) / 10
   const totalMs = Math.round((performance.now() - launchStartMs) * 10) / 10
@@ -526,7 +627,7 @@ if (!forceNode && preferNative && name !== 'port-build') {
     const run = spawnSync(workspaceNative.binary, ['run', file, '--', ...rest], {
       cwd: ROOT,
       stdio: 'inherit',
-      env: { ...process.env, TERM_STAGE0: workspaceNative.binary },
+      env: { ...process.env, FATE_STAGE0: workspaceNative.binary, TERM_STAGE0: workspaceNative.binary },
     })
     const execMs = Math.round((performance.now() - execStartMs) * 10) / 10
     const totalMs = Math.round((performance.now() - launchStartMs) * 10) / 10
@@ -546,11 +647,13 @@ if (!forceNode && preferNative && name !== 'port-build') {
 }
 const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
 
-const bundle = join(homedir(), '.base', '@term', 'code', 'stage0', jsId, 'compile.mjs')
+const fateBundle = join(homedir(), '.base', '@fate', 'code', 'stage0', jsId, 'compile.mjs')
+const termBundle = join(homedir(), '.base', '@term', 'code', 'stage0', jsId, 'compile.mjs')
+const bundle = existsSync(fateBundle) ? fateBundle : termBundle
 const file = resolveTaskFile(name)
 const launcherPath = fileURLToPath(import.meta.url)
 const launcherHash = sha(readFileSync(launcherPath))
-const taskDirectory = join(ROOT, '.base', '@term', 'code', 'task', name)
+const taskDirectory = join(ROOT, '.base', WORKSPACE_CACHE_SCOPE, 'code', 'task', name)
 const manifestPath = join(taskDirectory, 'manifest.json')
 const envSnapshot = captureBuildEnv(process.env)
 
@@ -562,7 +665,7 @@ if (!bypassCache) {
     stage0Id: jsId,
     launcherHash,
     taskFile: file,
-    stdlib: process.env.TERM_STDLIB,
+    stdlib: resolvedStdlib,
     bundlePath: bundle,
     envSnapshot,
   })
@@ -593,9 +696,18 @@ const stage0 = await import(pathToFileURL(bundle).href)
 const recordedInputs = new Map()
 const absentProbes = new Set()
 if (file.endsWith('.tree')) {
+  const preferredFate = `${file.slice(0, -'.tree'.length)}.fate`
+  if (!existsSync(preferredFate)) {
+    absentProbes.add(preferredFate)
+  }
   const preferredTerm = `${file.slice(0, -'.tree'.length)}.term`
   if (!existsSync(preferredTerm)) {
     absentProbes.add(preferredTerm)
+  }
+} else if (file.endsWith('.term')) {
+  const preferredFate = `${file.slice(0, -'.term'.length)}.fate`
+  if (!existsSync(preferredFate)) {
+    absentProbes.add(preferredFate)
   }
 }
 recordInputFile(file, recordedInputs, absentProbes)
@@ -621,7 +733,7 @@ const trackedLeanOf = (...args) => {
   } else if (typeof found === 'string' && existsSync(found)) {
     recordInputFile(found, recordedInputs, absentProbes)
   } else if (typeof args[0] === 'string') {
-    const leanCandidate = args[0].replace(/\.(term|tree)$/, '.lean')
+    const leanCandidate = args[0].replace(/\.(fate|term|tree)$/, '.lean')
     if (leanCandidate !== args[0] && !existsSync(leanCandidate)) {
       absentProbes.add(leanCandidate)
     }
@@ -689,7 +801,7 @@ try {
     stage0Id: jsId,
     launcherHash,
     taskFile: file,
-    stdlib: process.env.TERM_STDLIB,
+    stdlib: resolvedStdlib,
     envSnapshot,
     bundle: makeStatEntry(bundle, jsId),
     inputs: Object.fromEntries([...recordedInputs.entries()].sort(([a], [b]) => a.localeCompare(b))),

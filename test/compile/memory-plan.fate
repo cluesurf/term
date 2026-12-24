@@ -1,0 +1,2849 @@
+# Tests for the Certified Static Memory Planner and Fail-Closed
+# Plan Verifier (`deck/compiler/code/ir/memory-plan.term`).
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/compiler/ir/memory-plan
+  find binding-memory-decision
+  find build-static-memory-plan
+  find memory-escape-kind
+  find memory-ir-function
+  find memory-plan-violation-kind
+  find memory-strategy
+  find plan-strategy-for
+  find region-scope-descriptor
+  find region-scope-event
+  find region-scope-event-kind
+  find reuse-pair-descriptor
+  find static-memory-plan
+  find unique-assertion-descriptor
+  find verify-memory-plan
+
+load @fate/compiler/ir/perceus
+  find inst
+  find value
+
+# ---- IR construction helpers ----
+
+task make-constructor-let
+  take binding-name, like text
+  take constructor-name, like text
+  take arguments, like list, like text
+  like inst
+
+  back
+    make let
+      bind name, binding-name
+      bind value
+        make make
+          bind ctor, constructor-name
+          bind args, arguments
+          bind reuse, ''
+
+task make-call-let
+  take binding-name, like text
+  take callee-name, like text
+  take arguments, like list, like text
+  like inst
+
+  back
+    make let
+      bind name, binding-name
+      bind value
+        make call
+          bind fn, callee-name
+          bind args, arguments
+
+task make-literal-let
+  take binding-name, like text
+  like inst
+
+  back
+    make let
+      bind name, binding-name
+      bind value, make lit
+
+task make-var-let
+  take binding-name, like text
+  take source-name, like text
+  like inst
+
+  back
+    make let
+      bind name, binding-name
+      bind value, make var, bind name, source-name
+
+task make-return-step
+  take binding-name, like text
+  like inst
+
+  back make return, bind name, binding-name
+
+task violation-kind-name
+  take kind, like memory-plan-violation-kind
+  like text
+
+  sift kind
+    case arena-escape
+      back 'arena-escape'
+    case unique-alias-violation
+      back 'unique-alias-violation'
+    case reuse-size-mismatch
+      back 'reuse-size-mismatch'
+    case reuse-liveness-overlap
+      back 'reuse-liveness-overlap'
+    case reuse-missing-source
+      back 'reuse-missing-source'
+    case reuse-double-consume
+      back 'reuse-double-consume'
+    case reuse-region-violation
+      back 'reuse-region-violation'
+    case unbalanced-region-scope
+      back 'unbalanced-region-scope'
+    case missing-unique-assertion
+      back 'missing-unique-assertion'
+    case unknown-region-reference
+      back 'unknown-region-reference'
+    case scalar-heap-mismatch
+      back 'scalar-heap-mismatch'
+
+task has-violation-kind
+  take violations, like list, like text
+  take expected, like text
+  like boolean
+
+  back violations.contains(expected)
+
+task collect-violation-names
+  take function-ir, like memory-ir-function
+  take plan, like static-memory-plan
+  like list, like text
+
+  firm certificate, verify-memory-plan(function-ir, plan)
+
+  flex names, like list, like text
+    make list
+
+  walk certificate.violations
+    take violation
+
+    names.push(violation-kind-name(violation.kind))
+
+  back names
+
+task has-violation-message
+  take function-ir, like memory-ir-function
+  take plan, like static-memory-plan
+  take expected, like text
+  like boolean
+
+  firm certificate, verify-memory-plan(function-ir, plan)
+
+  walk certificate.violations
+    take violation
+
+    case is-equal(violation.message, expected)
+      back true
+
+  back false
+
+# ---- 1. Positive tests covering all 5 memory strategies ----
+
+test 'planner classifies all five strategies and verifier certifies the plan'
+  flex parameters, like list, like text
+    make list
+
+  parameters.push('count')
+  parameters.push('shared-box')
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('shared-box')
+  heap-bindings.push('old-pair')
+  heap-bindings.push('scratch')
+  heap-bindings.push('rebuilt')
+  heap-bindings.push('unique-out')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  size-classes.set('shared-box', 1)
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+  non-escaping.push('inspect-pair')
+
+  flex instructions, like list, like inst
+    make list
+
+  # `count` and `tag` are scalars -> `stack-scalar`.
+  instructions.push(make-literal-let('tag'))
+
+  # `old-pair` (local constructor, size 2) is read once by a
+  # non-escaping helper, then dies strictly before `rebuilt`
+  # (size 2) -> `old-pair` is `rc-elided-unique` and `rebuilt`
+  # is `in-place-reuse`.
+  flex old-pair-args, like list, like text
+    make list
+
+  old-pair-args.push('count')
+  old-pair-args.push('tag')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'old-pair'
+      bind constructor-name, 'Pair'
+      bind arguments, old-pair-args
+
+  flex inspect-args, like list, like text
+    make list
+
+  inspect-args.push('old-pair')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'tag'
+      bind callee-name, 'inspect-pair'
+      bind arguments, inspect-args
+
+  # `scratch` is a local aggregate used only by a non-escaping
+  # helper -> `scoped-arena` in region 0.
+  flex scratch-args, like list, like text
+    make list
+
+  scratch-args.push('count')
+  scratch-args.push('tag')
+  scratch-args.push('count')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'scratch'
+      bind constructor-name, 'Triple'
+      bind arguments, scratch-args
+
+  flex scratch-read-args, like list, like text
+    make list
+
+  scratch-read-args.push('scratch')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'summary'
+      bind callee-name, 'read-scalar'
+      bind arguments, scratch-read-args
+
+  # `shared-box` is a caller parameter read twice ->
+  # `rc-dynamic`.
+  flex shared-read-one, like list, like text
+    make list
+
+  shared-read-one.push('shared-box')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'first-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, shared-read-one
+
+  flex shared-read-two, like list, like text
+    make list
+
+  shared-read-two.push('shared-box')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'second-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, shared-read-two
+
+  # `rebuilt` (size 2) reuses dying local `old-pair` (size 2) in
+  # place with debug `emit-assert-unique: true`.
+  flex rebuilt-args, like list, like text
+    make list
+
+  rebuilt-args.push('first-val')
+  rebuilt-args.push('second-val')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'rebuilt'
+      bind constructor-name, 'Pair'
+      bind arguments, rebuilt-args
+
+  # `unique-out` (size 1) escapes linearly via return with no
+  # dying size-1 source -> `rc-elided-unique`.
+  flex unique-args, like list, like text
+    make list
+
+  unique-args.push('rebuilt')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'unique-out'
+      bind constructor-name, 'Wrapper'
+      bind arguments, unique-args
+
+  instructions.push(make-return-step('unique-out'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'all-five-strategies'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm plan, build-static-memory-plan(function-ir)
+  firm certificate, verify-memory-plan(function-ir, plan)
+
+  want certificate.valid
+  want is-equal(certificate.violations.length, 0)
+  want is-equal(plan-strategy-for(plan, 'count'), 'stack-scalar')
+  want is-equal(plan-strategy-for(plan, 'scratch'), 'scoped-arena')
+  want is-equal(plan-strategy-for(plan, 'old-pair'), 'rc-elided-unique')
+  want is-equal(plan-strategy-for(plan, 'unique-out'), 'rc-elided-unique')
+  want is-equal(plan-strategy-for(plan, 'rebuilt'), 'in-place-reuse')
+  want is-equal(plan-strategy-for(plan, 'shared-box'), 'rc-dynamic')
+  want is-equal(certificate.arena-allocations, 1)
+  want is-equal(certificate.reuse-pairs, 1)
+  want is-equal(certificate.debug-unique-traps, 1)
+  want is-above(certificate.elided-rc-ops, 0)
+
+test 'closure capture, global store, and outer container store force rc-dynamic'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('captured')
+  heap-bindings.push('global-node')
+  heap-bindings.push('outer-node')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex closure-captures, like list, like text
+    make list
+
+  closure-captures.push('captured')
+
+  flex global-stores, like list, like text
+    make list
+
+  global-stores.push('global-node')
+
+  flex outer-stores, like list, like text
+    make list
+
+  outer-stores.push('outer-node')
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex one-arg, like list, like text
+    make list
+
+  one-arg.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'captured'
+      bind constructor-name, 'Cell'
+      bind arguments, one-arg
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'global-node'
+      bind constructor-name, 'Cell'
+      bind arguments, one-arg
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'outer-node'
+      bind constructor-name, 'Cell'
+      bind arguments, one-arg
+
+  instructions.push(make-return-step('seed'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'escape-sinks'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, closure-captures
+      bind global-stores, global-stores
+      bind outer-container-stores, outer-stores
+      bind non-escaping-call-functions, empty-texts
+      bind debug-assertions-enabled, true
+
+  firm plan, build-static-memory-plan(function-ir)
+  firm certificate, verify-memory-plan(function-ir, plan)
+
+  want certificate.valid
+  want is-equal(plan-strategy-for(plan, 'captured'), 'rc-dynamic')
+  want is-equal(plan-strategy-for(plan, 'global-node'), 'rc-dynamic')
+  want is-equal(plan-strategy-for(plan, 'outer-node'), 'rc-dynamic')
+  want is-equal(certificate.arena-allocations, 0)
+
+# ---- 2. Fail-closed negative controls (forged / corrupted plans) ----
+
+test 'verifier rejects forged scoped-arena on a returned or closure-captured object'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('escaped-node')
+  heap-bindings.push('captured-node')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex closure-captures, like list, like text
+    make list
+
+  closure-captures.push('captured-node')
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex one-arg, like list, like text
+    make list
+
+  one-arg.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'escaped-node'
+      bind constructor-name, 'Box'
+      bind arguments, one-arg
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'captured-node'
+      bind constructor-name, 'Box'
+      bind arguments, one-arg
+
+  instructions.push(make-return-step('escaped-node'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'forged-arena-escape'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, closure-captures
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, empty-texts
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+
+  # Forge decisions downgrading both escaping objects to
+  # `scoped-arena`.
+  flex forged-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case
+        or
+          is-equal(decision.binding-name, 'escaped-node')
+          is-equal(decision.binding-name, 'captured-node')
+
+        forged-decisions.push
+          make binding-memory-decision
+            bind binding-name, decision.binding-name
+            bind strategy, make memory-strategy.scoped-arena
+            bind region-id, 0
+            bind size-class, decision.size-class
+            bind use-count, decision.use-count
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+      miss
+        forged-decisions.push(decision)
+
+  firm forged-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm certificate, verify-memory-plan(function-ir, forged-plan)
+  firm names, collect-violation-names(function-ir, forged-plan)
+
+  want not(certificate.valid)
+  want has-violation-kind(names, 'arena-escape')
+  want is-minimum(certificate.violations.length, 2)
+
+test 'verifier rejects forged rc-elided-unique on an aliased multi-consumer binding'
+  flex parameters, like list, like text
+    make list
+
+  parameters.push('shared')
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('shared')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  size-classes.set('shared', 2)
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  flex arg-list, like list, like text
+    make list
+
+  arg-list.push('shared')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'first'
+      bind callee-name, 'read-scalar'
+      bind arguments, arg-list
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'second'
+      bind callee-name, 'read-scalar'
+      bind arguments, arg-list
+
+  instructions.push(make-return-step('second'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'forged-unique-alias'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+
+  flex forged-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'shared')
+        forged-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'shared'
+            bind strategy, make memory-strategy.rc-elided-unique
+            bind region-id, -1
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 0
+            bind emit-assert-unique, false
+      miss
+        forged-decisions.push(decision)
+
+  firm forged-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm certificate, verify-memory-plan(function-ir, forged-plan)
+  firm names, collect-violation-names(function-ir, forged-plan)
+
+  want not(certificate.valid)
+  want has-violation-kind(names, 'unique-alias-violation')
+
+test 'verifier rejects forged in-place-reuse with live overlap or size-class mismatch'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('source-live')
+  heap-bindings.push('source-small')
+  heap-bindings.push('target-overlap')
+  heap-bindings.push('target-large')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex pair-args, like list, like text
+    make list
+
+  pair-args.push('seed')
+  pair-args.push('seed')
+
+  flex one-arg, like list, like text
+    make list
+
+  one-arg.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'source-live'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'source-small'
+      bind constructor-name, 'Box'
+      bind arguments, one-arg
+
+  # `target-overlap` (size 2) is allocated BEFORE `source-live`
+  # is read, so liveness overlaps.
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'target-overlap'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-live-args, like list, like text
+    make list
+
+  read-live-args.push('source-live')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'late-read'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-live-args
+
+  # `target-large` (size 3) cannot reuse `source-small` (size
+  # 1).
+  flex triple-args, like list, like text
+    make list
+
+  triple-args.push('seed')
+  triple-args.push('seed')
+  triple-args.push('late-read')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'target-large'
+      bind constructor-name, 'Triple'
+      bind arguments, triple-args
+
+  instructions.push(make-return-step('target-large'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'forged-bad-reuse'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(valid-cert.reuse-pairs, 0)
+
+  # Forge both invalid reuse decisions.
+  flex forged-decisions, like list, like binding-memory-decision
+    make list
+
+  firm forged-overlap
+    make binding-memory-decision
+      bind binding-name, 'target-overlap'
+      bind strategy, make memory-strategy.in-place-reuse
+      bind region-id, -1
+      bind size-class, 2
+      bind use-count, 0
+      bind escape-kind, make memory-escape-kind.none
+      bind reuse-source, 'source-live'
+      bind reuse-token, 'forged-token-1'
+      bind elided-dup-count, 1
+      bind elided-drop-count, 1
+      bind emit-assert-unique, true
+
+  firm forged-large
+    make binding-memory-decision
+      bind binding-name, 'target-large'
+      bind strategy, make memory-strategy.in-place-reuse
+      bind region-id, -1
+      bind size-class, 3
+      bind use-count, 1
+      bind escape-kind, make memory-escape-kind.return-value
+      bind reuse-source, 'source-small'
+      bind reuse-token, 'forged-token-2'
+      bind elided-dup-count, 1
+      bind elided-drop-count, 1
+      bind emit-assert-unique, true
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'target-overlap')
+        forged-decisions.push(forged-overlap)
+      case is-equal(decision.binding-name, 'target-large')
+        forged-decisions.push(forged-large)
+      miss
+        forged-decisions.push(decision)
+
+  flex forged-assertions, like list, like unique-assertion-descriptor
+    make list
+
+  forged-assertions.push
+    make unique-assertion-descriptor
+      bind binding-name, 'target-overlap'
+      bind source-binding, 'source-live'
+      bind reuse-token, 'forged-token-1'
+      bind instruction-index, 1
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged trap 1'
+
+  forged-assertions.push
+    make unique-assertion-descriptor
+      bind binding-name, 'target-large'
+      bind source-binding, 'source-small'
+      bind reuse-token, 'forged-token-2'
+      bind instruction-index, 3
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged trap 2'
+
+  firm forged-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, forged-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-cert, verify-memory-plan(function-ir, forged-plan)
+  firm names, collect-violation-names(function-ir, forged-plan)
+
+  want not(forged-cert.valid)
+  want has-violation-kind(names, 'reuse-liveness-overlap')
+  want has-violation-kind(names, 'reuse-size-mismatch')
+
+test 'verifier rejects unbalanced region scope events and missing debug assert-unique'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('temp-box')
+  heap-bindings.push('output-box')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex box-args, like list, like text
+    make list
+
+  box-args.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'temp-box'
+      bind constructor-name, 'Box'
+      bind arguments, box-args
+
+  flex read-args, like list, like text
+    make list
+
+  read-args.push('temp-box')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'extracted'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-args
+
+  flex out-args, like list, like text
+    make list
+
+  out-args.push('extracted')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'output-box'
+      bind constructor-name, 'Box'
+      bind arguments, out-args
+
+  instructions.push(make-return-step('output-box'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'unbalanced-and-missing-trap'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(valid-cert.reuse-pairs, 1)
+  want is-equal(valid-cert.debug-unique-traps, 1)
+
+  # Corrupt scope events (leave region 0 unclosed) and drop
+  # unique assertions while hardened debug mode stays true.
+  flex bad-events, like list, like region-scope-event
+    make list
+
+  bad-events.push
+    make region-scope-event
+      bind kind, make region-scope-event-kind.enter
+      bind region-id, 0
+      bind instruction-index, 0
+
+  flex empty-assertions, like list, like unique-assertion-descriptor
+    make list
+
+  firm corrupted-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, valid-plan.decisions
+      bind regions, valid-plan.regions
+      bind scope-events, bad-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, empty-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm corrupted-cert, verify-memory-plan(function-ir, corrupted-plan)
+  firm names, collect-violation-names(function-ir, corrupted-plan)
+
+  want not(corrupted-cert.valid)
+  want has-violation-kind(names, 'unbalanced-region-scope')
+  want has-violation-kind(names, 'missing-unique-assertion')
+
+# ---- 3. Regression tests for branch, loop, parameter, and escape soundness ----
+
+test 'cross-branch if/else allocations never reuse and forged plan is rejected'
+  flex parameters, like list, like text
+    make list
+
+  parameters.push('flag')
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('branch-a')
+  heap-bindings.push('branch-b')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex pair-args, like list, like text
+    make list
+
+  pair-args.push('flag')
+  pair-args.push('flag')
+
+  flex then-body, like list, like inst
+    make list
+
+  then-body.push
+    make-constructor-let
+      bind binding-name, 'branch-a'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-a-args, like list, like text
+    make list
+
+  read-a-args.push('branch-a')
+
+  then-body.push
+    make-call-let
+      bind binding-name, 'res-a'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-a-args
+
+  flex else-body, like list, like inst
+    make list
+
+  else-body.push
+    make-constructor-let
+      bind binding-name, 'branch-b'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-b-args, like list, like text
+    make list
+
+  read-b-args.push('branch-b')
+
+  else-body.push
+    make-call-let
+      bind binding-name, 'res-b'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-b-args
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push
+    make if
+      bind cond, 'flag'
+      bind then, then-body
+      bind else, else-body
+
+  instructions.push(make-return-step('flag'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'cross-branch-if-else'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(valid-cert.reuse-pairs, 0)
+  want
+    is-unequal(plan-strategy-for(valid-plan, 'branch-b'), 'in-place-reuse')
+
+  # Forge a cross-branch in-place-reuse decision from `branch-a`
+  # to `branch-b`.
+  flex forged-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'branch-b')
+        forged-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'branch-b'
+            bind strategy, make memory-strategy.in-place-reuse
+            bind region-id, -1
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, 'branch-a'
+            bind reuse-token, 'forged-branch-token'
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, true
+      miss
+        forged-decisions.push(decision)
+
+  flex forged-assertions, like list, like unique-assertion-descriptor
+    make list
+
+  forged-assertions.push
+    make unique-assertion-descriptor
+      bind binding-name, 'branch-b'
+      bind source-binding, 'branch-a'
+      bind reuse-token, 'forged-branch-token'
+      bind instruction-index, 3
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged cross-branch reuse'
+
+  firm forged-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, forged-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-cert, verify-memory-plan(function-ir, forged-plan)
+  firm names, collect-violation-names(function-ir, forged-plan)
+
+  want not(forged-cert.valid)
+  want has-violation-kind(names, 'reuse-region-violation')
+
+test 'pre-loop binding never reused in while loop and forged reuse rejected'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('pre-loop')
+  heap-bindings.push('cond-box')
+  heap-bindings.push('in-loop')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex pair-args, like list, like text
+    make list
+
+  pair-args.push('seed')
+  pair-args.push('seed')
+
+  flex one-arg, like list, like text
+    make list
+
+  one-arg.push('seed')
+
+  # Pre-loop binding `pre-loop` (size 2) is allocated and read
+  # once before the loop so it is dead prior to loop entry.
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'pre-loop'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-pre-args, like list, like text
+    make list
+
+  read-pre-args.push('pre-loop')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'pre-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-pre-args
+
+  # Loop condition binding `cond-box` (size 1) defined outside
+  # the loop must receive the +2 loop use-count bump.
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'cond-box'
+      bind constructor-name, 'Box'
+      bind arguments, one-arg
+
+  flex loop-body, like list, like inst
+    make list
+
+  loop-body.push
+    make-constructor-let
+      bind binding-name, 'in-loop'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-in-args, like list, like text
+    make list
+
+  read-in-args.push('in-loop')
+
+  loop-body.push
+    make-call-let
+      bind binding-name, 'loop-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-in-args
+
+  instructions.push
+    make while
+      bind cond, 'cond-box'
+      bind body, loop-body
+
+  instructions.push(make-return-step('seed'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'pre-loop-to-in-loop'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(valid-cert.reuse-pairs, 0)
+  want
+    is-unequal(plan-strategy-for(valid-plan, 'in-loop'), 'in-place-reuse')
+
+  # Verify `cond-box` received the loop header +2 use-count
+  # bump.
+  flex cond-uses, 0
+
+  walk valid-plan.decisions
+    take decision
+
+    case is-equal(decision.binding-name, 'cond-box')
+      save cond-uses, decision.use-count
+
+  want is-minimum(cond-uses, 2)
+
+  # Forge a cross-loop in-place-reuse decision from `pre-loop`
+  # into `in-loop`.
+  flex forged-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'in-loop')
+        forged-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'in-loop'
+            bind strategy, make memory-strategy.in-place-reuse
+            bind region-id, -1
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, 'pre-loop'
+            bind reuse-token, 'forged-loop-token'
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, true
+      miss
+        forged-decisions.push(decision)
+
+  flex forged-assertions, like list, like unique-assertion-descriptor
+    make list
+
+  forged-assertions.push
+    make unique-assertion-descriptor
+      bind binding-name, 'in-loop'
+      bind source-binding, 'pre-loop'
+      bind reuse-token, 'forged-loop-token'
+      bind instruction-index, 5
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged cross-loop reuse'
+
+  firm forged-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, forged-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-cert, verify-memory-plan(function-ir, forged-plan)
+  firm names, collect-violation-names(function-ir, forged-plan)
+
+  want not(forged-cert.valid)
+  want has-violation-kind(names, 'reuse-region-violation')
+
+test 'parameters and escaping-call bindings never elide rc or reuse in place'
+  flex parameters, like list, like text
+    make list
+
+  parameters.push('param-pair')
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('param-pair')
+  heap-bindings.push('escaped-pair')
+  heap-bindings.push('fresh-pair')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  size-classes.set('param-pair', 2)
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  # Read `param-pair` once via a non-escaping helper so it dies
+  # before `fresh-pair`. Because it is a parameter, the caller
+  # may still hold an alias.
+  flex param-args, like list, like text
+    make list
+
+  param-args.push('param-pair')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'param-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, param-args
+
+  # Allocate local `escaped-pair` (size 2) and pass it to an
+  # escaping call (`store-externally` is not in non-escaping).
+  flex pair-args, like list, like text
+    make list
+
+  pair-args.push('seed')
+  pair-args.push('param-val')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'escaped-pair'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex escape-args, like list, like text
+    make list
+
+  escape-args.push('escaped-pair')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'sink-result'
+      bind callee-name, 'store-externally'
+      bind arguments, escape-args
+
+  # Allocate `fresh-pair` (size 2) and return it. Neither
+  # `param-pair` nor `escaped-pair` may be reused for it.
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'fresh-pair'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  instructions.push(make-return-step('fresh-pair'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'param-and-escaping-call'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(valid-cert.reuse-pairs, 0)
+  want is-equal(plan-strategy-for(valid-plan, 'param-pair'), 'rc-dynamic')
+  want
+    is-equal(plan-strategy-for(valid-plan, 'escaped-pair'), 'rc-dynamic')
+  want
+    is-equal plan-strategy-for(valid-plan, 'fresh-pair'), 'rc-elided-unique'
+
+  # Forged plan 1: claim `param-pair` and `escaped-pair` are
+  # `rc-elided-unique`.
+  flex forged-unique-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case
+        or
+          is-equal(decision.binding-name, 'param-pair')
+          is-equal(decision.binding-name, 'escaped-pair')
+
+        forged-unique-decisions.push
+          make binding-memory-decision
+            bind binding-name, decision.binding-name
+            bind strategy, make memory-strategy.rc-elided-unique
+            bind region-id, -1
+            bind size-class, decision.size-class
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 0
+            bind emit-assert-unique, false
+      miss
+        forged-unique-decisions.push(decision)
+
+  firm forged-unique-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-unique-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-unique-cert
+    verify-memory-plan(function-ir, forged-unique-plan)
+
+  firm unique-names
+    collect-violation-names(function-ir, forged-unique-plan)
+
+  want not(forged-unique-cert.valid)
+  want has-violation-kind(unique-names, 'unique-alias-violation')
+  want is-minimum(forged-unique-cert.violations.length, 2)
+
+  # Forged plan 2: claim `fresh-pair` reuses `param-pair` in
+  # place.
+  flex forged-reuse-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'fresh-pair')
+        forged-reuse-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'fresh-pair'
+            bind strategy, make memory-strategy.in-place-reuse
+            bind region-id, -1
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.return-value
+            bind reuse-source, 'param-pair'
+            bind reuse-token, 'forged-param-token'
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, true
+      miss
+        forged-reuse-decisions.push(decision)
+
+  flex forged-param-assertions
+    like list, like unique-assertion-descriptor
+    make list
+
+  forged-param-assertions.push
+    make unique-assertion-descriptor
+      bind binding-name, 'fresh-pair'
+      bind source-binding, 'param-pair'
+      bind reuse-token, 'forged-param-token'
+      bind instruction-index, 4
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged param reuse'
+
+  firm forged-reuse-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-reuse-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, forged-param-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-reuse-cert
+    verify-memory-plan(function-ir, forged-reuse-plan)
+
+  firm reuse-names
+    collect-violation-names(function-ir, forged-reuse-plan)
+
+  want not(forged-reuse-cert.valid)
+  want has-violation-kind(reuse-names, 'unique-alias-violation')
+
+test 'non-fresh var alias and call result stay rc-dynamic and forged plans rejected'
+  flex parameters, like list, like text
+    make list
+
+  parameters.push('param-box')
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('param-box')
+  heap-bindings.push('dead-local')
+  heap-bindings.push('alias-box')
+  heap-bindings.push('shared-box')
+  heap-bindings.push('fresh-out')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  size-classes.set('param-box', 2)
+  size-classes.set('alias-box', 2)
+  size-classes.set('shared-box', 2)
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+  non-escaping.push('get-shared')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex pair-args, like list, like text
+    make list
+
+  pair-args.push('seed')
+  pair-args.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'dead-local'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex dead-read-args, like list, like text
+    make list
+
+  dead-read-args.push('dead-local')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'dead-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, dead-read-args
+
+  # Non-fresh local alias initialized from a caller parameter.
+  instructions.push
+    make-var-let
+      bind binding-name, 'alias-box'
+      bind source-name, 'param-box'
+
+  flex alias-read-args, like list, like text
+    make list
+
+  alias-read-args.push('alias-box')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'alias-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, alias-read-args
+
+  # Non-fresh local binding initialized from a shared call.
+  flex call-args, like list, like text
+    make list
+
+  call-args.push('seed')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'shared-box'
+      bind callee-name, 'get-shared'
+      bind arguments, call-args
+
+  flex shared-read-args, like list, like text
+    make list
+
+  shared-read-args.push('shared-box')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'shared-val'
+      bind callee-name, 'read-scalar'
+      bind arguments, shared-read-args
+
+  # Fresh output constructor allocated after `alias-box` and
+  # `shared-box` die.
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'fresh-out'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  instructions.push(make-return-step('fresh-out'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'non-fresh-alias-and-call'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(plan-strategy-for(valid-plan, 'alias-box'), 'rc-dynamic')
+  want is-equal(plan-strategy-for(valid-plan, 'shared-box'), 'rc-dynamic')
+
+  # Forged plan 1: assign `rc-elided-unique` to both non-fresh
+  # bindings.
+  flex forged-unique-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case
+        or
+          is-equal(decision.binding-name, 'alias-box')
+          is-equal(decision.binding-name, 'shared-box')
+
+        forged-unique-decisions.push
+          make binding-memory-decision
+            bind binding-name, decision.binding-name
+            bind strategy, make memory-strategy.rc-elided-unique
+            bind region-id, -1
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 0
+            bind emit-assert-unique, false
+      miss
+        forged-unique-decisions.push(decision)
+
+  firm forged-unique-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-unique-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-unique-cert
+    verify-memory-plan(function-ir, forged-unique-plan)
+
+  firm forged-unique-names
+    collect-violation-names(function-ir, forged-unique-plan)
+
+  want not(forged-unique-cert.valid)
+  want has-violation-kind(forged-unique-names, 'unique-alias-violation')
+  want is-minimum(forged-unique-cert.violations.length, 2)
+
+  # Forged plan 2: assign `scoped-arena` to both non-fresh
+  # bindings.
+  flex forged-arena-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case
+        or
+          is-equal(decision.binding-name, 'alias-box')
+          is-equal(decision.binding-name, 'shared-box')
+
+        forged-arena-decisions.push
+          make binding-memory-decision
+            bind binding-name, decision.binding-name
+            bind strategy, make memory-strategy.scoped-arena
+            bind region-id, 0
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+      miss
+        forged-arena-decisions.push(decision)
+
+  firm forged-arena-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-arena-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-arena-cert
+    verify-memory-plan(function-ir, forged-arena-plan)
+
+  firm forged-arena-names
+    collect-violation-names(function-ir, forged-arena-plan)
+
+  want not(forged-arena-cert.valid)
+  want has-violation-kind(forged-arena-names, 'arena-escape')
+  want is-minimum(forged-arena-cert.violations.length, 2)
+
+  # Forged plan 3: assign `in-place-reuse` with a non-fresh
+  # target (`alias-box` reusing `dead-local`) and a non-fresh
+  # source (`fresh-out` reusing `shared-box`).
+  flex forged-reuse-decisions, like list, like binding-memory-decision
+    make list
+
+  firm forged-alias-target
+    make binding-memory-decision
+      bind binding-name, 'alias-box'
+      bind strategy, make memory-strategy.in-place-reuse
+      bind region-id, -1
+      bind size-class, 2
+      bind use-count, 1
+      bind escape-kind, make memory-escape-kind.none
+      bind reuse-source, 'dead-local'
+      bind reuse-token, 'forged-alias-target'
+      bind elided-dup-count, 1
+      bind elided-drop-count, 1
+      bind emit-assert-unique, true
+
+  firm forged-shared-source
+    make binding-memory-decision
+      bind binding-name, 'fresh-out'
+      bind strategy, make memory-strategy.in-place-reuse
+      bind region-id, -1
+      bind size-class, 2
+      bind use-count, 1
+      bind escape-kind, make memory-escape-kind.return-value
+      bind reuse-source, 'shared-box'
+      bind reuse-token, 'forged-shared-source'
+      bind elided-dup-count, 1
+      bind elided-drop-count, 1
+      bind emit-assert-unique, true
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'alias-box')
+        forged-reuse-decisions.push(forged-alias-target)
+      case is-equal(decision.binding-name, 'fresh-out')
+        forged-reuse-decisions.push(forged-shared-source)
+      miss
+        forged-reuse-decisions.push(decision)
+
+  flex forged-reuse-assertions
+    like list, like unique-assertion-descriptor
+    make list
+
+  forged-reuse-assertions.push
+    make unique-assertion-descriptor
+      bind binding-name, 'alias-box'
+      bind source-binding, 'dead-local'
+      bind reuse-token, 'forged-alias-target'
+      bind instruction-index, 3
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged non-fresh target'
+
+  forged-reuse-assertions.push
+    make unique-assertion-descriptor
+      bind binding-name, 'fresh-out'
+      bind source-binding, 'shared-box'
+      bind reuse-token, 'forged-shared-source'
+      bind instruction-index, 7
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged non-fresh source'
+
+  flex empty-pairs, like list, like reuse-pair-descriptor
+    make list
+
+  firm forged-reuse-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-reuse-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, empty-pairs
+      bind unique-assertions, forged-reuse-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-reuse-cert
+    verify-memory-plan(function-ir, forged-reuse-plan)
+
+  firm forged-reuse-names
+    collect-violation-names(function-ir, forged-reuse-plan)
+
+  want not(forged-reuse-cert.valid)
+  want has-violation-kind(forged-reuse-names, 'unique-alias-violation')
+  want is-minimum(forged-reuse-cert.violations.length, 2)
+
+test 'verifier rejects forged plan.regions clearing is-loop on loop-body arena'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('loop-node')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+  instructions.push(make-literal-let('keep-going'))
+
+  flex pair-args, like list, like text
+    make list
+
+  pair-args.push('seed')
+  pair-args.push('seed')
+
+  flex loop-body, like list, like inst
+    make list
+
+  loop-body.push
+    make-constructor-let
+      bind binding-name, 'loop-node'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-loop-args, like list, like text
+    make list
+
+  read-loop-args.push('loop-node')
+
+  loop-body.push
+    make-call-let
+      bind binding-name, 'loop-read'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-loop-args
+
+  instructions.push
+    make while
+      bind cond, 'keep-going'
+      bind body, loop-body
+
+  instructions.push(make-return-step('seed'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'forged-loop-region-arena'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want
+    is-unequal(plan-strategy-for(valid-plan, 'loop-node'), 'scoped-arena')
+
+  # Forge `plan.regions` so the loop region claims
+  # `is-loop: false`, and assign `scoped-arena` to `loop-node`
+  # in that region.
+  flex forged-regions, like list, like region-scope-descriptor
+    make list
+
+  flex loop-region-id, -1
+
+  walk valid-plan.regions
+    take region
+
+    case region.is-loop
+      save loop-region-id, region.region-id
+
+    forged-regions.push
+      make region-scope-descriptor
+        bind region-id, region.region-id
+        bind parent-region-id, region.parent-region-id
+        bind kind, region.kind
+        bind is-loop, false
+        bind enter-index, region.enter-index
+        bind exit-index, region.exit-index
+        bind binding-names, region.binding-names
+
+  want is-above(loop-region-id, 0)
+
+  flex forged-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'loop-node')
+        forged-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'loop-node'
+            bind strategy, make memory-strategy.scoped-arena
+            bind region-id, loop-region-id
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+      miss
+        forged-decisions.push(decision)
+
+  firm forged-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-decisions
+      bind regions, forged-regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-cert, verify-memory-plan(function-ir, forged-plan)
+  firm names, collect-violation-names(function-ir, forged-plan)
+
+  want not(forged-cert.valid)
+  want has-violation-kind(names, 'arena-escape')
+  want has-violation-kind(names, 'unbalanced-region-scope')
+
+test 'verifier catches forged debug-assertions-enabled mismatch and stripped hook'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('temp-box')
+  heap-bindings.push('output-box')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex box-args, like list, like text
+    make list
+
+  box-args.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'temp-box'
+      bind constructor-name, 'Box'
+      bind arguments, box-args
+
+  flex read-args, like list, like text
+    make list
+
+  read-args.push('temp-box')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'extracted'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-args
+
+  flex out-args, like list, like text
+    make list
+
+  out-args.push('extracted')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'output-box'
+      bind constructor-name, 'Box'
+      bind arguments, out-args
+
+  instructions.push(make-return-step('output-box'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'forged-debug-flag'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(valid-cert.reuse-pairs, 1)
+  want is-equal(valid-cert.debug-unique-traps, 1)
+
+  # Forged plan 1: claim `debug-assertions-enabled: false` and
+  # strip all unique assertions while `function-ir` requires
+  # them.
+  flex stripped-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'output-box')
+        stripped-decisions.push
+          make binding-memory-decision
+            bind binding-name, decision.binding-name
+            bind strategy, decision.strategy
+            bind region-id, decision.region-id
+            bind size-class, decision.size-class
+            bind use-count, decision.use-count
+            bind escape-kind, decision.escape-kind
+            bind reuse-source, decision.reuse-source
+            bind reuse-token, decision.reuse-token
+            bind elided-dup-count, decision.elided-dup-count
+            bind elided-drop-count, decision.elided-drop-count
+            bind emit-assert-unique, false
+      miss
+        stripped-decisions.push(decision)
+
+  flex empty-assertions, like list, like unique-assertion-descriptor
+    make list
+
+  firm stripped-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, stripped-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, empty-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, false
+
+  firm stripped-cert, verify-memory-plan(function-ir, stripped-plan)
+  firm stripped-names, collect-violation-names(function-ir, stripped-plan)
+
+  want not(stripped-cert.valid)
+  want has-violation-kind(stripped-names, 'missing-unique-assertion')
+  want is-minimum(stripped-cert.violations.length, 2)
+
+  # Forged plan 2: keep hooks intact, but forge
+  # `plan.debug-assertions-enabled: false`.
+  firm flag-mismatch-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, valid-plan.decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, false
+
+  firm mismatch-cert, verify-memory-plan(function-ir, flag-mismatch-plan)
+
+  firm mismatch-names
+    collect-violation-names(function-ir, flag-mismatch-plan)
+
+  want not(mismatch-cert.valid)
+  want has-violation-kind(mismatch-names, 'missing-unique-assertion')
+
+test 'verifier rejects forged scoped-arena hoisting loop allocation to root'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('loop-node')
+  heap-bindings.push('branch-in-loop')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+  instructions.push(make-literal-let('keep-going'))
+  instructions.push(make-literal-let('branch-flag'))
+
+  flex pair-args, like list, like text
+    make list
+
+  pair-args.push('seed')
+  pair-args.push('seed')
+
+  flex loop-body, like list, like inst
+    make list
+
+  loop-body.push
+    make-constructor-let
+      bind binding-name, 'loop-node'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-loop-args, like list, like text
+    make list
+
+  read-loop-args.push('loop-node')
+
+  loop-body.push
+    make-call-let
+      bind binding-name, 'loop-read'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-loop-args
+
+  flex then-body, like list, like inst
+    make list
+
+  then-body.push
+    make-constructor-let
+      bind binding-name, 'branch-in-loop'
+      bind constructor-name, 'Pair'
+      bind arguments, pair-args
+
+  flex read-branch-args, like list, like text
+    make list
+
+  read-branch-args.push('branch-in-loop')
+
+  then-body.push
+    make-call-let
+      bind binding-name, 'branch-read'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-branch-args
+
+  flex else-body, like list, like inst
+    make list
+
+  loop-body.push
+    make if
+      bind cond, 'branch-flag'
+      bind then, then-body
+      bind else, else-body
+
+  instructions.push
+    make while
+      bind cond, 'keep-going'
+      bind body, loop-body
+
+  instructions.push(make-return-step('seed'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'forged-loop-root-arena'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want
+    is-unequal(plan-strategy-for(valid-plan, 'loop-node'), 'scoped-arena')
+
+  # Forged plan 1: assign enclosing non-loop function root
+  # (`region-id: 0`) as `scoped-arena` for direct loop-body
+  # allocation `loop-node` (`definition-region: 1`,
+  # `is-loop: true`).
+  flex forged-loop-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'loop-node')
+        forged-loop-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'loop-node'
+            bind strategy, make memory-strategy.scoped-arena
+            bind region-id, 0
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+      miss
+        forged-loop-decisions.push(decision)
+
+  firm forged-loop-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-loop-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-loop-cert, verify-memory-plan(function-ir, forged-loop-plan)
+
+  firm forged-loop-names
+    collect-violation-names(function-ir, forged-loop-plan)
+
+  want not(forged-loop-cert.valid)
+  want has-violation-kind(forged-loop-names, 'arena-escape')
+
+  # Forged plan 2: hoist nested branch-inside-loop allocation
+  # `branch-in-loop` across intervening loop region 1 into
+  # enclosing non-loop region 0.
+  flex forged-nested-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'branch-in-loop')
+        forged-nested-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'branch-in-loop'
+            bind strategy, make memory-strategy.scoped-arena
+            bind region-id, 0
+            bind size-class, 2
+            bind use-count, 1
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+      miss
+        forged-nested-decisions.push(decision)
+
+  firm forged-nested-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-nested-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-nested-cert
+    verify-memory-plan(function-ir, forged-nested-plan)
+
+  firm forged-nested-names
+    collect-violation-names(function-ir, forged-nested-plan)
+
+  want not(forged-nested-cert.valid)
+  want has-violation-kind(forged-nested-names, 'arena-escape')
+
+test 'verifier rejects in-place-reuse of scoped-arena source and duplicate reuse-pairs'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('source-box')
+  heap-bindings.push('target-box')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex box-args, like list, like text
+    make list
+
+  box-args.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'source-box'
+      bind constructor-name, 'Box'
+      bind arguments, box-args
+
+  flex read-args, like list, like text
+    make list
+
+  read-args.push('source-box')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'extracted'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-args
+
+  flex target-args, like list, like text
+    make list
+
+  target-args.push('extracted')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'target-box'
+      bind constructor-name, 'Box'
+      bind arguments, target-args
+
+  instructions.push(make-return-step('target-box'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'forged-arena-reuse-and-dup-pairs'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-cert, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-cert.valid
+  want is-equal(valid-cert.reuse-pairs, 1)
+  want
+    is-equal plan-strategy-for(valid-plan, 'source-box'), 'rc-elided-unique'
+  want
+    is-equal(plan-strategy-for(valid-plan, 'target-box'), 'in-place-reuse')
+
+  # Forged plan 1: downgrade `source-box` to `scoped-arena`
+  # while returned `target-box` still claims `in-place-reuse` of
+  # `source-box`.
+  flex forged-arena-source-decisions
+    like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'source-box')
+        forged-arena-source-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'source-box'
+            bind strategy, make memory-strategy.scoped-arena
+            bind region-id, 0
+            bind size-class, decision.size-class
+            bind use-count, decision.use-count
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+      miss
+        forged-arena-source-decisions.push(decision)
+
+  firm forged-arena-source-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, forged-arena-source-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm arena-source-cert
+    verify-memory-plan(function-ir, forged-arena-source-plan)
+
+  firm arena-source-names
+    collect-violation-names(function-ir, forged-arena-source-plan)
+
+  want not(arena-source-cert.valid)
+  want has-violation-kind(arena-source-names, 'arena-escape')
+
+  # Forged plan 2: keep valid decisions, but duplicate the same
+  # `source-binding` twice inside `plan.reuse-pairs`.
+  flex duplicate-pairs, like list, like reuse-pair-descriptor
+    make list
+
+  walk valid-plan.reuse-pairs
+    take pair
+
+    duplicate-pairs.push(pair)
+    duplicate-pairs.push(pair)
+
+  firm duplicate-pairs-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, valid-plan.decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, duplicate-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm duplicate-pairs-cert
+    verify-memory-plan(function-ir, duplicate-pairs-plan)
+
+  firm duplicate-pairs-names
+    collect-violation-names(function-ir, duplicate-pairs-plan)
+
+  want not(duplicate-pairs-cert.valid)
+  want has-violation-kind(duplicate-pairs-names, 'reuse-double-consume')
+
+test 'verifier rejects duplicate binding decisions and inconsistent reuse-pairs'
+  flex parameters, like list, like text
+    make list
+
+  flex heap-bindings, like list, like text
+    make list
+
+  heap-bindings.push('a')
+  heap-bindings.push('b')
+
+  flex size-classes
+    like hash
+      like text
+      like number
+    make hash
+
+  flex empty-texts, like list, like text
+    make list
+
+  flex non-escaping, like list, like text
+    make list
+
+  non-escaping.push('read-scalar')
+
+  flex instructions, like list, like inst
+    make list
+
+  instructions.push(make-literal-let('seed'))
+
+  flex box-arguments, like list, like text
+    make list
+
+  box-arguments.push('seed')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'a'
+      bind constructor-name, 'Box'
+      bind arguments, box-arguments
+
+  flex read-arguments, like list, like text
+    make list
+
+  read-arguments.push('a')
+
+  instructions.push
+    make-call-let
+      bind binding-name, 'extracted'
+      bind callee-name, 'read-scalar'
+      bind arguments, read-arguments
+
+  flex target-arguments, like list, like text
+    make list
+
+  target-arguments.push('extracted')
+
+  instructions.push
+    make-constructor-let
+      bind binding-name, 'b'
+      bind constructor-name, 'Box'
+      bind arguments, target-arguments
+
+  instructions.push(make-return-step('b'))
+
+  firm function-ir
+    make memory-ir-function
+      bind function-name, 'duplicate-decisions-and-forged-pairs'
+      bind parameters, parameters
+      bind instructions, instructions
+      bind heap-bindings, heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm valid-plan, build-static-memory-plan(function-ir)
+  firm valid-certificate, verify-memory-plan(function-ir, valid-plan)
+
+  want valid-certificate.valid
+  want is-equal(valid-certificate.reuse-pairs, 1)
+  want is-equal(plan-strategy-for(valid-plan, 'a'), 'rc-elided-unique')
+  want is-equal(plan-strategy-for(valid-plan, 'b'), 'in-place-reuse')
+
+  # Forged plan 1: duplicate decisions for `a` (`scoped-arena`
+  # followed by `rc-elided-unique`), while `b` reuses `a`.
+  flex duplicate-decisions, like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'a')
+        duplicate-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'a'
+            bind strategy, make memory-strategy.scoped-arena
+            bind region-id, 0
+            bind size-class, decision.size-class
+            bind use-count, decision.use-count
+            bind escape-kind, make memory-escape-kind.none
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+
+        duplicate-decisions.push(decision)
+      miss
+        duplicate-decisions.push(decision)
+
+  firm duplicate-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, duplicate-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm duplicate-certificate
+    verify-memory-plan(function-ir, duplicate-plan)
+
+  firm duplicate-names
+    collect-violation-names(function-ir, duplicate-plan)
+
+  want not(duplicate-certificate.valid)
+  want has-violation-kind(duplicate-names, 'unique-alias-violation')
+  want
+    has-violation-message
+      bind function-ir, function-ir
+      bind plan, duplicate-plan
+      bind expected, 'duplicate decision for binding a'
+  want has-violation-kind(duplicate-names, 'arena-escape')
+
+  # Forged plan 2: keep `plan.reuse-pairs` claiming `a -> b`,
+  # but change `b`'s decision strategy to `rc-elided-unique`.
+  flex mismatched-target-decisions
+    like list, like binding-memory-decision
+    make list
+
+  walk valid-plan.decisions
+    take decision
+
+    fork
+      case is-equal(decision.binding-name, 'b')
+        mismatched-target-decisions.push
+          make binding-memory-decision
+            bind binding-name, 'b'
+            bind strategy, make memory-strategy.rc-elided-unique
+            bind region-id, -1
+            bind size-class, decision.size-class
+            bind use-count, decision.use-count
+            bind escape-kind, make memory-escape-kind.return-value
+            bind reuse-source, ''
+            bind reuse-token, ''
+            bind elided-dup-count, 1
+            bind elided-drop-count, 1
+            bind emit-assert-unique, false
+      miss
+        mismatched-target-decisions.push(decision)
+
+  firm mismatched-target-plan
+    make static-memory-plan
+      bind function-name, valid-plan.function-name
+      bind decisions, mismatched-target-decisions
+      bind regions, valid-plan.regions
+      bind scope-events, valid-plan.scope-events
+      bind reuse-pairs, valid-plan.reuse-pairs
+      bind unique-assertions, valid-plan.unique-assertions
+      bind planned-instructions, valid-plan.planned-instructions
+      bind elided-rc-ops, valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm mismatched-target-certificate
+    verify-memory-plan(function-ir, mismatched-target-plan)
+
+  firm mismatched-target-names
+    collect-violation-names(function-ir, mismatched-target-plan)
+
+  firm valid-pair, valid-plan.reuse-pairs.get(0)
+
+  want not(mismatched-target-certificate.valid)
+  want
+    has-violation-kind(mismatched-target-names, 'unique-alias-violation')
+  want
+    has-violation-message
+      bind function-ir, function-ir
+      bind plan, mismatched-target-plan
+      bind expected
+        'pair "{valid-pair.reuse-token}" target "b" not in-place-reuse'
+
+  # Forged plan 3: `plan.reuse-pairs` entry whose
+  # `source-binding` escapes as `return-value` in a prior branch
+  # before `target-binding` is allocated in the same root
+  # region.
+  flex escape-parameters, like list, like text
+    make list
+
+  escape-parameters.push('flag')
+
+  flex escape-heap-bindings, like list, like text
+    make list
+
+  escape-heap-bindings.push('a')
+  escape-heap-bindings.push('b')
+
+  flex then-body, like list, like inst
+    make list
+
+  then-body.push(make-return-step('a'))
+
+  flex else-body, like list, like inst
+    make list
+
+  flex escape-instructions, like list, like inst
+    make list
+
+  escape-instructions.push(make-literal-let('seed'))
+
+  escape-instructions.push
+    make-constructor-let
+      bind binding-name, 'a'
+      bind constructor-name, 'Box'
+      bind arguments, box-arguments
+
+  escape-instructions.push
+    make if
+      bind cond, 'flag'
+      bind then, then-body
+      bind else, else-body
+
+  escape-instructions.push
+    make-constructor-let
+      bind binding-name, 'b'
+      bind constructor-name, 'Box'
+      bind arguments, box-arguments
+
+  escape-instructions.push(make-return-step('b'))
+
+  firm escape-function-ir
+    make memory-ir-function
+      bind function-name, 'forged-escaping-reuse-pair'
+      bind parameters, escape-parameters
+      bind instructions, escape-instructions
+      bind heap-bindings, escape-heap-bindings
+      bind binding-size-classes, size-classes
+      bind closure-captures, empty-texts
+      bind global-stores, empty-texts
+      bind outer-container-stores, empty-texts
+      bind non-escaping-call-functions, non-escaping
+      bind debug-assertions-enabled, true
+
+  firm escape-valid-plan, build-static-memory-plan(escape-function-ir)
+
+  firm escape-valid-certificate
+    verify-memory-plan(escape-function-ir, escape-valid-plan)
+
+  want escape-valid-certificate.valid
+  want is-equal(escape-valid-certificate.reuse-pairs, 0)
+
+  firm forged-escape-assertion
+    make unique-assertion-descriptor
+      bind binding-name, 'b'
+      bind source-binding, 'a'
+      bind reuse-token, 'forged-escape-token'
+      bind instruction-index, 4
+      bind emit-assert-unique, true
+      bind expected-reference-count, 1
+      bind trap-message, 'forged escape reuse trap'
+
+  flex forged-escape-assertions
+    like list, like unique-assertion-descriptor
+    make list
+
+  forged-escape-assertions.push(forged-escape-assertion)
+
+  flex forged-escape-pairs, like list, like reuse-pair-descriptor
+    make list
+
+  forged-escape-pairs.push
+    make reuse-pair-descriptor
+      bind reuse-token, 'forged-escape-token'
+      bind source-binding, 'a'
+      bind target-binding, 'b'
+      bind source-size-class, 1
+      bind target-size-class, 1
+      bind source-last-use-index, 3
+      bind target-allocation-index, 4
+      bind unique-assertion, forged-escape-assertion
+
+  firm forged-escape-plan
+    make static-memory-plan
+      bind function-name, escape-valid-plan.function-name
+      bind decisions, escape-valid-plan.decisions
+      bind regions, escape-valid-plan.regions
+      bind scope-events, escape-valid-plan.scope-events
+      bind reuse-pairs, forged-escape-pairs
+      bind unique-assertions, forged-escape-assertions
+      bind planned-instructions, escape-valid-plan.planned-instructions
+      bind elided-rc-ops, escape-valid-plan.elided-rc-ops
+      bind debug-assertions-enabled, true
+
+  firm forged-escape-certificate
+    verify-memory-plan(escape-function-ir, forged-escape-plan)
+
+  firm forged-escape-names
+    collect-violation-names(escape-function-ir, forged-escape-plan)
+
+  want not(forged-escape-certificate.valid)
+  want has-violation-kind(forged-escape-names, 'unique-alias-violation')
+  want
+    has-violation-message
+      bind function-ir, escape-function-ir
+      bind plan, forged-escape-plan
+      bind expected, 'pair "forged-escape-token" source "a" escapes'

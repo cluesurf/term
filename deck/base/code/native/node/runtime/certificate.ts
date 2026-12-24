@@ -1,5 +1,5 @@
 // X.509 certificate inspection and chain verification over node:crypto.X509Certificate.
-// Reached only through @term/base/cryptography/certificate.
+// Reached only through @fate/base/cryptography/certificate.
 import * as certificateNodeCrypto from 'node:crypto'
 
 const certificate = {

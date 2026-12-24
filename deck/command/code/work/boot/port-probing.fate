@@ -1,0 +1,169 @@
+# The ports `term boot` serves on: whether one is free, the first
+# free one of 2400.2499, and whether a started server child takes
+# connections. Ported from call/code/boot.ts (`portIsFree`,
+# `findFreePort`, `listening`), part 1 of that file.
+#
+# The probes are the host's sockets, each a promise the binds
+# below await: a test server bound on all interfaces
+# (dual-stack, as @hono/node-server binds, so a stale IPv6
+# server is seen) and a client connection to 127.0.0.1. Every
+# bind is named for this lane: two ports defining a bind of one
+# name collide when loaded together.
+#
+# The clock, the pause and the raise are @fate/base's and Term's,
+# where global:Date, a setTimeout bind and a thrown Error stood
+# (procedure task/native-surface.md section A). The two socket
+# probes and the server child's end wait on @fate/base (the swift
+# tcp listen and connect never refuse, and IPv4 only) and on the
+# server child's shape: the item split from 1502 names them
+load @fate/base/time
+  find now-instant
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/network/tcp
+  find connect, name tcp-connect
+
+load @fate/base/json
+  find is-null, name json-is-null
+  find get-field, name json-get-field
+
+load @fate/command/exception
+  find command-resource-absence
+
+# the default port range: `term boot` scans 2400..2499 for the
+# first free port, so an app always starts on a good port no
+# matter where (or how many) you boot, with no manual `--port`
+task base-port
+  like number
+
+  back 2400
+
+task max-port
+  like number
+
+  back 2499
+
+# whether a test server binds `port` on every interface, the way
+# the real server binds it (dual-stack IPv4 + IPv6)
+bind boot-port-binds
+  take port, like number
+  like boolean
+
+  case node
+    role typescript
+      (await new Promise((resolve) => {
+        const tester = process.getBuiltinModule("node:net").createServer().once("error", () => resolve(false)).once("listening", () => { tester.close(() => resolve(true)) }).listen({port})
+      }))
+  case browser
+    text 'false'
+  case rust
+    role rust
+      (std::net::TcpListener::bind(("0.0.0.0", {port} as u16)).is_ok() && match std::net::TcpListener::bind(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, {port} as u16, 0, 0)) { Ok(_) => true, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => false, Err(_) => true })
+  case swift
+    role swift
+      {
+        () -> Bool in _ = {port};
+        return true
+      }
+      ()
+  case kotlin
+    role kotlin
+      runCatching { java.net.ServerSocket({port}.toInt()).use { true } }.getOrDefault(false)
+
+# whether a connection to 127.0.0.1 on `port` is taken, over
+# @fate/base/network/tcp
+task boot-port-connects
+  mark async
+  mark private
+  take port, like number
+  like boolean
+
+  fork
+    mark unsafe
+    firm socket, tcp-connect('127.0.0.1', port, false)
+    socket.close()
+    back true
+
+  halt take
+    take problem
+    back false
+
+# whether a child process has exited or been stopped by a signal
+task boot-child-ended, mark private
+  take child, like dynamic
+  like boolean
+
+  back
+    not
+      and(json-is-null(json-get-field(child, 'exitCode')), json-is-null(json-get-field(child, 'signalCode')))
+
+# true if a TCP port is free to bind. The test MUST bind the
+# same way the real server does (all interfaces, dual-stack) or
+# a stale IPv6-bound server (`:::2400`) would look free to an
+# IPv4-only probe and the child would then EADDRINUSE
+task port-is-free, mark async
+  take port, like number
+  like boolean
+
+  back boot-port-binds(port)
+
+# the first free port from `start` to 2499 (incrementing by 1).
+# Raises when the whole range is taken (loud, not a silent
+# reuse): a Term raise is an Error whose message is the text, as
+# the original's `throw new Error` was
+task find-free-port, mark async
+  take start, like number
+  like number
+
+  flex port, start
+
+  walk case, is-maximum(port, max-port())
+    case port-is-free(port)
+      back port
+
+    save port, add(port, 1)
+
+  halt command-resource-absence
+    bind resource, 'tcp-port'
+    bind path, '{start}..{max-port()}'
+
+# polling interval in ms for `listening`: fast at startup (5ms
+# for first 10 checks, 15ms for next 10, then 50ms) so
+# short-lived scripts and fast-starting servers are noticed
+# immediately without a 50ms stall
+task listening-delay
+  take step, like number
+  like number
+
+  case is-below(step, 10)
+    back 5
+  case is-below(step, 20)
+    back 15
+
+  back 50
+
+# whether the server child is taking connections on `port`:
+# polled with fast initial backoff for up to 10 s. False only
+# when the child exits first, so a server that is merely slow is
+# still reported started when the time runs out
+task listening, mark async
+  take port, like number
+  take child, like dynamic
+  like boolean
+
+  firm started, now-instant().to-epoch-milliseconds()
+  flex step, 0
+
+  walk case, is-below(subtract(now-instant().to-epoch-milliseconds(), started), 10000)
+    case boot-child-ended(child)
+      back false
+    case boot-port-connects(port)
+      back true
+
+    sleep(listening-delay(step))
+
+    save step, add(step, 1)
+
+  back not(boot-child-ended(child))

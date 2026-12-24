@@ -1,0 +1,566 @@
+# Session-typed bounded channel (`@fate/base/task/channel`).
+#
+# Formalizes binary session-type protocol duality
+# (`dual(send(T, S)) == receive(T, dual(S))`,
+# `dual(dual(S)) == S`) alongside a FIFO bounded channel enforcing
+# exact message conservation (`sent - received == buffered >= 0`)
+# and zero-orphan close invariants.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+# Structured error variants for bounded session channels.
+form channel-error
+  case invalid-capacity
+    link capacity, like number
+  case channel-full
+    link capacity, like number
+  case channel-empty
+  case channel-closed
+  case protocol-mismatch
+    link expected, like text
+    link actual, like text
+
+# Algebraic binary session protocol states.
+form session-type
+  mark tag, name kind
+  case channel-session-end
+  case channel-session-send
+    link payload-tag, like text
+    link continuation, like session-type
+  case channel-session-receive
+    link payload-tag, like text
+    link continuation, like session-type
+  case channel-session-select
+    link branch-label, like text
+    link continuation, like session-type
+  case channel-session-offer
+    link branch-label, like text
+    link continuation, like session-type
+
+# Pure FIFO bounded channel tracking exact sent/received counts.
+form bounded-channel, mark shared
+  suit item
+  link capacity, like number
+  link items, like list, like item
+  link sent-count, like number
+  link received-count, like number
+  link closed, like boolean
+
+  task buffered-count
+    take self
+    like number
+
+    back self.items.length
+
+  task remaining-capacity
+    take self
+    like number
+
+    back subtract(self.capacity, self.items.length)
+
+  task orphan-count
+    take self
+    like number
+
+    back subtract(self.sent-count, self.received-count)
+
+  task is-empty
+    take self
+    like boolean
+
+    back is-equal(self.items.length, 0)
+
+  task is-full
+    take self
+    like boolean
+
+    back is-minimum(self.items.length, self.capacity)
+
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+  task conservation-holds
+    take self
+    like boolean
+
+    back
+      and
+        is-above(self.capacity, 0)
+        is-minimum(self.sent-count, self.received-count)
+        is-equal(subtract(self.sent-count, self.received-count), self.items.length)
+        is-maximum(self.items.length, self.capacity)
+
+  # Enqueue one item preserving bounded capacity and conservation.
+  task send
+    take self
+    take value, like item
+    like result
+      like boolean
+      like channel-error
+
+    case self.closed
+      back make error, bind value, make channel-error.channel-closed
+
+    case is-minimum(self.items.length, self.capacity)
+      back
+        make error
+          bind value
+            make channel-error.channel-full
+              bind capacity, self.capacity
+
+    self.items.push(value)
+
+    save self.sent-count, add(self.sent-count, 1)
+
+    back make okay, bind value, true
+
+  # Dequeue the oldest buffered item in strict FIFO order.
+  task receive
+    take self
+    like result
+      like item
+      like channel-error
+
+    case is-equal(self.items.length, 0)
+      fork
+        case self.closed
+          back make error, bind value, make channel-error.channel-closed
+        miss
+          back make error, bind value, make channel-error.channel-empty
+
+    firm item-count, self.items.length
+    firm head-item, self.items.get(0)
+    flex tail-items, like list, like item
+      make list
+    flex index, 1
+
+    walk test
+      must is-minimum(index, 1)
+      must is-maximum(index, item-count)
+      down subtract(item-count, index)
+      hook test
+        and
+          is-below(index, item-count)
+          is-below(index, self.items.length)
+      hook hold
+        tail-items.push(self.items.get(index))
+
+        save index, add(index, 1)
+
+    save self.items, tail-items
+    save self.received-count, add(self.received-count, 1)
+
+    back make okay, bind value, head-item
+
+  # Close the channel for further sends while allowing remaining
+  # buffered items to be drained cleanly to zero orphans.
+  task close
+    take self
+    like boolean
+
+    save self.closed, true
+
+    back true
+
+# Open a bounded channel with strictly positive capacity.
+task open-bounded-channel
+  suit item
+  take capacity, like number
+  like result
+    like bounded-channel item
+    like channel-error
+
+  case is-maximum(capacity, 0)
+    back
+      make error
+        bind value
+          make channel-error.invalid-capacity
+            bind capacity, capacity
+
+  flex empty-buffer, like list, like item
+    make list
+
+  back
+    make okay
+      bind value
+        make bounded-channel
+          bind capacity, capacity
+          bind items, empty-buffer
+          bind sent-count, 0
+          bind received-count, 0
+          bind closed, false
+
+# Construct canonical algebraic session protocol states.
+task make-session-end
+  like session-type
+
+  back make session-type.channel-session-end
+
+task make-session-send
+  take payload-tag, like text
+  take continuation, like session-type
+  like session-type
+
+  back
+    make session-type.channel-session-send
+      bind payload-tag, payload-tag
+      bind continuation, continuation
+
+task make-session-receive
+  take payload-tag, like text
+  take continuation, like session-type
+  like session-type
+
+  back
+    make session-type.channel-session-receive
+      bind payload-tag, payload-tag
+      bind continuation, continuation
+
+task make-session-select
+  take branch-label, like text
+  take continuation, like session-type
+  like session-type
+
+  back
+    make session-type.channel-session-select
+      bind branch-label, branch-label
+      bind continuation, continuation
+
+task make-session-offer
+  take branch-label, like text
+  take continuation, like session-type
+  like session-type
+
+  back
+    make session-type.channel-session-offer
+      bind branch-label, branch-label
+      bind continuation, continuation
+
+# Compute the exact dual of an algebraic session protocol.
+task dual-session, mark roam
+  take protocol, like session-type
+  like session-type
+
+  sift protocol
+    case channel-session-end
+      back make session-type.channel-session-end
+
+    case channel-session-send
+      take payload-tag
+      take continuation
+
+      back
+        make session-type.channel-session-receive
+          bind payload-tag, payload-tag
+          bind continuation, dual-session(continuation)
+
+    case channel-session-receive
+      take payload-tag
+      take continuation
+
+      back
+        make session-type.channel-session-send
+          bind payload-tag, payload-tag
+          bind continuation, dual-session(continuation)
+
+    case channel-session-select
+      take branch-label
+      take continuation
+
+      back
+        make session-type.channel-session-offer
+          bind branch-label, branch-label
+          bind continuation, dual-session(continuation)
+
+    case channel-session-offer
+      take branch-label
+      take continuation
+
+      back
+        make session-type.channel-session-select
+          bind branch-label, branch-label
+          bind continuation, dual-session(continuation)
+
+# Structural equality for session protocol states.
+task session-equals, mark roam
+  take left, like session-type
+  take right, like session-type
+  like boolean
+
+  sift left
+    case channel-session-end
+      sift right
+        case channel-session-end
+          back true
+        miss back false
+
+    case channel-session-send
+      take payload-tag, name left-payload
+      take continuation, name left-next
+
+      sift right
+        case channel-session-send
+          take payload-tag, name right-payload
+          take continuation, name right-next
+
+          back
+            and
+              is-equal(left-payload, right-payload)
+              session-equals(left-next, right-next)
+        miss back false
+
+    case channel-session-receive
+      take payload-tag, name left-payload
+      take continuation, name left-next
+
+      sift right
+        case channel-session-receive
+          take payload-tag, name right-payload
+          take continuation, name right-next
+
+          back
+            and
+              is-equal(left-payload, right-payload)
+              session-equals(left-next, right-next)
+        miss back false
+
+    case channel-session-select
+      take branch-label, name left-label
+      take continuation, name left-next
+
+      sift right
+        case channel-session-select
+          take branch-label, name right-label
+          take continuation, name right-next
+
+          back
+            and
+              is-equal(left-label, right-label)
+              session-equals(left-next, right-next)
+        miss back false
+
+    case channel-session-offer
+      take branch-label, name left-label
+      take continuation, name left-next
+
+      sift right
+        case channel-session-offer
+          take branch-label, name right-label
+          take continuation, name right-next
+
+          back
+            and
+              is-equal(left-label, right-label)
+              session-equals(left-next, right-next)
+        miss back false
+
+# Check whether `left` and `right` are exact session duals.
+task sessions-are-dual, mark roam
+  take left, like session-type
+  take right, like session-type
+  like boolean
+
+  back session-equals(dual-session(left), right)
+
+# Count remaining communication steps before `channel-session-end`.
+task session-step-count, mark roam
+  take protocol, like session-type
+  like number
+
+  sift protocol
+    case channel-session-end
+      back 0
+
+    case channel-session-send
+      take continuation
+      back add(1, session-step-count(continuation))
+
+    case channel-session-receive
+      take continuation
+      back add(1, session-step-count(continuation))
+
+    case channel-session-select
+      take continuation
+      back add(1, session-step-count(continuation))
+
+    case channel-session-offer
+      take continuation
+      back add(1, session-step-count(continuation))
+
+# ---- Verified pure duality & message-conservation contracts ----
+
+# Canonical role code mapping:
+# 0 = end, 1 = send, 2 = receive, 3 = select, 4 = offer.
+task dual-role-code
+  take role-code, like number
+
+  have is-minimum(role-code, 0)
+  have is-maximum(role-code, 4)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), 4)
+
+  fork
+    case is-equal(role-code, 1)
+      back 2
+    case is-equal(role-code, 2)
+      back 1
+    case is-equal(role-code, 3)
+      back 4
+    case is-equal(role-code, 4)
+      back 3
+
+  back 0
+
+# Exact linear duality on send (1) <-> receive (2): `dual(r) = 3 - r`.
+task dual-transfer-role
+  take role-code, like number
+
+  have is-minimum(role-code, 1)
+  have is-maximum(role-code, 2)
+
+  like number
+
+  must is-minimum(read(back), 1)
+  must is-maximum(read(back), 2)
+  must is-equal(read(back), subtract(3, role-code))
+
+  back subtract(3, role-code)
+
+# Exact linear duality on select (3) <-> offer (4): `dual(r) = 7 - r`.
+task dual-branch-role
+  take role-code, like number
+
+  have is-minimum(role-code, 3)
+  have is-maximum(role-code, 4)
+
+  like number
+
+  must is-minimum(read(back), 3)
+  must is-maximum(read(back), 4)
+  must is-equal(read(back), subtract(7, role-code))
+
+  back subtract(7, role-code)
+
+# Verified buffered message count `buffered = sent - received >= 0`.
+task verified-buffered-count
+  take sent-count, like number
+  take received-count, like number
+
+  have is-minimum(received-count, 0)
+  have is-minimum(sent-count, received-count)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-equal(add(received-count, read(back)), sent-count)
+
+  back subtract(sent-count, received-count)
+
+# Verified remaining channel capacity `capacity - buffered >= 0`.
+task verified-remaining-capacity
+  take capacity, like number
+  take buffered, like number
+
+  have is-above(capacity, 0)
+  have is-minimum(buffered, 0)
+  have is-maximum(buffered, capacity)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-equal(add(buffered, read(back)), capacity)
+
+  back subtract(capacity, buffered)
+
+# ---- Formally proved session duality & conservation rules ----
+
+rule channel-dual-send-is-receive
+  find dual-code, dual-transfer-role(1)
+  show hold, is-equal(dual-code, 2)
+
+rule channel-dual-receive-is-send
+  find dual-code, dual-transfer-role(2)
+  show hold, is-equal(dual-code, 1)
+
+rule channel-dual-transfer-involution
+  seat role-code, like integer
+  have lower, is-minimum(role-code, 1)
+  have upper, is-maximum(role-code, 2)
+  show hold
+    and
+      is-equal(subtract(3, subtract(3, role-code)), role-code)
+      is-minimum(subtract(3, role-code), 1)
+      is-maximum(subtract(3, role-code), 2)
+  calm hold
+
+rule channel-dual-select-is-offer
+  find dual-code, dual-branch-role(3)
+  show hold, is-equal(dual-code, 4)
+
+rule channel-dual-offer-is-select
+  find dual-code, dual-branch-role(4)
+  show hold, is-equal(dual-code, 3)
+
+rule channel-dual-branch-involution
+  seat role-code, like integer
+  have lower, is-minimum(role-code, 3)
+  have upper, is-maximum(role-code, 4)
+  show hold
+    and
+      is-equal(subtract(7, subtract(7, role-code)), role-code)
+      is-minimum(subtract(7, role-code), 3)
+      is-maximum(subtract(7, role-code), 4)
+  calm hold
+
+rule channel-message-conservation-on-send
+  seat sent-count, like integer
+  seat received-count, like integer
+  seat buffered, like integer
+  have non-negative-received, is-minimum(received-count, 0)
+  have non-negative-buffered, is-minimum(buffered, 0)
+  have balance, is-equal(add(received-count, buffered), sent-count)
+  show hold
+    and
+      is-equal(add(received-count, add(buffered, 1)), add(sent-count, 1))
+      is-minimum(add(sent-count, 1), received-count)
+  calm hold
+
+rule channel-message-conservation-on-receive
+  seat sent-count, like integer
+  seat received-count, like integer
+  seat buffered, like integer
+  have non-negative-received, is-minimum(received-count, 0)
+  have positive-buffered, is-above(buffered, 0)
+  have balance, is-equal(add(received-count, buffered), sent-count)
+  show hold
+    and
+      is-equal(add(add(received-count, 1), subtract(buffered, 1)), sent-count)
+      is-minimum(subtract(buffered, 1), 0)
+  calm hold
+
+rule channel-drained-zero-orphans
+  seat sent-count, like integer
+  seat received-count, like integer
+  seat buffered, like integer
+  have non-negative-received, is-minimum(received-count, 0)
+  have balance, is-equal(add(received-count, buffered), sent-count)
+  have empty-buffer, is-equal(buffered, 0)
+  show hold
+    and
+      is-equal(sent-count, received-count)
+      is-equal(subtract(sent-count, received-count), 0)
+  calm hold

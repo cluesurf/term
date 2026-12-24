@@ -1,0 +1,1717 @@
+# The analysis: which tier runs a pattern on one engine, and the
+# rewrites that move a pattern to a cheaper one.
+#
+# A native the target's own engine, given the pattern written
+# for it (`native-text`), when every feature the pattern uses is
+# in the engine's capability set (./feature.term,
+# `engine-profile`), no class is wider than the engine is fast
+# on, AND, on an engine that backtracks, the pattern cannot make
+# it
+#                 backtrack without end
+# B linear ./pike.term, for any pattern with no back reference,
+# atomic group or possessive repetition left
+#                 after the rewrites
+#   C  backtrack  ./back.term, with a budget, for the rest
+#
+# Rewrites, each exact:
+#
+# - a back reference to a group that always holds the same text is that text:
+# `(ab)\1` is `(ab)ab`
+#
+# - a possessive or atomic repetition of one class is the greedy repetition followed
+# by "not one more": `[a-z]*+` is `[a-z]*(?![a-z])`, and
+# `x{2,4}+` is `(?:x{4}|x{2,3}(?!x))`, which the linear tier
+# runs
+#
+# Safe on a backtracking engine means two things checked here.
+# Every choice point is decided by the next code point: a
+# repetition's body cannot match empty, and the code points it
+# can start with are not ones that can follow it, and the
+# alternatives of a choice start with code points apart from
+# each other. An atomic group and a possessive repetition are
+# decided alone, since they never reopen; a lookaround must read
+# a bounded stretch; a back reference opens no choice. That
+# keeps one attempt linear. And no attempt re-reads what an
+# earlier one read: the pattern is anchored at the start, or
+# none of the code points it can start with can occur inside an
+# unbounded repetition. A pattern that fails either goes to the
+# linear tier, which cannot be made slow.
+mark stable
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/regex/dialect
+  find regex-literal
+  find regex-class-literal
+
+load @fate/base/pattern/node
+  find piece
+  find edge-text-start
+  find edge-text-end
+  find edge-line-start
+  find edge-line-end
+  find edge-word
+
+load @fate/base/pattern/set
+  find number-at
+  find merge-sets
+  find sets-are-apart
+  find set-size
+  find range-set
+  find negate-set
+  find last-code-point
+
+load @fate/base/pattern/feature
+  find most-length
+  find piece-features
+  find features-covered
+  find holds-name
+
+load @fate/base/pattern/program
+  find can-be-empty
+  find first-set
+  find group-range
+
+load @fate/base/pattern/unicode/read
+  find close-under-case
+  find word-set
+
+# which tier a pattern runs on
+firm tier-native, 0
+
+firm tier-linear, 1
+
+firm tier-backtrack, 2
+
+# one platform's regex engine, as the analysis needs to know it:
+# what it runs with Term's meaning (its capability set,
+# ./feature.term), whether it is linear on everything it
+# accepts, the most ranges one class may hold for it to stay
+# faster than tier B, and how it writes the end of the text and
+# the edges of a line. Built from native/<platform>/regex.term
+# by `prepare`
+form engine-profile
+  link name, like text
+  link features, like list, like text
+  link linear, like boolean
+  link class-limit, like number
+  link end, like text
+  # `(?m:^)` and `(?m:$)` where the engine's line ends only at a
+  # line feed (Rust); a lookaround everywhere else
+  link line-inline, like boolean
+  # the scoped flags that make a back reference compare by case
+  # class: `i`, or `iu` where `i` alone folds only ASCII
+  # (java.util.regex)
+  link fold-flags, like text
+
+# what the analysis found
+form analysis
+  # the pattern after the rewrites
+  link root, like piece
+  link tier, like number
+  # the canonical dialect text for the native tier; empty when
+  # the pattern has no such text
+  link native, like text
+  link has-native, like boolean
+  # whether a back reference compares under `i`, so the matcher
+  # needs the case table
+  link folds, like boolean
+  # the tier Term runs the pattern on itself, B or C: the tier
+  # when it is not native, and where a native search goes should
+  # the engine refuse the text after all
+  link fallback, like number
+  # every feature the rewritten pattern uses (./feature.term)
+  link features, like list, like text
+  # the text the engine would be given on its capability set and
+  # class width alone, whatever the safety rule decided: what
+  # the probe runs. The same as `native` when the pattern is
+  # native; empty when the engine cannot run it at all
+  link capable, like text
+
+# every code point a piece can consume anywhere in it
+task all-set
+  take p, like piece
+  like list, like number
+
+  flex none, make list
+
+  sift p
+    case letter
+      back range-set(point, point)
+    case ranges
+      back set
+
+    case chain
+      flex out, make list
+
+      walk parts
+        take site, name part
+        save out, merge-sets(out, all-set(part))
+
+      back out
+
+    case choice
+      flex out, make list
+
+      walk parts
+        take site, name part
+        save out, merge-sets(out, all-set(part))
+
+      back out
+
+    case loop
+      back all-set(body)
+    case group
+      back all-set(body)
+    case atom
+      back all-set(body)
+    case look
+      back all-set(body)
+    case refer
+      back range-set(0, last-code-point)
+    case blank
+      back none
+    case edge
+      back none
+
+# whether every match of the piece must begin at the start of
+# the text
+task is-anchored
+  take p, like piece
+  like boolean
+
+  sift p
+    case edge
+      back is-equal(kind, edge-text-start)
+
+    case chain
+      walk parts
+        take site, name part
+
+        case is-anchored(part)
+          back true
+        case not(can-be-empty(part))
+          back false
+
+      back false
+
+    case choice
+      walk parts
+        take site, name part
+
+        case not(is-anchored(part))
+          back false
+
+      back is-above(parts.length, 0)
+
+    case group
+      back is-anchored(body)
+    case blank
+      back false
+    case letter
+      back false
+    case ranges
+      back false
+    case loop
+      back false
+    case atom
+      back false
+    case look
+      back false
+    case refer
+      back false
+
+# whether every choice point in the piece is either decided by
+# the next code point, given the code points that can follow it,
+# or left open where reopening it costs a bounded number of
+# steps: outside every unbounded repetition, so each attempt
+# walks at most `path-count` paths. `inside` says an unbounded
+# repetition encloses the piece, where an open choice is
+# reopened once per iteration and the paths multiply without
+# bound. `tail` says everything after the piece in the attempt
+# matches a bounded length, so a repetition of one code point
+# that can also take what follows gives back at most n code
+# points and tries a bounded tail at each
+task is-deterministic
+  take p, like piece
+  take follow, like list, like number
+  take inside, like boolean
+  take tail, like boolean
+  like boolean
+
+  sift p
+    case chain
+      # right to left, each part's follow is what the parts
+      # after it can start with, and its tail whether they and
+      # what follows the chain match a bounded length
+      flex after, follow
+      flex bounded, tail
+      flex k, subtract(parts.length, 1)
+
+      walk case, is-minimum(k, 0)
+        flex part, make blank
+        case is-below(k, parts.length)
+          save part, read parts.{k}
+        case not(is-deterministic(part, after, inside, bounded))
+          back false
+        flex starts, first-set(part)
+        fork
+          case can-be-empty(part)
+            save after, merge-sets(starts, after)
+          miss
+            save after, starts
+        save bounded, and(bounded, is-minimum(most-length(part), 0))
+        save k, subtract(k, 1)
+
+      back true
+
+    case choice
+      flex seen, make list
+
+      walk parts
+        take site, name part
+
+        case not(is-deterministic(part, follow, inside, tail))
+          back false
+
+        flex starts, first-set(part)
+
+        case can-be-empty(part)
+          save starts, merge-sets(starts, follow)
+
+        # two alternatives that start alike are tried in turn:
+        # bounded work outside an unbounded repetition
+        case and(inside, not(sets-are-apart(seen, starts)))
+          back false
+
+        save seen, merge-sets(seen, starts)
+
+      back true
+
+    case loop
+      case can-be-empty(body)
+        back false
+
+      flex starts, first-set(body)
+
+      # a possessive repetition never gives an iteration back,
+      # so what follows it cannot reopen the choice: only the
+      # body's own choices count, each iteration followed by the
+      # next inside an unbounded repetition from here on when
+      # this one is unbounded
+      firm within, or(inside, is-below(most, 0))
+
+      # the body's tail: more iterations follow it, bounded only
+      # when the repetition is
+      firm body-tail, and(tail, is-minimum(most-length(p), 0))
+
+      case possessive
+        back is-deterministic(body, starts, within, body-tail)
+
+      # a repetition with a choice left (more than its least) is
+      # decided by the next code point only when the body cannot
+      # start with what follows an unbounded one gives back
+      # without end; a bounded one tries at most `most - least +
+      # 1` counts, which is bounded work outside an unbounded
+      # repetition (`path-count` keeps the total) ... except an
+      # unbounded repetition of ONE code point, inside no other,
+      # with a bounded tail: it gives back one code point at a
+      # time, at most n, and tries the bounded tail at each
+      firm gives-back-linearly
+        and
+          is-below(most, 0)
+          not(inside)
+          tail
+          is-equal(most-length(body), 1)
+
+      case
+        and
+          not(is-equal(most, least))
+          not(sets-are-apart(starts, follow))
+          within
+          not(gives-back-linearly)
+
+        back false
+
+      back is-deterministic(body, merge-sets(starts, follow), within, body-tail)
+
+    case group
+      back is-deterministic(body, follow, inside, tail)
+
+    # an atomic group takes its body's first match and never
+    # reopens it, so its body is decided alone, with nothing
+    # after it
+    case atom
+      flex nothing, make list
+      back is-deterministic(body, nothing, inside, true)
+
+    # a lookaround is tried once at a position and consumes
+    # nothing: safe when its body is decided alone and reads a
+    # bounded stretch, so each test costs a constant. An
+    # unbounded body reads to the end at every position
+    case look
+      flex nothing, make list
+
+      back
+        and
+          is-minimum(most-length(body), 0)
+          is-deterministic(body, nothing, inside, true)
+
+    # a back reference matches its group's text one way or not
+    # at all: it opens no choice. What it can start with is
+    # every code point (`first-set`), so a repetition before it
+    # that could also take that text is refused there
+    case refer
+      back true
+    case blank
+      back true
+    case letter
+      back true
+    case ranges
+      back true
+    case edge
+      back true
+
+# the most paths one attempt may walk through a pattern's open
+# choices on a backtracking engine
+firm most-paths, 10000
+
+# a product that stops counting past `most-paths`, so a long
+# chain of choices cannot overflow
+task capped-product
+  take a, like number
+  take b, like number
+  like number
+
+  case
+    or
+      is-above(a, most-paths)
+      is-above(b, most-paths)
+
+    back add(most-paths, 1)
+
+  firm product, multiply(a, b)
+
+  case is-above(product, most-paths)
+    back add(most-paths, 1)
+
+  back product
+
+# how many ways one attempt can go through the piece's open
+# choices, counted past `most-paths` no further: a choice adds
+# its alternatives' counts, a chain multiplies its parts', a
+# bounded repetition tries each of its counts with its body's
+# paths at every iteration. An unbounded repetition counts its
+# body once: `is-deterministic` has already refused any open
+# choice inside one
+task path-count
+  take p, like piece
+  like number
+
+  sift p
+    case chain
+      flex total, 1
+
+      walk parts
+        take site, name part
+        save total, capped-product(total, path-count(part))
+
+      back total
+
+    case choice
+      flex total, 0
+
+      walk parts
+        take site, name part
+        save total, add(total, path-count(part))
+        case is-above(total, most-paths)
+          back add(most-paths, 1)
+
+      back total
+
+    case loop
+      firm inner, path-count(body)
+
+      case is-below(most, 0)
+        back inner
+
+      # each count from least to most, and the body's paths at
+      # each of up to `most` iterations
+      flex total, add(subtract(most, least), 1)
+      flex k, 0
+
+      walk case
+        fall call subtract(read(most), read k)
+        and
+          is-below(k, most)
+          is-maximum(total, most-paths)
+
+        save total, capped-product(total, inner)
+        save k, add(k, 1)
+
+      back total
+
+    case group
+      back path-count(body)
+    case atom
+      back path-count(body)
+    case look
+      back path-count(body)
+    case blank
+      back 1
+    case letter
+      back 1
+    case ranges
+      back 1
+    case edge
+      back 1
+    case refer
+      back 1
+
+# whether a backtracking engine runs the piece in time linear in
+# the input
+task is-safe-to-backtrack
+  take p, like piece
+  like boolean
+
+  flex none, make list
+
+  case not(is-deterministic(p, none, false, true))
+    back false
+
+  # the open choices an attempt may walk, in all: past the cap
+  # one attempt can cost more than any input does
+  case is-above(path-count(p), most-paths)
+    back false
+  case is-anchored(p)
+    back true
+
+  back sets-are-apart(first-set(p), risky-loop-set(p, false))
+
+# whether a piece can fail once it is reached: anything but text
+# it can skip with nothing that tests the position
+task can-fail
+  take p, like piece
+  like boolean
+
+  sift p
+    case blank
+      back false
+    case edge
+      back true
+    case look
+      back true
+    case refer
+      back true
+    case letter
+      back true
+    case ranges
+      back true
+
+    case chain
+      walk parts
+        take site, name part
+
+        case can-fail(part)
+          back true
+
+      back false
+
+    case choice
+      walk parts
+        take site, name part
+
+        case not(can-fail(part))
+          back false
+
+      back true
+
+    case loop
+      case is-equal(least, 0)
+        back has-test(body)
+
+      back can-fail(body)
+    case group
+      back can-fail(body)
+    case atom
+      back can-fail(body)
+
+# whether a piece tests the position anywhere (an edge, a
+# lookaround or a back reference), which can fail even where it
+# may be skipped
+task has-test
+  take p, like piece
+  like boolean
+
+  sift p
+    case edge
+      back true
+    case look
+      back true
+    case refer
+      back true
+
+    case chain
+      walk parts
+        take site, name part
+
+        case has-test(part)
+          back true
+
+      back false
+
+    case choice
+      walk parts
+        take site, name part
+
+        case has-test(part)
+          back true
+
+      back false
+
+    case loop
+      back has-test(body)
+    case group
+      back has-test(body)
+    case atom
+      back has-test(body)
+    case blank
+      back false
+    case letter
+      back false
+    case ranges
+      back false
+
+# the code points consumed by an unbounded repetition after
+# which the match can still fail: the repetitions an attempt can
+# read to the end of and then give up on, so that the next
+# attempt reads the same text again. `rest-fails` says whether
+# what follows the piece can fail
+task risky-loop-set
+  take p, like piece
+  take rest-fails, like boolean
+  like list, like number
+
+  flex none, make list
+
+  sift p
+    case loop
+      firm inner, risky-loop-set(body, true)
+
+      case and(rest-fails, is-below(most, 0))
+        back merge-sets(all-set(body), inner)
+
+      back inner
+
+    case chain
+      flex out, make list
+      flex fails, rest-fails
+      flex k, subtract(parts.length, 1)
+
+      walk case, is-minimum(k, 0)
+        flex part, make blank
+        case is-below(k, parts.length)
+          save part, read parts.{k}
+        save out, merge-sets(out, risky-loop-set(part, fails))
+        case can-fail(part)
+          save fails, true
+        save k, subtract(k, 1)
+
+      back out
+
+    case choice
+      flex out, make list
+
+      walk parts
+        take site, name part
+        save out, merge-sets(out, risky-loop-set(part, rest-fails))
+
+      back out
+
+    case group
+      back risky-loop-set(body, rest-fails)
+    case atom
+      back risky-loop-set(body, rest-fails)
+    case look
+      back risky-loop-set(body, true)
+    case blank
+      back none
+    case letter
+      back none
+    case ranges
+      back none
+    case edge
+      back none
+    case refer
+      back none
+
+# a set written as a class body in the canonical dialect, the
+# surrogate block left out (no input holds one)
+task class-text
+  take set, like list, like number
+  like text
+
+  flex parts, make list
+  flex i, 0
+
+  # the length read once: the calls below leave the prover
+  # unsure of every list's size
+  flex count, set.length
+
+  walk case, is-below(add(i, 1), count)
+    fall call subtract(read(count), read i)
+    firm start, number-at(set, i, 0)
+    firm end, number-at(set, add(i, 1), 0)
+    push-range-text(parts, start, end)
+    save i, add(i, 2)
+
+  back join(parts, '')
+
+# one range, split around the surrogates, as class text
+task push-range-text
+  take parts, like list, like text
+  take start, like number
+  take end, like number
+  like number
+
+  case
+    and
+      is-below(start, 55296)
+      is-above(end, 57343)
+
+    push-range-text(parts, start, 55295)
+    back push-range-text(parts, 57344, end)
+
+  # a range wholly inside the surrogates has nothing to write
+  case
+    and
+      is-minimum(start, 55296)
+      is-maximum(end, 57343)
+
+    back 0
+
+  flex low, start
+  flex high, end
+
+  case
+    and
+      is-minimum(low, 55296)
+      is-maximum(low, 57343)
+
+    save low, 57344
+
+  case
+    and
+      is-minimum(high, 55296)
+      is-maximum(high, 57343)
+
+    save high, 55295
+
+  firm first, regex-class-literal(low)
+
+  case is-equal(low, high)
+    parts.push(first)
+    back 1
+
+  firm last, regex-class-literal(high)
+
+  parts.push('{first}-{last}')
+  back 1
+
+# the piece as text for a native engine, or an empty list when
+# some part has no spelling at all. Every construct a capability
+# set can admit is written; the capability check decides
+# beforehand whether the text is used. `words` and `lines` are
+# class bodies: Term's word characters, and every code point but
+# a line feed, each written only when the piece needs it
+task native-text
+  take p, like piece
+  # how the engine writes the end of the text, and whether it
+  # writes a line's edges inline (`engine-profile`)
+  take end, like text
+  take line-inline, like boolean
+  take fold-flags, like text
+  take words, like text
+  take lines, like text
+  like list, like text
+
+  flex no, make list
+  flex out, make list
+
+  sift p
+    case blank
+      out.push('(?:)')
+      back out
+    case letter
+      out.push(regex-literal(point))
+      back out
+    case ranges
+      # the empty class: `[]` is ECMAScript's spelling, and no
+      # capability set but its own admits `empty-set`
+      firm body, class-text(set)
+
+      out.push('[{body}]')
+      back out
+
+    case edge
+      fork
+        case is-equal(kind, edge-text-start)
+          out.push('^')
+          back out
+        case is-equal(kind, edge-text-end)
+          out.push(end)
+          back out
+        case is-equal(kind, edge-line-start)
+          fork
+            case line-inline
+              out.push('(?m:^)')
+            miss
+              out.push('(?<![{lines}])')
+
+          back out
+        case is-equal(kind, edge-line-end)
+          fork
+            case line-inline
+              out.push('(?m:$)')
+            miss
+              out.push('(?![{lines}])')
+
+          back out
+
+      # a word edge, as the two lookarounds that say it with
+      # Term's word characters
+      case is-absent(words)
+        back no
+
+      fork
+        case is-equal(kind, edge-word)
+          out.push('(?:(?<=[{words}])(?![{words}])|(?<![{words}])(?=[{words}]))')
+        miss
+          out.push('(?:(?<=[{words}])(?=[{words}])|(?<![{words}])(?![{words}]))')
+
+      back out
+
+    case chain
+      flex written, make list
+
+      walk parts
+        take site, name part
+        firm one, native-text(part, end, line-inline, fold-flags, words, lines)
+        case is-equal(one.length, 0)
+          back no
+
+        written.push(one.0)
+
+      firm joined, join(written, '')
+
+      out.push('(?:{joined})')
+      back out
+
+    case choice
+      flex written, make list
+
+      walk parts
+        take site, name part
+        firm one, native-text(part, end, line-inline, fold-flags, words, lines)
+        case is-equal(one.length, 0)
+          back no
+
+        written.push(one.0)
+
+      firm joined, join(written, '|')
+
+      out.push('(?:{joined})')
+      back out
+
+    case group
+      firm one, native-text(body, end, line-inline, fold-flags, words, lines)
+
+      case is-equal(one.length, 0)
+        back no
+
+      out.push('({one.0})')
+      back out
+
+    case loop
+      firm one, native-text(body, end, line-inline, fold-flags, words, lines)
+
+      case is-equal(one.length, 0)
+        back no
+
+      flex count, '\{{least},{most}\}'
+
+      fork
+        case is-below(most, 0)
+          save count, '\{{least},\}'
+        case is-equal(least, most)
+          save count, '\{{least}\}'
+
+      fork
+        case possessive
+          save count, '{count}+'
+        case not(greedy)
+          save count, '{count}?'
+
+      out.push('(?:{one.0}){count}')
+      back out
+
+    case atom
+      firm one, native-text(body, end, line-inline, fold-flags, words, lines)
+
+      case is-equal(one.length, 0)
+        back no
+
+      out.push('(?>{one.0})')
+      back out
+
+    case look
+      firm one, native-text(body, end, line-inline, fold-flags, words, lines)
+
+      case is-equal(one.length, 0)
+        back no
+
+      flex opening, '(?='
+
+      fork
+        case and(behind, negate)
+          save opening, '(?<!'
+        case behind
+          save opening, '(?<='
+        case negate
+          save opening, '(?!'
+
+      out.push('{opening}{one.0})')
+      back out
+
+    # a reference in a group of its own, so a digit after it is
+    # never read as part of its number; under `i` the flag
+    # scoped to it alone, since everything else carries its case
+    # closed into its classes
+    case refer
+      # the backslash as a value: written before `{` in a text
+      # literal it would escape the brace
+      firm backslash, rune-to-text(92)
+
+      fork
+        case read fold
+          out.push('(?{fold-flags}:{backslash}{index})')
+        miss
+          out.push('(?:{backslash}{index})')
+
+      back out
+
+# whether the piece holds a back reference that compares under
+# `i`
+task has-folded-refer
+  take p, like piece
+  like boolean
+
+  sift p
+    case refer
+      back read fold
+
+    case chain
+      walk parts
+        take site, name part
+
+        case has-folded-refer(part)
+          back true
+
+      back false
+
+    case choice
+      walk parts
+        take site, name part
+
+        case has-folded-refer(part)
+          back true
+
+      back false
+
+    case loop
+      back has-folded-refer(body)
+    case group
+      back has-folded-refer(body)
+    case atom
+      back has-folded-refer(body)
+    case look
+      back has-folded-refer(body)
+    case blank
+      back false
+    case letter
+      back false
+    case ranges
+      back false
+    case edge
+      back false
+
+# whether the piece needs the backtracking tier: a back
+# reference or an atomic group
+task needs-backtracking
+  take p, like piece
+  like boolean
+
+  sift p
+    case refer
+      back true
+    case atom
+      back true
+    case loop
+      case possessive
+        back true
+
+      back needs-backtracking(body)
+
+    case chain
+      walk parts
+        take site, name part
+
+        case needs-backtracking(part)
+          back true
+
+      back false
+
+    case choice
+      walk parts
+        take site, name part
+
+        case needs-backtracking(part)
+          back true
+
+      back false
+
+    case group
+      back needs-backtracking(body)
+    case look
+      back needs-backtracking(body)
+    case blank
+      back false
+    case letter
+      back false
+    case ranges
+      back false
+    case edge
+      back false
+
+# the first part of the piece, left to right, that puts it in
+# the backtracking tier, in words; empty when none does. Read on
+# the REWRITTEN tree, so a reference the analysis replaced with
+# its text, or a possessive repetition it made a lookaround, is
+# not named
+task backtrack-cause
+  take p, like piece
+  like text
+
+  sift p
+    case refer
+      back 'the back reference to group {index}'
+    case atom
+      back 'an atomic group'
+    case loop
+      case possessive
+        back 'a possessive repetition'
+
+      back backtrack-cause(body)
+
+    case chain
+      walk parts
+        take site, name part
+        firm cause, backtrack-cause(part)
+        case is-above(cause.length, 0)
+          back cause
+
+      back ''
+
+    case choice
+      walk parts
+        take site, name part
+        firm cause, backtrack-cause(part)
+        case is-above(cause.length, 0)
+          back cause
+
+      back ''
+
+    case group
+      back backtrack-cause(body)
+    case look
+      back backtrack-cause(body)
+    case blank
+      back ''
+    case letter
+      back ''
+    case ranges
+      back ''
+    case edge
+      back ''
+
+# the one set a piece consumes when it is exactly one code point
+# from a set, else an empty list
+task single-set
+  take p, like piece
+  like list, like number
+
+  flex none, make list
+
+  sift p
+    case letter
+      back range-set(point, point)
+    case ranges
+      back set
+    case group
+      back none
+    case chain
+      case is-equal(parts.length, 1)
+        back single-set(parts.0)
+
+      back none
+    case blank
+      back none
+    case edge
+      back none
+    case choice
+      back none
+    case loop
+      back none
+    case atom
+      back none
+    case look
+      back none
+    case refer
+      back none
+
+# the rewrites: possessive and atomic repetitions of one class,
+# and back references to fixed text. `backward` is set inside a
+# lookbehind, whose body is matched right to left: there a
+# reference is reached BEFORE the group it names, and matches
+# the empty text, so none is rewritten
+task rewrite
+  take p, like piece
+  take backward, like boolean
+  like piece
+
+  sift p
+    case loop
+      firm inner, rewrite(body, backward)
+
+      case possessive
+        firm only, single-set(inner)
+
+        case is-above(only.length, 0)
+          back possessive-of-set(inner, only, least, most, backward)
+
+      back
+        make loop
+          bind body, inner
+          bind least, least
+          bind most, most
+          bind greedy, greedy
+          bind possessive, possessive
+
+    case atom
+      firm inner, rewrite(body, backward)
+
+      # an atomic group around a greedy repetition of one class
+      # is that repetition made possessive the inner piece's own
+      # fields, renamed apart from the atom's `body`
+      sift inner
+        case loop
+          take body, name loop-body
+          take least
+          take most
+          take greedy
+          firm only, single-set(loop-body)
+
+          case and(greedy, is-above(only.length, 0))
+            back possessive-of-set(loop-body, only, least, most, backward)
+
+        case blank
+          back inner
+        case letter
+          back inner
+        case ranges
+          back inner
+        case edge
+          back inner
+        case chain
+          back make atom, bind body, inner
+        case choice
+          back make atom, bind body, inner
+        case group
+          take body, name group-body
+          back make atom, bind body, inner
+        case atom
+          take atom-body
+          back inner
+        case look
+          take body, name look-body
+          back inner
+        case refer
+          back make atom, bind body, inner
+
+      back make atom, bind body, inner
+
+    case chain
+      # a back reference to a group earlier in this same chain,
+      # whose text is fixed, is that text: the group is a part
+      # of the chain, not repeated and not an alternative, so it
+      # has always matched when the reference is reached
+      flex out, make list
+      flex known-index, make list
+      flex known-text, make list
+
+      walk parts
+        take site, name part
+        firm part-out, rewrite(part, backward)
+        firm group-index, group-index-of(part-out)
+
+        case is-minimum(group-index, 0)
+          firm literal, fixed-text(group-body-of(part-out))
+
+          case is-above(literal.length, 0)
+            known-index.push(group-index)
+            known-text.push(literal)
+
+        fork
+          case backward
+            out.push(part-out)
+          miss
+            out.push(expand-refer(part-out, known-index, known-text))
+
+      back make chain, bind parts, out
+
+    case choice
+      flex out, make list
+      walk parts
+        take site, name part
+        out.push(rewrite(part, backward))
+
+      back make choice, bind parts, out
+
+    case group
+      back
+        make group
+          bind body, rewrite(body, backward)
+          bind index, index
+          bind label, label
+
+    case look
+      back
+        make look
+          bind body, rewrite(body, behind)
+          bind behind, behind
+          bind negate, negate
+
+    case blank
+      back p
+    case letter
+      back p
+    case ranges
+      back p
+    case edge
+      back p
+    case refer
+      back p
+
+# a group's index, or -1 for any other piece
+task group-index-of
+  take p, like piece
+  like number
+
+  sift p
+    case group
+      back index
+    case blank
+      back -1
+    case letter
+      back -1
+    case ranges
+      back -1
+    case edge
+      back -1
+    case chain
+      back -1
+    case choice
+      back -1
+    case loop
+      back -1
+    case atom
+      back -1
+    case look
+      back -1
+    case refer
+      back -1
+
+# a group's body, or the piece itself for any other
+task group-body-of
+  take p, like piece
+  like piece
+
+  sift p
+    case group
+      back body
+    case blank
+      back p
+    case letter
+      back p
+    case ranges
+      back p
+    case edge
+      back p
+    case chain
+      back p
+    case choice
+      back p
+    case loop
+      back p
+    case atom
+      back p
+    case look
+      back p
+    case refer
+      back p
+
+# the code points of a group body that always matches the same
+# text: a chain of single code points, or one. Empty when the
+# body can match more than one text
+task fixed-text
+  take p, like piece
+  like list, like number
+
+  flex none, make list
+
+  sift p
+    case letter
+      flex out, make list
+      out.push(point)
+
+      back out
+
+    case chain
+      flex out, make list
+
+      walk parts
+        take site, name part
+
+        sift part
+          case letter
+            out.push(point)
+          case blank
+            firm skip, true
+          case ranges
+            back none
+          case edge
+            back none
+          case chain
+            take inner-parts
+            back none
+          case choice
+            take inner-parts
+            back none
+          case loop
+            back none
+          case group
+            back none
+          case atom
+            back none
+          case look
+            back none
+          case refer
+            back none
+
+      back out
+
+    case blank
+      back none
+    case ranges
+      back none
+    case edge
+      back none
+    case choice
+      back none
+    case loop
+      back none
+    case group
+      back none
+    case atom
+      back none
+    case look
+      back none
+    case refer
+      back none
+
+# a back reference as the fixed text its group holds, when an
+# earlier part of the same chain is that group and its text is
+# known (`known-index` and `known-text` in step); any other
+# piece comes back as it is. Under `i` each code point becomes
+# its case class
+task expand-refer
+  take p, like piece
+  take known-index, like list, like number
+  take known-text, like list, like list, like number
+  like piece
+
+  sift p
+    case refer
+      flex k, 0
+
+      walk known-index
+        take site, name each
+
+        case
+          and
+            is-equal(each, index)
+            is-below(k, known-text.length)
+
+          firm codes, read known-text.{k}
+          flex parts, make list
+
+          walk codes
+            take site, name c
+
+            fork
+              case read fold
+                parts.push make ranges, bind set, close-under-case(range-set(c, c))
+              miss
+                parts.push make letter, bind point, c
+
+          back make chain, bind parts, parts
+
+        save k, add(k, 1)
+
+      back p
+
+    case blank
+      back p
+    case letter
+      back p
+    case ranges
+      back p
+    case edge
+      back p
+    case chain
+      back p
+    case choice
+      back p
+    case loop
+      back p
+    case group
+      back p
+    case atom
+      back p
+    case look
+      back p
+
+# a possessive repetition of one set, least to most times, as a
+# greedy one the linear tier runs: unbounded, the greedy
+# repetition and then not one more; bounded, all `most` when
+# they are there, else as many as there are
+task possessive-of-set
+  take body, like piece
+  take set, like list, like number
+  take least, like number
+  take most, like number
+  take backward, like boolean
+  like piece
+
+  # "not one more" looks the way the repetition reads, and
+  # stands where it would take that one more: behind and to the
+  # LEFT of it inside a lookbehind's body, which is read right
+  # to left, ahead and to the right everywhere else. Written to
+  # the right inside a lookbehind (`\w+(?<!\w)`) it could never
+  # hold, which until 2026-10-04 made every possessive
+  # repetition of one class in a lookbehind fail on tier B
+  firm stop
+    make look
+      bind body, make ranges, bind set, set
+      bind behind, backward
+      bind negate, true
+
+  case is-below(most, 0)
+    firm unbounded
+      make loop
+        bind body, body
+        bind least, least
+        bind most, -1
+        bind greedy, true
+        bind possessive, false
+
+    back stopped(backward, stop, unbounded)
+
+  case is-equal(least, most)
+    back
+      make loop
+        bind body, body
+        bind least, least
+        bind most, most
+        bind greedy, true
+        bind possessive, false
+
+  firm fewer
+    make loop
+      bind body, body
+      bind least, least
+      bind most, subtract(most, 1)
+      bind greedy, true
+      bind possessive, false
+
+  back
+    make choice
+      bind parts
+        make list
+          make loop
+            bind body, body
+            bind least, most
+            bind most, most
+            bind greedy, true
+            bind possessive, false
+          stopped(backward, stop, fewer)
+
+# a repetition and the "not one more" after it in reading order:
+# the look first in a lookbehind's body, last elsewhere
+task stopped, mark private
+  take backward, like boolean
+  take stop, like piece
+  take run, like piece
+  like piece
+
+  flex parts, make list
+
+  fork
+    case backward
+      parts.push(stop)
+      parts.push(run)
+    miss
+      parts.push(run)
+      parts.push(stop)
+
+  back make chain, bind parts, parts
+
+# the most ranges any one class in the piece holds, which is
+# what a native engine that tests a class range by range pays at
+# every position (a `\p{...}` is written out as a class,
+# hundreds of ranges, so its meaning is the table's on every
+# engine)
+task largest-class
+  take p, like piece
+  like number
+
+  sift p
+    case ranges
+      back divide(set.length, 2)
+    case letter
+      back 1
+
+    case chain
+      flex most, 0
+
+      walk parts
+        take site, name part
+        firm size, largest-class(part)
+        case is-above(read(size), most)
+          save most, read size
+
+      back most
+
+    case choice
+      flex most, 0
+
+      walk parts
+        take site, name part
+        firm size, largest-class(part)
+        case is-above(read(size), most)
+          save most, read size
+
+      back most
+
+    case loop
+      back largest-class(body)
+    case group
+      back largest-class(body)
+    case atom
+      back largest-class(body)
+    case look
+      back largest-class(body)
+    case blank
+      back 0
+    case edge
+      back 0
+    case refer
+      back 0
+
+# the native text of one form of the pattern for the engine, or
+# the empty text when the engine cannot run it: a feature
+# outside its capability set, a class wider than it is fast on,
+# or, on an engine that backtracks, a pattern that could make it
+# backtrack without end. `widest` is the widest class the text
+# will hold
+task native-for
+  take p, like piece
+  take features, like list, like text
+  take widest, like number
+  take profile, like engine-profile
+  take words, like text
+  take lines, like text
+  like text
+
+  # the cheap tests first (capability and class width, in
+  # capable-text), so the safety analysis runs only for a
+  # pattern the engine could take. `linear` is read before the
+  # profile is handed on, being the one field read here
+  firm linear, profile.linear
+  firm written, capable-text(p, features, widest, profile, words, lines)
+
+  case is-absent(written)
+    back ''
+  case and(not(linear), not(is-safe-to-backtrack(p)))
+    back ''
+
+  back written
+
+# the native text of one form of the pattern on capability and
+# class width ALONE, whatever the safety rule says: what the
+# probe runs to hold each engine's capability set to Term's
+# meaning, including features the safety rule seldom lets
+# through. Empty when a feature is outside the set or a class is
+# too wide
+task capable-text
+  take p, like piece
+  take features, like list, like text
+  take widest, like number
+  take profile, like engine-profile
+  take words, like text
+  take lines, like text
+  like text
+
+  case is-above(widest, profile.class-limit)
+    back ''
+  case not(features-covered(features, profile.features))
+    back ''
+
+  firm written
+    native-text(p, profile.end, profile.line-inline, profile.fold-flags, words, lines)
+
+  case is-equal(written.length, 0)
+    back ''
+
+  back written.0
+
+# the text the writer gives this engine for the rewritten
+# pattern, capability set, class width and safety all IGNORED:
+# what the exploration probe runs to find out whether an engine
+# could claim more features than it does. Empty only when some
+# part has no spelling at all
+task written-text
+  take root, like piece
+  take profile, like engine-profile
+  like text
+
+  firm rewritten, rewrite(root, false)
+  flex word-text, ''
+
+  case holds-name(piece-features(rewritten), 'word-edge')
+    save word-text, class-text(word-set())
+
+  firm line-text, class-text(negate-set(range-set(10, 10)))
+  firm written
+    native-text rewritten
+      profile.end
+      profile.line-inline
+      profile.fold-flags
+      word-text
+      line-text
+
+  case is-equal(written.length, 0)
+    back ''
+
+  back written.0
+
+# analyze a parsed pattern for one engine. The tier is the first
+# of these that can run it:
+#
+# A native every feature the pattern uses is in the engine's
+# capability set, no class holds more ranges than its limit, and
+# the engine is linear or the pattern cannot make it backtrack
+# without end B linear tier B's set: everything but a back
+# reference, an atomic group and a possessive repetition
+#   C  backtrack  everything
+task analyze-pattern
+  take root, like piece
+  take profile, like engine-profile
+  like analysis
+
+  firm rewritten, rewrite(root, false)
+  firm folds, has-folded-refer(rewritten)
+  firm features, piece-features(rewritten)
+  flex tier, tier-linear
+
+  case needs-backtracking(rewritten)
+    save tier, tier-backtrack
+
+  # the classes the native text holds: the pattern's own, and
+  # those its edges are written with
+  flex words, make list
+  flex widest, largest-class(rewritten)
+  firm word-edges, holds-name(features, 'word-edge')
+
+  case word-edges
+    save words, word-set()
+    firm size, divide(words.length, 2)
+
+    case is-above(read(size), widest)
+      save widest, read size
+
+  flex word-text, ''
+
+  case word-edges
+    save word-text, class-text(words)
+
+  firm line-text, class-text(negate-set(range-set(10, 10)))
+
+  # the rewritten pattern first; then the pattern as written,
+  # since a rewrite made for tier B (a possessive repetition as
+  # greedy plus a lookahead) can leave it worse for an engine
+  # that runs the original construct itself
+  flex native, native-for(rewritten, features, widest, profile, word-text, line-text)
+
+  case is-absent(native)
+    save native
+      native-for(root, piece-features(root), widest, profile, word-text, line-text)
+
+  firm has-native, not(is-absent(native))
+  flex capable, native
+  firm fallback, tier
+
+  fork
+    case has-native
+      save tier, tier-native
+    miss
+      save capable
+        capable-text(rewritten, features, widest, profile, word-text, line-text)
+
+      case is-absent(capable)
+        save capable
+          capable-text root
+            piece-features(root)
+            widest
+            profile
+            word-text
+            line-text
+
+  back
+    make analysis
+      bind root, rewritten
+      bind tier, tier
+      bind native, native
+      bind has-native, has-native
+      bind folds, folds
+      bind fallback, fallback
+      bind features, features
+      bind capable, capable

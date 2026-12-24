@@ -1,0 +1,2101 @@
+# The claim check: a `rule` states a claim, a `task` of the same
+# name proves it, and between the two the name is DECLARED and
+# not DEFINED. This is the wall the law-and-proof gate stands
+# on, and it is two rules:
+#
+# 1. a claim with no fill is refused (`open-claim`), unless the rule carries `mark
+# open`, which leaves it
+#      deliberately open: counted and reported, never silently passed;
+# 2. code that RUNS may not call a claim nobody has filled (`open-claim-used`). An
+# open claim is a promise, and
+#      a program cannot be built on one.
+#
+# The count of open claims is returned rather than printed, so
+# the CLI can put it in the build line and a gate can refuse on
+# it. See note/project/term/proof/archive/law-proof-gate.md.
+#
+# Ported from check/claim.ts (self-hosting, 2026-10-05). A
+# body's names are compile/node-walk's variables of it; the
+# evidence the checker gathered arrives as lists; `fill-claims`
+# and `stamp-grounded` write the program's tasks where they
+# stand and hand the program back.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-code-at
+  find rune-count
+  find index-of
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+  find diagnostic-name
+
+load @fate/compiler/compile/node
+  find binding
+  find declared-param
+  find expression
+  find function-param
+  find generic-param
+  find refinement
+  find statement
+  find type
+
+load @fate/compiler/compile/node/walk
+  find expressions-in
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+form claim-report
+  link diagnostics, like list, like diagnostic
+  # every claim the book states, filled or not
+  link claimed, like list, like text
+  # the claims still owing a proof, in declaration order. A
+  # non-empty list is what a gate refuses on.
+  link open, like list, like text
+
+form declined-task
+  link name, like text
+  link reason, like text
+
+# What the rest of the checker learned about the program's
+# tasks, which a fill is held to: the tasks the kernel checked
+# as ONE TERM, the ones shown to terminate, the pure ones, and
+# why the kernel declined a task when it did
+form claim-evidence
+  link verified, like list, like text
+  link terminating, like list, like text
+  link pure, like list, like text
+  link declined, like list, like declined-task
+
+# why a definition proves nothing: the definition that failed,
+# the reason, and the call path from the fill to it
+form ungrounded
+  link name, like text
+  link reason, like text
+  link path, like list, like text
+
+form grounding, mark shared
+  link program, like list, like statement
+  link evidence, like claim-evidence
+  link done
+    like hash
+      like text
+      like boolean
+  link found
+    like hash
+      like text
+      like ungrounded
+  link walking, like list, like text
+  link hit-ancestor, like number
+
+task walking-index, mark private
+  take values, like list, like text
+  take value, like text
+  like number
+
+  walk values
+    take one
+    take idx
+
+    case is-equal(one, value)
+      back idx
+
+  back -1
+
+# a name bound inside a task: a parameter or a `save`, never the
+# global a claim declares
+task is-local, mark private
+  take binding, like maybe, like binding
+  like boolean
+
+  sift binding
+    case some
+      take bound
+
+      sift bound
+        case parameter
+          back true
+        case local
+          back true
+        miss back false
+
+    case none
+      back false
+
+# A FILL INHERITS ITS CLAIM'S SIGNATURE. The claim is where the
+# type is written, so the proof states the name and the
+# parameters and nothing else. Only what the fill LEFT BLANK is
+# taken: a fill that states its own generics, result or
+# parameter type keeps them. Runs before the type checker, so
+# the body is checked against the claim.
+task fill-claims
+  take program, like list, like statement
+  like list, like statement
+
+  flex claim-names, make list
+  flex claims, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case and(claim, not(has-text(claim-names, name)))
+          claim-names.push(name)
+          claims.push(one)
+      miss turn next
+
+  case is-equal(claims.length, 0)
+    back program
+
+  flex out, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case or(claim, stub)
+          out.push(one)
+          turn next
+
+        flex at, -1
+
+        walk claim-names
+          take claimed
+          take index
+
+          case is-equal(claimed, name)
+            save at, index
+
+        case is-below(at, 0)
+          out.push(one)
+          turn next
+
+        firm written, fill-from(one, get(claims, at))
+
+        out.push(written)
+
+      miss out.push(one)
+
+  back out
+
+task fill-from, mark private
+  take fill, like statement
+  take claim, like statement
+  like statement
+
+  firm claim-generics, generics-of(claim)
+  firm claim-result, result-of(claim)
+  firm claim-result-width, result-width-of(claim)
+  firm claim-params, params-of(claim)
+
+  sift fill
+    case function
+      case
+        and
+          is-equal(generics.length, 0)
+          is-above(claim-generics.length, 0)
+
+        save fill.generics, claim-generics
+
+      # keep any explicit return or parameter type declared on
+      # the fill untouched so `with-declared` and `check-claims`
+      # (`claim-signature-mismatch`) detect and diagnose any
+      # contradiction against the rule's signature
+      sift result
+        case none
+          sift claim-result
+            case some
+              take given
+              save fill.result, make some, given
+
+              case is-present(claim-result-width)
+                save fill.result-width, claim-result-width
+
+            case none
+              firm nothing, 0
+
+        case some
+          firm nothing, 0
+
+      flex params-out, make list
+
+      walk params
+        take param
+        take at
+
+        sift param.type
+          case none
+            case is-below(at, claim-params.length)
+              firm declared, get(claim-params, at)
+
+              sift declared.type
+                case some
+                  take given
+                  save param.type, make some, given
+                case none
+                  firm nothing, 0
+
+              sift param.refine
+                case none
+                  sift declared.refine
+                    case some
+                      take given-refine
+                      save param.refine, make some, given-refine
+                    case none
+                      firm nothing, 0
+
+                case some
+                  firm nothing, 0
+
+              case
+                and
+                  is-absent(param.width)
+                  is-present(declared.width)
+
+                save param.width, declared.width
+
+          case some
+            firm nothing, 0
+
+        params-out.push(param)
+
+      save fill.params, params-out
+      back fill
+
+    miss back fill
+
+task generics-of, mark private
+  take one, like statement
+  like list, like generic-param
+
+  sift one
+    case function
+      back generics
+    miss
+      flex none-yet, make list
+      back none-yet
+
+task result-of, mark private
+  take one, like statement
+  like maybe, like type
+
+  sift one
+    case function
+      back result
+    miss back make none
+
+task params-of, mark private
+  take one, like statement
+  like list, like function-param
+
+  sift one
+    case function
+      back params
+    miss
+      flex none-yet, make list
+      back none-yet
+
+# ---- fill/claim signature matching ----
+# bijective binder-index scope for capture-avoiding
+# alpha-equivalence: a bound name in `fill` matches a name in
+# `claim` iff BOTH are bound at the same binder index; a free
+# name in `fill` matches iff the name in `claim` is also free
+# and spelled identically
+form alpha-scope, mark shared
+  link fill-bound
+    like hash
+      like text
+      like number
+  link claim-bound
+    like hash
+      like text
+      like number
+  link next-level, like number
+
+task new-alpha-scope, mark private
+  like alpha-scope
+
+  back
+    make alpha-scope
+      bind fill-bound, make hash
+      bind claim-bound, make hash
+      bind next-level, 0
+
+task alpha-bind, mark private
+  take scope, like alpha-scope
+  take fill-name, like text
+  take claim-name, like text
+
+  firm level, scope.next-level
+
+  scope.fill-bound.set(fill-name, level)
+  scope.claim-bound.set(claim-name, level)
+
+  save scope.next-level, add(level, 1)
+
+task alpha-names-match, mark private
+  take fill-name, like text
+  take claim-name, like text
+  take scope, like alpha-scope
+  like boolean
+
+  firm fill-is-bound, scope.fill-bound.has(fill-name)
+  firm claim-is-bound, scope.claim-bound.has(claim-name)
+
+  case and(fill-is-bound, claim-is-bound)
+    back is-equal(scope.fill-bound.get(fill-name), scope.claim-bound.get(claim-name))
+  case or(fill-is-bound, claim-is-bound)
+    back false
+
+  back is-equal(fill-name, claim-name)
+
+task same-maybe-refinement, mark private
+  take a, like maybe, like refinement
+  take b, like maybe, like refinement
+  like boolean
+
+  sift a
+    case none
+      sift b
+        case none
+          back true
+        case some
+          back false
+
+    case some
+      take ar
+
+      sift b
+        case none
+          back false
+        case some
+          take br
+          back is-equal('{ar}', '{br}')
+
+task haves-of, mark private
+  take one, like statement
+  like list, like expression
+
+  sift one
+    case function
+      flex out, make list
+      firm clauses, have
+
+      walk clauses
+        take item
+        out.push(item)
+
+      back out
+
+    miss
+      flex empty, make list
+      back empty
+
+task musts-of, mark private
+  take one, like statement
+  like list, like expression
+
+  sift one
+    case function
+      flex out, make list
+      firm clauses, must
+
+      walk clauses
+        take item
+        out.push(item)
+
+      back out
+
+    miss
+      flex empty, make list
+      back empty
+
+task result-width-of, mark private
+  take one, like statement
+  like text
+
+  sift one
+    case function
+      case is-present(result-width)
+        back result-width
+
+      back ''
+    miss back ''
+
+task same-expr-list, mark private
+  take a, like list, like expression
+  take b, like list, like expression
+  take scope, like alpha-scope
+  like boolean
+
+  case is-unequal(a.length, b.length)
+    back false
+
+  walk a
+    take left
+    take idx
+
+    case not(same-expr(left, get(b, idx), scope))
+      back false
+
+  back true
+
+task same-expr, mark private
+  take a, like expression
+  take b, like expression
+  take scope, like alpha-scope
+  like boolean
+
+  sift a
+    case integer
+      take value
+      take digits
+      firm av, value
+      firm ad, digits
+
+      sift b
+        case integer
+          take value
+          take digits
+          back and(is-equal(av, value), is-equal(ad, digits))
+        miss back false
+
+    case float
+      take value
+      firm av, value
+
+      sift b
+        case float
+          take value
+          back is-equal(av, value)
+        miss back false
+
+    case boolean
+      take value
+      firm av, value
+
+      sift b
+        case boolean
+          take value
+          back is-equal(av, value)
+        miss back false
+
+    case string
+      take value
+      firm av, value
+
+      sift b
+        case string
+          take value
+          back is-equal(av, value)
+        miss back false
+
+    case unit
+      sift b
+        case unit
+          back true
+        miss back false
+    case null
+      sift b
+        case null
+          back true
+        miss back false
+
+    case variable
+      take name
+      firm an, name
+
+      sift b
+        case variable
+          take name
+          back alpha-names-match(an, name, scope)
+        miss back false
+
+    case unary
+      take op
+      take operand
+      firm aop, op
+      firm aarg, operand
+
+      sift b
+        case unary
+          take op
+          take operand
+          back
+            and
+              is-equal(aop, op)
+              same-expr(aarg, operand, scope)
+
+        miss back false
+
+    case binary
+      take op
+      take left
+      take right
+      firm aop, op
+      firm al, left
+      firm ar, right
+
+      sift b
+        case binary
+          take op
+          take left
+          take right
+          back
+            and
+              is-equal(aop, op)
+              same-expr(al, left, scope)
+              same-expr(ar, right, scope)
+
+        miss back false
+
+    case call
+      take callee
+      take args
+      firm ac, callee
+      firm aa, args
+
+      sift b
+        case call
+          take callee
+          take args
+          back
+            and
+              same-expr(ac, callee, scope)
+              same-expr-list(aa, args, scope)
+
+        miss back false
+
+    case member
+      take target
+      take name
+      flex at, target
+      firm an, name
+
+      sift b
+        case member
+          take target
+          take name
+          back
+            and
+              is-equal(an, name)
+              same-expr(at, target, scope)
+
+        miss back false
+
+    case record
+      take name
+      take fields
+      take positional
+      firm an, name
+      firm af, fields
+      flex ap-list, make list
+      walk positional
+        take one
+        ap-list.push(one)
+
+      sift b
+        case record
+          take name
+          take fields
+          take positional
+          flex bp-list, make list
+          walk positional
+            take one
+            bp-list.push(one)
+
+          case
+            or
+              is-unequal(an, name)
+              is-unequal(af.length, fields.length)
+              is-unequal(ap-list.length, bp-list.length)
+
+            back false
+
+          walk af
+            take f1
+            take fi
+            firm f2, get(fields, fi)
+
+            case
+              or
+                is-unequal(f1.name, f2.name)
+                not(same-expr(f1.value, f2.value, scope))
+
+              back false
+
+          back same-expr-list(ap-list, bp-list, scope)
+
+        miss back false
+
+    case array
+      take items
+      firm ai, items
+
+      sift b
+        case array
+          take items
+          back same-expr-list(ai, items, scope)
+        miss back false
+
+    miss back false
+
+task same-type-list, mark private
+  take a, like list, like type
+  take b, like list, like type
+  take scope, like alpha-scope
+  like boolean
+
+  case is-unequal(a.length, b.length)
+    back false
+
+  walk a
+    take left
+    take idx
+
+    case not(same-type(left, get(b, idx), scope))
+      back false
+
+  back true
+
+task same-type, mark private
+  take a, like type
+  take b, like type
+  take scope, like alpha-scope
+  like boolean
+
+  sift a
+    case number
+      take width
+      firm aw, width
+
+      sift b
+        case number
+          take width
+          back is-equal(aw, width)
+        miss back false
+
+    case float
+      sift b
+        case float
+          back true
+        miss back false
+    case boolean
+      sift b
+        case boolean
+          back true
+        miss back false
+    case string
+      sift b
+        case string
+          back true
+        miss back false
+    case unit
+      sift b
+        case unit
+          back true
+        miss back false
+    case unknown
+      sift b
+        case unknown
+          back true
+        miss back false
+    case error
+      sift b
+        case error
+          back true
+        miss back false
+    case dynamic
+      sift b
+        case dynamic
+          back true
+        miss back false
+    case bytes
+      sift b
+        case bytes
+          back true
+        miss back false
+
+    case array
+      take element
+      firm ae, element
+
+      sift b
+        case array
+          take element
+          back same-type(ae, element, scope)
+        miss back false
+
+    case map
+      take key
+      take value
+      firm ak, key
+      firm av, value
+
+      sift b
+        case map
+          take key
+          take value
+          back
+            and
+              same-type(ak, key, scope)
+              same-type(av, value, scope)
+
+        miss back false
+
+    case named
+      take name
+      take args
+      take value-args
+      firm an, name
+      flex aa-list, make list
+      walk args
+        take one
+        aa-list.push(one)
+
+      flex ava-list, make list
+      walk value-args
+        take one
+        ava-list.push(one)
+
+      sift b
+        case named
+          take name
+          take args
+          take value-args
+
+          case not(alpha-names-match(an, name, scope))
+            back false
+
+          flex ba-list, make list
+          walk args
+            take one
+            ba-list.push(one)
+
+          case not(same-type-list(aa-list, ba-list, scope))
+            back false
+
+          flex bva-list, make list
+          walk value-args
+            take one
+            bva-list.push(one)
+
+          back same-expr-list(ava-list, bva-list, scope)
+
+        miss back false
+
+    case function
+      take params
+      take result
+      firm ap, params
+      firm ar, result
+
+      sift b
+        case function
+          take params
+          take result
+          back
+            and
+              same-type-list(ap, params, scope)
+              same-type(ar, result, scope)
+
+        miss back false
+
+    case variable
+      take id
+      firm aid, id
+
+      sift b
+        case variable
+          take id
+          back is-equal(aid, id)
+        miss back false
+
+task same-maybe-type, mark private
+  take a, like maybe, like type
+  take b, like maybe, like type
+  take scope, like alpha-scope
+  like boolean
+
+  sift a
+    case none
+      sift b
+        case none
+          back true
+        case some
+          back false
+
+    case some
+      take at
+
+      sift b
+        case none
+          back false
+        case some
+          take bt
+          back same-type(at, bt, scope)
+
+task param-type-at, mark private
+  take one, like statement
+  take idx, like number
+  like maybe, like type
+
+  sift one
+    case function
+      sift declared
+        case some
+          take sig
+
+          case is-below(idx, sig.params.length)
+            back get(sig.params, idx).type
+        case none
+          firm nothing, 0
+
+      case is-below(idx, params.length)
+        back get(params, idx).type
+
+      back make none
+
+    miss back make none
+
+task result-type-of, mark private
+  take one, like statement
+  like maybe, like type
+
+  sift one
+    case function
+      sift declared
+        case some
+          take sig
+          back sig.result
+        case none
+          back result
+
+    miss back make none
+
+task signature-matches-claim, mark private
+  take fill, like statement
+  take claim, like statement
+  like boolean
+
+  back is-equal(claim-signature-mismatch(fill, claim), '')
+
+# explain exactly how a filling task's explicit signature
+# contradicts its rule (empty text when matching)
+task claim-signature-mismatch, mark private
+  take fill, like statement
+  take claim, like statement
+  like text
+
+  firm fg, generics-of(fill)
+  firm cg, generics-of(claim)
+
+  case is-unequal(fg.length, cg.length)
+    back 'generic parameter count ({fg.length}) contradicts the rule ({cg.length})'
+
+  firm scope, new-alpha-scope()
+
+  walk fg
+    take g1
+    take gi
+    firm g2, get(cg, gi)
+
+    case is-unequal(g1.index, g2.index)
+      back 'generic parameter "{g1.name}" contradicts the rule\'s generic "{g2.name}"'
+
+    alpha-bind(scope, g1.name, g2.name)
+
+  firm fp, params-of(fill)
+  firm cp, params-of(claim)
+
+  case is-unequal(fp.length, cp.length)
+    back 'parameter count ({fp.length}) contradicts the rule ({cp.length})'
+
+  walk fp
+    take p1
+    take pi
+    firm p2, get(cp, pi)
+
+    case not(same-maybe-type(param-type-at(fill, pi), param-type-at(claim, pi), scope))
+      back 'parameter "{p1.name}" declares a type that contradicts the rule\'s parameter "{p2.name}"'
+    case not(same-maybe-refinement(p1.refine, p2.refine))
+      back 'parameter "{p1.name}" refinement contradicts the rule\'s parameter "{p2.name}"'
+    case is-unequal(p1.width, p2.width)
+      back 'parameter "{p1.name}" width contradicts the rule\'s parameter "{p2.name}"'
+
+    alpha-bind(scope, p1.name, p2.name)
+
+  case not(same-maybe-type(result-type-of(fill), result-type-of(claim), scope))
+    back 'return type contradicts the rule\'s return type'
+  case is-unequal(result-width-of(fill), result-width-of(claim))
+    back 'return width contradicts the rule\'s return width'
+  case not(same-expr-list(haves-of(fill), haves-of(claim), scope))
+    back '`have` preconditions contradict the rule\'s `have` preconditions'
+  case not(same-expr-list(musts-of(fill), musts-of(claim), scope))
+    back '`must` postconditions contradict the rule\'s `must` postconditions'
+
+  back ''
+
+# whether a task body contains any `while` loop without a `down`
+# termination measure
+task expr-has-unbounded-while, mark private
+  take e, like expression
+  like boolean
+
+  sift e
+    case closure
+      take body
+      back stmts-has-unbounded-while(body)
+
+    case call
+      take callee
+      take args
+
+      case expr-has-unbounded-while(callee)
+        back true
+
+      walk args
+        take a
+
+        case expr-has-unbounded-while(a)
+          back true
+
+      back false
+
+    case binary
+      take left
+      take right
+      back
+        or
+          expr-has-unbounded-while(left)
+          expr-has-unbounded-while(right)
+
+    case unary
+      take operand
+      back expr-has-unbounded-while(operand)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take br
+
+        case
+          or
+            expr-has-unbounded-while(br.cond)
+            expr-has-unbounded-while(br.value)
+
+          back true
+
+      sift otherwise
+        case some
+          take ov
+          back expr-has-unbounded-while(ov)
+        case none
+          back false
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take f
+
+        case expr-has-unbounded-while(f.value)
+          back true
+
+      walk positional
+        take p
+
+        case expr-has-unbounded-while(p)
+          back true
+
+      back false
+
+    case array
+      take items
+
+      walk items
+        take it
+
+        case expr-has-unbounded-while(it)
+          back true
+
+      back false
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        case
+          or
+            expr-has-unbounded-while(entry.key)
+            expr-has-unbounded-while(entry.value)
+
+          back true
+
+      back false
+
+    case member
+      take target
+      take index
+
+      case expr-has-unbounded-while(target)
+        back true
+
+      sift index
+        case some
+          take ix
+          back expr-has-unbounded-while(ix)
+        case none
+          back false
+
+    case await
+      take expr
+      back expr-has-unbounded-while(expr)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value
+
+            case expr-has-unbounded-while(value)
+              back true
+          case chunk
+            turn next
+
+      back false
+
+    miss back false
+
+task stmts-has-unbounded-while, mark private
+  take stmts, like list, like statement
+  like boolean
+
+  walk stmts
+    take s
+
+    sift s
+      case while
+        take down
+        take body
+
+        sift down
+          case none
+            back true
+          case some
+            case stmts-has-unbounded-while(body)
+              back true
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take br
+
+          case
+            or
+              expr-has-unbounded-while(br.cond)
+              stmts-has-unbounded-while(br.body)
+
+            back true
+
+        sift otherwise
+          case some
+            take ob
+
+            case stmts-has-unbounded-while(ob)
+              back true
+          case none
+            firm nothing, 0
+
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        case expr-has-unbounded-while(subject)
+          back true
+
+        walk cases
+          take arm
+
+          case stmts-has-unbounded-while(arm.body)
+            back true
+
+        sift otherwise
+          case some
+            take ob
+
+            case stmts-has-unbounded-while(ob)
+              back true
+          case none
+            firm nothing, 0
+
+      case for-each
+        take iterable
+        take body
+
+        case
+          or
+            expr-has-unbounded-while(iterable)
+            stmts-has-unbounded-while(body)
+
+          back true
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        case stmts-has-unbounded-while(body)
+          back true
+
+        walk catches
+          take clause
+
+          case stmts-has-unbounded-while(clause.body)
+            back true
+
+        sift finally
+          case some
+            take finally-body
+
+            case stmts-has-unbounded-while(finally-body)
+              back true
+          case none
+            firm nothing, 0
+
+      case let
+        take init
+
+        case expr-has-unbounded-while(init)
+          back true
+
+      case assign
+        take target
+        take value
+
+        case
+          or
+            expr-has-unbounded-while(target)
+            expr-has-unbounded-while(value)
+
+          back true
+
+      case expression
+        take expr
+
+        case expr-has-unbounded-while(expr)
+          back true
+
+      case return
+        take value
+
+        sift value
+          case some
+            take rv
+
+            case expr-has-unbounded-while(rv)
+              back true
+          case none
+            firm nothing, 0
+
+      case throw
+        take value
+
+        case expr-has-unbounded-while(value)
+          back true
+      case function
+        take body
+
+        case stmts-has-unbounded-while(body)
+          back true
+      miss turn next
+
+  back false
+
+task function-has-unbounded-while, mark private
+  take one, like statement
+  like boolean
+
+  sift one
+    case function
+      take body
+      back stmts-has-unbounded-while(body)
+    miss back false
+
+# ---- grounding ----
+# WHY A DEFINITION CANNOT CARRY A PROOF, or none when it can. A
+# fill proves its claim only if everything it reaches proves its
+# own signature in turn. A definition is GROUNDED when the
+# kernel checked its whole body as one term, it terminates, it
+# is pure, and every task its body names is grounded. A cycle is
+# assumed grounded while it is being walked. A
+# separate-compilation stub has no body here: its own unit
+# stamped `grounded` on it, and an unstamped stub is not
+# grounded.
+task own-reason, mark private
+  take one, like statement
+  take evidence, like claim-evidence
+  like text
+
+  sift one
+    case function
+      case axiom
+        back ''
+
+      case stub
+        # its own unit's verdict holds only while no cycle
+        # through a value closes here around it, which that
+        # unit never saw: `omega` calling `k(k)`, handed
+        # `omega` by this unit (term-self-host-001-1191)
+        case
+          and
+            grounded
+            has-text(evidence.terminating, name)
+
+          back ''
+        case grounded
+          back 'it is not shown to terminate here, where a task it calls through a value reaches it again'
+
+        back 'its unit recorded no kernel verdict for it'
+
+      case not(has-text(evidence.pure, name))
+        back 'it calls something impure'
+      case
+        or
+          not(has-text(evidence.terminating, name))
+          function-has-unbounded-while(one)
+
+        back 'it is not shown to terminate'
+
+      case not(has-text(evidence.verified, name))
+        walk evidence.declined
+          take declined
+
+          case is-equal(declined.name, name)
+            flex why, declined.reason
+            back 'the kernel declined it: {why}'
+
+        back 'the kernel did not check it as one term'
+
+      back ''
+
+    miss back ''
+
+task definitions-of, mark private
+  take program, like list, like statement
+  take name, like text
+  like list, like statement
+
+  flex out, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case and(not(claim), is-equal(name, read(name)))
+          out.push(one)
+      miss turn next
+
+  back out
+
+task is-defined, mark private
+  take program, like list, like statement
+  take wanted, like text
+  like boolean
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case and(not(claim), is-equal(name, wanted))
+          back true
+      miss turn next
+
+  back false
+
+# the tasks a body names, each once, in the order first named
+task callees-of, mark private
+  take body, like list, like statement
+  take program, like list, like statement
+  like list, like text
+
+  flex out, make list
+
+  walk expressions-in(body)
+    take one
+
+    sift one
+      case variable
+        case
+          and
+            not(is-local(binding))
+            not(has-text(out, name))
+            is-defined(program, name)
+
+          out.push(name)
+
+      miss turn next
+
+  back out
+
+task ground
+  take state, like grounding
+  take name, like text
+  like maybe, like ungrounded
+
+  case state.done.has(name)
+    case state.found.has(name)
+      firm known, state.found.get(name)
+      back make some, known
+
+    back make none
+
+  firm cycle-at, walking-index(state.walking, name)
+
+  case is-minimum(cycle-at, 0)
+    case is-below(cycle-at, state.hit-ancestor)
+      save state.hit-ancestor, cycle-at
+
+    back make none
+
+  # every DEFINITION of a name: an ordinary task, a claim's
+  # fill, or a stub of either. A claim is not a definition
+  firm statements, definitions-by-name(state.program, name)
+
+  case is-equal(statements.length, 0)
+    # not a task of this program: a constructor, a type, or a
+    # primitive the kernel's base signature states
+    back make none
+
+  firm my-index, state.walking.length
+  firm outer-hit, state.hit-ancestor
+  save state.hit-ancestor, 1000000000
+
+  state.walking.push(name)
+
+  flex outcome, make none
+
+  walk statements
+    take one
+    firm reason, own-reason(one, state.evidence)
+    case is-present(reason)
+      flex path, make list
+      path.push(name)
+
+      firm failed
+        make ungrounded
+          bind name, name
+          bind reason, reason
+          bind path, path
+      save outcome, make some, failed
+
+      halt
+
+    sift one
+      case function
+        walk callees-of(body, state.program)
+          take callee
+
+          sift ground(state, callee)
+            case some
+              take below
+              flex path, make list
+
+              path.push(name)
+
+              walk below.path
+                take step
+                path.push(step)
+
+              firm failed
+                make ungrounded
+                  bind name, below.name
+                  bind reason, below.reason
+                  bind path, path
+              save outcome, make some, failed
+
+              halt
+
+            case none
+              turn next
+
+      miss turn next
+
+    sift outcome
+      case some
+        halt
+      case none
+        turn next
+
+  # leaving the walk
+  flex still, make list
+
+  walk state.walking
+    take one
+
+    case is-unequal(one, name)
+      still.push(one)
+
+  save state.walking, still
+  firm my-hit, state.hit-ancestor
+
+  fork
+    case is-below(my-hit, outer-hit)
+      save state.hit-ancestor, my-hit
+    miss
+      save state.hit-ancestor, outer-hit
+
+  # only cache a grounded verdict when this node's traversal did
+  # not depend on an active ancestor above it on `walking`; an
+  # ungrounded verdict found a concrete bad witness and is
+  # always sound to cache
+  sift outcome
+    case some
+      take failed
+      save state.done.{name}, true
+      save state.found.{name}, failed
+    case none
+      case is-minimum(my-hit, my-index)
+        save state.done.{name}, true
+
+  back outcome
+
+task definitions-by-name, mark private
+  take program, like list, like statement
+  take wanted, like text
+  like list, like statement
+
+  flex out, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case and(not(claim), is-equal(name, wanted))
+          out.push(one)
+      miss turn next
+
+  back out
+
+task fresh-grounding, mark private
+  take program, like list, like statement
+  take evidence, like claim-evidence
+  like grounding
+
+  back
+    make grounding
+      bind program, program
+      bind evidence, evidence
+      bind done, make hash
+      bind found, make hash
+      bind walking, make list
+      bind hit-ancestor, 1000000000
+
+# Record on every task of the program whether it is grounded, so
+# a stub taken from this unit carries the verdict to a dependent
+# unit that sees only the signature. Runs once per compile,
+# after the kernel and before the claim check. A task not
+# grounded is written `false` only where it said `true`: Term
+# writes a field and cannot remove one
+task stamp-grounded
+  take program, like list, like statement
+  take evidence, like claim-evidence
+  like list, like statement
+
+  firm state, fresh-grounding(program, evidence)
+  flex out, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case or(claim, stub)
+          out.push(one)
+          turn next
+
+        sift ground(state, name)
+          case some
+            case grounded
+              save one.grounded, false
+          case none
+            save one.grounded, true
+
+        out.push(one)
+
+      miss out.push(one)
+
+  back out
+
+task refusal, mark private
+  take kind, like diagnostic-name
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like text
+  like diagnostic
+
+  flex given-hint, make none
+
+  case is-present(hint)
+    save given-hint, make some, hint
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+      bind hint, given-hint
+
+  back diagnose(kind, input)
+
+task is-stub-claim, mark private
+  take names, like list, like text
+  take stubs, like list, like boolean
+  take wanted, like text
+  like boolean
+
+  walk names
+    take one
+    take index
+
+    case is-equal(one, wanted)
+      back get(stubs, index)
+
+  back false
+
+task claim-statement-of, mark private
+  take names, like list, like text
+  take stmts, like list, like statement
+  take wanted, like text
+  like maybe, like statement
+
+  walk names
+    take one
+    take index
+
+    case is-equal(one, wanted)
+      firm chosen, get(stmts, index)
+      back make some, chosen
+
+  back make none
+
+task is-arity-suffix, mark private
+  take value, like text
+  take at, like number
+  like boolean
+
+  firm end, rune-count(value)
+
+  flex i, at
+  flex parts, 0
+
+  walk case, is-below(i, end)
+    case is-equal(parts, 2)
+      back false
+    case is-minimum(add(i, 1), end)
+      back false
+    case not(is-equal(rune-code-at(value, i), 95))
+      back false
+    case not(is-equal(rune-code-at(value, add(i, 1)), 95))
+      back false
+
+    save i, add(i, 2)
+    flex digits, 0
+
+    walk case
+      and
+        is-below(i, end)
+        is-minimum(rune-code-at(value, i), 48)
+        is-maximum(rune-code-at(value, i), 57)
+
+      save i, add(i, 1)
+      save digits, add(digits, 1)
+
+    case is-equal(digits, 0)
+      back false
+
+    save parts, add(parts, 1)
+
+  back is-above(parts, 0)
+
+# the written name of a task/rule after the arity pass renamed
+# it apart (`name__<n>` or `name__<n>__<k>`), or `name` itself
+task written-claim-name, mark private
+  take name, like text
+  like text
+
+  flex at, index-of(name, '__', 1)
+
+  walk case, is-minimum(at, 1)
+    firm rest, substring(name, at)
+
+    case is-arity-suffix(rest, 0)
+      back substring(name, 0, at)
+
+    save at, index-of(name, '__', add(at, 1))
+
+  back name
+
+task span-file-of, mark private
+  take at, like span
+  take fallback, like text
+  like text
+
+  sift at.file
+    case some
+      take written
+      back written
+    case none
+      back fallback
+
+# match an arity-mangled filling task (split from its `rule` by
+# `disambiguate` because its explicit parameter types or arity
+# contradicted the rule) back to the unfilled claim in the same
+# file
+task mangled-claim-statement-of, mark private
+  take names, like list, like text
+  take stmts, like list, like statement
+  take spans, like list, like span
+  take filled, like list, like text
+  take fn-name, like text
+  take fn-span, like span
+  take file, like text
+  like maybe, like statement
+
+  firm fn-base, written-claim-name(fn-name)
+  firm fn-mangled, is-unequal(fn-base, fn-name)
+  firm fn-file, span-file-of(fn-span, file)
+
+  walk names
+    take one
+    take index
+
+    case has-text(filled, one)
+      turn next
+
+    firm claim-base, written-claim-name(one)
+    firm claim-mangled, is-unequal(claim-base, one)
+
+    case
+      and
+        or(fn-mangled, claim-mangled)
+        is-equal(claim-base, fn-base)
+        is-equal(span-file-of(get(spans, index), file), fn-file)
+
+      firm chosen, get(stmts, index)
+      back make some, chosen
+
+  back make none
+
+task check-open-claim-exprs, mark private
+  take exprs, like list, like expression
+  take claim-names, like list, like text
+  take filled, like list, like text
+  take file, like text
+  take diagnostics, like list, like diagnostic
+
+  walk exprs
+    take inner
+
+    sift inner
+      case variable
+        case
+          and
+            has-text(claim-names, name)
+            not(has-text(filled, name))
+            not(is-local(binding))
+
+          firm kind, make open-claim-used
+
+          diagnostics.push
+            refusal(kind, file, span, '`{name}` is a claim with no proof, so it cannot be called', 'write `task {name}` whose body proves it')
+
+      miss turn next
+
+task check-claims
+  take program, like list, like statement
+  take file, like text
+  take evidence, like claim-evidence
+  like claim-report
+
+  flex diagnostics, make list
+
+  # a claim declared twice is a duplicate like any other name;
+  # the first declaration owns the obligation
+  flex claim-names, make list
+  flex claim-open, make list
+  flex claim-spans, make list
+  flex claim-stub, make list
+  flex claim-stmts, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case and(claim, not(has-text(claim-names, name)))
+          claim-names.push(name)
+          claim-open.push(open)
+          claim-spans.push(span)
+          claim-stub.push(stub)
+          claim-stmts.push(one)
+
+      miss turn next
+
+  flex none-yet, make list
+
+  case is-equal(claim-names.length, 0)
+    back
+      make claim-report
+        bind diagnostics, diagnostics
+        bind claimed, none-yet
+        bind open, none-yet
+
+  # a fill is an ORDINARY function of the same name whose
+  # signature matches the claim: it has a body and is not itself
+  # a claim. For a claim imported as a stub from another unit, a
+  # grounded stub task of the same name from that unit is its
+  # fill (term-proof-0005).
+  flex filled, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case and(not(claim), has-text(claim-names, name))
+          flex ok-fill, false
+
+          sift claim-statement-of(claim-names, claim-stmts, name)
+            case some
+              take claim-stmt
+
+              fork
+                case stub
+                  save ok-fill
+                    and
+                      grounded
+                      is-stub-claim(claim-names, claim-stub, name)
+                      signature-matches-claim(one, claim-stmt)
+                miss
+                  save ok-fill, signature-matches-claim(one, claim-stmt)
+
+            case none
+              save ok-fill, false
+
+          case and(ok-fill, not(has-text(filled, name)))
+            filled.push(name)
+
+      miss turn next
+
+  # rule 2: a call to an unfilled claim, from anywhere that runs
+  # (inside tasks AND top-level statements/views). A LOCAL that
+  # happens to share the claim's spelling is not the claim.
+  walk program
+    take one
+
+    sift one
+      case function
+        case claim
+          turn next
+
+        check-open-claim-exprs expressions-in(body)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case let
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case expression
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case view
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case assign
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case if
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case while
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case match
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case for-each
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case return
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case throw
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case guard
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      case dock
+        flex single, make list
+
+        single.push(one)
+        check-open-claim-exprs expressions-in(single)
+          claim-names
+          filled
+          file
+          diagnostics
+
+      miss turn next
+
+  # rule 3: a fill is a proof only if its signature matches the
+  # claim, the kernel checked it, it ends, and it is pure, and
+  # so is everything it reaches
+  firm state, fresh-grounding(program, evidence)
+
+  walk program
+    take one
+
+    sift one
+      case function
+        case or(claim, stub)
+          turn next
+
+        case not(has-text(claim-names, name))
+          sift
+            mangled-claim-statement-of claim-names
+              claim-stmts
+              claim-spans
+              filled
+              name
+              span
+              file
+
+            case some
+              take claim-stmt
+              firm mismatch, claim-signature-mismatch(one, claim-stmt)
+
+              case is-present(mismatch)
+                firm shown-name, written-claim-name(name)
+                firm kind, make unverified-proof
+
+                diagnostics.push
+                  refusal(kind, file, span, 'the proof of `{shown-name}` does not match the signature of its rule: {mismatch}', 'omit the signature on `task {shown-name}` or match the rule exactly')
+
+            case none
+              firm nothing, 0
+
+          turn next
+
+        sift claim-statement-of(claim-names, claim-stmts, name)
+          case some
+            take claim-stmt
+            firm mismatch, claim-signature-mismatch(one, claim-stmt)
+
+            case is-present(mismatch)
+              firm kind, make unverified-proof
+
+              diagnostics.push
+                refusal(kind, file, span, 'the proof of `{name}` does not match the signature of its rule: {mismatch}', 'omit the signature on `task {name}` or match the rule exactly')
+
+              turn next
+
+          case none
+            firm nothing, 0
+
+        case not(has-text(evidence.pure, name))
+          firm kind, make impure-proof
+
+          diagnostics.push
+            refusal(kind, file, span, 'the proof of `{name}` calls something impure', '')
+
+          turn next
+
+        case
+          or
+            not(has-text(evidence.terminating, name))
+            function-has-unbounded-while(one)
+
+          firm kind, make looping-proof
+
+          diagnostics.push
+            refusal(kind, file, span, 'the proof of `{name}` is not shown to terminate, and a proof that never ends proves anything', '')
+
+          turn next
+
+        case not(has-text(evidence.verified, name))
+          flex why, ''
+
+          walk evidence.declined
+            take declined
+
+            case is-equal(declined.name, name)
+              save why, declined.reason
+
+          fork
+            case is-present(why)
+              firm kind, make unverified-proof
+
+              diagnostics.push
+                refusal(kind, file, span, 'the proof of `{name}` was not verified by the kernel ({why}), so it proves nothing', '')
+            miss
+              firm kind, make unverified-proof
+
+              diagnostics.push
+                refusal(kind, file, span, 'the proof of `{name}` was not verified by the kernel as one term, so it proves nothing', '')
+
+          turn next
+
+        # the fill itself passed, so anything wrong is in what
+        # it reaches
+        sift ground(state, name)
+          case some
+            take below
+
+            case is-unequal(below.name, name)
+              firm shown-path, join(below.path, ' -> ')
+              firm kind, make unverified-proof
+
+              diagnostics.push
+                refusal(kind, file, span, 'the proof of `{name}` rests on `{below.name}` ({shown-path}), and {below.reason}, so it proves nothing', 'make the kernel check `{below.name}` as one term, or leave the claim unfilled with `mark open`')
+
+          case none
+            firm nothing, 0
+
+      miss turn next
+
+  # rule 1: an unfilled claim is refused, unless it says out
+  # loud that it is open
+  flex open-names, make list
+
+  walk claim-names
+    take claimed
+    take at
+
+    case has-text(filled, claimed)
+      turn next
+
+    open-names.push(claimed)
+
+    case not(get(claim-open, at))
+      firm kind, make open-claim
+
+      diagnostics.push
+        refusal(kind, file, get(claim-spans, at), '`{claimed}` is stated but never proven', 'write `task {claimed}` whose body proves it, or add `mark open` to leave it open')
+
+  back
+    make claim-report
+      bind diagnostics, diagnostics
+      bind claimed, claim-names
+      bind open, open-names

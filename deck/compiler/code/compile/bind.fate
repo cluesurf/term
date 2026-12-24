@@ -1,0 +1,3721 @@
+# Declarative native bindings (`bind <name>` with
+# per-environment `case <env>` templates). A bind is a stdlib
+# leaf: it has no body to lower, so each backend renders the
+# matching environment's native expression at the call site
+# instead of emitting a function. The verb that dispatches to a
+# bind folds away under specialization (code/ir/simplify.ts),
+# leaving a direct bind call. See
+# note/project/term/archive/computation/plans/20-specialization-and-bind.md.
+#
+# Ported from compile/bind.ts (self-hosting, 2026-10-05), which
+# stays as a face giving each answer its TypeScript type: a
+# statement here is a `bind` statement there.
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/hash
+  find keys
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find rune-code-at
+  find rune-at
+  find rune-count
+  find substring
+  find starts-with
+  find ends-with
+  find trim-start
+  find trim-end
+  find index-of
+
+load @fate/base/environment
+  find variable
+  find has-variable
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load ./typescript/names
+  find is-primary
+
+load ./node
+  find bind-import
+  find bind-target
+  find expression
+  find statement
+  find statement-span
+
+load ./native-env
+  find native-env
+  find env-fallback
+
+# index every declarative binding by name, for call-site
+# rendering across a program: the last of a name, at the place
+# of its first
+task collect-binds
+  take program, like list, like statement
+  like hash
+    like text
+    like statement
+
+  flex out, make hash
+
+  walk program
+    take one
+
+    sift one
+      case
+        bind
+        save out.{name}, one
+      miss firm nothing, 0
+
+  back out
+
+# the subset of `binds` actually called somewhere in the
+# program, in the order first called. A backend imports only
+# these: a program that calls only `digest-sha256` must not pull
+# in `digest-md5`'s `use md5::Digest;` (which would collide with
+# `sha2::Digest`)
+form bind-uses, mark shared
+  link binds
+    like hash
+      like text
+      like statement
+  link used, like list, like text
+  link used-set
+    like hash
+      like text
+      like boolean
+
+task referenced-binds
+  take program, like list, like statement
+  take binds
+    like hash
+      like text
+      like statement
+  like hash
+    like text
+    like statement
+
+  firm uses
+    make bind-uses
+      bind binds, binds
+      bind used, make list
+      bind used-set, make hash
+
+  uses-in-block(uses, program)
+
+  flex out, make hash
+
+  walk uses.used
+    take name
+    save out.{name}, binds.get(name)
+
+  back out
+
+task uses-in-maybe, mark private
+  take uses, like bind-uses
+  take given, like maybe, like expression
+
+  sift given
+    case some
+      take inner
+      uses-in-expression(uses, inner)
+    case none
+      firm nothing, 0
+
+task uses-in-expression, mark private
+  take uses, like bind-uses
+  take node, like expression
+
+  sift node
+    case call
+      sift callee
+        case variable
+          case
+            and
+              uses.binds.has(name)
+              not(uses.used-set.has(name))
+
+            save uses.used-set.{name}, true
+
+            uses.used.push(name)
+
+        miss firm nothing, 0
+
+      uses-in-expression(uses, callee)
+
+      walk args
+        take arg
+        uses-in-expression(uses, arg)
+
+    case binary
+      uses-in-expression(uses, left)
+      uses-in-expression(uses, right)
+    case unary
+      uses-in-expression(uses, operand)
+    case array
+      walk items
+        take item
+        uses-in-expression(uses, item)
+    case map
+      walk entries
+        take entry
+        uses-in-expression(uses, entry.key)
+        uses-in-expression(uses, entry.value)
+    case record
+      walk fields
+        take field
+        uses-in-expression(uses, field.value)
+    case member
+      uses-in-expression(uses, target)
+    case await
+      uses-in-expression(uses, expr)
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            uses-in-expression(uses, inner)
+          miss firm nothing, 0
+
+    case closure
+      uses-in-block(uses, body)
+
+    case conditional
+      walk branches
+        take branch
+        uses-in-expression(uses, branch.cond)
+        uses-in-expression(uses, branch.value)
+
+      uses-in-maybe(uses, otherwise)
+
+    miss firm nothing, 0
+
+task uses-in-block, mark private
+  take uses, like bind-uses
+  take body, like list, like statement
+
+  walk body
+    take one
+    uses-in-statement(uses, one)
+
+task uses-in-statement, mark private
+  take uses, like bind-uses
+  take node, like statement
+
+  sift node
+    case let
+      uses-in-expression(uses, init)
+    case assign
+      uses-in-expression(uses, target)
+      uses-in-expression(uses, value)
+    case expression
+      uses-in-expression(uses, expr)
+
+    case if
+      walk branches
+        take branch
+        uses-in-expression(uses, branch.cond)
+        uses-in-block(uses, branch.body)
+
+      sift otherwise
+        case some
+          take other
+          uses-in-block(uses, other)
+        case none
+          firm nothing, 0
+
+    case while
+      uses-in-expression(uses, cond)
+      uses-in-block(uses, body)
+
+    case match
+      uses-in-expression(uses, subject)
+
+      walk cases
+        take arm
+        uses-in-block(uses, arm.body)
+
+      sift otherwise
+        case some
+          take other
+          uses-in-block(uses, other)
+        case none
+          firm nothing, 0
+
+    case for-each
+      uses-in-expression(uses, iterable)
+      uses-in-block(uses, body)
+    case return
+      uses-in-maybe(uses, value)
+    case throw
+      uses-in-expression(uses, value)
+    case hold
+      uses-in-expression(uses, expr)
+    case function
+      uses-in-block(uses, body)
+    miss firm nothing, 0
+
+# The case a bind emits for an env: the env's own, or the env it
+# borrows from when it has none, the fallback chain in order, so
+# `ios` reaches a `swift` case the way the resolver reaches a
+# `swift` impl. The `webview` env is a browser page whose
+# natives go over the cask bridge, so a bind with a `browser`
+# case and no `webview` case is right for it. Without this every
+# inline bind (float's `to-decimal`, and the rest) emitted the
+# SEED_UNSUPPORTED sentinel into a cask page. An env the build
+# does not know borrows nothing
+task bind-target-of
+  take one, like statement
+  take env, like text
+  like maybe, like bind-target
+
+  sift one
+    case
+      bind
+      walk targets
+        take target
+
+        case is-equal(target.env, env)
+          back make some, target
+
+      # an env the build does not know reads as `node`, which
+      # borrows from nothing
+      firm unknown, make node
+      firm chain, env-fallback(from-text(env, unknown))
+
+      walk chain
+        take borrowed
+        firm borrowed-text, to-text(borrowed)
+
+        walk targets
+          take target
+
+          case is-equal(target.env, borrowed-text)
+            back make some, target
+
+      back make none
+
+    miss back make none
+
+# render a bind's native expression for one environment: each
+# `$param` hole takes the already-emitted argument. None when
+# the bind declares no target for this environment (the backend
+# emits a gap). Four rules, each once a silent defect that
+# compiled clean:
+#
+# - a hole is a WHOLE parameter name, the longest that matches, so `$stored` beside
+# `$store` is its own
+#   (term-compiler-0052)
+# - the text is host code: a `\n`, `\r` or `\t` the literal turned into a control
+# character is written back as the
+#   escape, never a line break inside a host string (term-compiler-0047)
+# - an argument that is not one primary is grouped wherever the text around its hole
+# could bind into it: `$value.trim()` over an awaited call is
+# `(await f()).trim()` (term-compiler-0046)
+#
+# - an argument the text reads more than once is evaluated once, into a temporary,
+# unless it is a plain name or
+#   number (term-compiler-0051)
+# Whether legacy `$param` holes in `bind` templates are refused.
+# Forbidden by default; `TERM_FORBID_DOLLAR_BIND=0` remains
+# available as an explicit opt-out for legacy callers.
+task forbid-dollar-bind
+  like boolean
+
+  firm default-forbid-dollar-bind, true
+
+  case has-variable('FATE_FORBID_DOLLAR_BIND')
+    firm setting, variable('FATE_FORBID_DOLLAR_BIND')
+
+    case is-equal(setting, '0')
+      back false
+    case is-equal(setting, '1')
+      back true
+
+  case has-variable('TERM_FORBID_DOLLAR_BIND')
+    firm setting, variable('TERM_FORBID_DOLLAR_BIND')
+
+    case is-equal(setting, '0')
+      back false
+    case is-equal(setting, '1')
+      back true
+
+  back default-forbid-dollar-bind
+
+# Distinct declared parameter names referenced via legacy
+# `$param` inside `template`. Skips escaped `\{` sequences,
+# `{param}` braced holes, and literal `$` tokens that do not
+# match a declared parameter (such as SQL `$1`, JS `${...}`, or
+# regex `$`).
+task legacy-dollar-holes
+  take template, like text
+  take names, like list, like text
+  like list, like text
+
+  case is-equal(names.length, 0)
+    back make list
+
+  firm parsed, parse-bind-template(template, names)
+  back parsed.legacy-dollar-names
+
+task dollar-bind-diagnostic, mark private
+  take file, like text
+  take where, like span
+  take bind-name, like text
+  take target-environment, like text
+  take legacy, like list, like text
+  like diagnostic
+
+  flex dollar-labels, make list
+  flex braced-labels, make list
+
+  walk legacy
+    take param-name
+    dollar-labels.push('`${param-name}`')
+    braced-labels.push('`\{{param-name}\}`')
+
+  firm listed-dollar, join(dollar-labels, ', ')
+  firm listed-braced, join(braced-labels, ', ')
+  firm message
+    'legacy {listed-dollar} interpolation in `bind {bind-name}` (`case {target-environment}`) is forbidden: use {listed-braced} instead'
+  firm hint
+    'replace {listed-dollar} with {listed-braced} inside a `role <language>` block'
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+  firm kind, make syntax-error
+
+  back diagnose(kind, input)
+
+# Emit structured syntax diagnostics for any legacy `$param`
+# holes in `bind` templates owned by `file` when `strict` is
+# true.
+task check-dollar-binds-in
+  take program, like list, like statement
+  take file, like text
+  take strict, like boolean
+  like list, like diagnostic
+
+  flex errors, make list
+
+  case not(strict)
+    back errors
+
+  walk program
+    take one
+
+    sift one
+      case
+        bind
+        flex owner, file
+        flex mine, true
+
+        sift span.file
+          case some
+            take written
+            save owner, written
+
+            case
+              and
+                is-present(file)
+                is-unequal(written, file)
+
+              save mine, false
+
+          case none
+            firm nothing, 0
+
+        case not(mine)
+          turn next
+
+        flex names, make list
+        walk params
+          take param
+          names.push(param.name)
+
+        case is-equal(names.length, 0)
+          turn next
+
+        walk targets
+          take target
+          firm legacy, legacy-dollar-holes(target.expression, names)
+          case is-above(legacy.length, 0)
+            errors.push(dollar-bind-diagnostic(owner, span, name, target.env, legacy))
+
+      miss firm nothing, 0
+
+  back errors
+
+# Refuse legacy `$param` holes in `bind` templates when
+# `forbid-dollar-bind` is active.
+task check-dollar-binds
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  back check-dollar-binds-in(program, file, forbid-dollar-bind())
+
+task render-bind
+  take one, like statement
+  take env, like text
+  take args, like list, like text
+  like maybe, like text
+
+  sift bind-target-of(one, env)
+    case some
+      take target
+      flex out, target.expression
+
+      sift one
+        case
+          bind
+          flex names, make list
+          flex givens, make list
+
+          walk params
+            take param
+            take at
+            names.push(param.name)
+
+            flex given, ''
+
+            case is-below(at, args.length)
+              save given, get(args, at)
+
+            givens.push(given)
+
+          firm parsed, parse-bind-template(out, names)
+
+          case
+            and
+              forbid-dollar-bind()
+              is-above(parsed.legacy-dollar-names.length, 0)
+
+            back make none
+
+          save out, splice-parsed-holes(parsed, names, givens, env)
+
+        miss firm nothing, 0
+
+      firm grouped, maybe-group-bind(out, env)
+      back make some, grouped
+
+    case none
+      back make none
+
+# Wrap a rendered bind expression in outer `(...)` only when
+# needed for precedence or syntax safety at any call site (such
+# as a JS/TS object literal `{ ... }` or an unparenthesized
+# binary/ternary/arrow expression), without double-wrapping
+# calls, already-parenthesized expressions, statement heads, or
+# Rust/Swift/Kotlin blocks.
+task maybe-group-bind, mark private
+  take rendered, like text
+  take environment, like text
+  like text
+
+  firm trimmed, trim-end(trim-start(rendered))
+
+  case is-equal(rune-count(trimmed), 0)
+    back rendered
+  case starts-with-statement-head(trimmed, environment)
+    back rendered
+  case is-atomic-bind-expression(trimmed, environment)
+    back rendered
+
+  back '({trimmed})'
+
+task is-block-expression-environment, mark private
+  take environment, like text
+  like boolean
+
+  back
+    or
+      is-equal(environment, 'rust')
+      is-equal(environment, 'swift')
+      is-equal(environment, 'kotlin')
+
+task starts-with-keyword-word, mark private
+  take source, like text
+  take keyword, like text
+  like boolean
+
+  case not(starts-with(source, keyword))
+    back false
+
+  firm keyword-size, rune-count(keyword)
+  firm source-size, rune-count(source)
+
+  case is-equal(keyword-size, source-size)
+    back true
+
+  firm next-code, rune-code-at(source, keyword-size)
+  back not(is-name-code(next-code))
+
+task starts-with-statement-head, mark private
+  take source, like text
+  take environment, like text
+  like boolean
+
+  walk
+    split 'throw return if match when for while loop switch try const let var val do unsafe'
+      ' '
+    take keyword
+
+    case starts-with-keyword-word(source, keyword)
+      back true
+
+  case
+    and
+      is-equal(environment, 'swift')
+      starts-with-keyword-word(source, 'await')
+
+    back true
+
+  back false
+
+task is-ascii-space-character, mark private
+  take character, like text
+  like boolean
+
+  back
+    or
+      is-equal(character, ' ')
+      is-equal(character, '\t')
+      is-equal(character, '\n')
+      is-equal(character, '\r')
+
+task is-bind-identifier-start, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      is-equal(code, 95)
+      is-equal(code, 36)
+
+task is-bind-identifier-part, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-bind-identifier-start(code)
+      and is-minimum(code, 48), is-maximum(code, 57)
+
+task is-ascii-digit-code, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task scan-bind-identifier, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  case
+    or
+      is-minimum(start, size)
+      not(is-bind-identifier-start(rune-code-at(source, start)))
+
+    back -1
+
+  flex position, add(start, 1)
+
+  walk case
+    and
+      is-below(position, size)
+      is-bind-identifier-part(rune-code-at(source, position))
+
+    save position, add(position, 1)
+
+  back position
+
+task scan-bind-number, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  case
+    or
+      is-minimum(start, size)
+      not(is-ascii-digit-code(rune-code-at(source, start)))
+
+    back -1
+
+  flex position, add(start, 1)
+
+  walk case
+    and
+      is-below(position, size)
+      or(is-bind-identifier-part(rune-code-at(source, position)), is-equal(rune-at(source, position), '.'))
+
+    save position, add(position, 1)
+
+  back position
+
+task quoted-close-at, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  firm quote, rune-at(source, start)
+  flex position, add(start, 1)
+
+  walk case, is-below(position, size)
+    firm current, rune-at(source, position)
+
+    case is-equal(current, '\\')
+      save position, add(position, 2)
+      turn next
+
+    case is-equal(current, quote)
+      back position
+
+    save position, add(position, 1)
+
+  back -1
+
+task rust-char-literal-end, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  case is-below(add(start, 2), size)
+    case is-equal(rune-at(source, add(start, 1)), '\\')
+      flex cursor, add(start, 2)
+      flex limit, add(start, 10)
+
+      case is-above(limit, size)
+        save limit, size
+
+      walk case, is-below(cursor, limit)
+        case is-equal(rune-at(source, cursor), '\'')
+          back cursor
+
+        save cursor, add(cursor, 1)
+
+      back -1
+
+    case is-equal(rune-at(source, add(start, 2)), '\'')
+      back add(start, 2)
+
+  back -1
+
+task balanced-close-at, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  take open-character, like text
+  take close-character, like text
+  take environment, like text
+  like number
+
+  case
+    or
+      is-minimum(start, size)
+      is-unequal(rune-at(source, start), open-character)
+
+    back -1
+
+  flex depth, 0
+  flex position, start
+
+  walk case, is-below(position, size)
+    firm current, rune-at(source, position)
+
+    case
+      or
+        is-equal(current, '"')
+        is-equal(current, '`')
+
+      firm closed, quoted-close-at(source, position, size)
+
+      case is-below(closed, 0)
+        back -1
+
+      save position, add(closed, 1)
+      turn next
+
+    case is-equal(current, '\'')
+      fork
+        case is-equal(environment, 'rust')
+          firm rust-end, rust-char-literal-end(source, position, size)
+
+          case is-minimum(rust-end, 0)
+            save position, add(rust-end, 1)
+            turn next
+        miss
+          firm closed, quoted-close-at(source, position, size)
+
+          case is-below(closed, 0)
+            back -1
+
+          save position, add(closed, 1)
+          turn next
+
+    fork
+      case is-equal(current, open-character)
+        save depth, add(depth, 1)
+      miss
+        case is-equal(current, close-character)
+          save depth, subtract(depth, 1)
+
+          case is-equal(depth, 0)
+            back position
+
+    save position, add(position, 1)
+
+  back -1
+
+task is-atomic-bind-expression, mark private
+  take source, like text
+  take environment, like text
+  like boolean
+
+  case is-primary(source)
+    back true
+
+  firm size, rune-count(source)
+
+  case is-equal(size, 0)
+    back false
+
+  firm first, rune-at(source, 0)
+  flex position, -1
+
+  fork
+    case is-equal(first, '(')
+      firm closed, balanced-close-at(source, 0, size, '(', ')', environment)
+
+      case is-minimum(closed, 0)
+        save position, add(closed, 1)
+    miss
+      fork
+        case is-equal(first, '[')
+          firm closed, balanced-close-at(source, 0, size, '[', ']', environment)
+
+          case is-minimum(closed, 0)
+            save position, add(closed, 1)
+        miss
+          fork
+            case is-equal(first, '\{')
+              case is-block-expression-environment(environment)
+                firm closed
+                  balanced-close-at(source, 0, size, '\{', '\}', environment)
+
+                case is-minimum(closed, 0)
+                  save position, add(closed, 1)
+            miss
+              fork
+                case
+                  or
+                    is-equal(first, '"')
+                    is-equal(first, '\'')
+                    is-equal(first, '`')
+
+                  firm closed, quoted-close-at(source, 0, size)
+
+                  case is-minimum(closed, 0)
+                    save position, add(closed, 1)
+                miss
+                  fork
+                    case is-ascii-digit-code(rune-code-at(source, 0))
+                      save position, scan-bind-number(source, 0, size)
+                    miss
+                      save position, scan-bind-identifier(source, 0, size)
+
+  case is-below(position, 0)
+    back false
+
+  walk case, is-below(position, size)
+    firm before, position
+    firm current, rune-at(source, position)
+
+    case is-equal(current, '(')
+      firm closed, balanced-close-at(source, position, size, '(', ')', environment)
+
+      case is-minimum(closed, 0)
+        save position, add(closed, 1)
+        turn next
+
+    case is-equal(current, '[')
+      firm closed, balanced-close-at(source, position, size, '[', ']', environment)
+
+      case is-minimum(closed, 0)
+        save position, add(closed, 1)
+        turn next
+
+    case is-equal(current, '.')
+      firm next-position, scan-bind-identifier(source, add(position, 1), size)
+
+      case is-above(next-position, 0)
+        save position, next-position
+        turn next
+
+      firm digit-position, scan-bind-number(source, add(position, 1), size)
+
+      case is-above(digit-position, 0)
+        save position, digit-position
+        turn next
+
+    case
+      and
+        is-equal(current, '?')
+        is-below(add(position, 1), size)
+
+      firm after-question, rune-at(source, add(position, 1))
+
+      case is-equal(after-question, '.')
+        firm next-position, scan-bind-identifier(source, add(position, 2), size)
+
+        case is-above(next-position, 0)
+          save position, next-position
+          turn next
+
+        case
+          and
+            is-below(add(position, 2), size)
+            or(is-equal(rune-at(source, add(position, 2)), '('), is-equal(rune-at(source, add(position, 2)), '['))
+
+          save position, add(position, 2)
+          turn next
+
+    case
+      and
+        is-equal(current, '?')
+        is-equal(environment, 'rust')
+
+      flex next-is-postfix, is-equal(add(position, 1), size)
+
+      case is-below(add(position, 1), size)
+        firm after-try, rune-at(source, add(position, 1))
+        save next-is-postfix
+          or
+            is-equal(after-try, '.')
+            is-equal(after-try, '(')
+            is-equal(after-try, '[')
+
+      case next-is-postfix
+        save position, add(position, 1)
+        turn next
+
+    case
+      and
+        is-equal(current, ':')
+        is-below(add(position, 1), size)
+        is-equal(rune-at(source, add(position, 1)), ':')
+
+      case
+        and
+          is-below(add(position, 2), size)
+          is-equal(rune-at(source, add(position, 2)), '\<')
+
+        firm closed
+          balanced-close-at source
+            add(position, 2)
+            size
+            '\<'
+            '\>'
+            environment
+
+        case is-minimum(closed, 0)
+          save position, add(closed, 1)
+          turn next
+
+      firm next-position, scan-bind-identifier(source, add(position, 2), size)
+
+      case is-above(next-position, 0)
+        save position, next-position
+        turn next
+
+    case is-equal(current, '!')
+      fork
+        case is-below(add(position, 1), size)
+          firm after-bang, rune-at(source, add(position, 1))
+
+          case is-equal(after-bang, '(')
+            firm closed
+              balanced-close-at source
+                add(position, 1)
+                size
+                '('
+                ')'
+                environment
+
+            case is-minimum(closed, 0)
+              save position, add(closed, 1)
+              turn next
+
+          case is-equal(after-bang, '[')
+            firm closed
+              balanced-close-at source
+                add(position, 1)
+                size
+                '['
+                ']'
+                environment
+
+            case is-minimum(closed, 0)
+              save position, add(closed, 1)
+              turn next
+
+          case is-equal(after-bang, '\{')
+            firm closed
+              balanced-close-at source
+                add(position, 1)
+                size
+                '\{'
+                '\}'
+                environment
+
+            case is-minimum(closed, 0)
+              save position, add(closed, 1)
+              turn next
+
+          case
+            and
+              or(is-equal(environment, 'swift'), is-equal(environment, 'kotlin'))
+              is-unequal(after-bang, '=')
+
+            save position, add(position, 1)
+            turn next
+        miss
+          case
+            or
+              is-equal(environment, 'swift')
+              is-equal(environment, 'kotlin')
+
+            save position, add(position, 1)
+            turn next
+
+    case
+      or
+        is-equal(environment, 'swift')
+        is-equal(environment, 'kotlin')
+
+      flex skip, position
+
+      walk case
+        and
+          is-below(skip, size)
+          is-ascii-space-character(rune-at(source, skip))
+
+        save skip, add(skip, 1)
+
+      case
+        and
+          is-below(skip, size)
+          is-equal(rune-at(source, skip), '\{')
+
+        firm closed
+          balanced-close-at(source, skip, size, '\{', '\}', environment)
+
+        case is-minimum(closed, 0)
+          save position, add(closed, 1)
+          turn next
+
+    case is-equal(position, before)
+      halt
+
+  back is-equal(position, size)
+
+# Pre-parsed `{hole}` template representation cached across
+# call-site instantiations.
+form parsed-bind-template
+  link template, like text
+  link parameter-names, like list, like text
+  link pieces, like list, like text
+  link holes, like list, like number
+  link hole-delimited, like list, like boolean
+  link parameter-uses, like list, like number
+  link parameter-order, like list, like number
+  link declared-identifiers, like list, like text
+  link declared-set
+    like hash
+      like text
+      like boolean
+  link legacy-dollar-names, like list, like text
+  link mutated-parameters, like list, like boolean
+  link self-aliased-parameters, like list, like text
+
+form bind-template-cache, mark shared
+  link entries
+    like hash
+      like text
+      like parsed-bind-template
+  link count, like number
+
+firm bind-template-cache-limit, 4096
+
+task create-bind-template-cache, mark private
+  like bind-template-cache
+
+  back
+    make bind-template-cache
+      bind entries, make hash
+      bind count, 0
+
+firm bind-template-cache-store, create-bind-template-cache()
+
+task create-mutating-method-set, mark private
+  like hash
+    like text
+    like boolean
+
+  flex table, make hash
+
+  walk
+    split 'borrow_mut push pop shift unshift splice set delete clear sort sort_by sort_unstable reverse fill copyWithin insert remove removeAll removeFirst removeLast append put putAll add addAll truncate extend retain drain swap swap_remove swapAt dedup resize write push_str replaceSubrange as_mut as_mut_slice get_mut iter_mut entry'
+      ' '
+    take method-name
+    save table.{method-name}, true
+
+  back table
+
+firm mutating-method-set, create-mutating-method-set()
+
+task bind-template-cache-key, mark private
+  take template, like text
+  take names, like list, like text
+  like text
+
+  back '{names.length}\n{join(names, ',')}\n{template}'
+
+# Number of pre-parsed bind templates currently held in the
+# module cache.
+task bind-template-cache-size
+  like number
+
+  back bind-template-cache-store.count
+
+# Clear the pre-parsed bind template cache (used by tests and
+# daemon resets).
+task reset-bind-template-cache
+  save bind-template-cache-store.entries, make hash
+  save bind-template-cache-store.count, 0
+
+# Return the cached pre-parsed `{hole}` segments and metadata
+# for `(template, names)`.
+task parse-bind-template
+  take template, like text
+  take names, like list, like text
+  like parsed-bind-template
+
+  firm key, bind-template-cache-key(template, names)
+
+  case bind-template-cache-store.entries.has(key)
+    back bind-template-cache-store.entries.get(key)
+
+  firm parsed, build-parsed-bind-template(template, names)
+
+  case is-minimum(bind-template-cache-store.count, bind-template-cache-limit)
+    save bind-template-cache-store.entries, make hash
+    save bind-template-cache-store.count, 0
+
+  save bind-template-cache-store.entries.{key}, parsed
+  save bind-template-cache-store.count, add(bind-template-cache-store.count, 1)
+
+  back parsed
+
+task skip-rust-raw-string-end, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  case is-unequal(rune-at(source, start), 'r')
+    back -1
+
+  case
+    and
+      is-above(start, 0)
+      is-bind-identifier-part(rune-code-at(source, subtract(start, 1)))
+
+    back -1
+
+  flex cursor, add(start, 1)
+  flex hashes, 0
+
+  walk case
+    and
+      is-below(cursor, size)
+      is-equal(rune-at(source, cursor), '#')
+
+    save hashes, add(hashes, 1)
+    save cursor, add(cursor, 1)
+
+  case
+    or
+      is-minimum(cursor, size)
+      is-unequal(rune-at(source, cursor), '"')
+
+    back -1
+
+  save cursor, add(cursor, 1)
+
+  walk case, is-below(cursor, size)
+    case is-equal(rune-at(source, cursor), '"')
+      flex matched, 0
+      flex check, add(cursor, 1)
+
+      walk case
+        and
+          is-below(matched, hashes)
+          is-below(check, size)
+          is-equal(rune-at(source, check), '#')
+
+        save matched, add(matched, 1)
+        save check, add(check, 1)
+
+      case is-equal(matched, hashes)
+        back subtract(check, 1)
+
+    save cursor, add(cursor, 1)
+
+  back subtract(size, 1)
+
+task skip-single-quoted-end, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like number
+
+  # Rust char literal (`'x'`, `'\n'`, `'\''`, `'\u{1234}'`)
+  firm char-end, rust-char-literal-end(source, start, size)
+
+  case is-minimum(char-end, 0)
+    back char-end
+
+  # Distinguish Rust lifetimes (`'a`, `'static`) from single-quoted
+  # host strings (`'hello'`). A Rust lifetime is `'` followed by an
+  # identifier with no closing `'` before newline/EOF.
+  flex position, add(start, 1)
+
+  walk case, is-below(position, size)
+    firm current, rune-at(source, position)
+
+    case or(is-equal(current, '\n'), is-equal(current, '\r'))
+      back -1
+
+    case is-equal(current, '\\')
+      save position, add(position, 2)
+      turn next
+
+    case is-equal(current, '\'')
+      back position
+
+    save position, add(position, 1)
+
+  back -1
+
+# If `position` begins a host string literal (`"..."`, `'...'`,
+# `` `...` ``, or Rust raw string `r#"..."#`) or host comment
+# (`//...`, `/*...*/`), return the exclusive end index after it.
+# Otherwise return -1.
+task skip-host-literal-or-comment, mark private
+  take source, like text
+  take position, like number
+  take size, like number
+  like number
+
+  case is-minimum(position, size)
+    back -1
+
+  firm current, rune-at(source, position)
+
+  # Line comment `// ...` or block comment `/* ... */`
+  case
+    and
+      is-equal(current, '/')
+      is-below(add(position, 1), size)
+
+    firm follow, rune-at(source, add(position, 1))
+
+    case is-equal(follow, '/')
+      flex cursor, add(position, 2)
+
+      walk case
+        and
+          is-below(cursor, size)
+          is-unequal(rune-at(source, cursor), '\n')
+
+        save cursor, add(cursor, 1)
+
+      back cursor
+
+    case is-equal(follow, '*')
+      flex cursor, add(position, 2)
+
+      walk case, is-below(cursor, size)
+        case
+          and
+            is-equal(rune-at(source, cursor), '*')
+            is-below(add(cursor, 1), size)
+            is-equal(rune-at(source, add(cursor, 1)), '/')
+
+          back add(cursor, 2)
+
+        save cursor, add(cursor, 1)
+
+      back size
+
+  # Double-quoted or backtick string literal
+  case or(is-equal(current, '"'), is-equal(current, '`'))
+    firm closed, quoted-close-at(source, position, size)
+
+    case is-minimum(closed, 0)
+      back add(closed, 1)
+
+    back size
+
+  # Single-quoted string or char literal (never swallows Rust `'a`)
+  case is-equal(current, '\'')
+    firm closed, skip-single-quoted-end(source, position, size)
+
+    case is-minimum(closed, 0)
+      back add(closed, 1)
+
+    back -1
+
+  # Rust raw string literal `r"..."` / `r#"..."#`
+  case is-equal(current, 'r')
+    firm raw-end, skip-rust-raw-string-end(source, position, size)
+
+    case is-minimum(raw-end, 0)
+      back add(raw-end, 1)
+
+  back -1
+
+# Replace host string literals and comments with spaces so lexical
+# scanners (`declared-names`, `parameter-names`, `bound-once`)
+# never trigger on keywords or operators inside strings or comments.
+task strip-host-strings-and-comments, mark private
+  take source, like text
+  like text
+
+  firm size, rune-count(source)
+  flex parts, make list
+  flex chunk-start, 0
+  flex position, 0
+
+  walk case, is-below(position, size)
+    firm skipped, skip-host-literal-or-comment(source, position, size)
+
+    case is-above(skipped, position)
+      case is-above(position, chunk-start)
+        parts.push(substring(source, chunk-start, position))
+
+      parts.push(' ')
+
+      save position, skipped
+      save chunk-start, skipped
+      turn next
+
+    save position, add(position, 1)
+
+  case is-above(size, chunk-start)
+    parts.push(substring(source, chunk-start, size))
+
+  back join(parts, '')
+
+form backtick-segment-scan
+  link next-position, like number
+  link entered-expression, like boolean
+
+# Scan a raw text segment of a JS/TS backtick template literal starting
+# immediately after an opening `` ` `` or a closing `}` of `${...}`.
+# Stops at unescaped `${` (entering live host expression mode where
+# `{param}` placeholders must be expanded), unescaped `` ` `` (closing
+# the template literal), or EOF.
+task scan-backtick-template-segment, mark private
+  take source, like text
+  take start, like number
+  take size, like number
+  like backtick-segment-scan
+
+  flex cursor, start
+
+  walk case, is-below(cursor, size)
+    firm ch, rune-at(source, cursor)
+
+    case is-equal(ch, '\\')
+      save cursor, add(cursor, 2)
+      turn next
+
+    case is-equal(ch, '`')
+      back
+        make backtick-segment-scan
+          bind next-position, add(cursor, 1)
+          bind entered-expression, false
+
+    case
+      and
+        is-equal(ch, '$')
+        is-below(add(cursor, 1), size)
+        is-equal(rune-at(source, add(cursor, 1)), '{')
+
+      back
+        make backtick-segment-scan
+          bind next-position, add(cursor, 2)
+          bind entered-expression, true
+
+    save cursor, add(cursor, 1)
+
+  back
+    make backtick-segment-scan
+      bind next-position, size
+      bind entered-expression, false
+
+task build-parsed-bind-template, mark private
+  take template, like text
+  take names, like list, like text
+  like parsed-bind-template
+
+  flex pieces, make list
+  flex holes, make list
+  flex legacy-dollar-names, make list
+  flex legacy-seen, make hash
+  flex parameter-uses, make list
+  flex parameter-order, make list
+  flex parameter-seen, make list
+  flex mutated-parameters, make list
+  flex exclusive-borrow-holes, make list
+
+  walk names
+    take unused-name
+    parameter-uses.push(0)
+    parameter-seen.push(false)
+    mutated-parameters.push(false)
+
+  flex piece-parts, make list
+  flex chunk-start, 0
+  flex position, 0
+  flex template-depths, make list
+  firm size, rune-count(template)
+
+  walk case, is-below(position, size)
+    firm current, rune-at(template, position)
+
+    # JS/TS backtick template literal: protect raw template text,
+    # but enter live host expression scanning inside `${ ... }` so
+    # Term `{param}` holes like `` `read\0${{path}}` `` expand cleanly.
+    case is-equal(current, '`')
+      firm scanned, scan-backtick-template-segment(template, add(position, 1), size)
+
+      case scanned.entered-expression
+        template-depths.push(1)
+
+      save position, scanned.next-position
+      turn next
+
+    # Closing `}` inside an active JS/TS `${ ... }` template expression.
+    case
+      and
+        is-equal(current, '}')
+        is-above(template-depths.length, 0)
+
+      firm top-index, subtract(template-depths.length, 1)
+      firm next-depth, subtract(get(template-depths, top-index), 1)
+
+      fork
+        case is-equal(next-depth, 0)
+          template-depths.pop()
+          firm resumed, scan-backtick-template-segment(template, add(position, 1), size)
+
+          case resumed.entered-expression
+            template-depths.push(1)
+
+          save position, resumed.next-position
+          turn next
+        miss
+          save template-depths.{top-index}, next-depth
+          save position, add(position, 1)
+          turn next
+
+    # String-literal and comment-aware scanning: never substitute
+    # `{param}` or `$param` inside host strings or comments.
+    firm skipped, skip-host-literal-or-comment(template, position, size)
+
+    case is-above(skipped, position)
+      save position, skipped
+      turn next
+
+    # Symmetric escaping:
+    # - `\\{` / `\\}` emits a literal `\` and leaves `{` / `}` for normal parsing
+    # - `\{` emits literal `{`
+    # - `\}` emits literal `}`
+    case
+      and
+        is-equal(current, '\\')
+        is-below(add(position, 1), size)
+
+      firm escaped-next, rune-at(template, add(position, 1))
+
+      case
+        and
+          is-equal(escaped-next, '\\')
+          is-below(add(position, 2), size)
+          or
+            is-equal(rune-at(template, add(position, 2)), '{')
+            is-equal(rune-at(template, add(position, 2)), '}')
+
+        case is-above(position, chunk-start)
+          piece-parts.push(substring(template, chunk-start, position))
+
+        piece-parts.push('\\')
+
+        save position, add(position, 2)
+        save chunk-start, position
+
+        turn next
+
+      case is-equal(escaped-next, '{')
+        case is-above(position, chunk-start)
+          piece-parts.push(substring(template, chunk-start, position))
+
+        piece-parts.push('\{')
+
+        save position, add(position, 2)
+        save chunk-start, position
+
+        turn next
+
+      case is-equal(escaped-next, '}')
+        case is-above(position, chunk-start)
+          piece-parts.push(substring(template, chunk-start, position))
+
+        piece-parts.push('\}')
+
+        save position, add(position, 2)
+        save chunk-start, position
+
+        turn next
+
+    case is-equal(current, '{')
+      firm braced-hole, braced-hole-at(template, position, names)
+
+      case is-minimum(braced-hole, 0)
+        case is-above(position, chunk-start)
+          piece-parts.push(substring(template, chunk-start, position))
+
+        pieces.push(join(piece-parts, ''))
+
+        save piece-parts, make list
+
+        holes.push(braced-hole)
+
+        firm previous-uses, get(parameter-uses, braced-hole)
+        save parameter-uses.{braced-hole}, add(previous-uses, 1)
+
+        case not(get(parameter-seen, braced-hole))
+          save parameter-seen.{braced-hole}, true
+
+          parameter-order.push(braced-hole)
+
+        save position, add(position, add(2, rune-count(get(names, braced-hole))))
+        save chunk-start, position
+
+        turn next
+
+      # Non-placeholder host `{` inside an active JS/TS `${ ... }` hole.
+      case is-above(template-depths.length, 0)
+        firm top-index, subtract(template-depths.length, 1)
+        save template-depths.{top-index}, add(get(template-depths, top-index), 1)
+
+    case is-equal(current, '$')
+      firm hole, hole-at(template, position, names)
+
+      case is-minimum(hole, 0)
+        case is-above(position, chunk-start)
+          piece-parts.push(substring(template, chunk-start, position))
+
+        pieces.push(join(piece-parts, ''))
+
+        save piece-parts, make list
+
+        holes.push(hole)
+
+        firm previous-uses, get(parameter-uses, hole)
+        save parameter-uses.{hole}, add(previous-uses, 1)
+
+        case not(get(parameter-seen, hole))
+          save parameter-seen.{hole}, true
+
+          parameter-order.push(hole)
+
+        firm matched, get(names, hole)
+
+        case not(legacy-seen.has(matched))
+          save legacy-seen.{matched}, true
+
+          legacy-dollar-names.push(matched)
+
+        save position, add(position, add(1, rune-count(matched)))
+        save chunk-start, position
+
+        turn next
+
+    save position, add(position, 1)
+
+  case is-above(size, chunk-start)
+    piece-parts.push(substring(template, chunk-start, size))
+
+  pieces.push(join(piece-parts, ''))
+
+  flex hole-delimited, make list
+
+  walk holes
+    take hole
+    take hole-index
+    firm before, get(pieces, hole-index)
+    firm after, get(pieces, add(hole-index, 1))
+
+    hole-delimited.push(is-delimited(before, after, is-equal(hole-index, 0)))
+
+    firm exclusive, is-exclusive-borrow-hole(before, after)
+
+    exclusive-borrow-holes.push(exclusive)
+
+    case or(exclusive, is-mutating-hole(before, after))
+      save mutated-parameters.{hole}, true
+
+  firm self-aliased-parameters
+    find-self-aliased-parameters(names, pieces, holes, exclusive-borrow-holes)
+  firm code-only, strip-host-strings-and-comments(template)
+  firm declared-identifiers, declared-names(code-only)
+
+  walk parameter-names(code-only)
+    take bound
+    declared-identifiers.push(bound)
+
+  flex declared-set, make hash
+
+  walk declared-identifiers
+    take identifier
+    save declared-set.{identifier}, true
+
+  back
+    make parsed-bind-template
+      bind template, template
+      bind parameter-names, names
+      bind pieces, pieces
+      bind holes, holes
+      bind hole-delimited, hole-delimited
+      bind parameter-uses, parameter-uses
+      bind parameter-order, parameter-order
+      bind declared-identifiers, declared-identifiers
+      bind declared-set, declared-set
+      bind legacy-dollar-names, legacy-dollar-names
+      bind mutated-parameters, mutated-parameters
+      bind self-aliased-parameters, self-aliased-parameters
+
+# a bind's text with every hole filled: see render-bind
+task splice-holes, mark private
+  take text, like text
+  take names, like list, like text
+  take givens, like list, like text
+  take env, like text
+  like text
+
+  firm parsed, parse-bind-template(text, names)
+  back splice-parsed-holes(parsed, names, givens, env)
+
+task collect-words-into, mark private
+  take source, like text
+  take target
+    like hash
+      like text
+      like boolean
+
+  walk words-of(source)
+    take word
+    save target.{word}, true
+
+task allocate-hygienic-temp, mark private
+  take parameter-name, like text
+  take taken
+    like hash
+      like text
+      like boolean
+  like text
+
+  firm snake, join(split(parameter-name, '-'), '_')
+  firm base-temp, '__bind_{snake}'
+
+  case not(taken.has(base-temp))
+    save taken.{base-temp}, true
+    back base-temp
+
+  flex suffix, 1
+
+  walk case, true
+    firm candidate, '{base-temp}_{suffix}'
+
+    case not(taken.has(candidate))
+      save taken.{candidate}, true
+      back candidate
+
+    save suffix, add(suffix, 1)
+
+  back base-temp
+
+task splice-parsed-holes, mark private
+  take parsed, like parsed-bind-template
+  take names, like list, like text
+  take givens, like list, like text
+  take env, like text
+  like text
+
+  flex fills, make list
+  flex temps, make list
+  flex temp-values, make list
+  flex taken-names
+    like hash
+      like text
+      like boolean
+    make hash
+  flex taken-initialized, false
+
+  walk names
+    take name
+    take index
+    flex given, get(givens, index)
+    firm repeated
+      and
+        is-above(get(parsed.parameter-uses, index), 1)
+        not(is-plain-value(given))
+
+    fork
+      case
+        and
+          is-present(given)
+          or(repeated, names-any-in-set(given, parsed.declared-set))
+
+        case not(taken-initialized)
+          save taken-initialized, true
+          collect-words-into(parsed.template, taken-names)
+
+          walk givens
+            take arg-text
+            collect-words-into(arg-text, taken-names)
+
+        firm temp, allocate-hygienic-temp(name, taken-names)
+
+        temps.push(temp)
+        temp-values.push(given)
+        fills.push(temp)
+      miss
+        fills.push(given)
+
+  flex output-parts, make list
+
+  output-parts.push(get(parsed.pieces, 0))
+
+  walk parsed.holes
+    take hole
+    take hole-index
+    flex fill, get(fills, hole)
+    firm after, get(parsed.pieces, add(hole-index, 1))
+
+    case and(is-present(fill), not(is-primary(fill)))
+      case not(get(parsed.hole-delimited, hole-index))
+        save fill, '({fill})'
+
+    output-parts.push(fill)
+    output-parts.push(after)
+
+  flex out, join(output-parts, '')
+  flex at, subtract(temps.length, 1)
+
+  walk case, is-minimum(at, 0)
+    save out, bound-once(env, get(temps, at), get(temp-values, at), out)
+    save at, subtract(at, 1)
+
+  back out
+
+task text-matches-at, mark private
+  take source, like text
+  take offset, like number
+  take source-size, like number
+  take target, like text
+  take target-size, like number
+  like boolean
+
+  case is-above(add(offset, target-size), source-size)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, target-size)
+    case is-unequal rune-code-at(source, add(offset, index)), rune-code-at(target, index)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# the parameter whose braced hole `{name}` starts at `{` at
+# `at`, or -1
+task braced-hole-at, mark private
+  take text, like text
+  take at, like number
+  take names, like list, like text
+  like number
+
+  firm text-size, rune-count(text)
+  flex start, add(at, 1)
+
+  walk names
+    take name
+    take index
+    firm size, rune-count(name)
+    firm close-position, add(start, size)
+
+    case
+      and
+        is-below(close-position, text-size)
+        is-equal(rune-code-at(text, close-position), 125)
+        text-matches-at(text, start, text-size, name, size)
+
+      back index
+
+  back -1
+
+# the parameter whose hole starts at the `$` at `at`: the
+# longest name that follows it whole (no name character after
+# it), or -1
+task hole-at, mark private
+  take text, like text
+  take at, like number
+  take names, like list, like text
+  like number
+
+  firm text-size, rune-count(text)
+
+  flex start, add(at, 1)
+  flex best, -1
+  flex best-size, 0
+
+  walk names
+    take name
+    take index
+    firm size, rune-count(name)
+
+    case
+      and
+        is-above(size, best-size)
+        text-matches-at(text, start, text-size, name, size)
+
+      firm after-position, add(start, size)
+      flex whole, true
+
+      case is-below(after-position, text-size)
+        save whole, not(is-name-code(rune-code-at(text, after-position)))
+
+      case whole
+        save best, index
+        save best-size, size
+
+  back best
+
+# a letter, a digit or `_`: a character that would carry a name
+# on past a hole
+task is-name-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 48), is-maximum(code, 57)
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      is-equal(code, 95)
+
+# the words of a text, each a run of letters, digits, `_` and
+# `$`
+task words-of, mark private
+  take text, like text
+  like list, like text
+
+  flex out, make list
+  flex word-start, -1
+  flex at, 0
+  firm size, rune-count(text)
+
+  walk case, is-below(at, size)
+    firm code, rune-code-at(text, at)
+
+    fork
+      case or(is-name-code(code), is-equal(code, 36))
+        case is-below(word-start, 0)
+          save word-start, at
+      miss
+        case is-minimum(word-start, 0)
+          out.push(substring(text, word-start, at))
+
+          save word-start, -1
+
+    save at, add(at, 1)
+
+  case is-minimum(word-start, 0)
+    out.push(substring(text, word-start, size))
+
+  back out
+
+task skip-spaces-forward, mark private
+  take text, like text
+  take start, like number
+  take size, like number
+  like number
+
+  flex position, start
+
+  walk case
+    and
+      is-below(position, size)
+      is-ascii-space-character(rune-at(text, position))
+
+    save position, add(position, 1)
+
+  back position
+
+task is-destructure-keyword, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'mut')
+      is-equal(word, 'ref')
+      is-equal(word, 'Some')
+      is-equal(word, 'Ok')
+      is-equal(word, 'Err')
+      is-equal(word, 'None')
+      is-equal(word, 'in')
+      is-equal(word, 'of')
+      is-equal(word, 'as')
+
+task push-pattern-binders, mark private
+  take out, like list, like text
+  take segment, like text
+
+  walk words-of(segment)
+    take word
+
+    case not(is-destructure-keyword(word))
+      out.push(word)
+
+# the locals a host text declares: `const`/`let`/`var`/`val`
+# (including `let mut` and `{ a, b }` / `[a, b]` / `(a, b)`
+# destructuring), plus `for`, `if let`, `while let`, `match`
+# pattern arms, and `catch (...)` binders
+task declared-names, mark private
+  take text, like text
+  like list, like text
+
+  flex out, make list
+  firm size, rune-count(text)
+  flex position, 0
+
+  walk case, is-below(position, size)
+    firm code, rune-code-at(text, position)
+
+    case is-bind-identifier-start(code)
+      firm word-end, scan-bind-identifier(text, position, size)
+      firm word, substring(text, position, word-end)
+      flex cursor, skip-spaces-forward(text, word-end, size)
+
+      case or(one-of-words(word), is-equal(word, 'for'), is-equal(word, 'catch'))
+        case is-below(cursor, size)
+          firm first, rune-at(text, cursor)
+
+          fork
+            case is-equal(first, '\{')
+              firm closed, balanced-close-at(text, cursor, size, '\{', '\}', 'node')
+
+              case is-above(closed, cursor)
+                push-pattern-binders(out, substring(text, add(cursor, 1), closed))
+            miss
+              fork
+                case is-equal(first, '[')
+                  firm closed, balanced-close-at(text, cursor, size, '[', ']', 'node')
+
+                  case is-above(closed, cursor)
+                    push-pattern-binders(out, substring(text, add(cursor, 1), closed))
+                miss
+                  fork
+                    case is-equal(first, '(')
+                      firm closed, balanced-close-at(text, cursor, size, '(', ')', 'node')
+
+                      case is-above(closed, cursor)
+                        firm inside, substring(text, add(cursor, 1), closed)
+
+                        fork
+                          case is-equal(word, 'catch')
+                            push-pattern-binders(out, inside)
+                          miss
+                            case one-of-words(word)
+                              push-pattern-binders(out, inside)
+                    miss
+                      firm next-end, scan-bind-identifier(text, cursor, size)
+
+                      case is-above(next-end, cursor)
+                        flex bound-word, substring(text, cursor, next-end)
+                        flex after-bound, skip-spaces-forward(text, next-end, size)
+
+                        case is-equal(bound-word, 'mut')
+                          firm mut-end, scan-bind-identifier(text, after-bound, size)
+
+                          case is-above(mut-end, after-bound)
+                            save bound-word, substring(text, after-bound, mut-end)
+                            save after-bound, skip-spaces-forward(text, mut-end, size)
+
+                        fork
+                          case
+                            and
+                              is-below(after-bound, size)
+                              is-equal(rune-at(text, after-bound), '(')
+
+                            firm closed, balanced-close-at(text, after-bound, size, '(', ')', 'rust')
+
+                            case is-above(closed, after-bound)
+                              push-pattern-binders(out, substring(text, add(after-bound, 1), closed))
+                          miss
+                            case not(is-destructure-keyword(bound-word))
+                              out.push(bound-word)
+
+      save position, word-end
+      turn next
+
+    save position, add(position, 1)
+
+  back out
+
+task is-rust-closure-prefix-keyword, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'move')
+      is-equal(word, 'async')
+      is-equal(word, 'return')
+      is-equal(word, 'yield')
+      is-equal(word, 'in')
+      is-equal(word, 'else')
+      is-equal(word, 'match')
+      is-equal(word, 'if')
+      is-equal(word, 'while')
+      is-equal(word, 'for')
+
+# Whether the `|` at `at` can legally start a Rust closure parameter
+# list rather than a bitwise OR operator (`a | b | c`).
+task can-start-rust-closure, mark private
+  take text, like text
+  take at, like number
+  like boolean
+
+  flex cursor, subtract(at, 1)
+
+  walk case
+    and
+      is-minimum(cursor, 0)
+      is-ascii-space-character(rune-at(text, cursor))
+
+    save cursor, subtract(cursor, 1)
+
+  case is-below(cursor, 0)
+    back true
+
+  firm prev, rune-at(text, cursor)
+
+  case or(is-equal(prev, ')'), is-equal(prev, ']'), is-equal(prev, '\}'))
+    back false
+
+  firm prev-code, rune-code-at(text, cursor)
+
+  case is-bind-identifier-part(prev-code)
+    flex start, cursor
+
+    walk case
+      and
+        is-above(start, 0)
+        is-bind-identifier-part(rune-code-at(text, subtract(start, 1)))
+
+      save start, subtract(start, 1)
+
+    firm preceding-word, substring(text, start, add(cursor, 1))
+    back is-rust-closure-prefix-keyword(preceding-word)
+
+  back true
+
+# the names a host text binds as a callback's parameters: `x =>`
+# and `(a, b) =>` (JavaScript), `{ a, b ->` (Kotlin), `{ a in`
+# (Swift) and `|a, b|` (Rust). A type written beside a parameter
+# is read as a name too, which only binds an argument naming it
+# outside the text, never wrongly
+task parameter-names, mark private
+  take text, like text
+  like list, like text
+
+  flex out, make list
+  firm size, rune-count(text)
+  flex at, 0
+
+  walk case, is-below(at, size)
+    firm one, rune-at(text, at)
+    firm two, substring(text, at, add(at, 2))
+
+    case is-equal(two, '=>')
+      push-words(out, arrow-head(text, at))
+
+    case is-equal(two, '->')
+      push-words(out, brace-head(text, at))
+
+    case is-equal(substring(text, at, add(at, 4)), ' in ')
+      push-words(out, brace-head(text, at))
+
+    case
+      and
+        is-equal(one, '|')
+        is-unequal(two, '||')
+        can-start-rust-closure(text, at)
+
+      firm close, index-of(substring(text, add(at, 1)), '|')
+
+      case is-minimum(close, 0)
+        firm inside, substring(text, add(at, 1), add(add(at, 1), close))
+
+        case
+          and
+            is-binder-list(inside)
+            is-unequal(trim-end(trim-start(inside)), '')
+
+          push-words(out, inside)
+
+          save at, add(at, add(close, 1))
+
+    save at, add(at, 1)
+
+  back out
+
+task push-words, mark private
+  take out, like list, like text
+  take segment, like text
+
+  walk words-of(segment)
+    take word
+    out.push(word)
+
+# what stands before the `=>` at `at`: the parenthesized list,
+# or the one name
+task arrow-head, mark private
+  take text, like text
+  take at, like number
+  like text
+
+  flex end, subtract(at, 1)
+
+  walk case, is-minimum(end, 0)
+    case is-unequal(rune-at(text, end), ' ')
+      halt
+
+    save end, subtract(end, 1)
+
+  case is-below(end, 0)
+    back ''
+
+  case is-equal(rune-at(text, end), ')')
+    flex depth, 0
+    flex start, end
+
+    walk case, is-minimum(start, 0)
+      firm c, rune-at(text, start)
+
+      case is-equal(c, ')')
+        save depth, add(depth, 1)
+
+      case is-equal(c, '(')
+        save depth, subtract(depth, 1)
+
+        case is-equal(depth, 0)
+          back substring(text, add(start, 1), end)
+
+      save start, subtract(start, 1)
+
+    back ''
+
+  flex start, end
+
+  walk case, is-minimum(start, 0)
+    case not(is-name-code(rune-code-at(text, start)))
+      halt
+
+    save start, subtract(start, 1)
+
+  back substring(text, add(start, 1), add(end, 1))
+
+# what stands between the nearest `{` before `at` and `at`, when
+# it is a list of parameters (Kotlin's `{ a, b ->`, Swift's
+# `{ (a: Int) in`), else nothing
+task brace-head, mark private
+  take text, like text
+  take at, like number
+  like text
+
+  flex start, subtract(at, 1)
+
+  walk case, is-minimum(start, 0)
+    case is-equal(rune-at(text, start), '\{')
+      firm inside, substring(text, add(start, 1), at)
+
+      case is-binder-list(inside)
+        back inside
+
+      back ''
+
+    save start, subtract(start, 1)
+
+  back ''
+
+# names, spaces, commas, colons, parentheses and `&`: what a
+# parameter list holds
+task is-binder-list, mark private
+  take text, like text
+  like boolean
+
+  flex at, 0
+  firm size, rune-count(text)
+
+  walk case, is-below(at, size)
+    firm code, rune-code-at(text, at)
+
+    case
+      not
+        or
+          is-name-code(code)
+          is-equal(code, 32)
+          is-equal(code, 44)
+          is-equal(code, 58)
+          is-equal(code, 40)
+          is-equal(code, 41)
+          is-equal(code, 38)
+
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+task one-of-words, mark private
+  take word, like text
+  like boolean
+
+  back
+    or
+      is-equal(word, 'const')
+      is-equal(word, 'let')
+      is-equal(word, 'var')
+      is-equal(word, 'val')
+
+# Whether an argument names any identifier in `declared-set` as
+# a whole word.
+task names-any-in-set, mark private
+  take given, like text
+  take declared-set
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  case is-equal(keys(declared-set).length, 0)
+    back false
+
+  firm size, rune-count(given)
+
+  flex position, 0
+  flex word-start, -1
+
+  walk case, is-below(position, size)
+    firm code, rune-code-at(given, position)
+
+    fork
+      case or(is-name-code(code), is-equal(code, 36))
+        case is-below(word-start, 0)
+          save word-start, position
+      miss
+        case is-minimum(word-start, 0)
+          case declared-set.has(substring(given, word-start, position))
+            back true
+
+          save word-start, -1
+
+    save position, add(position, 1)
+
+  case is-minimum(word-start, 0)
+    back declared-set.has(substring(given, word-start, size))
+
+  back false
+
+# A bare identifier or plain numeric literal: read the same
+# however often the text reads it. Member chains (`a.b.c`) are
+# excluded because they can invoke side-effectful getters or
+# trigger Rust move errors on non-Copy fields.
+task is-plain-value, mark private
+  take text, like text
+  like boolean
+
+  firm size, rune-count(text)
+
+  case is-equal(size, 0)
+    back false
+
+  firm first-code, rune-code-at(text, 0)
+
+  # Plain numeric literal (`123` or `12.34`)
+  case is-ascii-digit-code(first-code)
+    flex dots, 0
+    flex at, 0
+
+    walk case, is-below(at, size)
+      firm code, rune-code-at(text, at)
+
+      fork
+        case is-equal(code, 46)
+          save dots, add(dots, 1)
+
+          case or(is-above(dots, 1), is-equal(add(at, 1), size))
+            back false
+        miss
+          case not(is-ascii-digit-code(code))
+            back false
+
+      save at, add(at, 1)
+
+    back true
+
+  # Bare identifier (`foo`, `_x`, `$tmp`)
+  case not(is-bind-identifier-start(first-code))
+    back false
+
+  flex at, 1
+
+  walk case, is-below(at, size)
+    case not(is-bind-identifier-part(rune-code-at(text, at)))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+# whether a hole stands where any expression fits whole: after
+# an opening delimiter, a comma or a semicolon (or at the start
+# of the text) and before a closing one, a comma or a semicolon
+# (or at its end). A hole right after another hole is not
+task is-delimited, mark private
+  take before, like text
+  take after, like text
+  take first, like boolean
+  like boolean
+
+  firm left, trim-end(before)
+  firm right, trim-start(after)
+  flex opens, false
+
+  fork
+    case is-absent(left)
+      save opens, first
+    miss
+      firm last, rune-at(left, subtract(rune-count(left), 1))
+      save opens
+        or
+          is-equal(last, '(')
+          is-equal(last, '[')
+          is-equal(last, '\{')
+          is-equal(last, ',')
+          is-equal(last, ';')
+
+  flex closes, true
+
+  case is-present(right)
+    flex next, rune-at(right, 0)
+    save closes
+      or
+        is-equal(next, ')')
+        is-equal(next, ']')
+        is-equal(next, '\}')
+        is-equal(next, ',')
+        is-equal(next, ';')
+
+  back and(opens, closes)
+
+task contains-code-keyword, mark private
+  take source, like text
+  take keyword, like text
+  like boolean
+
+  firm code-only, strip-host-strings-and-comments(source)
+
+  walk words-of(code-only)
+    take word
+
+    case is-equal(word, keyword)
+      back true
+
+  back false
+
+# the text with `temp` bound once to `value` around it, as each
+# backend writes a let in an expression
+task bound-once, mark private
+  take env, like text
+  take temp, like text
+  take value, like text
+  take body, like text
+  like text
+
+  case is-equal(env, 'rust')
+    back '(\{ let {temp} = {value}; {body} \})'
+
+  case is-equal(env, 'swift')
+    firm has-await, contains-code-keyword(body, 'await')
+    firm has-try, contains-code-keyword(body, 'try')
+
+    case and(has-await, has-try)
+      back '(try await \{ ({temp}) async throws in {body} \}({value}))'
+    case has-await
+      back '(await \{ ({temp}) async in {body} \}({value}))'
+    case has-try
+      back '(try \{ ({temp}) throws in {body} \}({value}))'
+
+    back '(\{ ({temp}) in {body} \}({value}))'
+
+  case is-equal(env, 'kotlin')
+    back '(({value}).let \{ {temp} -> {body} \})'
+
+  case contains-code-keyword(body, 'await')
+    back '(await (async ({temp}) => {body})({value}))'
+
+  back '(({temp}) => {body})({value})'
+
+# the distinct imports every bind in the program needs for one
+# environment, in first-seen order. A backend emits these
+# alongside its native-dock imports (e.g. swift
+# `import Foundation` for `Foundation.pow`)
+task bind-imports
+  take binds
+    like hash
+      like text
+      like statement
+  take env, like text
+  like list, like bind-import
+
+  flex seen, make hash
+  flex out, make list
+
+  walk keys(binds)
+    take name
+
+    sift bind-target-of(binds.get(name), env)
+      case some
+        take target
+
+        walk target.imports
+          take need
+          firm key, '{need.module}|{need.alias}'
+          case seen.has(key)
+            turn next
+
+          save seen.{key}, true
+
+          out.push(need)
+
+      case none
+        firm nothing, 0
+
+  back out
+
+# Render a `bind-import` for one target environment, honoring
+# `entry.alias` when present.
+task format-bind-import
+  take entry, like bind-import
+  take environment, like text
+  like text
+
+  firm alias-name, trim-end(trim-start(entry.alias))
+
+  case is-equal(environment, 'rust')
+    case is-present(alias-name)
+      back 'use {entry.module} as {alias-name};'
+    back 'use {entry.module};'
+
+  case is-equal(environment, 'kotlin')
+    case is-present(alias-name)
+      back 'import {entry.module} as {alias-name}'
+    back 'import {entry.module}'
+
+  case is-equal(environment, 'swift')
+    back 'import {entry.module}'
+
+  case is-present(alias-name)
+    back 'import * as {alias-name} from "{entry.module}";'
+
+  back 'import "{entry.module}";'
+
+# The gap a backend emits when a called bind has no target for
+# the environment it is emitting: an undefined sentinel
+# identifier, so the generated source fails to compile loudly (a
+# stdlib author forgot a backend) rather than silently calling a
+# nonexistent function. The name carries the greppable
+# SEED_UNSUPPORTED tag and the bind it came from, every UTF-16
+# unit but an ASCII letter or digit an underscore, as the
+# original's `/[^A-Za-z0-9]/g` replaced them. Text here is
+# indexed by code point
+task bind-gap
+  take name, like text
+  like text
+
+  # by code point, a character past U+FFFF being two UTF-16
+  # units and so two underscores
+  flex kept, make list
+  firm chars, split(name, '')
+
+  walk chars
+    take char
+
+    fork
+      case is-word-char(char)
+        kept.push(char)
+      miss
+        kept.push('_')
+
+        case is-above(rune-code-at(char, 0), 65535)
+          kept.push('_')
+
+  back 'SEED_UNSUPPORTED_BIND_{join(kept, '')}'
+
+task is-word-char, mark private
+  take character, like text
+  like boolean
+
+  case is-unequal(rune-count(character), 1)
+    back false
+
+  firm code, rune-code-at(character, 0)
+
+  back
+    or
+      and is-minimum(code, 48), is-maximum(code, 57)
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+
+# ---- Copy-on-mutation and borrow-aliasing guards for native binds ----
+
+task ends-with-prefix-keyword, mark private
+  take before, like text
+  take keyword, like text
+  like boolean
+
+  firm left, trim-end(before)
+
+  case is-equal(rune-count(left), rune-count(before))
+    back false
+  case not(ends-with(left, keyword))
+    back false
+
+  firm left-size, rune-count(left)
+  firm keyword-size, rune-count(keyword)
+
+  case is-equal(left-size, keyword-size)
+    back true
+
+  firm previous-code, rune-code-at(left, subtract(left-size, add(keyword-size, 1)))
+  back not(is-name-code(previous-code))
+
+task method-call-after-hole, mark private
+  take after, like text
+  like text
+
+  firm right, trim-start(after)
+  firm size, rune-count(right)
+
+  case is-below(size, 2)
+    back ''
+
+  flex cursor, 0
+  firm first, rune-at(right, 0)
+
+  fork
+    case is-equal(first, '.')
+      save cursor, 1
+    miss
+      fork
+        case
+          and
+            or(is-equal(first, '?'), is-equal(first, '!'))
+            is-below(1, size)
+            is-equal(rune-at(right, 1), '.')
+
+          save cursor, 2
+        miss
+          back ''
+
+  firm method-end, scan-bind-identifier(right, cursor, size)
+
+  case is-below(method-end, 0)
+    back ''
+
+  flex skip, method-end
+
+  walk case
+    and
+      is-below(skip, size)
+      is-ascii-space-character(rune-at(right, skip))
+
+    save skip, add(skip, 1)
+
+  case
+    and
+      is-below(skip, size)
+      is-equal(rune-at(right, skip), '(')
+
+    back substring(right, cursor, method-end)
+
+  back ''
+
+task is-assignment-after-hole, mark private
+  take after, like text
+  like boolean
+
+  firm right, trim-start(after)
+  firm size, rune-count(right)
+  flex cursor, 0
+
+  walk case, is-below(cursor, size)
+    firm current, rune-at(right, cursor)
+
+    case is-equal(current, '.')
+      firm next-end, scan-bind-identifier(right, add(cursor, 1), size)
+
+      case is-above(next-end, 0)
+        save cursor, next-end
+        turn next
+
+      halt
+
+    case is-equal(current, '[')
+      firm closed, balanced-close-at(right, cursor, size, '[', ']', 'node')
+
+      case is-minimum(closed, 0)
+        save cursor, add(closed, 1)
+        turn next
+
+      halt
+
+    halt
+
+  walk case
+    and
+      is-below(cursor, size)
+      is-ascii-space-character(rune-at(right, cursor))
+
+    save cursor, add(cursor, 1)
+
+  case is-minimum(cursor, size)
+    back false
+
+  firm operator, rune-at(right, cursor)
+
+  case is-equal(operator, '=')
+    case is-minimum(add(cursor, 1), size)
+      back true
+
+    firm follow, rune-at(right, add(cursor, 1))
+
+    back
+      and
+        is-unequal(follow, '=')
+        is-unequal(follow, '>')
+
+  case
+    and
+      is-below(add(cursor, 1), size)
+      and
+        is-equal(rune-at(right, add(cursor, 1)), '=')
+        or
+          is-equal(operator, '+')
+          is-equal(operator, '-')
+          is-equal(operator, '*')
+          is-equal(operator, '/')
+          is-equal(operator, '|')
+          is-equal(operator, '&')
+          is-equal(operator, '^')
+
+    back true
+
+  back false
+
+task is-exclusive-borrow-hole, mark private
+  take before, like text
+  take after, like text
+  like boolean
+
+  case
+    or
+      ends-with-prefix-keyword(before, '&mut')
+      ends-with-prefix-keyword(before, 'inout')
+
+    back true
+
+  firm method-name, method-call-after-hole(after)
+  back is-equal(method-name, 'borrow_mut')
+
+task is-mutating-hole, mark private
+  take before, like text
+  take after, like text
+  like boolean
+
+  case is-exclusive-borrow-hole(before, after)
+    back true
+
+  firm method-name, method-call-after-hole(after)
+
+  case
+    and
+      is-present(method-name)
+      mutating-method-set.has(method-name)
+
+    back true
+
+  back is-assignment-after-hole(after)
+
+# Detect parameters that are both exclusively borrowed (`&mut` /
+# `.borrow_mut(`) and referenced again within the same
+# semicolon-delimited expression.
+task find-self-aliased-parameters, mark private
+  take names, like list, like text
+  take pieces, like list, like text
+  take holes, like list, like number
+  take exclusive-borrow-holes, like list, like boolean
+  like list, like text
+
+  flex out, make list
+  flex seen, make hash
+  firm hole-count, holes.length
+  flex left-index, 0
+
+  walk case, is-below(left-index, hole-count)
+    firm parameter-index, get(holes, left-index)
+    firm parameter-name, get(names, parameter-index)
+
+    case not(seen.has(parameter-name))
+      firm left-exclusive, get(exclusive-borrow-holes, left-index)
+      flex separated, false
+      flex right-index, add(left-index, 1)
+
+      walk case, is-below(right-index, hole-count)
+        firm separator-piece, get(pieces, right-index)
+
+        case is-minimum(index-of(separator-piece, ';'), 0)
+          save separated, true
+
+        case separated
+          halt
+
+        case is-equal(get(holes, right-index), parameter-index)
+          firm right-exclusive, get(exclusive-borrow-holes, right-index)
+
+          case or(left-exclusive, right-exclusive)
+            save seen.{parameter-name}, true
+
+            out.push(parameter-name)
+
+            halt
+
+        save right-index, add(right-index, 1)
+
+    save left-index, add(left-index, 1)
+
+  back out
+
+# Return one boolean per parameter indicating whether `template`
+# mutates or exclusively borrows that parameter in place.
+task bind-mutated-parameters
+  take template, like text
+  take names, like list, like text
+  like list, like boolean
+
+  back parse-bind-template(template, names).mutated-parameters
+
+# Return declared parameter names whose occurrences inside
+# `template` create a simultaneous exclusive-borrow self-alias.
+task bind-template-self-alias-parameters
+  take template, like text
+  take names, like list, like text
+  like list, like text
+
+  back parse-bind-template(template, names).self-aliased-parameters
+
+task base-variable-of, mark private
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case variable
+      back make some, name
+    case member
+      back base-variable-of(target)
+    miss back make none
+
+task expression-references-variable, mark private
+  take node, like expression
+  take target-name, like text
+  take shadowed
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift node
+    case variable
+      back
+        and
+          is-equal(name, target-name)
+          not(shadowed.has(target-name))
+
+    case call
+      case expression-references-variable(callee, target-name, shadowed)
+        back true
+
+      walk args
+        take argument
+
+        case expression-references-variable(argument, target-name, shadowed)
+          back true
+
+      back false
+
+    case binary
+      back
+        or
+          expression-references-variable(left, target-name, shadowed)
+          expression-references-variable(right, target-name, shadowed)
+    case unary
+      back expression-references-variable(operand, target-name, shadowed)
+
+    case array
+      walk items
+        take item
+
+        case expression-references-variable(item, target-name, shadowed)
+          back true
+
+      back false
+
+    case map
+      walk entries
+        take entry
+
+        case
+          or
+            expression-references-variable(entry.key, target-name, shadowed)
+            expression-references-variable(entry.value, target-name, shadowed)
+
+          back true
+
+      back false
+
+    case record
+      walk fields
+        take field
+
+        case expression-references-variable(field.value, target-name, shadowed)
+          back true
+
+      back false
+
+    case member
+      case expression-references-variable(target, target-name, shadowed)
+        back true
+
+      sift index
+        case some
+          take dynamic-index
+          back expression-references-variable(dynamic-index, target-name, shadowed)
+        case none
+          back false
+
+    case await
+      back expression-references-variable(expr, target-name, shadowed)
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            case expression-references-variable(inner, target-name, shadowed)
+              back true
+          miss firm nothing, 0
+
+      back false
+
+    case closure
+      flex inner-shadowed, make hash
+
+      walk keys(shadowed)
+        take key
+        save inner-shadowed.{key}, true
+
+      walk params
+        take parameter
+        save inner-shadowed.{parameter.name}, true
+
+      back block-references-variable(body, target-name, inner-shadowed)
+
+    case conditional
+      walk branches
+        take branch
+
+        case
+          or
+            expression-references-variable(branch.cond, target-name, shadowed)
+            expression-references-variable(branch.value, target-name, shadowed)
+
+          back true
+
+      sift otherwise
+        case some
+          take other
+          back expression-references-variable(other, target-name, shadowed)
+        case none
+          back false
+
+    miss back false
+
+task block-references-variable, mark private
+  take body, like list, like statement
+  take target-name, like text
+  take shadowed
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  flex current-shadowed, make hash
+
+  walk keys(shadowed)
+    take key
+    save current-shadowed.{key}, true
+
+  walk body
+    take one
+
+    sift one
+      case let
+        case expression-references-variable(init, target-name, current-shadowed)
+          back true
+
+        save current-shadowed.{name}, true
+
+      case assign
+        case
+          or
+            expression-references-variable(target, target-name, current-shadowed)
+            expression-references-variable(value, target-name, current-shadowed)
+
+          back true
+
+      case expression
+        case expression-references-variable(expr, target-name, current-shadowed)
+          back true
+
+      case if
+        walk branches
+          take branch
+
+          case
+            or
+              expression-references-variable(branch.cond, target-name, current-shadowed)
+              block-references-variable(branch.body, target-name, current-shadowed)
+
+            back true
+
+        sift otherwise
+          case some
+            take other
+
+            case block-references-variable(other, target-name, current-shadowed)
+              back true
+          case none
+            firm nothing, 0
+
+      case while
+        case
+          or
+            expression-references-variable(cond, target-name, current-shadowed)
+            block-references-variable(body, target-name, current-shadowed)
+
+          back true
+
+      case match
+        case expression-references-variable(subject, target-name, current-shadowed)
+          back true
+
+        walk cases
+          take arm
+
+          case block-references-variable(arm.body, target-name, current-shadowed)
+            back true
+
+        sift otherwise
+          case some
+            take other
+
+            case block-references-variable(other, target-name, current-shadowed)
+              back true
+          case none
+            firm nothing, 0
+
+      case for-each
+        case expression-references-variable(iterable, target-name, current-shadowed)
+          back true
+
+        flex loop-shadowed, make hash
+
+        walk keys(current-shadowed)
+          take key
+          save loop-shadowed.{key}, true
+
+        save loop-shadowed.{item}, true
+
+        case is-present(index)
+          save loop-shadowed.{index}, true
+
+        case block-references-variable(body, target-name, loop-shadowed)
+          back true
+
+      case return
+        sift value
+          case some
+            take inner
+
+            case expression-references-variable(inner, target-name, current-shadowed)
+              back true
+          case none
+            firm nothing, 0
+
+      case throw
+        case expression-references-variable(value, target-name, current-shadowed)
+          back true
+      case hold
+        case expression-references-variable(expr, target-name, current-shadowed)
+          back true
+      case function
+        case block-references-variable(body, target-name, current-shadowed)
+          back true
+      miss firm nothing, 0
+
+  back false
+
+task expression-has-closure-capturing, mark private
+  take node, like expression
+  take target-name, like text
+  like boolean
+
+  sift node
+    case closure
+      flex shadowed, make hash
+
+      walk params
+        take parameter
+        save shadowed.{parameter.name}, true
+
+      back block-references-variable(body, target-name, shadowed)
+
+    case call
+      case expression-has-closure-capturing(callee, target-name)
+        back true
+
+      walk args
+        take argument
+
+        case expression-has-closure-capturing(argument, target-name)
+          back true
+
+      back false
+
+    case array
+      walk items
+        take item
+
+        case expression-has-closure-capturing(item, target-name)
+          back true
+
+      back false
+
+    case record
+      walk fields
+        take field
+
+        case expression-has-closure-capturing(field.value, target-name)
+          back true
+
+      back false
+
+    miss back false
+
+form borrow-alias-context, mark shared
+  link binds
+    like hash
+      like text
+      like statement
+  link environment, like text
+  link file, like text
+  link errors, like list, like diagnostic
+
+task borrow-alias-diagnostic, mark private
+  take file, like text
+  take where, like span
+  take message, like text
+  take hint, like text
+  like diagnostic
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+  firm kind, make effect-error
+
+  back diagnose(kind, input)
+
+task check-bind-call-aliasing, mark private
+  take context, like borrow-alias-context
+  take bind-name, like text
+  take arguments, like list, like expression
+  take where, like span
+
+  case not(context.binds.has(bind-name))
+    back
+
+  firm declaration, context.binds.get(bind-name)
+
+  sift bind-target-of(declaration, context.environment)
+    case some
+      take target
+
+      sift declaration
+        case
+          bind
+          flex names, make list
+          walk params
+            take parameter
+            names.push(parameter.name)
+
+          firm parsed, parse-bind-template(target.expression, names)
+          flex any-mutated, false
+
+          walk parsed.mutated-parameters
+            take mutated-flag
+
+            case mutated-flag
+              save any-mutated, true
+
+              halt
+
+          case not(any-mutated)
+            back
+
+          flex base-names, make list
+
+          walk arguments
+            take argument
+
+            sift base-variable-of(argument)
+              case some
+                take base-name
+                base-names.push(base-name)
+              case none
+                base-names.push('')
+
+          flex owner, context.file
+
+          sift where.file
+            case some
+              take written
+              save owner, written
+            case none
+              firm nothing, 0
+
+          firm count, arguments.length
+          flex left-index, 0
+
+          walk case, is-below(left-index, count)
+            firm left-base, get(base-names, left-index)
+            firm left-mutated
+              and
+                is-below(left-index, parsed.mutated-parameters.length)
+                get(parsed.mutated-parameters, left-index)
+            flex right-index, add(left-index, 1)
+
+            walk case, is-below(right-index, count)
+              firm right-base, get(base-names, right-index)
+              firm right-mutated
+                and
+                  is-below(right-index, parsed.mutated-parameters.length)
+                  get(parsed.mutated-parameters, right-index)
+
+              case
+                and
+                  is-present(left-base)
+                  is-equal(left-base, right-base)
+                  or(left-mutated, right-mutated)
+
+                firm first-parameter, get(names, left-index)
+                firm second-parameter, get(names, right-index)
+                firm message
+                  'aliased mutable borrow of `{left-base}` in call to bind `{bind-name}`: parameter `{first-parameter}` and parameter `{second-parameter}` share the same base binding'
+                firm hint
+                  'copy or separate `{left-base}` before passing it alongside a mutated bind parameter'
+
+                context.errors.push
+                  borrow-alias-diagnostic(owner, where, message, hint)
+
+              save right-index, add(right-index, 1)
+
+            case and(left-mutated, is-present(left-base))
+              flex other-index, 0
+
+              walk case, is-below(other-index, count)
+                case is-unequal(other-index, left-index)
+                  case
+                    expression-has-closure-capturing get(arguments, other-index)
+                      left-base
+
+                    firm mutated-parameter, get(names, left-index)
+                    flex closure-parameter, ''
+
+                    case is-below(other-index, names.length)
+                      save closure-parameter, get(names, other-index)
+
+                    firm message
+                      'aliased mutable borrow of `{left-base}` in call to bind `{bind-name}`: mutated parameter `{mutated-parameter}` is also captured by closure argument `{closure-parameter}`'
+                    firm hint
+                      'snapshot the needed value from `{left-base}` before calling `{bind-name}`'
+
+                    context.errors.push
+                      borrow-alias-diagnostic(owner, where, message, hint)
+
+                save other-index, add(other-index, 1)
+
+            save left-index, add(left-index, 1)
+
+        miss firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+task check-aliasing-in-expression, mark private
+  take context, like borrow-alias-context
+  take node, like expression
+
+  sift node
+    case call
+      sift callee
+        case variable
+          check-bind-call-aliasing(context, name, args, span)
+        miss firm nothing, 0
+
+      check-aliasing-in-expression(context, callee)
+
+      walk args
+        take argument
+        check-aliasing-in-expression(context, argument)
+
+    case binary
+      check-aliasing-in-expression(context, left)
+      check-aliasing-in-expression(context, right)
+    case unary
+      check-aliasing-in-expression(context, operand)
+    case array
+      walk items
+        take item
+        check-aliasing-in-expression(context, item)
+    case map
+      walk entries
+        take entry
+        check-aliasing-in-expression(context, entry.key)
+        check-aliasing-in-expression(context, entry.value)
+    case record
+      walk fields
+        take field
+        check-aliasing-in-expression(context, field.value)
+
+    case member
+      check-aliasing-in-expression(context, target)
+
+      sift index
+        case some
+          take dynamic-index
+          check-aliasing-in-expression(context, dynamic-index)
+        case none
+          firm nothing, 0
+
+    case await
+      check-aliasing-in-expression(context, expr)
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            check-aliasing-in-expression(context, inner)
+          miss firm nothing, 0
+
+    case closure
+      check-aliasing-in-block(context, body)
+
+    case conditional
+      walk branches
+        take branch
+        check-aliasing-in-expression(context, branch.cond)
+        check-aliasing-in-expression(context, branch.value)
+
+      sift otherwise
+        case some
+          take other
+          check-aliasing-in-expression(context, other)
+        case none
+          firm nothing, 0
+
+    miss firm nothing, 0
+
+task check-aliasing-in-block, mark private
+  take context, like borrow-alias-context
+  take body, like list, like statement
+
+  walk body
+    take one
+    check-aliasing-in-statement(context, one)
+
+task check-aliasing-in-statement, mark private
+  take context, like borrow-alias-context
+  take node, like statement
+
+  sift node
+    case let
+      check-aliasing-in-expression(context, init)
+    case assign
+      check-aliasing-in-expression(context, target)
+      check-aliasing-in-expression(context, value)
+    case expression
+      check-aliasing-in-expression(context, expr)
+
+    case if
+      walk branches
+        take branch
+        check-aliasing-in-expression(context, branch.cond)
+        check-aliasing-in-block(context, branch.body)
+
+      sift otherwise
+        case some
+          take other
+          check-aliasing-in-block(context, other)
+        case none
+          firm nothing, 0
+
+    case while
+      check-aliasing-in-expression(context, cond)
+      check-aliasing-in-block(context, body)
+
+    case match
+      check-aliasing-in-expression(context, subject)
+
+      walk cases
+        take arm
+        check-aliasing-in-block(context, arm.body)
+
+      sift otherwise
+        case some
+          take other
+          check-aliasing-in-block(context, other)
+        case none
+          firm nothing, 0
+
+    case for-each
+      check-aliasing-in-expression(context, iterable)
+      check-aliasing-in-block(context, body)
+
+    case return
+      sift value
+        case some
+          take inner
+          check-aliasing-in-expression(context, inner)
+        case none
+          firm nothing, 0
+
+    case throw
+      check-aliasing-in-expression(context, value)
+    case hold
+      check-aliasing-in-expression(context, expr)
+    case function
+      check-aliasing-in-block(context, body)
+    miss firm nothing, 0
+
+# Check `program` for unsafe copy-on-mutation and
+# exclusive-borrow aliasing across native `bind` templates and
+# call sites owned by `file` for `environment`.
+task check-bind-borrow-aliasing
+  take program, like list, like statement
+  take file, like text
+  take environment, like text
+  like list, like diagnostic
+
+  firm binds, collect-binds(program)
+  flex errors, make list
+  firm context
+    make borrow-alias-context
+      bind binds, binds
+      bind environment, environment
+      bind file, file
+      bind errors, errors
+
+  walk program
+    take one
+    firm where, statement-span(one)
+    flex owner, file
+    flex mine, true
+
+    sift where.file
+      case some
+        take written
+        save owner, written
+
+        case
+          and
+            is-present(file)
+            is-unequal(written, file)
+
+          save mine, false
+
+      case none
+        firm nothing, 0
+
+    case not(mine)
+      turn next
+
+    sift one
+      case
+        bind
+        sift bind-target-of(one, environment)
+          case some
+            take target
+            flex names, make list
+            walk params
+              take parameter
+              names.push(parameter.name)
+
+            firm parsed, parse-bind-template(target.expression, names)
+
+            case is-above(parsed.self-aliased-parameters.length, 0)
+              firm listed, join(parsed.self-aliased-parameters, ', ')
+              firm message
+                'self-aliased exclusive borrow of parameter `{listed}` in `bind {name}` (`case {environment}`)'
+              firm hint
+                'evaluate read accesses into a temporary before acquiring an exclusive mutable borrow'
+
+              context.errors.push
+                borrow-alias-diagnostic(owner, where, message, hint)
+
+          case none
+            firm nothing, 0
+
+      miss check-aliasing-in-statement(context, one)
+
+  back context.errors
+
+# ---- Tier 1 Closed MIR Intrinsics Pilot ----
+# Closed set of `@term/base` scalar, bitwise, and atomic
+# primitives that lower directly in MIR/backends without raw
+# `role <lang>` text splicing. Any deck outside `@term/base` is
+# rejected fail-closed by `lookup-mir-intrinsic`.
+form mir-intrinsic-specification
+  link symbol, like text
+  link opcode, like text
+  link category, like text
+  link arity, like number
+  link pure, like boolean
+  link deterministic, like boolean
+  link thread-safe, like boolean
+  link floating-point-sensitive, like boolean
+
+task make-intrinsic-specification, mark private
+  take symbol, like text
+  take opcode, like text
+  take category, like text
+  take arity, like number
+  take pure, like boolean
+  take deterministic, like boolean
+  take thread-safe, like boolean
+  like mir-intrinsic-specification
+
+  back
+    make mir-intrinsic-specification
+      bind symbol, symbol
+      bind opcode, opcode
+      bind category, category
+      bind arity, arity
+      bind pure, pure
+      bind deterministic, deterministic
+      bind thread-safe, thread-safe
+      bind floating-point-sensitive, false
+
+# Canonical closed table of Tier 1 `@term/base` scalar, bitwise,
+# and atomic MIR intrinsics.
+task closed-mir-intrinsics
+  like list, like mir-intrinsic-specification
+
+  flex entries, make list
+
+  # Scalar arithmetic primitives
+  entries.push(make-intrinsic-specification('add', 'int64.add', 'scalar', 2, true, true, true))
+  entries.push(make-intrinsic-specification('subtract', 'int64.subtract', 'scalar', 2, true, true, true))
+  entries.push(make-intrinsic-specification('multiply', 'int64.multiply', 'scalar', 2, true, true, true))
+  entries.push(make-intrinsic-specification('divide', 'int64.divide', 'scalar', 2, false, true, true))
+  entries.push(make-intrinsic-specification('remainder', 'int64.remainder', 'scalar', 2, false, true, true))
+
+  # Bitwise primitives
+  entries.push(make-intrinsic-specification('bit-and', 'int64.bit-and', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('bit-or', 'int64.bit-or', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('bit-xor', 'int64.bit-xor', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('bit-exclusive-or', 'int64.bit-xor', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('bit-not', 'int64.bit-not', 'bitwise', 1, true, true, true))
+  entries.push(make-intrinsic-specification('shift-left', 'int64.shift-left', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('bit-shift-left', 'int64.shift-left', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('shift-right', 'int64.shift-right', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('bit-shift-right', 'int64.shift-right', 'bitwise', 2, true, true, true))
+  entries.push(make-intrinsic-specification('bit-shift-right-unsigned', 'int64.shift-right-unsigned', 'bitwise', 2, true, true, true))
+
+  # Atomic primitives
+  entries.push(make-intrinsic-specification('atomic-load', 'atomic.load', 'atomic', 1, false, false, true))
+  entries.push(make-intrinsic-specification('atomic-store', 'atomic.store', 'atomic', 2, false, false, true))
+  entries.push(make-intrinsic-specification('atomic-add', 'atomic.fetch-add', 'atomic', 2, false, false, true))
+  entries.push(make-intrinsic-specification('atomic-compare-exchange', 'atomic.compare-exchange', 'atomic', 3, false, false, true))
+
+  back entries
+
+task strip-intrinsic-suffix, mark private
+  take symbol, like text
+  like text
+
+  firm split-position, index-of(symbol, '__')
+
+  case is-above(split-position, 0)
+    back substring(symbol, 0, split-position)
+
+  back symbol
+
+# Look up a Tier 1 MIR intrinsic by `(symbol, origin-deck)`.
+# Fail-closed: returns `none` whenever `origin-deck` is not
+# `'@term/base'` or `symbol` is outside the closed table.
+task lookup-mir-intrinsic
+  take symbol, like text
+  take origin-deck, like text
+  like maybe, like mir-intrinsic-specification
+
+  case
+    not
+      or
+        is-equal(origin-deck, '@fate/base')
+        is-equal(origin-deck, '@term/base')
+
+    back make none
+
+  firm base-symbol, strip-intrinsic-suffix(symbol)
+
+  walk closed-mir-intrinsics()
+    take specification
+
+    case is-equal(specification.symbol, base-symbol)
+      back make some, specification
+
+  back make none
+
+# Look up a Tier 1 MIR intrinsic by canonical opcode name
+# (e.g. `'int64.bit-and'`, `'atomic.load'`). Unknown opcodes
+# fail closed with `none`.
+task lookup-mir-intrinsic-by-opcode
+  take opcode, like text
+  like maybe, like mir-intrinsic-specification
+
+  walk closed-mir-intrinsics()
+    take specification
+
+    case is-equal(specification.opcode, opcode)
+      back make some, specification
+
+  back make none
+
+task wrap-intrinsic-operand, mark private
+  take rendered, like text
+  like text
+
+  case or(is-absent(rendered), is-primary(rendered))
+    back rendered
+
+  back '({rendered})'
+
+# Lower a closed Tier 1 MIR intrinsic directly into target
+# backend syntax (`node`, `browser`, `rust`, `swift`, `kotlin`)
+# without raw `role <lang>` text splicing.
+task render-mir-intrinsic
+  take specification, like mir-intrinsic-specification
+  take environment, like text
+  take arguments, like list, like text
+  like maybe, like text
+
+  case is-unequal(arguments.length, specification.arity)
+    back make none
+
+  firm opcode, specification.opcode
+
+  case is-equal(specification.arity, 1)
+    firm first, wrap-intrinsic-operand(get(arguments, 0))
+
+    case is-equal(opcode, 'int64.bit-not')
+      case is-equal(environment, 'rust')
+        back make some, '(!{first})'
+      case is-equal(environment, 'kotlin')
+        back make some, '({first}.inv())'
+      back make some, '(~{first})'
+
+    case is-equal(opcode, 'atomic.load')
+      case is-equal(environment, 'rust')
+        back make some, '{first}.load(std::sync::atomic::Ordering::SeqCst)'
+      case is-equal(environment, 'kotlin')
+        back make some, '{first}.get()'
+      case is-equal(environment, 'swift')
+        back make some, '{first}.load(ordering: .sequentiallyConsistent)'
+      back make some, 'Atomics.load({first}, 0)'
+
+    back make none
+
+  case is-equal(specification.arity, 2)
+    firm left, wrap-intrinsic-operand(get(arguments, 0))
+    firm right, wrap-intrinsic-operand(get(arguments, 1))
+
+    case is-equal(opcode, 'int64.add')
+      back make some, '({left} + {right})'
+    case is-equal(opcode, 'int64.subtract')
+      back make some, '({left} - {right})'
+    case is-equal(opcode, 'int64.multiply')
+      back make some, '({left} * {right})'
+    case is-equal(opcode, 'int64.divide')
+      back make some, '({left} / {right})'
+    case is-equal(opcode, 'int64.remainder')
+      back make some, '({left} % {right})'
+
+    case is-equal(opcode, 'int64.bit-and')
+      case is-equal(environment, 'kotlin')
+        back make some, '({left} and {right})'
+      back make some, '({left} & {right})'
+
+    case is-equal(opcode, 'int64.bit-or')
+      case is-equal(environment, 'kotlin')
+        back make some, '({left} or {right})'
+      back make some, '({left} | {right})'
+
+    case is-equal(opcode, 'int64.bit-xor')
+      case is-equal(environment, 'kotlin')
+        back make some, '({left} xor {right})'
+      back make some, '({left} ^ {right})'
+
+    case is-equal(opcode, 'int64.shift-left')
+      case is-equal(environment, 'kotlin')
+        back make some, '({left} shl {right}.toInt())'
+      case is-equal(environment, 'rust')
+        back make some, '({left}.wrapping_shl({right} as u32))'
+      back make some, '({left} \<\< {right})'
+
+    case is-equal(opcode, 'int64.shift-right')
+      case is-equal(environment, 'kotlin')
+        back make some, '({left} shr {right}.toInt())'
+      case is-equal(environment, 'rust')
+        back make some, '({left}.wrapping_shr({right} as u32))'
+      back make some, '({left} \>\> {right})'
+
+    case is-equal(opcode, 'int64.shift-right-unsigned')
+      case is-equal(environment, 'kotlin')
+        back make some, '({left} ushr {right}.toInt())'
+      case is-equal(environment, 'rust')
+        back make some, '((({left} as u64).wrapping_shr({right} as u32)) as i64)'
+      case is-equal(environment, 'swift')
+        back make some, 'Int64(bitPattern: UInt64(bitPattern: {left}) \>\> UInt64({right}))'
+      back make some, '({left} \>\>\> {right})'
+
+    case is-equal(opcode, 'atomic.store')
+      case is-equal(environment, 'rust')
+        back make some, '{left}.store({right}, std::sync::atomic::Ordering::SeqCst)'
+      case is-equal(environment, 'kotlin')
+        back make some, '{left}.set({right})'
+      case is-equal(environment, 'swift')
+        back make some, '{left}.store({right}, ordering: .sequentiallyConsistent)'
+      back make some, 'Atomics.store({left}, 0, {right})'
+
+    case is-equal(opcode, 'atomic.fetch-add')
+      case is-equal(environment, 'rust')
+        back make some, '{left}.fetch_add({right}, std::sync::atomic::Ordering::SeqCst)'
+      case is-equal(environment, 'kotlin')
+        back make some, '{left}.getAndAdd({right})'
+      case is-equal(environment, 'swift')
+        back make some, '{left}.wrappingIncrementThenLoad(by: {right}, ordering: .sequentiallyConsistent)'
+      back make some, 'Atomics.add({left}, 0, {right})'
+
+    back make none
+
+  case and(is-equal(specification.arity, 3), is-equal(opcode, 'atomic.compare-exchange'))
+    firm target, wrap-intrinsic-operand(get(arguments, 0))
+    firm expected, wrap-intrinsic-operand(get(arguments, 1))
+    firm desired, wrap-intrinsic-operand(get(arguments, 2))
+
+    case is-equal(environment, 'rust')
+      back
+        make some
+          '{target}.compare_exchange({expected}, {desired}, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)'
+    case is-equal(environment, 'kotlin')
+      back make some, '{target}.compareAndSet({expected}, {desired})'
+    case is-equal(environment, 'swift')
+      back
+        make some
+          '{target}.compareExchange(expected: {expected}, desired: {desired}, ordering: .sequentiallyConsistent)'
+    back make some, 'Atomics.compareExchange({target}, 0, {expected}, {desired})'
+
+  back make none

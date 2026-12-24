@@ -1,0 +1,413 @@
+# Tests for 14-Byte Inline SmallBytes, Boundary-Only IEEE-754
+# NaN Canonicalization, and 16-Byte-Aligned Scoped Region-Arena
+# Planning (`deck/machine/code/memory/small-inline.term`).
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/memory/layout
+  find machine-abi-model
+
+load @fate/machine/memory/small-inline
+  find arena-allocate-slot
+  find arena-push-scope
+  find arena-reset-watermark
+  find canonical-f64-nan-high
+  find canonical-f64-nan-low
+  find canonicalize-f64-bits
+  find decode-small-bytes
+  find encode-small-bytes
+  find is-f64-nan-bits
+  find is-small-inline
+  find make-heap-fallback-word
+  find make-region-arena-plan
+  find region-arena-alignment
+  find small-inline-byte-size
+  find small-inline-capacity
+  find small-inline-length
+  find small-inline-struct-layout
+
+# ---- helpers ----
+
+task byte-lists-equal
+  take left, like list, like number
+  take right, like list, like number
+  like boolean
+
+  case is-unequal(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    case is-unequal(left.get(index), right.get(index))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# ---- 1. 16-byte ABI layout and 0..14 byte round-trip ----
+
+test 'small-inline-word has 14-byte inline capacity and exact 16-byte ABI size'
+  want is-equal(small-inline-capacity(), 14)
+  want is-equal(small-inline-byte-size(), 16)
+
+  firm lp64-layout
+    small-inline-struct-layout(make machine-abi-model.lp64)
+
+  firm llp64-layout
+    small-inline-struct-layout(make machine-abi-model.llp64)
+
+  firm wasm32-layout
+    small-inline-struct-layout(make machine-abi-model.wasm32)
+
+  want is-equal(lp64-layout.total-size, 16)
+  want is-equal(llp64-layout.total-size, 16)
+  want is-equal(wasm32-layout.total-size, 16)
+
+test 'small-bytes round-trips every length 0..14 including 0x00 and 0xFF'
+  flex target-length, 0
+
+  walk case, is-maximum(target-length, 14)
+    flex payload, like list, like number
+      make list
+
+    flex position, 0
+
+    walk case, is-below(position, target-length)
+      # Exercise NUL (0x00), ASCII, and high binary (0xFF)
+      # bytes.
+      flex byte-value, add(65, position)
+
+      fork
+        case is-equal(modulo(position, 3), 0)
+          save byte-value, 0
+        case is-equal(modulo(position, 3), 1)
+          save byte-value, 255
+        miss
+          save byte-value, add(97, position)
+
+      payload.push(byte-value)
+
+      save position, add(position, 1)
+
+    firm encoded, encode-small-bytes(payload)
+
+    want is-small-inline(encoded)
+    want is-equal(small-inline-length(encoded), target-length)
+
+    firm decoded, decode-small-bytes(encoded)
+
+    sift decoded
+      case some
+        take recovered
+        want byte-lists-equal(payload, recovered)
+      case none
+        want false
+
+    save target-length, add(target-length, 1)
+
+test '14-byte ASCII string round-trips intact and length 15 falls back to heap tag'
+  # 'term-4-inline!' is 14 ASCII bytes.
+  flex fourteen, like list, like number
+    make list
+
+  fourteen.push(116)
+  fourteen.push(101)
+  fourteen.push(114)
+  fourteen.push(109)
+  fourteen.push(45)
+  fourteen.push(52)
+  fourteen.push(45)
+  fourteen.push(105)
+  fourteen.push(110)
+  fourteen.push(108)
+  fourteen.push(105)
+  fourteen.push(110)
+  fourteen.push(101)
+  fourteen.push(33)
+
+  firm inline-word, encode-small-bytes(fourteen)
+
+  want is-small-inline(inline-word)
+  want is-equal(small-inline-length(inline-word), 14)
+
+  sift decode-small-bytes(inline-word)
+    case some
+      take recovered
+      want byte-lists-equal(fourteen, recovered)
+    case none
+      want false
+
+  # Length 15 must NOT pack inline -> tagged heap-pointer
+  # fallback.
+  flex fifteen, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 15)
+    fifteen.push(add(65, index))
+
+    save index, add(index, 1)
+
+  firm heap-word, encode-small-bytes(fifteen)
+
+  want not(is-small-inline(heap-word))
+  want is-equal(small-inline-length(heap-word), 15)
+
+  sift decode-small-bytes(heap-word)
+    case some
+      want false
+    case none
+      want true
+
+  # Explicit heap-pointer fallback preserves 64-bit pointer
+  # words and length.
+  firm explicit-heap
+    make-heap-fallback-word
+      bind pointer-low, 305419896
+      bind pointer-high, 256
+      bind byte-length, 4096
+
+  want not(is-small-inline(explicit-heap))
+  want is-equal(small-inline-length(explicit-heap), 4096)
+  want is-equal(explicit-heap.word-0, 305419896)
+  want is-equal(explicit-heap.word-1, 256)
+
+# ---- 2. Boundary-only IEEE-754 binary64 NaN canonicalization ----
+
+test 'canonicalize-f64-bits collapses signaling and payload NaNs to 0x7ff80000_00000000'
+  firm expected-high, canonical-f64-nan-high()
+  firm expected-low, canonical-f64-nan-low()
+
+  want is-equal(expected-high, 2146959360)
+  want is-equal(expected-low, 0)
+
+  # Positive signaling NaN: 0x7FF00000_00000001
+  want is-f64-nan-bits(2146435072, 1)
+
+  firm pos-snan, canonicalize-f64-bits(2146435072, 1)
+
+  want pos-snan.was-canonicalized
+  want is-equal(pos-snan.high, expected-high)
+  want is-equal(pos-snan.low, expected-low)
+
+  # Negative signaling NaN: 0xFFF00001_00000000
+  want is-f64-nan-bits(4293918721, 0)
+
+  firm neg-snan, canonicalize-f64-bits(4293918721, 0)
+
+  want neg-snan.was-canonicalized
+  want is-equal(neg-snan.high, expected-high)
+  want is-equal(neg-snan.low, expected-low)
+
+  # Negative quiet NaN with payload: 0xFFF80042_DEADBEEF
+  want is-f64-nan-bits(4294443074, 3735928559)
+
+  firm neg-qnan, canonicalize-f64-bits(4294443074, 3735928559)
+
+  want neg-qnan.was-canonicalized
+  want is-equal(neg-qnan.high, expected-high)
+  want is-equal(neg-qnan.low, expected-low)
+
+  # Positive quiet NaN with payload: 0x7FF80000_0000002A
+  firm pos-qnan, canonicalize-f64-bits(2146959360, 42)
+
+  want pos-qnan.was-canonicalized
+  want is-equal(pos-qnan.high, expected-high)
+  want is-equal(pos-qnan.low, expected-low)
+
+  # Canonical quiet NaN itself stays canonical (idempotent).
+  firm canon-again, canonicalize-f64-bits(expected-high, expected-low)
+
+  want canon-again.was-canonicalized
+  want is-equal(canon-again.high, expected-high)
+  want is-equal(canon-again.low, expected-low)
+
+test 'canonicalize-f64-bits preserves zeros, infinities, subnormals, and floats'
+  # +0.0: 0x00000000_00000000
+  firm pos-zero, canonicalize-f64-bits(0, 0)
+
+  want not(is-f64-nan-bits(0, 0))
+  want not(pos-zero.was-canonicalized)
+  want is-equal(pos-zero.high, 0)
+  want is-equal(pos-zero.low, 0)
+
+  # -0.0: 0x80000000_00000000
+  firm neg-zero, canonicalize-f64-bits(2147483648, 0)
+
+  want not(is-f64-nan-bits(2147483648, 0))
+  want not(neg-zero.was-canonicalized)
+  want is-equal(neg-zero.high, 2147483648)
+  want is-equal(neg-zero.low, 0)
+
+  # +Infinity: 0x7FF00000_00000000
+  firm pos-inf, canonicalize-f64-bits(2146435072, 0)
+
+  want not(is-f64-nan-bits(2146435072, 0))
+  want not(pos-inf.was-canonicalized)
+  want is-equal(pos-inf.high, 2146435072)
+  want is-equal(pos-inf.low, 0)
+
+  # -Infinity: 0xFFF00000_00000000
+  firm neg-inf, canonicalize-f64-bits(4293918720, 0)
+
+  want not(is-f64-nan-bits(4293918720, 0))
+  want not(neg-inf.was-canonicalized)
+  want is-equal(neg-inf.high, 4293918720)
+  want is-equal(neg-inf.low, 0)
+
+  # Smallest positive subnormal: 0x00000000_00000001
+  firm subnormal, canonicalize-f64-bits(0, 1)
+
+  want not(is-f64-nan-bits(0, 1))
+  want not(subnormal.was-canonicalized)
+  want is-equal(subnormal.high, 0)
+  want is-equal(subnormal.low, 1)
+
+  # Normal finite float 1.0: 0x3FF00000_00000000
+  firm one-float, canonicalize-f64-bits(1072693248, 0)
+
+  want not(is-f64-nan-bits(1072693248, 0))
+  want not(one-float.was-canonicalized)
+  want is-equal(one-float.high, 1072693248)
+  want is-equal(one-float.low, 0)
+
+# ---- 3. 16-byte-aligned scoped region-arena bump-frame planner ----
+
+test 'region-arena aligns slots to 16 bytes and resets watermarks in O(1)'
+  want is-equal(region-arena-alignment(), 16)
+
+  firm initial, make-region-arena-plan(0)
+
+  # 5-byte allocation rounds up to 16 bytes at offset 0.
+  firm step-one
+    arena-allocate-slot
+      bind plan, initial
+      bind binding-name, 'header'
+      bind byte-size, 5
+      bind requested-alignment, 4
+
+  want is-equal(step-one.slot.offset, 0)
+  want is-equal(step-one.slot.aligned-size, 16)
+  want is-equal(step-one.slot.alignment, 16)
+  want is-equal(step-one.plan.current-offset, 16)
+  want is-equal(step-one.plan.high-water-mark, 16)
+
+  # Enter nested lexical scope at watermark 16, allocate 24
+  # bytes (rounded to 32) plus a 32-byte-aligned 32-byte SIMD
+  # buffer.
+  firm nested, arena-push-scope(step-one.plan)
+
+  firm step-two
+    arena-allocate-slot
+      bind plan, nested
+      bind binding-name, 'temp-record'
+      bind byte-size, 24
+      bind requested-alignment, 8
+
+  want is-equal(step-two.slot.offset, 16)
+  want is-equal(step-two.slot.aligned-size, 32)
+  want is-equal(step-two.plan.current-offset, 48)
+
+  firm step-three
+    arena-allocate-slot
+      bind plan, step-two.plan
+      bind binding-name, 'simd-block'
+      bind byte-size, 32
+      bind requested-alignment, 32
+
+  # Offset 48 aligns up to 64 for 32-byte alignment!
+  want is-equal(step-three.slot.offset, 64)
+  want is-equal(step-three.slot.alignment, 32)
+  want is-equal(step-three.plan.current-offset, 96)
+  want is-equal(step-three.plan.high-water-mark, 96)
+
+  # Exiting inner scope resets bump pointer in O(1) back to 16
+  # while preserving high-water mark 96.
+  firm after-inner-exit, arena-reset-watermark(step-three.plan)
+
+  want is-equal(after-inner-exit.current-offset, 16)
+  want is-equal(after-inner-exit.reset-offset, 16)
+  want is-equal(after-inner-exit.high-water-mark, 96)
+  want is-equal(after-inner-exit.reset-count, 1)
+
+  # Reusing the reset space for a sibling 16-byte allocation
+  # reuses offset 16 without growing the high-water mark.
+  firm sibling
+    arena-allocate-slot
+      bind plan, after-inner-exit
+      bind binding-name, 'sibling-temp'
+      bind byte-size, 12
+      bind requested-alignment, 8
+
+  want is-equal(sibling.slot.offset, 16)
+  want is-equal(sibling.plan.current-offset, 32)
+  want is-equal(sibling.plan.high-water-mark, 96)
+
+  # Outermost scope exit resets bump pointer to 0 while keeping
+  # high-water mark 96.
+  firm after-outer-exit, arena-reset-watermark(sibling.plan)
+
+  want is-equal(after-outer-exit.current-offset, 0)
+  want is-equal(after-outer-exit.reset-offset, 0)
+  want is-equal(after-outer-exit.high-water-mark, 96)
+  want is-equal(after-outer-exit.reset-count, 2)
+
+test 'arena-allocate-slot rounds non-power-of-two alignment up to power of two'
+  firm initial, make-region-arena-plan(0)
+
+  # First 16-byte slot advances current-offset to 16.
+  firm first
+    arena-allocate-slot
+      bind plan, initial
+      bind binding-name, 'prefix'
+      bind byte-size, 16
+      bind requested-alignment, 16
+
+  want is-equal(first.slot.offset, 0)
+  want is-equal(first.slot.alignment, 16)
+  want is-equal(first.plan.current-offset, 16)
+
+  # Non-power-of-two requested-alignment 24 rounds up to 32,
+  # aligning offset 16 up to 32 cleanly.
+  firm second
+    arena-allocate-slot
+      bind plan, first.plan
+      bind binding-name, 'aligned-24'
+      bind byte-size, 16
+      bind requested-alignment, 24
+
+  want is-equal(second.slot.alignment, 32)
+  want is-equal(second.slot.offset, 32)
+  want is-equal(second.plan.current-offset, 48)
+
+  # Non-power-of-two requested-alignment 33 rounds up to 64,
+  # aligning offset 48 up to 64 cleanly.
+  firm third
+    arena-allocate-slot
+      bind plan, second.plan
+      bind binding-name, 'aligned-33'
+      bind byte-size, 16
+      bind requested-alignment, 33
+
+  want is-equal(third.slot.alignment, 64)
+  want is-equal(third.slot.offset, 64)
+  want is-equal(third.plan.current-offset, 80)
+
+  # Requested alignment below 16 (including 0) clamps to 16.
+  firm fourth
+    arena-allocate-slot
+      bind plan, third.plan
+      bind binding-name, 'clamped-zero'
+      bind byte-size, 8
+      bind requested-alignment, 0
+
+  want is-equal(fourth.slot.alignment, 16)
+  want is-equal(fourth.slot.offset, 80)
+  want is-equal(fourth.plan.current-offset, 96)

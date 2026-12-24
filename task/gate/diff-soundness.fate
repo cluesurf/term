@@ -1,0 +1,569 @@
+# Pure differential-testing comparison and shard-validation
+# helpers shared by task/check/separate-diff.term,
+# task/check/roll-fast.term, and test/harness/soundness.term.
+load @fate/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/path
+  find is-absolute
+  find resolve-path
+  find relative-path
+
+load @fate/base/text
+  find split
+  find trim
+  find substring
+  find rune-count
+  find replace-all
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/text/number
+  find parse-integer
+
+load @fate/base/json
+  find format, name json-stringify
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+
+load @fate/base/json/indent
+  find stringify-indented
+
+form raw-diagnostic
+  link message, like text
+  link file, like text, fall ''
+  link name, like text, fall ''
+  link code, like text, fall ''
+  link line, like number, fall 0
+  link column, like number, fall 0
+  link start-line, like number, fall 0
+  link start-column, like number, fall 0
+  link end-line, like number, fall 0
+  link end-column, like number, fall 0
+
+form check-answer
+  link ok, like boolean
+  link diagnostics, like list, like raw-diagnostic
+  link warnings, like list, like raw-diagnostic
+
+form comparable-diagnostic
+  link kind, like text
+  link code, like text
+  link file, like text
+  link start-line, like number
+  link start-column, like number
+  link end-line, like number
+  link end-column, like number
+  link message, like text
+
+form comparable-outcome
+  link kind, like text
+  link crash, like text, fall ''
+  link diagnostics, like list, like comparable-diagnostic
+
+form four-way-comparison
+  link ok, like boolean
+  link crashed, like boolean
+  link reasons, like list, like text
+
+form shard-specification
+  link ok, like boolean
+  link shard-at, like number, fall 0
+  link shard-of, like number, fall 0
+  link reason, like text, fall ''
+
+form roll-outcome
+  link ok, like boolean
+  link value, like dynamic, fall make-object()
+  link error, like text, fall ''
+
+form roll-comparison
+  link agreed, like boolean
+  link reason, like text, fall ''
+  link first-difference-line, like number, fall 0
+  link full-line, like text, fall ''
+  link fast-line, like text, fall ''
+
+# Parse a `k/n` shard specification, rejecting empty,
+# non-integer, or out-of-range values (requires 0 <= k < n and n
+# >= 1).
+task parse-shard-specification
+  take raw, like text
+  like shard-specification
+
+  firm trimmed, trim(raw)
+  firm parts, split(trimmed, '/')
+
+  fork test, is-unequal(parts.length, 2)
+    hold
+      back
+        make shard-specification
+          bind ok, false
+          bind reason, 'invalid shard specification "{raw}" (expected k/n)'
+
+  firm left-text, list-get(parts, 0)
+  firm right-text, list-get(parts, 1)
+
+  fork test, or(is-equal(left-text, ''), is-equal(right-text, ''))
+    hold
+      back
+        make shard-specification
+          bind ok, false
+          bind reason, 'invalid shard specification "{raw}" (expected k/n)'
+
+  flex parsed-ok, true
+  flex shard-at, 0
+  flex shard-of, 0
+
+  fork
+    mark unsafe
+    save shard-at, parse-integer(left-text)
+    save shard-of, parse-integer(right-text)
+
+  halt take
+    take _problem
+    save parsed-ok, false
+
+  fork test
+    or
+      not(parsed-ok)
+      is-below(shard-of, 1)
+      is-below(shard-at, 0)
+      is-minimum(shard-at, shard-of)
+    hold
+      back
+        make shard-specification
+          bind ok, false
+          bind reason, 'shard "{raw}" out of range (require 0 <= k < n and n >= 1)'
+
+  # Ensure canonical decimal formatting so partial parses like
+  # `1.5` never slip through
+  fork test
+    or(is-unequal('{shard-at}', left-text), is-unequal('{shard-of}', right-text))
+    hold
+      back
+        make shard-specification
+          bind ok, false
+          bind reason, 'shard "{raw}" out of range (require 0 <= k < n and n >= 1)'
+
+  back
+    make shard-specification
+      bind ok, true
+      bind shard-at, shard-at
+      bind shard-of, shard-of
+
+task relative-diagnostic-file, mark private
+  take repository-base, like text
+  take file-path, like text
+  like text
+
+  fork test, is-equal(file-path, '')
+    hold back ''
+
+  flex resolved, file-path
+
+  fork test, not(is-absolute(file-path))
+    hold
+      save resolved, resolve-path(repository-base, file-path)
+
+  firm backslash, rune-to-text(92)
+  back replace-all(relative-path(repository-base, resolved), backslash, '/')
+
+task diagnostic-sort-key, mark private
+  take item, like comparable-diagnostic
+  like text
+
+  flex array, make-array()
+  save array, push-item(array, from-text(item.kind))
+  save array, push-item(array, from-text(item.file))
+  save array, push-item(array, from-number(item.start-line))
+  save array, push-item(array, from-number(item.start-column))
+  save array, push-item(array, from-number(item.end-line))
+  save array, push-item(array, from-number(item.end-column))
+  save array, push-item(array, from-text(item.code))
+  save array, push-item(array, from-text(item.message))
+
+  back json-stringify(array)
+
+task compare-comparable-diagnostics, mark private
+  take left, like comparable-diagnostic
+  take right, like comparable-diagnostic
+  like ordering
+
+  back from-texts(diagnostic-sort-key(left), diagnostic-sort-key(right))
+
+# Normalize a raw error or warning into a repository-relative
+# comparable record.
+task normalize-diagnostic
+  take repository-base, like text
+  take kind, like text
+  take item, like raw-diagnostic
+  like comparable-diagnostic
+
+  flex resolved-start-line, item.start-line
+
+  fork test, is-equal(resolved-start-line, 0)
+    hold
+      save resolved-start-line, item.line
+
+  flex resolved-start-column, item.start-column
+
+  fork test, is-equal(resolved-start-column, 0)
+    hold
+      save resolved-start-column, item.column
+
+  flex resolved-end-line, item.end-line
+
+  fork test, is-equal(resolved-end-line, 0)
+    hold
+      save resolved-end-line, resolved-start-line
+
+  flex resolved-end-column, item.end-column
+
+  fork test, is-equal(resolved-end-column, 0)
+    hold
+      save resolved-end-column, resolved-start-column
+
+  flex resolved-code, item.code
+
+  fork test, is-equal(resolved-code, '')
+    hold
+      save resolved-code, item.name
+
+  back
+    make comparable-diagnostic
+      bind kind, kind
+      bind code, resolved-code
+      bind file, relative-diagnostic-file(repository-base, item.file)
+      bind start-line, resolved-start-line
+      bind start-column, resolved-start-column
+      bind end-line, resolved-end-line
+      bind end-column, resolved-end-column
+      bind message, item.message
+
+# Run a check callback, capturing warnings (on ok), errors (on
+# refusal), or crash text while preserving duplicate diagnostics
+# as a sorted multiset.
+task capture-outcome
+  take repository-base, like text
+  take file, like text
+  take action, like task, like check-answer
+  like comparable-outcome
+
+  flex crashed, false
+  flex crash-message, ''
+  flex empty-raw-diagnostics, like list, like raw-diagnostic
+    make list
+  flex empty-raw-warnings, like list, like raw-diagnostic
+    make list
+  flex result
+    make check-answer
+      bind ok, false
+      bind diagnostics, empty-raw-diagnostics
+      bind warnings, empty-raw-warnings
+
+  fork
+    mark unsafe
+    save result, action()
+
+  halt take
+    take problem
+    save crashed, true
+    save crash-message, '{problem}'
+
+  fork test, crashed
+    hold
+      flex empty-comparable, like list, like comparable-diagnostic
+        make list
+
+      back
+        make comparable-outcome
+          bind kind, 'crash'
+          bind crash, crash-message
+          bind diagnostics, empty-comparable
+
+  flex collected, like list, like comparable-diagnostic
+    make list
+
+  fork test, result.ok
+    hold
+      walk result.warnings
+        take warning
+
+        fork test, is-equal(warning.file, file)
+          hold
+            collected.push normalize-diagnostic(repository-base, 'warning', warning)
+    miss
+      walk result.diagnostics
+        take diagnostic
+        collected.push normalize-diagnostic(repository-base, 'error', diagnostic)
+
+  firm sorted-diagnostics, list-sort(collected, compare-comparable-diagnostics)
+  flex outcome-kind, 'refused'
+
+  fork test, result.ok
+    hold
+      save outcome-kind, 'ok'
+
+  back
+    make comparable-outcome
+      bind kind, outcome-kind
+      bind diagnostics, sorted-diagnostics
+
+task diagnostic-to-json, mark private
+  take item, like comparable-diagnostic
+  like dynamic
+
+  flex entry, make-object()
+  save entry, set-field(entry, 'kind', from-text(item.kind))
+  save entry, set-field(entry, 'code', from-text(item.code))
+  save entry, set-field(entry, 'file', from-text(item.file))
+  save entry, set-field(entry, 'startLine', from-number(item.start-line))
+  save entry, set-field(entry, 'startColumn', from-number(item.start-column))
+  save entry, set-field(entry, 'endLine', from-number(item.end-line))
+  save entry, set-field(entry, 'endColumn', from-number(item.end-column))
+  save entry, set-field(entry, 'message', from-text(item.message))
+
+  back entry
+
+# Deterministic canonical JSON serialization of a comparable
+# outcome.
+task canonical-outcome
+  take outcome, like comparable-outcome
+  like text
+
+  flex entry, make-object()
+  save entry, set-field(entry, 'kind', from-text(outcome.kind))
+
+  fork test, is-equal(outcome.kind, 'crash')
+    hold
+      save entry, set-field(entry, 'crash', from-text(outcome.crash))
+
+  flex list-json, make-array()
+
+  walk outcome.diagnostics
+    take item
+    save list-json, push-item(list-json, diagnostic-to-json(item))
+
+  save entry, set-field(entry, 'diagnostics', list-json)
+  back json-stringify(entry)
+
+task first-line-of, mark private
+  take body, like text
+  like text
+
+  firm lines, split(body, '\n')
+
+  fork test, is-equal(lines.length, 0)
+    hold back ''
+
+  back list-get(lines, 0)
+
+# Compare merged-cold, merged-warm, separate-cold, and
+# separate-warm outcomes. Never treats matching crashes as
+# agreement.
+task compare-four-way-outcomes
+  take merged-cold, like comparable-outcome
+  take merged-warm, like comparable-outcome
+  take separate-cold, like comparable-outcome
+  take separate-warm, like comparable-outcome
+  like four-way-comparison
+
+  flex reasons, like list, like text
+    make list
+  flex crashed, false
+
+  fork test, is-equal(merged-cold.kind, 'crash')
+    hold
+      save crashed, true
+
+      reasons.push 'merged cold crashed: {first-line-of(merged-cold.crash)}'
+
+  fork test, is-equal(merged-warm.kind, 'crash')
+    hold
+      save crashed, true
+
+      reasons.push 'merged warm crashed: {first-line-of(merged-warm.crash)}'
+
+  fork test, is-equal(separate-cold.kind, 'crash')
+    hold
+      save crashed, true
+
+      reasons.push 'separate cold crashed: {first-line-of(separate-cold.crash)}'
+
+  fork test, is-equal(separate-warm.kind, 'crash')
+    hold
+      save crashed, true
+
+      reasons.push 'separate warm crashed: {first-line-of(separate-warm.crash)}'
+
+  firm merged-cold-text, canonical-outcome(merged-cold)
+  firm merged-warm-text, canonical-outcome(merged-warm)
+  firm separate-cold-text, canonical-outcome(separate-cold)
+  firm separate-warm-text, canonical-outcome(separate-warm)
+
+  fork test, is-unequal(merged-cold-text, separate-cold-text)
+    hold
+      reasons.push 'merged cold differed from separate cold'
+
+  fork test, is-unequal(merged-cold-text, merged-warm-text)
+    hold
+      reasons.push 'merged cold differed from merged warm'
+
+  fork test, is-unequal(separate-cold-text, separate-warm-text)
+    hold
+      reasons.push 'separate cold differed from separate warm'
+
+  fork test, is-unequal(merged-warm-text, separate-warm-text)
+    hold
+      reasons.push 'merged warm differed from separate warm'
+
+  back
+    make four-way-comparison
+      bind ok, and(not(crashed), is-equal(reasons.length, 0))
+      bind crashed, crashed
+      bind reasons, reasons
+
+task format-diagnostic-line, mark private
+  take item, like comparable-diagnostic
+  like text
+
+  flex location, item.file
+
+  fork test, is-above(item.start-line, 0)
+    hold
+      save location, '{item.file}:{item.start-line}:{item.start-column}'
+
+  flex code-prefix, ''
+
+  fork test, is-unequal(item.code, '')
+    hold
+      save code-prefix, '[{item.code}] '
+
+  flex preview, item.message
+
+  fork test, is-above(rune-count(preview), 240)
+    hold
+      save preview, '{substring(preview, 0, 240)}...'
+
+  back trim('{item.kind} {location} {code-prefix}{preview}')
+
+# Format an outcome into concise human-readable diagnostic
+# lines.
+task format-outcome-lines
+  take outcome, like comparable-outcome
+  like list, like text
+
+  flex out, like list, like text
+    make list
+
+  fork test, is-equal(outcome.kind, 'crash')
+    hold
+      firm parts, split(outcome.crash, '\n')
+      flex head, like list, like text
+        make list
+      flex limit, parts.length
+
+      fork test, is-above(limit, 3)
+        hold
+          save limit, 3
+
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, limit)
+        hook hold
+          head.push list-get(parts, index)
+
+          save index, add(index, 1)
+
+      out.push 'CRASH {list-join(head, ' | ')}'
+      back out
+
+  fork test, is-equal(outcome.diagnostics.length, 0)
+    hold
+      out.push outcome.kind
+      back out
+
+  walk outcome.diagnostics
+    take item
+    out.push format-diagnostic-line(item)
+
+  back out
+
+# Compare full vs fast roll JSON outcomes. Never treats matching
+# failures as agreement.
+task compare-roll-outcomes
+  take full-outcome, like roll-outcome
+  take fast-outcome, like roll-outcome
+  like roll-comparison
+
+  fork test, not(full-outcome.ok)
+    hold
+      back
+        make roll-comparison
+          bind agreed, false
+          bind reason, 'full roll failed: {full-outcome.error}'
+  fork test, not(fast-outcome.ok)
+    hold
+      back
+        make roll-comparison
+          bind agreed, false
+          bind reason, 'fast roll failed: {fast-outcome.error}'
+
+  firm compact-full, json-stringify(full-outcome.value)
+  firm compact-fast, json-stringify(fast-outcome.value)
+
+  fork test, is-equal(compact-full, compact-fast)
+    hold back make roll-comparison, bind agreed, true
+
+  firm full-lines, split(stringify-indented(full-outcome.value, 1), '\n')
+  firm fast-lines, split(stringify-indented(fast-outcome.value, 1), '\n')
+  flex maximum-length, full-lines.length
+
+  fork test, is-above(fast-lines.length, maximum-length)
+    hold
+      save maximum-length, fast-lines.length
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, maximum-length)
+    hook hold
+      flex full-line, '(missing)'
+      flex fast-line, '(missing)'
+
+      fork test, is-below(index, full-lines.length)
+        hold
+          save full-line, list-get(full-lines, index)
+
+      fork test, is-below(index, fast-lines.length)
+        hold
+          save fast-line, list-get(fast-lines, index)
+
+      fork test, is-unequal(full-line, fast-line)
+        hold
+          back
+            make roll-comparison
+              bind agreed, false
+              bind first-difference-line, add(index, 1)
+              bind full-line, full-line
+              bind fast-line, fast-line
+
+      save index, add(index, 1)
+
+  back
+    make roll-comparison
+      bind agreed, false
+      bind reason, 'canonical JSON differed'

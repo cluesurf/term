@@ -1,0 +1,627 @@
+# Version comparison and npm-style range satisfaction for the
+# scanner, built on the package manager's own versions
+# (@fate/package/version, deck/package/code/version.term: its
+# `code`, compare-code, parse-code-hold and code-match), so the
+# scanner and the resolver agree on version ordering. Covers the
+# range grammar that OSV ECOSYSTEM ranges and the registry bulk
+# advisory service emit: comparators (`<`, `<=`, `>`, `>=`,
+# `=`), AND by whitespace, OR by `||`, hyphen ranges
+# (`1.0.0 - 2.0.0`), the `x`/`*` wildcards, and caret/tilde (the
+# package manager's own holds).
+#
+# Ported from deck/audit/code/semver.ts. All text parsing, range
+# splitting and wildcard checks run in pure Term over
+# @fate/base/text and @fate/base/text/unicode, identical on every
+# backend. A version the original left without a prerelease is a
+# `code` whose prerelease is `<>`, as version.term writes it;
+# to-code answers the code or absent (`undefined` on JavaScript),
+# and a refusal from parse-code-hold (`^1.2`, `~x`) is
+# version.term's failure, whose note is the original's Error
+# message.
+load @fate/package/version
+  find code
+  find compare
+  find parse-code-hold
+  find code-match
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/text
+  find trim
+  find starts-with
+  find ends-with
+  find index-of
+  find substring
+  find split
+  find replace-all
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+task empty-runes, mark private
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  back out
+
+task is-whitespace-rune, mark private
+  take rune, like number
+  like boolean
+
+  back
+    or
+      is-equal(rune, 32)
+      is-equal(rune, 9)
+      is-equal(rune, 10)
+      is-equal(rune, 13)
+      is-equal(rune, 11)
+      is-equal(rune, 12)
+
+# `x`, `X` or `*`: the original's loop stops reading parts there
+task range-is-wild-part, mark private
+  take value, like text
+  like boolean
+
+  back
+    or
+      is-equal(value, 'x')
+      is-equal(value, 'X')
+      is-equal(value, '*')
+
+# ASCII digits only, at least one: `/^\d+$/`
+task range-is-digits, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+
+  case is-equal(runes.length, 0)
+    back false
+
+  walk runes
+    take rune
+
+    case or(is-below(rune, 48), is-above(rune, 57))
+      back false
+
+  back true
+
+# non-negative base-10 integer from ASCII digits (caller checked
+# range-is-digits)
+task range-parse-int, mark private
+  take value, like text
+  like number
+
+  flex total, 0
+
+  walk to-runes(value)
+    take rune
+    save total, add(multiply(total, 10), subtract(rune, 48))
+
+  back total
+
+# a comparator's operator (`=` when none is written) and its
+# operand, trimmed, as the original's
+# /^(>=|<=|>|<|=|~|\^)?\s*(.+)$/ read them; an empty list when
+# the pattern refuses the text
+task range-comparator-parts, mark private
+  take value, like text
+  like list, like text
+
+  flex out, like list, like text
+    make list
+
+  case is-absent(value)
+    back out
+
+  flex operator, '='
+  flex rest, ''
+  flex matched, false
+
+  case starts-with(value, '\>=')
+    save operator, '\>='
+    save rest, trim(substring(value, 2))
+    save matched, true
+
+  case and(not(matched), starts-with(value, '\<='))
+    save operator, '\<='
+    save rest, trim(substring(value, 2))
+    save matched, true
+
+  case and(not(matched), starts-with(value, '\>'))
+    save operator, '\>'
+    save rest, trim(substring(value, 1))
+    save matched, true
+
+  case and(not(matched), starts-with(value, '\<'))
+    save operator, '\<'
+    save rest, trim(substring(value, 1))
+    save matched, true
+
+  case and(not(matched), starts-with(value, '='))
+    save operator, '='
+    save rest, trim(substring(value, 1))
+    save matched, true
+
+  case and(not(matched), starts-with(value, '~'))
+    save operator, '~'
+    save rest, trim(substring(value, 1))
+    save matched, true
+
+  case and(not(matched), starts-with(value, '^'))
+    save operator, '^'
+    save rest, trim(substring(value, 1))
+    save matched, true
+
+  case not(matched)
+    save rest, trim(value)
+
+  case is-absent(rest)
+    fork
+      case matched
+        save operator, '='
+        save rest, trim(value)
+      miss
+        back out
+
+  case is-absent(rest)
+    back out
+
+  out.push(operator)
+  out.push(rest)
+
+  back out
+
+# an operand that is a wildcard prefix (`1.x`, `1.*`, `1`,
+# `1.2`): `/(^|\.)(x|\*)$|^\d+$|^\d+\.\d+$/`
+task range-is-wild-operand, mark private
+  take value, like text
+  like boolean
+
+  case
+    or
+      is-equal(value, 'x')
+      is-equal(value, '*')
+      ends-with(value, '.x')
+      ends-with(value, '.*')
+
+    back true
+  case range-is-digits(value)
+    back true
+
+  firm parts, split(value, '.')
+
+  case is-equal(parts.length, 2)
+    back
+      and
+        range-is-digits(get(parts, 0))
+        range-is-digits(get(parts, 1))
+
+  back false
+
+# `1` to `1.x.x`, `1.*` to `1.x.x`, `1.2` to `1.2.x`
+task range-wild-normalized, mark private
+  take value, like text
+  like text
+
+  firm replaced, replace-all(value, '*', 'x')
+  firm parts, split(replaced, '.')
+
+  parts.push('x')
+  parts.push('x')
+
+  back '{get(parts, 0)}.{get(parts, 1)}.{get(parts, 2)}'
+
+# the whitespace-separated comparators of a clause, empty ones
+# left out
+task range-comparators, mark private
+  take value, like text
+  like list, like text
+
+  flex out, like list, like text
+    make list
+  flex current, empty-runes()
+
+  walk to-runes(value)
+    take rune
+
+    fork
+      case is-whitespace-rune(rune)
+        case is-above(current.length, 0)
+          out.push(from-runes(current))
+
+          save current, empty-runes()
+      miss
+        current.push(rune)
+
+  case is-above(current.length, 0)
+    out.push(from-runes(current))
+
+  back out
+
+# a hyphen range's two ends, as /^(\S+)\s+-\s+(\S+)$/ read them
+# on a trimmed clause; empty when not a hyphen range
+task range-hyphen-ends, mark private
+  take value, like text
+  like list, like text
+
+  flex out, like list, like text
+    make list
+  firm tokens, range-comparators(value)
+
+  case
+    and
+      is-equal(tokens.length, 3)
+      is-equal(get(tokens, 1), '-')
+
+    out.push(get(tokens, 0))
+    out.push(get(tokens, 2))
+
+  back out
+
+# a version read for comparison, `found` false when the text is
+# no plain dotted version
+form code-reading
+  link found, like boolean
+  link code, like code
+
+task no-code, mark private
+  like code-reading
+
+  back
+    make code-reading
+      bind found, false
+      bind code
+        make code
+          bind major, 0
+          bind minor, 0
+          bind patch, 0
+          bind prerelease, ''
+          bind build, ''
+
+# a version text read as a code, tolerating a leading `v` or
+# `=`, a missing minor or patch (read as 0), and a prerelease
+# suffix (everything after the first `-`)
+task read-code
+  take text, like text
+  like code-reading
+
+  flex value, trim(text)
+
+  case
+    or
+      starts-with(value, 'v')
+      starts-with(value, '=')
+
+    flex rest, substring(value, 1)
+    save value, trim(rest)
+
+  case
+    or
+      is-absent(value)
+      is-equal(value, '*')
+      is-equal(value, 'x')
+
+    back no-code()
+
+  flex build-metadata, ''
+  firm plus, index-of(value, '+')
+
+  case not(is-equal(plus, -1))
+    firm after-plus, add(plus, 1)
+    save build-metadata, substring(value, after-plus)
+    save value
+      substring
+        bind value, value
+        bind start-index, 0
+        bind end-index, plus
+
+  flex prerelease, ''
+  firm dash, index-of(value, '-', 0)
+
+  case not(is-equal(dash, -1))
+    firm after, add(dash, 1)
+    save prerelease, substring(value, after)
+    save value, substring(value, 0, dash)
+
+  firm parts, split(value, '.')
+
+  case
+    or
+      is-equal(parts.length, 0)
+      is-above(parts.length, 3)
+
+    back no-code()
+
+  flex numbers, like list, like number
+    make list
+
+  walk parts
+    take part
+
+    case range-is-wild-part(part)
+      halt
+    case not(range-is-digits(part))
+      back no-code()
+
+    numbers.push(range-parse-int(part))
+
+  case is-equal(numbers.length, 0)
+    back no-code()
+
+  flex minor, 0
+
+  case is-above(numbers.length, 1)
+    save minor, numbers.1
+
+  flex patch, 0
+
+  case is-above(numbers.length, 2)
+    save patch, numbers.2
+
+  back
+    make code-reading
+      bind found, true
+      bind code
+        make code
+          bind major, numbers.0
+          bind minor, minor
+          bind patch, patch
+          bind prerelease, prerelease
+          bind build, build-metadata
+
+# the code a version text reads as, or nothing for anything that
+# is not a plain dotted version
+task to-code
+  take text, like text
+  like dynamic
+
+  firm reading, read-code(text)
+
+  case reading.found
+    back reading.code
+
+  back void
+
+# below 0 when `a` comes first, 0 when equal, above 0 when `b`
+# does; an unparseable version sorts last
+task compare-version
+  take a, like text
+  take b, like text
+  like number
+
+  firm left, read-code(a)
+  firm right, read-code(b)
+
+  case and(not(left.found), not(right.found))
+    back 0
+  case not(left.found)
+    back 1
+  case not(right.found)
+    back -1
+
+  back compare(left.code, right.code)
+
+# Normalize partial semver operands (`1` -> `1.0.0`, `1.2` ->
+# `1.2.0`) so `^1.2` and `~1` parse cleanly instead of halting
+task normalize-partial-operand, mark private
+  take operand, like text
+  like text
+
+  firm reading, read-code(operand)
+
+  case not(reading.found)
+    back operand
+
+  firm c, reading.code
+  flex out, '{c.major}.{c.minor}.{c.patch}'
+
+  case is-present(c.prerelease)
+    save out, '{out}-{c.prerelease}'
+
+  back out
+
+# does one comparator (`>=1.2.0`, `<2.0.0`, `=1.0.0`, a bare
+# `1.2.3`, `*`) hold for the version?
+task satisfies-comparator, mark private
+  take version, like text
+  take comparator, like text
+  like boolean
+
+  firm raw, trim(comparator)
+
+  case or(is-equal(raw, '*'), is-equal(raw, 'x'))
+    back true
+  case is-absent(raw)
+    back false
+
+  firm found, range-comparator-parts(raw)
+
+  case is-equal(found.length, 0)
+    back false
+
+  firm operator, found.0
+  firm operand, found.1
+
+  # caret and tilde are the package manager's own holds, tested
+  # against the INSTALLED version
+  case
+    or
+      is-equal(operator, '^')
+      is-equal(operator, '~')
+
+    firm target, read-code(version)
+
+    case not(target.found)
+      back false
+
+    firm normalized, normalize-partial-operand(operand)
+
+    fork
+      mark unsafe
+      back code-match(target.code, parse-code-hold('{operator}{normalized}'))
+
+    halt take
+      take problem
+      back false
+
+  # a wildcard operand with no comparator is a prefix match,
+  # through the holds' wildcard form
+  case
+    and
+      is-equal(operator, '=')
+      range-is-wild-operand(operand)
+
+    firm target, read-code(version)
+
+    case not(target.found)
+      back false
+
+    fork
+      mark unsafe
+      back code-match(target.code, parse-code-hold(range-wild-normalized(operand)))
+
+    halt take
+      take problem
+      back false
+
+  firm parsed-version, read-code(version)
+  firm parsed-operand, read-code(operand)
+
+  case
+    or
+      not(parsed-version.found)
+      not(parsed-operand.found)
+
+    back false
+
+  firm order, compare(parsed-version.code, parsed-operand.code)
+
+  case is-equal(operator, '\>')
+    back is-above(order, 0)
+  case is-equal(operator, '\>=')
+    back is-minimum(order, 0)
+  case is-equal(operator, '\<')
+    back is-below(order, 0)
+  case is-equal(operator, '\<=')
+    back is-maximum(order, 0)
+  case is-equal(operator, '=')
+    back is-equal(order, 0)
+
+  back false
+
+# Per SemVer 2.0 / npm range rules, a prerelease version matches a
+# comparator clause ONLY when at least one comparator in that clause
+# specifies a prerelease on the same [major, minor, patch] tuple.
+task prerelease-allowed-in-clause, mark private
+  take version, like text
+  take comparators, like list, like text
+  like boolean
+
+  firm parsed-version, read-code(version)
+
+  case not(parsed-version.found)
+    back true
+
+  case is-absent(parsed-version.code.prerelease)
+    back true
+
+  walk comparators
+    take comparator
+    firm raw, trim(comparator)
+
+    case or(is-equal(raw, '*'), is-equal(raw, 'x'))
+      back true
+
+    firm found, range-comparator-parts(raw)
+
+    case is-equal(found.length, 2)
+      firm parsed-operand, read-code(found.1)
+
+      case
+        and
+          parsed-operand.found
+          is-present(parsed-operand.code.prerelease)
+          is-equal(parsed-operand.code.major, parsed-version.code.major)
+          is-equal(parsed-operand.code.minor, parsed-version.code.minor)
+          is-equal(parsed-operand.code.patch, parsed-version.code.patch)
+
+        back true
+
+  back false
+
+# does the version satisfy an npm-style range? OR across `||`,
+# AND across whitespace, hyphen ranges, and the comparators
+# above. An empty or unparseable range returns false (only `*`
+# or `x` matches any version)
+task satisfies
+  take version, like text
+  take range, like text
+  like boolean
+
+  firm trimmed, trim(range)
+
+  case is-absent(trimmed)
+    back false
+  case
+    or
+      is-equal(trimmed, '*')
+      is-equal(trimmed, 'x')
+
+    back true
+
+  walk split(trimmed, '||')
+    take or-part
+    firm clause, trim(or-part)
+    case is-absent(clause)
+      turn next
+
+    # a hyphen range: `a - b` is `>=a <=b`
+    firm ends, range-hyphen-ends(clause)
+
+    case is-equal(ends.length, 2)
+      firm low, ends.0
+      firm high, ends.1
+      flex hyphen-comparators, like list, like text
+        make list
+
+      hyphen-comparators.push('\>={low}')
+      hyphen-comparators.push('\<={high}')
+
+      case
+        and
+          prerelease-allowed-in-clause(version, hyphen-comparators)
+          satisfies-comparator(version, '\>={low}')
+          satisfies-comparator(version, '\<={high}')
+
+        back true
+
+      turn next
+
+    firm comps, range-comparators(clause)
+
+    case is-equal(comps.length, 0)
+      turn next
+
+    case not(prerelease-allowed-in-clause(version, comps))
+      turn next
+
+    flex all, true
+
+    walk comps
+      take comparator
+
+      case not(satisfies-comparator(version, comparator))
+        save all, false
+
+        halt
+
+    case all
+      back true
+
+  back false

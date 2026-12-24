@@ -1,0 +1,616 @@
+# Stage 2 structural waste detectors over hot TIR regions.
+# Implements all 14 algorithmic and runtime waste detectors from
+# note/project/term/optimize/discovery.md.
+mark stable
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+# The 14 canonical structural waste categories detected over
+# TIR.
+form waste-kind
+  case quadratic-scan
+  case loop-membership
+  case repeated-pure-call
+  case multi-pass-tupling
+  case short-lived-intermediate
+  case narrow-dense-range
+  case linear-scan-sorted
+  case hot-cold-struct-bloat
+  case repeated-parse
+  case sequential-independent-await
+  case per-turn-loop-allocation
+  case constant-polymorphic-dispatch
+  case backtracking-hot-spot
+  case lock-contention
+
+# Actionable waste opening emitted by a detector for Stage 3.
+form waste-finding
+  link kind, like waste-kind
+  link region-identifier, like text
+  link symbol, like text
+  link location, like text
+  link estimated-speedup-percent, like number
+  link confidence-percent, like number
+  link suggested-rewrite, like text
+  link contract-hint, like text
+  link evidence, like text
+
+# Per-region structural IR and profile telemetry input fed to
+# all 14 waste detectors.
+form ir-signal
+  link region-identifier, like text
+  link symbol, like text
+  link location, like text
+  link is-hot-region, like boolean
+  link nested-loop-depth, like number
+  link loop-reads-unchanged-collection, like boolean
+  link has-loop-membership-call, like boolean
+  link collection-size-estimate, like number
+  link repeated-pure-call-count, like number
+  link distinct-passes-on-same-collection, like number
+  link single-use-intermediate-allocations, like number
+  link observed-value-range-width, like number
+  link observed-distinct-values, like number
+  link is-linear-scan, like boolean
+  link observed-always-sorted, like boolean
+  link has-sorted-contract, like boolean
+  link record-field-count, like number
+  link hot-fields-touched, like number
+  link llc-miss-rate-percent, like number
+  link repeated-parse-count, like number
+  link projected-field-fraction-percent, like number
+  link sequential-independent-awaits, like number
+  link heap-allocations-per-turn, like number
+  link is-bounded-phase, like boolean
+  link polymorphic-call-with-constant-argument, like boolean
+  link backtracking-steps-per-byte, like number
+  link lock-contention-percent, like number
+
+# Build a neutral `ir-signal` with all waste counters zeroed so
+# callers and tests only specify the active signals for a
+# region.
+task default-ir-signal
+  take region-identifier, like text
+  take symbol, like text
+  take location, like text
+  like ir-signal
+
+  back
+    make ir-signal
+      bind region-identifier, region-identifier
+      bind symbol, symbol
+      bind location, location
+      bind is-hot-region, true
+      bind nested-loop-depth, 0
+      bind loop-reads-unchanged-collection, false
+      bind has-loop-membership-call, false
+      bind collection-size-estimate, 0
+      bind repeated-pure-call-count, 0
+      bind distinct-passes-on-same-collection, 0
+      bind single-use-intermediate-allocations, 0
+      bind observed-value-range-width, 0
+      bind observed-distinct-values, 0
+      bind is-linear-scan, false
+      bind observed-always-sorted, false
+      bind has-sorted-contract, false
+      bind record-field-count, 0
+      bind hot-fields-touched, 0
+      bind llc-miss-rate-percent, 0
+      bind repeated-parse-count, 0
+      bind projected-field-fraction-percent, 100
+      bind sequential-independent-awaits, 0
+      bind heap-allocations-per-turn, 0
+      bind is-bounded-phase, false
+      bind polymorphic-call-with-constant-argument, false
+      bind backtracking-steps-per-byte, 0
+      bind lock-contention-percent, 0
+
+# Stable canonical name for a `waste-kind`.
+task waste-kind-name
+  take kind, like waste-kind
+  like text
+
+  sift kind
+    case quadratic-scan
+      back 'quadratic-scan'
+    case loop-membership
+      back 'loop-membership'
+    case repeated-pure-call
+      back 'repeated-pure-call'
+    case multi-pass-tupling
+      back 'multi-pass-tupling'
+    case short-lived-intermediate
+      back 'short-lived-intermediate'
+    case narrow-dense-range
+      back 'narrow-dense-range'
+    case linear-scan-sorted
+      back 'linear-scan-sorted'
+    case hot-cold-struct-bloat
+      back 'hot-cold-struct-bloat'
+    case repeated-parse
+      back 'repeated-parse'
+    case sequential-independent-await
+      back 'sequential-independent-await'
+    case per-turn-loop-allocation
+      back 'per-turn-loop-allocation'
+    case constant-polymorphic-dispatch
+      back 'constant-polymorphic-dispatch'
+    case backtracking-hot-spot
+      back 'backtracking-hot-spot'
+    case lock-contention
+      back 'lock-contention'
+
+# Total number of structural waste detectors implemented.
+task structural-waste-detector-count
+  like number
+
+  back 14
+
+task build-finding, mark private
+  take kind, like waste-kind
+  take signal, like ir-signal
+  take estimated-speedup-percent, like number
+  take confidence-percent, like number
+  take suggested-rewrite, like text
+  take contract-hint, like text
+  take evidence, like text
+  like waste-finding
+
+  back
+    make waste-finding
+      bind kind, kind
+      bind region-identifier, signal.region-identifier
+      bind symbol, signal.symbol
+      bind location, signal.location
+      bind estimated-speedup-percent, estimated-speedup-percent
+      bind confidence-percent, confidence-percent
+      bind suggested-rewrite, suggested-rewrite
+      bind contract-hint, contract-hint
+      bind evidence, evidence
+
+# 1. Quadratic nested scan (`walk` inside `walk` over unchanged collection).
+task detect-quadratic-scan, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    and
+      is-minimum(signal.nested-loop-depth, 2)
+      signal.loop-reads-unchanged-collection
+      is-minimum(signal.collection-size-estimate, 64)
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.quadratic-scan
+            bind signal, signal
+            bind estimated-speedup-percent, 500
+            bind confidence-percent, 92
+            bind suggested-rewrite
+              'Lift inner scan into hash join or indexed lookup twin'
+            bind contract-hint, ''
+            bind evidence
+              'nested depth {signal.nested-loop-depth} over unchanged size {signal.collection-size-estimate}'
+
+  back make none
+
+# 2. Loop-body membership check (`list.contains` inside a loop).
+task detect-loop-membership, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    and
+      signal.has-loop-membership-call
+      is-minimum(signal.collection-size-estimate, 32)
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.loop-membership
+            bind signal, signal
+            bind estimated-speedup-percent, 400
+            bind confidence-percent, 95
+            bind suggested-rewrite
+              'Hoist target collection into hash set or dense bitset outside loop'
+            bind contract-hint, ''
+            bind evidence
+              'loop membership check over collection of size {signal.collection-size-estimate}'
+
+  back make none
+
+# 3. Repeated pure call with identical arguments (memoization opening).
+task detect-repeated-pure-call, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case is-minimum(signal.repeated-pure-call-count, 3)
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.repeated-pure-call
+            bind signal, signal
+            bind estimated-speedup-percent, 150
+            bind confidence-percent, 88
+            bind suggested-rewrite
+              'Apply GVN/CSE hoisting or bounded memoization table twin'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.repeated-pure-call-count} repeated pure evaluations observed'
+
+  back make none
+
+# 4. Multi-pass traversal over one unchanged collection (horizontal fusion).
+task detect-multi-pass-tupling, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case is-minimum(signal.distinct-passes-on-same-collection, 2)
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.multi-pass-tupling
+            bind signal, signal
+            bind estimated-speedup-percent, 85
+            bind confidence-percent, 90
+            bind suggested-rewrite
+              'Fuse sibling traversals via horizontal multi-consumer tupling'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.distinct-passes-on-same-collection} passes over one unchanged collection'
+
+  back make none
+
+# 5. Short-lived intermediate collection built only to be consumed once.
+task detect-short-lived-intermediate, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case is-minimum(signal.single-use-intermediate-allocations, 1)
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.short-lived-intermediate
+            bind signal, signal
+            bind estimated-speedup-percent, 120
+            bind confidence-percent, 93
+            bind suggested-rewrite
+              'Deforest producer-consumer chain via pull-push stream fusion'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.single-use-intermediate-allocations} single-use intermediate collections'
+
+  back make none
+
+# 6. Narrow observed value range (dense flat array or bitset candidate).
+task detect-narrow-dense-range, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    and
+      is-above(signal.observed-value-range-width, 0)
+      is-maximum(signal.observed-value-range-width, 4096)
+      is-minimum(signal.observed-distinct-values, 8)
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.narrow-dense-range
+            bind signal, signal
+            bind estimated-speedup-percent, 180
+            bind confidence-percent, 85
+            bind suggested-rewrite
+              'Replace hash map or set with direct flat array or dense bitset'
+            bind contract-hint
+              'have value-range <= {signal.observed-value-range-width}'
+            bind evidence
+              'observed range width {signal.observed-value-range-width} with {signal.observed-distinct-values} distinct keys'
+
+  back make none
+
+# 7. Linear scan on input that profiling shows is always sorted.
+task detect-linear-scan-sorted, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    and
+      signal.is-linear-scan
+      signal.observed-always-sorted
+      not(signal.has-sorted-contract)
+      is-minimum(signal.collection-size-estimate, 32)
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.linear-scan-sorted
+            bind signal, signal
+            bind estimated-speedup-percent, 350
+            bind confidence-percent, 91
+            bind suggested-rewrite
+              'Specialize linear scan to binary search twin gated by sortedness'
+            bind contract-hint, 'have is-sorted(items)'
+            bind evidence
+              'linear scan over always-sorted input of size {signal.collection-size-estimate}'
+
+  back make none
+
+# 8. Hot/cold struct bloat causing LLC misses in an inner loop.
+task detect-hot-cold-struct-bloat, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    and
+      is-minimum(signal.record-field-count, 6)
+      is-above(signal.hot-fields-touched, 0)
+      is-maximum(multiply(signal.hot-fields-touched, 3), signal.record-field-count)
+      is-minimum(signal.llc-miss-rate-percent, 5)
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.hot-cold-struct-bloat
+            bind signal, signal
+            bind estimated-speedup-percent, 220
+            bind confidence-percent, 89
+            bind suggested-rewrite
+              'Apply hot/cold struct field splitting or AoS-to-SoA layout twin'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.hot-fields-touched}/{signal.record-field-count} hot fields with {signal.llc-miss-rate-percent}% LLC misses'
+
+  back make none
+
+# 9. Repeated JSON/text/UTF-8 parse or partial projection of payloads.
+task detect-repeated-parse, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    or
+      is-minimum(signal.repeated-parse-count, 2)
+      and
+        is-minimum(signal.repeated-parse-count, 1)
+        is-maximum(signal.projected-field-fraction-percent, 35)
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.repeated-parse
+            bind signal, signal
+            bind estimated-speedup-percent, 190
+            bind confidence-percent, 87
+            bind suggested-rewrite
+              'Apply schema-guided demand decoding or cache parsed payload'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.repeated-parse-count} parses reading {signal.projected-field-fraction-percent}% of fields'
+
+  back make none
+
+# 10. Sequential independent `await` calls dominating wall clock.
+task detect-sequential-independent-await, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case is-minimum(signal.sequential-independent-awaits, 2)
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.sequential-independent-await
+            bind signal, signal
+            bind estimated-speedup-percent, 140
+            bind confidence-percent, 94
+            bind suggested-rewrite, 'Hoist independent awaits into concurrent join'
+            bind contract-hint, 'mark independent'
+            bind evidence
+              '{signal.sequential-independent-awaits} sequential data-independent awaits'
+
+  back make none
+
+# 11. Unnecessary heap allocation per loop turn inside a bounded phase.
+task detect-per-turn-loop-allocation, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    and
+      is-minimum(signal.heap-allocations-per-turn, 1)
+      signal.is-bounded-phase
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.per-turn-loop-allocation
+            bind signal, signal
+            bind estimated-speedup-percent, 160
+            bind confidence-percent, 90
+            bind suggested-rewrite
+              'Allocate non-escaping loop objects in scoped bump arena or FBIP reuse'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.heap-allocations-per-turn} heap allocations per turn inside bounded phase'
+
+  back make none
+
+# 12. Constant-argument polymorphic dispatch inside a hot loop.
+task detect-constant-polymorphic-dispatch, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case
+    and
+      signal.polymorphic-call-with-constant-argument
+      signal.is-hot-region
+
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.constant-polymorphic-dispatch
+            bind signal, signal
+            bind estimated-speedup-percent, 95
+            bind confidence-percent, 92
+            bind suggested-rewrite
+              'Monomorphize or specialize call site on constant closure or mask target'
+            bind contract-hint, ''
+            bind evidence
+              'polymorphic dispatch with constant argument inside hot region'
+
+  back make none
+
+# 13. Allocation-heavy UTF-8 / regex / grammar backtracking hot spot.
+task detect-backtracking-hot-spot, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case is-minimum(signal.backtracking-steps-per-byte, 4)
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.backtracking-hot-spot
+            bind signal, signal
+            bind estimated-speedup-percent, 450
+            bind confidence-percent, 91
+            bind suggested-rewrite
+              'Compile pattern or grammar fragment to flat byte DFA and SIMD byte scanner'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.backtracking-steps-per-byte} backtracking steps per input byte'
+
+  back make none
+
+# 14. High-contention lock or atomic bounce in concurrent workloads.
+task detect-lock-contention, mark private
+  take signal, like ir-signal
+  like maybe, like waste-finding
+
+  case is-minimum(signal.lock-contention-percent, 15)
+    back
+      make some
+        bind value
+          build-finding
+            bind kind, make waste-kind.lock-contention
+            bind signal, signal
+            bind estimated-speedup-percent, 260
+            bind confidence-percent, 86
+            bind suggested-rewrite
+              'Replace shared lock with sharded buckets, RCU snapshot, or thread-local accumulator'
+            bind contract-hint, ''
+            bind evidence
+              '{signal.lock-contention-percent}% lock contention observed'
+
+  back make none
+
+task append-maybe-finding, mark private
+  take target, like list, like waste-finding
+  take candidate
+    like maybe
+      like waste-finding
+  like list, like waste-finding
+
+  sift candidate
+    case some
+      target.push(candidate.value)
+      back target
+    case none
+      back target
+
+# Sort waste findings descending by estimated speedup percent.
+task sort-findings-descending, mark private
+  take findings, like list, like waste-finding
+  like list, like waste-finding
+
+  flex remaining, like list, like waste-finding
+    make list
+
+  walk findings
+    take item
+    remaining.push(item)
+
+  flex ordered, like list, like waste-finding
+    make list
+  firm total-items, remaining.length
+  flex step, 0
+
+  walk case, is-below(step, total-items)
+    flex best-index, 0
+    flex best-speedup, get(remaining, 0).estimated-speedup-percent
+    flex cursor, 1
+
+    walk case, is-below(cursor, remaining.length)
+      firm candidate-speedup, get(remaining, cursor).estimated-speedup-percent
+
+      case is-above(candidate-speedup, best-speedup)
+        save best-speedup, candidate-speedup
+        save best-index, cursor
+
+      save cursor, add(cursor, 1)
+
+    ordered.push(get(remaining, best-index))
+
+    flex next-remaining, like list, like waste-finding
+      make list
+    flex rebuild-index, 0
+
+    walk case, is-below(rebuild-index, remaining.length)
+      case is-unequal(rebuild-index, best-index)
+        next-remaining.push(get(remaining, rebuild-index))
+
+      save rebuild-index, add(rebuild-index, 1)
+
+    save remaining, next-remaining
+    save step, add(step, 1)
+
+  back ordered
+
+# Run all 14 structural waste detectors across `signals` and
+# return every triggered finding ranked by estimated speedup.
+task detect-structural-waste
+  take signals, like list, like ir-signal
+  like list, like waste-finding
+
+  flex findings, like list, like waste-finding
+    make list
+
+  walk signals
+    take signal
+    save findings, append-maybe-finding(findings, detect-quadratic-scan(signal))
+    save findings, append-maybe-finding(findings, detect-loop-membership(signal))
+    save findings, append-maybe-finding(findings, detect-repeated-pure-call(signal))
+    save findings, append-maybe-finding(findings, detect-multi-pass-tupling(signal))
+    save findings
+      append-maybe-finding(findings, detect-short-lived-intermediate(signal))
+    save findings, append-maybe-finding(findings, detect-narrow-dense-range(signal))
+    save findings, append-maybe-finding(findings, detect-linear-scan-sorted(signal))
+    save findings, append-maybe-finding(findings, detect-hot-cold-struct-bloat(signal))
+    save findings, append-maybe-finding(findings, detect-repeated-parse(signal))
+    save findings
+      append-maybe-finding(findings, detect-sequential-independent-await(signal))
+    save findings
+      append-maybe-finding(findings, detect-per-turn-loop-allocation(signal))
+    save findings
+      append-maybe-finding(findings, detect-constant-polymorphic-dispatch(signal))
+    save findings, append-maybe-finding(findings, detect-backtracking-hot-spot(signal))
+    save findings, append-maybe-finding(findings, detect-lock-contention(signal))
+
+  back sort-findings-descending(findings)

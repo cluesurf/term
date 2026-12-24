@@ -1,0 +1,5117 @@
+# Fast linear relational pre-filter over exact integers:
+#
+# 1. Exact arbitrary-precision (`big-integer`) interval abstract domain
+#    propagating addition, subtraction, multiplication, floor division, modulo,
+#    minimum, maximum, and branch refinements in linear time.
+# 2. Labeled Union-Find (`x = y + c`) with iterative path compression, offset
+#    accumulation, consistency checks, difference queries, variable detachment,
+#    branch-scoped join, and compact telescoping witness steps.
+# 3. Decoupled difference constraint graph (`x - y <= c`) with exact SPFA
+#    shortest-path bound derivation and negative-cycle contradiction detection.
+# 4. Doubled-variable 2-SAT UTVPI solver (`±x ± y <= c`) with exact integer
+#    half-tightening (`2x <= 2k + 1 => x <= k`).
+# 5. Kahn acyclic linear peeling solver for single-definition linear chains with
+#    exact forward interval propagation and reverse-topological back-substitution.
+#
+# Strictly integer-guarded: every coefficient and constant must
+# be an exact finite integer inside IEEE-754 safe integer range
+# so floating-point goals and fractional constraints never slip
+# through integer tightening.
+
+load @fate/base/list
+  find list
+  find get
+  find sort
+
+load @fate/base/ordering
+  find ordering
+  find from-texts
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find is-finite
+  find truncate
+  find to-number
+  find absolute, name float-absolute
+
+load @fate/base/integer/big
+  find big-integer
+  find big-from-number
+  find make-big-integer
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-negate
+  find big-compare
+
+load @fate/base/text/number
+  find host-parse-float
+
+load ./certificate
+  find linear
+  find inequality
+
+# ---- public result form ----
+form fast-relational-result
+  link proved, like boolean
+  link refuted, like boolean
+  link reason, like text
+  link witness-steps, like list, like text
+
+task make-fast-result
+  take proved, like boolean
+  take refuted, like boolean
+  take reason, like text
+  take witness-steps, like list, like text
+  like fast-relational-result
+  mark private
+
+  back
+    make fast-relational-result
+      bind proved, proved
+      bind refuted, refuted
+      bind reason, reason
+      bind witness-steps, witness-steps
+
+task empty-steps
+  like list, like text
+  mark private
+
+  back make list
+
+task single-step
+  take message, like text
+  like list, like text
+  mark private
+
+  flex steps, empty-steps()
+
+  steps.push(message)
+  back steps
+
+# ---- exact big-integer helpers ----
+task big-zero
+  like big-integer
+
+  back big-from-number(0)
+
+task big-one
+  like big-integer
+
+  back big-from-number(1)
+
+task big-two
+  like big-integer
+
+  back big-from-number(2)
+
+task big-minus-one
+  like big-integer
+
+  back big-from-number(-1)
+
+task big-is-zero
+  take value, like big-integer
+  like boolean
+
+  back is-equal(big-compare(value, big-zero()), 0)
+
+task big-is-equal
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-equal(big-compare(left, right), 0)
+
+task big-is-below
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-below(big-compare(left, right), 0)
+
+task big-is-at-most
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-maximum(big-compare(left, right), 0)
+
+task big-is-above
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-above(big-compare(left, right), 0)
+
+task big-is-at-least
+  take left, like big-integer
+  take right, like big-integer
+  like boolean
+
+  back is-minimum(big-compare(left, right), 0)
+
+task big-minimum
+  take left, like big-integer
+  take right, like big-integer
+  like big-integer
+
+  case big-is-below(left, right)
+    back left
+
+  back right
+
+task big-maximum
+  take left, like big-integer
+  take right, like big-integer
+  like big-integer
+
+  case big-is-above(left, right)
+    back left
+
+  back right
+
+task big-absolute
+  take value, like big-integer
+  like big-integer
+
+  case big-is-below(value, big-zero())
+    back big-negate(value)
+
+  back value
+
+# Exact mathematical floor division floor(numerator /
+# denominator) for nonzero denominator across all sign
+# combinations.
+task big-floor-divide
+  take numerator, like big-integer
+  take denominator, like big-integer
+  like big-integer
+
+  flex top, numerator
+  flex bottom, denominator
+
+  case big-is-below(bottom, big-zero())
+    save top, big-negate(top)
+    save bottom, big-negate(bottom)
+
+  flex quotient, big-divide(top, bottom)
+  flex remainder, big-remainder(top, bottom)
+
+  case big-is-below(remainder, big-zero())
+    back big-subtract(quotient, big-one())
+
+  back quotient
+
+# Exact mathematical ceiling division ceil(numerator /
+# denominator) for nonzero denominator.
+task big-ceil-divide
+  take numerator, like big-integer
+  take denominator, like big-integer
+  like big-integer
+
+  back big-negate(big-floor-divide(big-negate(numerator), denominator))
+
+# ---- strict integer safety guards ----
+task is-exact-safe-integer
+  take value, like float
+  like boolean
+
+  back
+    and
+      is-finite(value)
+      and is-equal(truncate(value), value), is-maximum(float-absolute(value), 9007199254740991.0)
+
+task is-exact-integer-linear
+  take expression-linear, like linear
+  like boolean
+
+  case not(is-exact-safe-integer(expression-linear.constant))
+    back false
+
+  walk expression-linear.terms.values()
+    take coefficient
+
+    case not(is-exact-safe-integer(coefficient))
+      back false
+
+  back true
+
+task is-exact-integer-inequality
+  take constraint, like inequality
+  like boolean
+
+  back is-exact-integer-linear(constraint.linear)
+
+task float-to-big-integer
+  take value, like float
+  like big-integer
+  mark private
+
+  back big-from-number(to-number(value))
+
+# ---- 1. Exact arbitrary-precision interval abstract domain ----
+form exact-interval
+  link empty, like boolean
+  link has-lower, like boolean
+  link lower, like big-integer
+  link has-upper, like boolean
+  link upper, like big-integer
+
+task make-empty-interval
+  like exact-interval
+
+  back
+    make exact-interval
+      bind empty, true
+      bind has-lower, false
+      bind lower, big-zero()
+      bind has-upper, false
+      bind upper, big-zero()
+
+task make-unbounded-interval
+  like exact-interval
+
+  back
+    make exact-interval
+      bind empty, false
+      bind has-lower, false
+      bind lower, big-zero()
+      bind has-upper, false
+      bind upper, big-zero()
+
+task make-exact-interval
+  take has-lower, like boolean
+  take lower, like big-integer
+  take has-upper, like boolean
+  take upper, like big-integer
+  like exact-interval
+
+  case
+    and
+      and has-lower, has-upper
+      big-is-above(lower, upper)
+
+    back make-empty-interval()
+
+  back
+    make exact-interval
+      bind empty, false
+      bind has-lower, has-lower
+      bind lower, lower
+      bind has-upper, has-upper
+      bind upper, upper
+
+task make-point-interval
+  take value, like big-integer
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, value)
+      bind(has-upper, true)
+      bind(upper, value)
+
+task make-bounded-interval
+  take lower, like big-integer
+  take upper, like big-integer
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, lower)
+      bind(has-upper, true)
+      bind(upper, upper)
+
+task make-lower-interval
+  take lower, like big-integer
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, lower)
+      bind(has-upper, false)
+      bind(upper, big-zero())
+
+task make-upper-interval
+  take upper, like big-integer
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, false)
+      bind(lower, big-zero())
+      bind(has-upper, true)
+      bind(upper, upper)
+
+task interval-is-empty
+  take target, like exact-interval
+  like boolean
+
+  back target.empty
+
+task interval-is-point-zero
+  take target, like exact-interval
+  like boolean
+  mark private
+
+  back
+    and
+      not(target.empty)
+      and and(target.has-lower, target.has-upper), and(big-is-zero(target.lower), big-is-zero(target.upper))
+
+task interval-excludes-zero
+  take target, like exact-interval
+  like boolean
+
+  case target.empty
+    back true
+  case
+    and
+      target.has-lower
+      big-is-above(target.lower, big-zero())
+
+    back true
+  case
+    and
+      target.has-upper
+      big-is-below(target.upper, big-zero())
+
+    back true
+
+  back false
+
+task interval-is-within-range
+  take target, like exact-interval
+  take minimum-bound, like big-integer
+  take maximum-bound, like big-integer
+  like boolean
+
+  case target.empty
+    back true
+
+  back
+    and
+      and target.has-lower, target.has-upper
+      and big-is-at-least(target.lower, minimum-bound), big-is-at-most(target.upper, maximum-bound)
+
+task interval-join
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+
+  case left.empty
+    back right
+  case right.empty
+    back left
+
+  flex has-lower, and(left.has-lower, right.has-lower)
+  flex lower, big-zero()
+
+  case has-lower
+    save lower, big-minimum(left.lower, right.lower)
+
+  flex has-upper, and(left.has-upper, right.has-upper)
+  flex upper, big-zero()
+
+  case has-upper
+    save upper, big-maximum(left.upper, right.upper)
+
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-meet
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+
+  case or(left.empty, right.empty)
+    back make-empty-interval()
+
+  flex has-lower, or(left.has-lower, right.has-lower)
+  flex lower, big-zero()
+
+  fork
+    case and(left.has-lower, right.has-lower)
+      save lower, big-maximum(left.lower, right.lower)
+    miss
+      fork
+        case left.has-lower
+          save lower, left.lower
+        miss
+          case right.has-lower
+            save lower, right.lower
+
+  flex has-upper, or(left.has-upper, right.has-upper)
+  flex upper, big-zero()
+
+  fork
+    case and(left.has-upper, right.has-upper)
+      save upper, big-minimum(left.upper, right.upper)
+    miss
+      fork
+        case left.has-upper
+          save upper, left.upper
+        miss
+          case right.has-upper
+            save upper, right.upper
+
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-negate
+  take target, like exact-interval
+  like exact-interval
+
+  case target.empty
+    back make-empty-interval()
+
+  flex next-lower, big-zero()
+
+  case target.has-upper
+    save next-lower, big-negate(target.upper)
+
+  flex next-upper, big-zero()
+
+  case target.has-lower
+    save next-upper, big-negate(target.lower)
+
+  back
+    make-exact-interval
+      bind(has-lower, target.has-upper)
+      bind(lower, next-lower)
+      bind(has-upper, target.has-lower)
+      bind(upper, next-upper)
+
+task interval-add
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+
+  case or(left.empty, right.empty)
+    back make-empty-interval()
+
+  flex has-lower, and(left.has-lower, right.has-lower)
+  flex lower, big-zero()
+
+  case has-lower
+    save lower, big-add(left.lower, right.lower)
+
+  flex has-upper, and(left.has-upper, right.has-upper)
+  flex upper, big-zero()
+
+  case has-upper
+    save upper, big-add(left.upper, right.upper)
+
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-subtract
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+
+  back interval-add(left, interval-negate(right))
+
+task interval-scale-positive
+  take target, like exact-interval
+  take factor, like big-integer
+  like exact-interval
+  mark private
+
+  flex lower, big-zero()
+
+  case target.has-lower
+    save lower, big-multiply(target.lower, factor)
+
+  flex upper, big-zero()
+
+  case target.has-upper
+    save upper, big-multiply(target.upper, factor)
+
+  back
+    make-exact-interval
+      bind(has-lower, target.has-lower)
+      bind(lower, lower)
+      bind(has-upper, target.has-upper)
+      bind(upper, upper)
+
+task interval-scale
+  take target, like exact-interval
+  take factor, like big-integer
+  like exact-interval
+
+  case target.empty
+    back make-empty-interval()
+  case big-is-zero(factor)
+    back make-point-interval(big-zero())
+  case big-is-above(factor, big-zero())
+    back interval-scale-positive(target, factor)
+
+  back interval-negate(interval-scale-positive(target, big-negate(factor)))
+
+task interval-multiply-nonnegative
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+  mark private
+
+  flex lower, big-multiply(left.lower, right.lower)
+  flex has-upper, and(left.has-upper, right.has-upper)
+  flex upper, big-zero()
+
+  case has-upper
+    save upper, big-multiply(left.upper, right.upper)
+
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-multiply
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+
+  case or(left.empty, right.empty)
+    back make-empty-interval()
+  case
+    or
+      interval-is-point-zero(left)
+      interval-is-point-zero(right)
+
+    back make-point-interval(big-zero())
+
+  case
+    and
+      and left.has-lower, left.has-upper
+      and right.has-lower, right.has-upper
+
+    flex first, big-multiply(left.lower, right.lower)
+    flex second, big-multiply(left.lower, right.upper)
+    flex third, big-multiply(left.upper, right.lower)
+    flex fourth, big-multiply(left.upper, right.upper)
+    flex minimum-value
+      big-minimum(big-minimum(first, second), big-minimum(third, fourth))
+    flex maximum-value
+      big-maximum(big-maximum(first, second), big-maximum(third, fourth))
+
+    back make-bounded-interval(minimum-value, maximum-value)
+
+  flex left-nonnegative
+    and
+      left.has-lower
+      big-is-at-least(left.lower, big-zero())
+  flex left-nonpositive
+    and
+      left.has-upper
+      big-is-at-most(left.upper, big-zero())
+  flex right-nonnegative
+    and
+      right.has-lower
+      big-is-at-least(right.lower, big-zero())
+  flex right-nonpositive
+    and
+      right.has-upper
+      big-is-at-most(right.upper, big-zero())
+
+  case and(left-nonnegative, right-nonnegative)
+    back interval-multiply-nonnegative(left, right)
+  case and(left-nonpositive, right-nonpositive)
+    back interval-multiply-nonnegative(interval-negate(left), interval-negate(right))
+  case and(left-nonpositive, right-nonnegative)
+    back interval-negate(interval-multiply-nonnegative(interval-negate(left), right))
+  case and(left-nonnegative, right-nonpositive)
+    back interval-negate(interval-multiply-nonnegative(left, interval-negate(right)))
+
+  back make-unbounded-interval()
+
+# Exact integer floor division interval propagation for divisor
+# strictly excluding zero.
+task interval-floor-divide-positive
+  take dividend, like exact-interval
+  take divisor, like exact-interval
+  like exact-interval
+  mark private
+
+  # Here divisor/has-lower and divisor/lower >= 1
+  case
+    and
+      and dividend.has-lower, dividend.has-upper
+      divisor.has-upper
+
+    flex first, big-floor-divide(dividend.lower, divisor.lower)
+    flex second, big-floor-divide(dividend.lower, divisor.upper)
+    flex third, big-floor-divide(dividend.upper, divisor.lower)
+    flex fourth, big-floor-divide(dividend.upper, divisor.upper)
+    flex minimum-value
+      big-minimum(big-minimum(first, second), big-minimum(third, fourth))
+    flex maximum-value
+      big-maximum(big-maximum(first, second), big-maximum(third, fourth))
+
+    back make-bounded-interval(minimum-value, maximum-value)
+
+  # Unbounded upper divisor: divisor in [lower, +inf) with lower
+  # >= 1
+  case and(dividend.has-lower, dividend.has-upper)
+    case big-is-at-least(dividend.lower, big-zero())
+      back
+        make-bounded-interval big-zero()
+          big-floor-divide(dividend.upper, divisor.lower)
+
+    case big-is-at-most(dividend.upper, big-zero())
+      flex upper-bound, big-zero()
+
+      case big-is-below(dividend.upper, big-zero())
+        save upper-bound, big-minus-one()
+
+      back
+        make-bounded-interval big-floor-divide(dividend.lower, divisor.lower)
+          upper-bound
+
+    back
+      make-bounded-interval big-floor-divide(dividend.lower, divisor.lower)
+        big-floor-divide(dividend.upper, divisor.lower)
+
+  # Half-bounded dividend >= 0 divided by positive divisor
+  case
+    and
+      dividend.has-lower
+      big-is-at-least(dividend.lower, big-zero())
+
+    flex lower-bound, big-zero()
+
+    case divisor.has-upper
+      save lower-bound, big-floor-divide(dividend.lower, divisor.upper)
+
+    back make-lower-interval(lower-bound)
+
+  # Half-bounded dividend <= 0 divided by positive divisor
+  case
+    and
+      dividend.has-upper
+      big-is-at-most(dividend.upper, big-zero())
+
+    flex upper-bound, big-zero()
+
+    case divisor.has-upper
+      save upper-bound, big-floor-divide(dividend.upper, divisor.upper)
+
+    back make-upper-interval(upper-bound)
+
+  back make-unbounded-interval()
+
+task interval-floor-divide
+  take dividend, like exact-interval
+  take divisor, like exact-interval
+  like exact-interval
+
+  case or(dividend.empty, divisor.empty)
+    back make-empty-interval()
+  case not(interval-excludes-zero(divisor))
+    back make-unbounded-interval()
+  case
+    and
+      divisor.has-upper
+      big-is-below(divisor.upper, big-zero())
+
+    back
+      interval-floor-divide-positive interval-negate(dividend)
+        interval-negate(divisor)
+
+  back interval-floor-divide-positive(dividend, divisor)
+
+# Exact integer remainder (truncating toward zero) interval
+# propagation.
+task interval-modulo
+  take dividend, like exact-interval
+  take divisor, like exact-interval
+  like exact-interval
+
+  case or(dividend.empty, divisor.empty)
+    back make-empty-interval()
+  case not(interval-excludes-zero(divisor))
+    back make-unbounded-interval()
+
+  case and(divisor.has-lower, divisor.has-upper)
+    flex maximum-divisor
+      big-maximum(big-absolute(divisor.lower), big-absolute(divisor.upper))
+    flex maximum-remainder, big-subtract(maximum-divisor, big-one())
+
+    case
+      and
+        dividend.has-lower
+        big-is-at-least(dividend.lower, big-zero())
+
+      flex upper-bound, maximum-remainder
+
+      case dividend.has-upper
+        save upper-bound, big-minimum(dividend.upper, maximum-remainder)
+
+      back make-bounded-interval(big-zero(), upper-bound)
+
+    case
+      and
+        dividend.has-upper
+        big-is-at-most(dividend.upper, big-zero())
+
+      flex lower-bound, big-negate(maximum-remainder)
+
+      case dividend.has-lower
+        save lower-bound, big-maximum(dividend.lower, lower-bound)
+
+      back make-bounded-interval(lower-bound, big-zero())
+
+    back make-bounded-interval(big-negate(maximum-remainder), maximum-remainder)
+
+  case
+    and
+      dividend.has-lower
+      big-is-at-least(dividend.lower, big-zero())
+
+    back
+      make-exact-interval
+        bind(has-lower, true)
+        bind(lower, big-zero())
+        bind(has-upper, dividend.has-upper)
+        bind(upper, dividend.upper)
+  case
+    and
+      dividend.has-upper
+      big-is-at-most(dividend.upper, big-zero())
+
+    back
+      make-exact-interval
+        bind(has-lower, dividend.has-lower)
+        bind(lower, dividend.lower)
+        bind(has-upper, true)
+        bind(upper, big-zero())
+
+  back make-unbounded-interval()
+
+task interval-minimum
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+
+  case or(left.empty, right.empty)
+    back make-empty-interval()
+
+  flex has-lower, and(left.has-lower, right.has-lower)
+  flex lower, big-zero()
+
+  case has-lower
+    save lower, big-minimum(left.lower, right.lower)
+
+  flex has-upper, or(left.has-upper, right.has-upper)
+  flex upper, big-zero()
+
+  fork
+    case and(left.has-upper, right.has-upper)
+      save upper, big-minimum(left.upper, right.upper)
+    miss
+      fork
+        case left.has-upper
+          save upper, left.upper
+        miss
+          case right.has-upper
+            save upper, right.upper
+
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-maximum
+  take left, like exact-interval
+  take right, like exact-interval
+  like exact-interval
+
+  case or(left.empty, right.empty)
+    back make-empty-interval()
+
+  flex has-lower, or(left.has-lower, right.has-lower)
+  flex lower, big-zero()
+
+  fork
+    case and(left.has-lower, right.has-lower)
+      save lower, big-maximum(left.lower, right.lower)
+    miss
+      fork
+        case left.has-lower
+          save lower, left.lower
+        miss
+          case right.has-lower
+            save lower, right.lower
+
+  flex has-upper, and(left.has-upper, right.has-upper)
+  flex upper, big-zero()
+
+  case has-upper
+    save upper, big-maximum(left.upper, right.upper)
+
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+# Branch refinement of an integer interval under comparison
+# `subject operator bound`.
+task interval-refine-comparison
+  take subject, like exact-interval
+  take operator, like text
+  take bound, like exact-interval
+  like exact-interval
+
+  case or(subject.empty, bound.empty)
+    back make-empty-interval()
+
+  case is-equal(operator, '\<')
+    case bound.has-upper
+      back
+        interval-meet subject
+          make-upper-interval(big-subtract(bound.upper, big-one()))
+
+    back subject
+
+  case is-equal(operator, '\<=')
+    case bound.has-upper
+      back interval-meet(subject, make-upper-interval(bound.upper))
+
+    back subject
+
+  case is-equal(operator, '\>')
+    case bound.has-lower
+      back
+        interval-meet(subject, make-lower-interval(big-add(bound.lower, big-one())))
+
+    back subject
+
+  case is-equal(operator, '\>=')
+    case bound.has-lower
+      back interval-meet(subject, make-lower-interval(bound.lower))
+
+    back subject
+
+  case is-equal(operator, '==')
+    back interval-meet(subject, bound)
+
+  case is-equal(operator, '!=')
+    case
+      and
+        and bound.has-lower, bound.has-upper
+        big-is-equal(bound.lower, bound.upper)
+
+      flex forbidden, bound.lower
+
+      case
+        and
+          subject.has-lower
+          big-is-equal(subject.lower, forbidden)
+
+        back
+          make-exact-interval
+            bind(has-lower, true)
+            bind(lower, big-add(subject.lower, big-one()))
+            bind(has-upper, subject.has-upper)
+            bind(upper, subject.upper)
+      case
+        and
+          subject.has-upper
+          big-is-equal(subject.upper, forbidden)
+
+        back
+          make-exact-interval
+            bind(has-lower, subject.has-lower)
+            bind(lower, subject.lower)
+            bind(has-upper, true)
+            bind(upper, big-subtract(subject.upper, big-one()))
+
+    back subject
+
+  back subject
+
+task interval-text
+  take target, like exact-interval
+  like text
+
+  case target.empty
+    back 'empty'
+
+  flex low-text, '-inf'
+
+  case target.has-lower
+    save low-text, target.lower.text()
+
+  flex high-text, '+inf'
+
+  case target.has-upper
+    save high-text, target.upper.text()
+
+  back '[{low-text}, {high-text}]'
+
+# ---- 2. Labeled Union-Find (`left = right + delta`) ----
+form offset-edge
+  link left, like text
+  link right, like text
+  link delta, like big-integer
+
+form representative-entry
+  link representative, like text
+  link offset, like big-integer
+
+form union-offset-outcome
+  link consistent, like boolean
+  link merged, like boolean
+  link witness-steps, like list, like text
+
+form difference-query-outcome
+  link found, like boolean
+  link delta, like big-integer
+  link witness-steps, like list, like text
+
+form labeled-union-find, mark shared
+  link parents
+    like hash
+      like text
+      like text
+  link offsets
+    like hash
+      like text
+      like big-integer
+  link edges, like list, like offset-edge
+
+task make-labeled-union-find
+  like labeled-union-find
+
+  back
+    make labeled-union-find
+      bind parents, make hash
+      bind offsets, make hash
+      bind edges, make list
+
+task clone-labeled-union-find
+  take source, like labeled-union-find
+  like labeled-union-find
+
+  flex parents, make hash
+  flex offsets, make hash
+  flex edges, make list
+
+  walk source.parents.keys()
+    take key
+    save parents.{key}, source.parents.get(key)
+    save offsets.{key}, source.offsets.get(key)
+
+  walk source.edges
+    take edge
+    edges.push(edge)
+
+  back
+    make labeled-union-find
+      bind parents, parents
+      bind offsets, offsets
+      bind edges, edges
+
+task labeled-union-find-equal
+  take left-table, like labeled-union-find
+  take right-table, like labeled-union-find
+  like boolean
+
+  flex left-keys, left-table.parents.keys()
+  flex right-keys, right-table.parents.keys()
+
+  case is-unequal(left-keys.length, right-keys.length)
+    back false
+
+  walk left-keys
+    take variable
+
+    case not(right-table.parents.has(variable))
+      back false
+
+    flex left-entry, find-representative(left-table, variable)
+    flex right-entry, find-representative(right-table, variable)
+
+    case is-unequal(left-entry.representative, right-entry.representative)
+      back false
+    case not(big-is-equal(left-entry.offset, right-entry.offset))
+      back false
+
+  back true
+
+task ensure-union-find-node
+  take table, like labeled-union-find
+  take variable, like text
+  mark private
+
+  case not(table.parents.has(variable))
+    save table.parents.{variable}, variable
+    save table.offsets.{variable}, big-zero()
+
+# Iterative path compression maintaining invariant:
+#   value(variable) = value(representative) + offset
+task find-representative
+  take table, like labeled-union-find
+  take variable, like text
+  like representative-entry
+  mark roam
+
+  ensure-union-find-node(table, variable)
+
+  flex path, make list
+  flex current, variable
+
+  walk case, is-unequal(table.parents.get(current), current)
+    path.push(current)
+
+    save current, table.parents.get(current)
+
+  flex root, current
+  flex position, subtract(path.length, 1)
+
+  walk case, is-minimum(position, 0)
+    flex member, get(path, position)
+    flex parent, table.parents.get(member)
+    flex combined, big-add(table.offsets.get(member), table.offsets.get(parent))
+    save table.parents.{member}, root
+    save table.offsets.{member}, combined
+    save position, subtract(position, 1)
+
+  back
+    make representative-entry
+      bind representative, root
+      bind offset, table.offsets.get(variable)
+
+# Reconstruct a compact telescoping equality chain between
+# `left` and `right` over the recorded spanning forest edges.
+task build-telescoping-steps
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+  like list, like text
+  mark private
+  mark roam
+
+  case is-equal(left, right)
+    back single-step('telescoping: {left} - {right} = 0')
+
+  flex adjacency, make hash
+
+  walk table.edges
+    take edge
+
+    case not(adjacency.has(edge.left))
+      save adjacency.{edge.left}, make list
+
+    case not(adjacency.has(edge.right))
+      save adjacency.{edge.right}, make list
+
+    push adjacency.get(edge.left)
+      make offset-edge
+        bind left, edge.left
+        bind right, edge.right
+        bind delta, edge.delta
+    push adjacency.get(edge.right)
+      make offset-edge
+        bind left, edge.right
+        bind right, edge.left
+        bind delta, big-negate(edge.delta)
+
+  flex visited, make hash
+  flex previous-node, make hash
+  flex previous-edge, make hash
+  flex queue, make list
+  save visited.{left}, true
+
+  queue.push(left)
+
+  flex head, 0
+  flex reached, false
+
+  walk case, is-below(head, queue.length)
+    flex node, get(queue, head)
+    save head, add(head, 1)
+
+    case is-equal(node, right)
+      save reached, true
+
+      halt
+
+    case adjacency.has(node)
+      walk adjacency.get(node)
+        take edge
+
+        case not(visited.has(edge.right))
+          save visited.{edge.right}, true
+          save previous-node.{edge.right}, node
+          save previous-edge.{edge.right}, edge
+
+          queue.push(edge.right)
+
+  case not(reached)
+    back empty-steps()
+
+  flex reversed-steps, make list
+  flex cursor, right
+
+  walk case, is-unequal(cursor, left)
+    flex edge, previous-edge.get(cursor)
+
+    reversed-steps.push('{edge.left} - {edge.right} = {edge.delta.text()}')
+
+    save cursor, previous-node.get(cursor)
+
+  flex steps, empty-steps()
+  flex index, subtract(reversed-steps.length, 1)
+
+  walk case, is-minimum(index, 0)
+    steps.push(get(reversed-steps, index))
+
+    save index, subtract(index, 1)
+
+  back steps
+
+# Record `left = right + delta` (equivalently
+# `left - right = delta`).
+task union-offset
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+  take delta, like big-integer
+  like union-offset-outcome
+
+  flex left-entry, find-representative(table, left)
+  flex right-entry, find-representative(table, right)
+
+  case is-equal(left-entry.representative, right-entry.representative)
+    flex existing, big-subtract(left-entry.offset, right-entry.offset)
+
+    case big-is-equal(existing, delta)
+      back
+        make union-offset-outcome
+          bind consistent, true
+          bind merged, false
+          bind witness-steps, empty-steps()
+
+    flex steps, build-telescoping-steps(table, left, right)
+
+    steps.push('conflict: {left} - {right} = {existing.text()} vs {delta.text()}')
+
+    back
+      make union-offset-outcome
+        bind consistent, false
+        bind merged, false
+        bind witness-steps, steps
+
+  flex root-delta, big-subtract(big-add(delta, right-entry.offset), left-entry.offset)
+  save table.parents.{left-entry.representative}, right-entry.representative
+  save table.offsets.{left-entry.representative}, root-delta
+
+  table.edges.push
+    make offset-edge
+      bind left, left
+      bind right, right
+      bind delta, delta
+
+  back
+    make union-offset-outcome
+      bind consistent, true
+      bind merged, true
+      bind witness-steps, empty-steps()
+
+# Query whether `left - right = delta` is implied by the
+# union-find table.
+task query-difference
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+  like maybe, like big-integer
+
+  case is-equal(left, right)
+    flex zero, big-zero()
+    back make some, zero
+
+  case
+    or
+      not(table.parents.has(left))
+      not(table.parents.has(right))
+
+    back make none
+
+  flex left-entry, find-representative(table, left)
+  flex right-entry, find-representative(table, right)
+
+  case is-unequal(left-entry.representative, right-entry.representative)
+    back make none
+
+  flex delta, big-subtract(left-entry.offset, right-entry.offset)
+  back make some, delta
+
+task query-difference-with-steps
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+  like difference-query-outcome
+
+  sift query-difference(table, left, right)
+    case some
+      take delta
+      flex steps, build-telescoping-steps(table, left, right)
+
+      steps.push('derived: {left} - {right} = {delta.text()}')
+
+      back
+        make difference-query-outcome
+          bind found, true
+          bind delta, delta
+          bind witness-steps, steps
+
+    case none
+      back
+        make difference-query-outcome
+          bind found, false
+          bind delta, big-zero()
+          bind witness-steps, empty-steps()
+
+# Detach a variable from its equivalence class (used on mutable
+# rebinding) while preserving all remaining equalities among
+# other class members.
+task detach-variable
+  take table, like labeled-union-find
+  take variable, like text
+
+  case not(table.parents.has(variable))
+    back
+
+  flex target-entry, find-representative(table, variable)
+  flex target-root, target-entry.representative
+  flex siblings, make list
+  flex sibling-offsets, make hash
+
+  walk table.parents.keys()
+    take member
+
+    case is-unequal(member, variable)
+      flex entry, find-representative(table, member)
+
+      case is-equal(entry.representative, target-root)
+        siblings.push(member)
+
+        save sibling-offsets.{member}, entry.offset
+
+  case is-above(siblings.length, 0)
+    flex replacement-root, get(siblings, 0)
+    flex replacement-shift, sibling-offsets.get(replacement-root)
+
+    walk siblings
+      take member
+      save table.parents.{member}, replacement-root
+      save table.offsets.{member}
+        big-subtract(sibling-offsets.get(member), replacement-shift)
+
+  # Rebuild edge list excluding edges touching the detached
+  # variable
+  flex kept-edges, make list
+
+  walk table.edges
+    take edge
+
+    case
+      and
+        is-unequal(edge.left, variable)
+        is-unequal(edge.right, variable)
+
+      kept-edges.push(edge)
+
+  save table.edges, kept-edges
+  save table.parents.{variable}, variable
+  save table.offsets.{variable}, big-zero()
+
+# Branch-scoped join (intersection of equivalence relations) in
+# O(n * alpha(n)): variables `u` and `v` stay related iff both
+# tables relate them with the exact same offset, i.e. same
+# (root_left, root_right, offset_left - offset_right).
+task join-labeled-union-find
+  take left-table, like labeled-union-find
+  take right-table, like labeled-union-find
+  like labeled-union-find
+
+  flex joined, make-labeled-union-find()
+  flex bucket-anchor, make hash
+  flex bucket-anchor-offset, make hash
+
+  walk left-table.parents.keys()
+    take variable
+
+    case right-table.parents.has(variable)
+      flex left-entry, find-representative(left-table, variable)
+      flex right-entry, find-representative(right-table, variable)
+      flex signature-delta, big-subtract(left-entry.offset, right-entry.offset)
+      flex signature
+        '{left-entry.representative}|{right-entry.representative}|{signature-delta.text()}'
+
+      fork
+        case bucket-anchor.has(signature)
+          flex anchor, bucket-anchor.get(signature)
+          flex anchor-offset, bucket-anchor-offset.get(signature)
+          flex relative-delta, big-subtract(left-entry.offset, anchor-offset)
+
+          union-offset
+            bind(table, joined)
+            bind(left, variable)
+            bind(right, anchor)
+            bind(delta, relative-delta)
+        miss
+          save bucket-anchor.{signature}, variable
+          save bucket-anchor-offset.{signature}, left-entry.offset
+
+          ensure-union-find-node(joined, variable)
+
+  back joined
+
+# ---- 3. Decoupled difference constraint graph (`target - source <= weight`) ----
+form difference-edge
+  link source, like text
+  link target, like text
+  link weight, like big-integer
+  link label, like text
+
+form difference-graph, mark shared
+  link nodes
+    like hash
+      like text
+      like boolean
+  link adjacency
+    like hash
+      like text
+      like list, like difference-edge
+  link edge-count, like number
+
+form difference-cycle-outcome
+  link has-negative-cycle, like boolean
+  link witness-steps, like list, like text
+
+form difference-path-outcome
+  link reachable, like boolean
+  link distance, like big-integer
+  link witness-steps, like list, like text
+
+task zero-node-name
+  like text
+
+  back '@zero'
+
+task make-difference-graph
+  like difference-graph
+
+  flex graph
+    make difference-graph
+      bind nodes, make hash
+      bind adjacency, make hash
+      bind edge-count, 0
+  save graph.nodes.{zero-node-name()}, true
+  save graph.adjacency.{zero-node-name()}, make list
+
+  back graph
+
+task ensure-graph-node
+  take graph, like difference-graph
+  take node, like text
+  mark private
+
+  case not(graph.nodes.has(node))
+    save graph.nodes.{node}, true
+    save graph.adjacency.{node}, make list
+
+task difference-graph-add-edge
+  take graph, like difference-graph
+  take source, like text
+  take target, like text
+  take weight, like big-integer
+  take label, like text
+
+  ensure-graph-node(graph, source)
+  ensure-graph-node(graph, target)
+  push graph.adjacency.get(source)
+    make difference-edge
+      bind source, source
+      bind target, target
+      bind weight, weight
+      bind label, label
+
+  save graph.edge-count, add(graph.edge-count, 1)
+
+# Add `left - right <= bound` as directed edge `right -> left`
+# of weight `bound`.
+task difference-graph-add-difference
+  take graph, like difference-graph
+  take left, like text
+  take right, like text
+  take bound, like big-integer
+  take label, like text
+
+  difference-graph-add-edge
+    bind(graph, graph)
+    bind(source, right)
+    bind(target, left)
+    bind(weight, bound)
+    bind(label, label)
+
+task difference-graph-add-upper
+  take graph, like difference-graph
+  take variable, like text
+  take bound, like big-integer
+  take label, like text
+
+  difference-graph-add-edge
+    bind(graph, graph)
+    bind(source, zero-node-name())
+    bind(target, variable)
+    bind(weight, bound)
+    bind(label, label)
+
+task difference-graph-add-lower
+  take graph, like difference-graph
+  take variable, like text
+  take bound, like big-integer
+  take label, like text
+
+  difference-graph-add-edge
+    bind(graph, graph)
+    bind(source, variable)
+    bind(target, zero-node-name())
+    bind(weight, big-negate(bound))
+    bind(label, label)
+
+task extract-negative-cycle-steps
+  take start-node, like text
+  take node-count, like number
+  take predecessor-edge
+    like hash
+      like text
+      like difference-edge
+  like list, like text
+  mark private
+  mark roam
+
+  flex cursor, start-node
+  flex walk-back, 0
+
+  walk case
+    and
+      is-below(walk-back, node-count)
+      predecessor-edge.has(cursor)
+
+    save cursor, predecessor-edge.get(cursor).source
+    save walk-back, add(walk-back, 1)
+
+  flex cycle-anchor, cursor
+  flex reversed-steps, make list
+  flex total-weight, big-zero()
+  flex limit, 0
+
+  walk case
+    and
+      is-maximum(limit, node-count)
+      predecessor-edge.has(cursor)
+
+    flex edge, predecessor-edge.get(cursor)
+
+    reversed-steps.push('{edge.target} - {edge.source} <= {edge.weight.text()}')
+
+    save total-weight, big-add(total-weight, edge.weight)
+    save cursor, edge.source
+    save limit, add(limit, 1)
+
+    case is-equal(cursor, cycle-anchor)
+      halt
+
+  flex steps, empty-steps()
+  flex index, subtract(reversed-steps.length, 1)
+
+  walk case, is-minimum(index, 0)
+    steps.push(get(reversed-steps, index))
+
+    save index, subtract(index, 1)
+
+  steps.push('negative-cycle: sum = {total-weight.text()} < 0')
+  back steps
+
+# Detect any negative-weight cycle using queue-based SPFA from a
+# super-source.
+task difference-graph-check-negative-cycle
+  take graph, like difference-graph
+  like difference-cycle-outcome
+  mark roam
+
+  flex all-nodes, graph.nodes.keys()
+  flex node-count, all-nodes.length
+
+  case is-equal(graph.edge-count, 0)
+    back
+      make difference-cycle-outcome
+        bind has-negative-cycle, false
+        bind witness-steps, empty-steps()
+
+  flex distances, make hash
+  flex in-queue, make hash
+  flex relax-counts, make hash
+  flex predecessor-edge, make hash
+  flex queue, make list
+
+  walk all-nodes
+    take node
+    save distances.{node}, big-zero()
+    save in-queue.{node}, true
+    save relax-counts.{node}, 0
+
+    queue.push(node)
+
+  flex head, 0
+
+  walk case, is-below(head, queue.length)
+    flex current, get(queue, head)
+    save head, add(head, 1)
+    save in-queue.{current}, false
+    flex current-distance, distances.get(current)
+
+    walk graph.adjacency.get(current)
+      take edge
+      flex candidate, big-add(current-distance, edge.weight)
+      case big-is-below(candidate, distances.get(edge.target))
+        save distances.{edge.target}, candidate
+        save predecessor-edge.{edge.target}, edge
+        flex next-count, add(relax-counts.get(edge.target), 1)
+        save relax-counts.{edge.target}, next-count
+
+        case is-minimum(next-count, node-count)
+          flex steps
+            extract-negative-cycle-steps
+              bind(start-node, edge.target)
+              bind(node-count, node-count)
+              bind(predecessor-edge, predecessor-edge)
+
+          back
+            make difference-cycle-outcome
+              bind has-negative-cycle, true
+              bind witness-steps, steps
+
+        case not(in-queue.get(edge.target))
+          save in-queue.{edge.target}, true
+
+          queue.push(edge.target)
+
+  back
+    make difference-cycle-outcome
+      bind has-negative-cycle, false
+      bind witness-steps, empty-steps()
+
+# Shortest directed path from `source` to `target` in a
+# consistent difference graph. Proves
+# `target - source <= distance` with exact edge witness steps.
+task difference-graph-shortest-path
+  take graph, like difference-graph
+  take source, like text
+  take target, like text
+  like difference-path-outcome
+  mark roam
+
+  case is-equal(source, target)
+    back
+      make difference-path-outcome
+        bind reachable, true
+        bind distance, big-zero()
+        bind witness-steps, single-step('{target} - {source} <= 0')
+  case
+    or
+      not(graph.nodes.has(source))
+      not(graph.nodes.has(target))
+
+    back
+      make difference-path-outcome
+        bind reachable, false
+        bind distance, big-zero()
+        bind witness-steps, empty-steps()
+
+  flex node-count, graph.nodes.keys().length
+  flex distances, make hash
+  flex in-queue, make hash
+  flex relax-counts, make hash
+  flex predecessor-edge, make hash
+  flex queue, make list
+  save distances.{source}, big-zero()
+  save in-queue.{source}, true
+  save relax-counts.{source}, 0
+
+  queue.push(source)
+
+  flex head, 0
+
+  walk case, is-below(head, queue.length)
+    flex current, get(queue, head)
+    save head, add(head, 1)
+    save in-queue.{current}, false
+    flex current-distance, distances.get(current)
+
+    walk graph.adjacency.get(current)
+      take edge
+      flex candidate, big-add(current-distance, edge.weight)
+      flex improves, not(distances.has(edge.target))
+
+      case not(improves)
+        save improves, big-is-below(candidate, distances.get(edge.target))
+
+      case improves
+        save distances.{edge.target}, candidate
+        save predecessor-edge.{edge.target}, edge
+        flex previous-count, 0
+
+        case relax-counts.has(edge.target)
+          save previous-count, relax-counts.get(edge.target)
+
+        flex next-count, add(previous-count, 1)
+        save relax-counts.{edge.target}, next-count
+
+        case is-minimum(next-count, node-count)
+          back
+            make difference-path-outcome
+              bind reachable, false
+              bind distance, big-zero()
+              bind witness-steps, empty-steps()
+
+        flex queued, false
+
+        case in-queue.has(edge.target)
+          save queued, in-queue.get(edge.target)
+
+        case not(queued)
+          save in-queue.{edge.target}, true
+
+          queue.push(edge.target)
+
+  case not(distances.has(target))
+    back
+      make difference-path-outcome
+        bind reachable, false
+        bind distance, big-zero()
+        bind witness-steps, empty-steps()
+
+  flex reversed-steps, make list
+  flex cursor, target
+  flex guard-count, 0
+
+  walk case
+    and
+      and is-unequal(cursor, source), is-maximum(guard-count, node-count)
+      predecessor-edge.has(cursor)
+
+    flex edge, predecessor-edge.get(cursor)
+
+    reversed-steps.push('{edge.target} - {edge.source} <= {edge.weight.text()}')
+
+    save cursor, edge.source
+    save guard-count, add(guard-count, 1)
+
+  flex steps, empty-steps()
+  flex index, subtract(reversed-steps.length, 1)
+
+  walk case, is-minimum(index, 0)
+    steps.push(get(reversed-steps, index))
+
+    save index, subtract(index, 1)
+
+  flex final-distance, distances.get(target)
+
+  steps.push('shortest-path: {target} - {source} <= {final-distance.text()}')
+
+  back
+    make difference-path-outcome
+      bind reachable, true
+      bind distance, final-distance
+      bind witness-steps, steps
+
+# ---- exact normalized integer row representation ----
+# Represents `Σ terms[variable] * variable + constant <= 0` over
+# integers.
+form exact-linear-row
+  link terms
+    like hash
+      like text
+      like big-integer
+  link constant, like big-integer
+  link label, like text
+
+task normalize-inequality-to-row
+  take constraint, like inequality
+  take label, like text
+  like exact-linear-row
+  mark private
+
+  flex terms, make hash
+
+  walk constraint.linear.terms.keys()
+    take variable
+    flex coefficient, constraint.linear.terms.get(variable)
+    case is-unequal(coefficient, 0.0)
+      save terms.{variable}, float-to-big-integer(coefficient)
+
+  flex constant, float-to-big-integer(constraint.linear.constant)
+
+  case constraint.strict
+    save constant, big-add(constant, big-one())
+
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, constant
+      bind label, label
+
+# Negate an integer constraint `Σ c x + k <= 0`:
+#   ¬(Σ c x + k <= 0)  <=>  Σ c x + k >= 1  <=>  -Σ c x - k + 1 <= 0.
+task negate-exact-row
+  take row, like exact-linear-row
+  like exact-linear-row
+  mark private
+
+  flex terms, make hash
+
+  walk row.terms.keys()
+    take variable
+    save terms.{variable}, big-negate(row.terms.get(variable))
+
+  flex negated-constant, big-add(big-negate(row.constant), big-one())
+
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, negated-constant
+      bind label, 'not({row.label})'
+
+task rows-are-opposite
+  take first, like exact-linear-row
+  take second, like exact-linear-row
+  like boolean
+  mark private
+
+  case not(big-is-zero(big-add(first.constant, second.constant)))
+    back false
+
+  flex first-keys, first.terms.keys()
+  flex second-keys, second.terms.keys()
+
+  case is-unequal(first-keys.length, second-keys.length)
+    back false
+
+  walk first-keys
+    take variable
+
+    case not(second.terms.has(variable))
+      back false
+    case not(big-is-zero(big-add(first.terms.get(variable), second.terms.get(variable))))
+      back false
+
+  back true
+
+# ---- 4. 2-SAT UTVPI solver (`±x ± y <= c` over integers) ----
+form utvpi-check-outcome
+  link unsatisfiable, like boolean
+  link intervals
+    like hash
+      like text
+      like exact-interval
+  link witness-steps, like list, like text
+
+task positive-signed-node
+  take variable, like text
+  like text
+  mark private
+
+  back '+:{variable}'
+
+task negative-signed-node
+  take variable, like text
+  like text
+  mark private
+
+  back '-:{variable}'
+
+task is-utvpi-row
+  take row, like exact-linear-row
+  like boolean
+
+  flex keys, row.terms.keys()
+
+  case is-equal(keys.length, 0)
+    back true
+
+  case is-equal(keys.length, 1)
+    flex coefficient, big-absolute(row.terms.get(get(keys, 0)))
+
+    back
+      or
+        big-is-equal(coefficient, big-one())
+        big-is-equal(coefficient, big-two())
+
+  case is-equal(keys.length, 2)
+    flex first-abs, big-absolute(row.terms.get(get(keys, 0)))
+    flex second-abs, big-absolute(row.terms.get(get(keys, 1)))
+
+    back
+      and
+        big-is-equal(first-abs, big-one())
+        big-is-equal(second-abs, big-one())
+
+  back false
+
+task is-same-sign-utvpi-row
+  take row, like exact-linear-row
+  like boolean
+  mark private
+
+  flex keys, row.terms.keys()
+
+  case is-equal(keys.length, 2)
+    flex first, row.terms.get(get(keys, 0))
+    flex second, row.terms.get(get(keys, 1))
+
+    back
+      and
+        and big-is-equal(big-absolute(first), big-one()), big-is-equal(big-absolute(second), big-one())
+        big-is-equal(first, second)
+
+  case is-equal(keys.length, 1)
+    flex first, big-absolute(row.terms.get(get(keys, 0)))
+    back big-is-equal(first, big-two())
+
+  back false
+
+task has-same-sign-utvpi-row
+  take rows, like list, like exact-linear-row
+  like boolean
+  mark private
+
+  walk rows
+    take row
+
+    case is-same-sign-utvpi-row(row)
+      back true
+
+  back false
+
+task add-utvpi-row-to-graph
+  take graph, like difference-graph
+  take variables
+    like hash
+      like text
+      like boolean
+  take row, like exact-linear-row
+  like boolean
+  mark private
+
+  flex keys, row.terms.keys()
+
+  case is-equal(keys.length, 0)
+    # Pure constant `constant <= 0`
+    back big-is-at-most(row.constant, big-zero())
+
+  flex bound, big-negate(row.constant)
+
+  case is-equal(keys.length, 1)
+    flex variable, get(keys, 0)
+    flex coefficient, row.terms.get(variable)
+    save variables.{variable}, true
+    flex positive, positive-signed-node(variable)
+    flex negative, negative-signed-node(variable)
+
+    case big-is-equal(coefficient, big-one())
+      # x <= bound => (+x) - (-x) <= 2 * bound
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, negative)
+        bind(target, positive)
+        bind(weight, big-multiply(bound, big-two()))
+        bind(label, row.label)
+
+      back true
+
+    case big-is-equal(coefficient, big-minus-one())
+      # -x <= bound => (-x) - (+x) <= 2 * bound
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, positive)
+        bind(target, negative)
+        bind(weight, big-multiply(bound, big-two()))
+        bind(label, row.label)
+
+      back true
+
+    case big-is-equal(coefficient, big-two())
+      # 2x <= bound => (+x) - (-x) <= bound
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, negative)
+        bind(target, positive)
+        bind(weight, bound)
+        bind(label, row.label)
+
+      back true
+
+    case big-is-equal(coefficient, big-negate(big-two()))
+      # -2x <= bound => (-x) - (+x) <= bound
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, positive)
+        bind(target, negative)
+        bind(weight, bound)
+        bind(label, row.label)
+
+      back true
+
+    back true
+
+  case is-equal(keys.length, 2)
+    flex first-name, get(keys, 0)
+    flex second-name, get(keys, 1)
+    flex first-coefficient, row.terms.get(first-name)
+    flex second-coefficient, row.terms.get(second-name)
+
+    case
+      or
+        not(big-is-equal(big-absolute(first-coefficient), big-one()))
+        not(big-is-equal(big-absolute(second-coefficient), big-one()))
+
+      back true
+
+    save variables.{first-name}, true
+    save variables.{second-name}, true
+    flex first-positive, positive-signed-node(first-name)
+    flex first-negative, negative-signed-node(first-name)
+    flex second-positive, positive-signed-node(second-name)
+    flex second-negative, negative-signed-node(second-name)
+
+    # a * x + b * y <= bound: (+x) + (+y) <= bound -> (-y ->
+    # +x, bound) and (-x -> +y, bound) (+x) - (+y) <= bound ->
+    # (+y -> +x, bound) and (-x -> -y, bound) (-x) + (+y) <=
+    # bound -> (+x -> +y, bound) and (-y -> -x, bound) (-x) -
+    # (+y) <= bound -> (+y -> -x, bound) and (+x -> -y, bound)
+    case
+      and
+        big-is-above(first-coefficient, big-zero())
+        big-is-above(second-coefficient, big-zero())
+
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, second-negative)
+        bind(target, first-positive)
+        bind(weight, bound)
+        bind(label, row.label)
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, first-negative)
+        bind(target, second-positive)
+        bind(weight, bound)
+        bind(label, row.label)
+
+      back true
+
+    case
+      and
+        big-is-above(first-coefficient, big-zero())
+        big-is-below(second-coefficient, big-zero())
+
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, second-positive)
+        bind(target, first-positive)
+        bind(weight, bound)
+        bind(label, row.label)
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, first-negative)
+        bind(target, second-negative)
+        bind(weight, bound)
+        bind(label, row.label)
+
+      back true
+
+    case
+      and
+        big-is-below(first-coefficient, big-zero())
+        big-is-above(second-coefficient, big-zero())
+
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, first-positive)
+        bind(target, second-positive)
+        bind(weight, bound)
+        bind(label, row.label)
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, second-negative)
+        bind(target, first-negative)
+        bind(weight, bound)
+        bind(label, row.label)
+
+      back true
+
+    difference-graph-add-edge
+      bind(graph, graph)
+      bind(source, second-positive)
+      bind(target, first-negative)
+      bind(weight, bound)
+      bind(label, row.label)
+    difference-graph-add-edge
+      bind(graph, graph)
+      bind(source, first-positive)
+      bind(target, second-negative)
+      bind(weight, bound)
+      bind(label, row.label)
+
+    back true
+
+  back true
+
+# Complete integer UTVPI satisfiability & bound tightening via
+# doubled graph.
+task utvpi-solve-rows
+  take rows, like list, like exact-linear-row
+  like utvpi-check-outcome
+
+  flex graph, make-difference-graph()
+  flex variables, make hash
+  flex derived-intervals, make hash
+
+  walk rows
+    take row
+
+    case not(add-utvpi-row-to-graph(graph, variables, row))
+      back
+        make utvpi-check-outcome
+          bind unsatisfiable, true
+          bind intervals, derived-intervals
+          bind witness-steps
+            single-step('utvpi constant contradiction: {row.constant.text()} <= 0')
+
+  flex initial-cycle, difference-graph-check-negative-cycle(graph)
+
+  case initial-cycle.has-negative-cycle
+    back
+      make utvpi-check-outcome
+        bind unsatisfiable, true
+        bind intervals, derived-intervals
+        bind witness-steps, initial-cycle.witness-steps
+
+  flex tightened, false
+
+  walk variables.keys()
+    take variable
+    flex positive, positive-signed-node(variable)
+    flex negative, negative-signed-node(variable)
+    flex upper-path, difference-graph-shortest-path(graph, negative, positive)
+    flex lower-path, difference-graph-shortest-path(graph, positive, negative)
+    flex has-upper, upper-path.reachable
+    flex upper-bound, big-zero()
+
+    case has-upper
+      save upper-bound, big-floor-divide(upper-path.distance, big-two())
+      flex doubled-upper, big-multiply(upper-bound, big-two())
+
+      case big-is-below(doubled-upper, upper-path.distance)
+        save tightened, true
+
+        difference-graph-add-edge
+          bind(graph, graph)
+          bind(source, negative)
+          bind(target, positive)
+          bind(weight, doubled-upper)
+          bind(label, 'utvpi-tighten-upper:{variable}')
+
+    flex has-lower, lower-path.reachable
+    flex lower-bound, big-zero()
+
+    case has-lower
+      flex negated-lower, big-floor-divide(lower-path.distance, big-two())
+      save lower-bound, big-negate(negated-lower)
+      flex doubled-negated-lower, big-multiply(negated-lower, big-two())
+
+      case big-is-below(doubled-negated-lower, lower-path.distance)
+        save tightened, true
+
+        difference-graph-add-edge
+          bind(graph, graph)
+          bind(source, positive)
+          bind(target, negative)
+          bind(weight, doubled-negated-lower)
+          bind(label, 'utvpi-tighten-lower:{variable}')
+
+    case
+      and
+        and has-lower, has-upper
+        big-is-above(lower-bound, upper-bound)
+
+      flex steps, empty-steps()
+
+      walk lower-path.witness-steps
+        take step
+        steps.push(step)
+
+      walk upper-path.witness-steps
+        take step
+        steps.push(step)
+
+      steps.push
+        'utvpi-tighten-contradiction: {variable} >= {lower-bound.text()} and {variable} <= {upper-bound.text()}'
+
+      back
+        make utvpi-check-outcome
+          bind unsatisfiable, true
+          bind intervals, derived-intervals
+          bind witness-steps, steps
+
+    case or(has-lower, has-upper)
+      save derived-intervals.{variable}
+        make-exact-interval
+          bind(has-lower, has-lower)
+          bind(lower, lower-bound)
+          bind(has-upper, has-upper)
+          bind(upper, upper-bound)
+
+  case tightened
+    flex final-cycle, difference-graph-check-negative-cycle(graph)
+
+    case final-cycle.has-negative-cycle
+      back
+        make utvpi-check-outcome
+          bind unsatisfiable, true
+          bind intervals, derived-intervals
+          bind witness-steps, final-cycle.witness-steps
+
+  back
+    make utvpi-check-outcome
+      bind unsatisfiable, false
+      bind intervals, derived-intervals
+      bind witness-steps, empty-steps()
+
+# ---- 5. Kahn acyclic linear solver ----
+form linear-definition
+  link variable, like text
+  link terms
+    like hash
+      like text
+      like big-integer
+  link constant, like big-integer
+  link label, like text
+
+form acyclic-solver-outcome
+  link contradiction, like boolean
+  link intervals
+    like hash
+      like text
+      like exact-interval
+  link ordered-definitions, like list, like linear-definition
+  link witness-steps, like list, like text
+
+task lookup-exact-interval
+  take intervals
+    like hash
+      like text
+      like exact-interval
+  take variable, like text
+  like exact-interval
+  mark private
+
+  case intervals.has(variable)
+    back intervals.get(variable)
+
+  back make-unbounded-interval()
+
+task evaluate-terms-on-intervals
+  take terms
+    like hash
+      like text
+      like big-integer
+  take constant, like big-integer
+  take intervals
+    like hash
+      like text
+      like exact-interval
+  like exact-interval
+
+  flex accumulator, make-point-interval(constant)
+
+  walk terms.keys()
+    take variable
+    flex coefficient, terms.get(variable)
+    flex variable-interval, lookup-exact-interval(intervals, variable)
+    flex scaled, interval-scale(variable-interval, coefficient)
+    save accumulator, interval-add(accumulator, scaled)
+
+  back accumulator
+
+task clone-interval-table
+  take source
+    like hash
+      like text
+      like exact-interval
+  like hash
+    like text
+    like exact-interval
+  mark private
+
+  flex copied, make hash
+
+  walk source.keys()
+    take key
+    save copied.{key}, source.get(key)
+
+  back copied
+
+# Extract unit-pivot equalities `variable = Σ c_i * u_i + k`,
+# peel the acyclic dependency subgraph via Kahn topological
+# sort, and propagate exact intervals.
+task solve-acyclic-linear
+  take rows, like list, like exact-linear-row
+  take initial-intervals
+    like hash
+      like text
+      like exact-interval
+  like acyclic-solver-outcome
+  mark roam
+
+  flex intervals, clone-interval-table(initial-intervals)
+  flex definitions, make hash
+  flex paired, make hash
+  flex row-index, 0
+
+  walk rows
+    take first
+
+    case not(paired.has(row-index))
+      flex partner-index, add(row-index, 1)
+
+      walk case, is-below(partner-index, rows.length)
+        case not(paired.has(partner-index))
+          flex second, get(rows, partner-index)
+
+          case rows-are-opposite(first, second)
+            save paired.{row-index}, true
+            save paired.{partner-index}, true
+
+            # Find a unit-coefficient pivot variable not
+            # yet defined, preferring variables without
+            # an existing bound so input roots stay
+            # fixed
+            flex keys, first.terms.keys()
+
+            case is-minimum(keys.length, 2)
+              flex chosen, ''
+              flex fallback, ''
+
+              walk keys
+                take candidate
+                flex coefficient, first.terms.get(candidate)
+                case
+                  and
+                    not(definitions.has(candidate))
+                    or(big-is-equal(coefficient, big-one()), big-is-equal(coefficient, big-minus-one()))
+
+                  case not(initial-intervals.has(candidate))
+                    save chosen, candidate
+
+                    halt
+
+                  case is-absent(fallback)
+                    save fallback, candidate
+
+              case is-absent(chosen)
+                save chosen, fallback
+
+              case is-present(chosen)
+                flex pivot-coefficient, first.terms.get(chosen)
+                flex right-side-terms, make hash
+
+                walk keys
+                  take other
+
+                  case is-unequal(other, chosen)
+                    flex term-coefficient, first.terms.get(other)
+
+                    fork
+                      case big-is-equal(pivot-coefficient, big-one())
+                        save right-side-terms.{other}
+                          big-negate(term-coefficient)
+                      miss
+                        save right-side-terms.{other}, term-coefficient
+
+                flex right-side-constant, first.constant
+
+                case big-is-equal(pivot-coefficient, big-one())
+                  save right-side-constant, big-negate(first.constant)
+
+                save definitions.{chosen}
+                  make linear-definition
+                    bind variable, chosen
+                    bind terms, right-side-terms
+                    bind constant, right-side-constant
+                    bind label, first.label
+
+            halt
+
+        save partner-index, add(partner-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  flex defined-names, definitions.keys()
+
+  case is-equal(defined-names.length, 0)
+    back
+      make acyclic-solver-outcome
+        bind contradiction, false
+        bind intervals, intervals
+        bind ordered-definitions, make list
+        bind witness-steps, empty-steps()
+
+  # Build Kahn in-degree table and reverse adjacency (dependency
+  # -> dependents)
+  flex in-degree, make hash
+  flex dependents, make hash
+
+  walk defined-names
+    take variable
+    save in-degree.{variable}, 0
+    save dependents.{variable}, make list
+
+  walk defined-names
+    take variable
+    flex definition, definitions.get(variable)
+
+    walk definition.terms.keys()
+      take dependency
+
+      case definitions.has(dependency)
+        save in-degree.{variable}, add(in-degree.get(variable), 1)
+
+        push(dependents.get(dependency), variable)
+
+  flex queue, make list
+
+  walk defined-names
+    take variable
+
+    case is-equal(in-degree.get(variable), 0)
+      queue.push(variable)
+
+  flex ordered, make list
+  flex steps, empty-steps()
+  flex head, 0
+
+  walk case, is-below(head, queue.length)
+    flex current, get(queue, head)
+    save head, add(head, 1)
+    flex definition, definitions.get(current)
+
+    ordered.push(definition)
+
+    flex evaluated
+      evaluate-terms-on-intervals(definition.terms, definition.constant, intervals)
+    flex existing, lookup-exact-interval(intervals, current)
+    flex merged, interval-meet(existing, evaluated)
+    save intervals.{current}, merged
+
+    steps.push('acyclic: {current} in {interval-text(merged)}')
+
+    case merged.empty
+      steps.push('acyclic-contradiction: {current} interval became empty')
+
+      back
+        make acyclic-solver-outcome
+          bind contradiction, true
+          bind intervals, intervals
+          bind ordered-definitions, ordered
+          bind witness-steps, steps
+
+    walk dependents.get(current)
+      take dependent
+      flex remaining, subtract(in-degree.get(dependent), 1)
+      save in-degree.{dependent}, remaining
+
+      case is-equal(remaining, 0)
+        queue.push(dependent)
+
+  back
+    make acyclic-solver-outcome
+      bind contradiction, false
+      bind intervals, intervals
+      bind ordered-definitions, ordered
+      bind witness-steps, steps
+
+# Back-substitute peeled acyclic definitions into a target
+# linear row in reverse topological order while keeping term
+# count bounded at 64.
+task back-substitute-row
+  take row, like exact-linear-row
+  take ordered-definitions, like list, like linear-definition
+  like exact-linear-row
+  mark private
+
+  flex terms, make hash
+
+  walk row.terms.keys()
+    take variable
+    save terms.{variable}, row.terms.get(variable)
+
+  flex constant, row.constant
+  flex index, subtract(ordered-definitions.length, 1)
+
+  walk case, is-minimum(index, 0)
+    flex definition, get(ordered-definitions, index)
+
+    case terms.has(definition.variable)
+      flex factor, terms.get(definition.variable)
+      flex next-terms, make hash
+
+      walk terms.keys()
+        take key
+
+        case is-unequal(key, definition.variable)
+          save next-terms.{key}, terms.get(key)
+
+      walk definition.terms.keys()
+        take dependency
+        flex contribution, big-multiply(factor, definition.terms.get(dependency))
+        flex existing, big-zero()
+
+        case next-terms.has(dependency)
+          save existing, next-terms.get(dependency)
+
+        flex updated, big-add(existing, contribution)
+
+        fork
+          case big-is-zero(updated)
+            next-terms.delete(dependency)
+          miss
+            save next-terms.{dependency}, updated
+
+      case is-maximum(next-terms.keys().length, 64)
+        save terms, next-terms
+        save constant
+          big-add(constant, big-multiply(factor, definition.constant))
+
+    save index, subtract(index, 1)
+
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, constant
+      bind label, row.label
+
+# ---- row rewriting through LUF ----
+task rewrite-row-with-union-find
+  take row, like exact-linear-row
+  take table, like labeled-union-find
+  like exact-linear-row
+  mark private
+
+  flex terms, make hash
+  flex constant, row.constant
+
+  walk row.terms.keys()
+    take variable
+    flex coefficient, row.terms.get(variable)
+    fork
+      case table.parents.has(variable)
+        flex entry, find-representative(table, variable)
+        save constant, big-add(constant, big-multiply(coefficient, entry.offset))
+        flex root, entry.representative
+
+        case is-unequal(root, zero-node-name())
+          flex existing, big-zero()
+
+          case terms.has(root)
+            save existing, terms.get(root)
+
+          flex updated, big-add(existing, coefficient)
+
+          fork
+            case big-is-zero(updated)
+              terms.delete(root)
+            miss
+              save terms.{root}, updated
+      miss
+        flex existing, big-zero()
+
+        case terms.has(variable)
+          save existing, terms.get(variable)
+
+        flex updated, big-add(existing, coefficient)
+
+        fork
+          case big-is-zero(updated)
+            terms.delete(variable)
+          miss
+            save terms.{variable}, updated
+
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, constant
+      bind label, row.label
+
+# Apply a single-variable inequality `c * x + k <= 0` onto
+# `intervals`.
+task apply-single-variable-row
+  take intervals
+    like hash
+      like text
+      like exact-interval
+  take row, like exact-linear-row
+  like boolean
+  mark private
+
+  flex keys, row.terms.keys()
+
+  case is-unequal(keys.length, 1)
+    back true
+
+  flex variable, get(keys, 0)
+  flex coefficient, row.terms.get(variable)
+  flex current, lookup-exact-interval(intervals, variable)
+
+  case big-is-above(coefficient, big-zero())
+    # c * x <= -k => x <= floor(-k / c)
+    flex upper-bound, big-floor-divide(big-negate(row.constant), coefficient)
+    flex merged, interval-meet(current, make-upper-interval(upper-bound))
+    save intervals.{variable}, merged
+
+    back not(merged.empty)
+
+  # -|c| * x <= -k => |c| * x >= k => x >= ceil(k / |c|)
+  flex lower-bound, big-ceil-divide(row.constant, big-negate(coefficient))
+  flex merged, interval-meet(current, make-lower-interval(lower-bound))
+  save intervals.{variable}, merged
+
+  back not(merged.empty)
+
+# Check if `row` is a 1-variable or 2-variable difference
+# constraint and add it into `graph`.
+task add-difference-row-to-graph
+  take graph, like difference-graph
+  take row, like exact-linear-row
+  mark private
+
+  flex keys, row.terms.keys()
+
+  case is-equal(keys.length, 1)
+    flex variable, get(keys, 0)
+    flex coefficient, row.terms.get(variable)
+
+    fork
+      case big-is-above(coefficient, big-zero())
+        flex upper-bound, big-floor-divide(big-negate(row.constant), coefficient)
+
+        difference-graph-add-upper
+          bind(graph, graph)
+          bind(variable, variable)
+          bind(bound, upper-bound)
+          bind(label, row.label)
+      miss
+        flex lower-bound, big-ceil-divide(row.constant, big-negate(coefficient))
+
+        difference-graph-add-lower
+          bind(graph, graph)
+          bind(variable, variable)
+          bind(bound, lower-bound)
+          bind(label, row.label)
+
+    back
+
+  case is-equal(keys.length, 2)
+    flex first-name, get(keys, 0)
+    flex second-name, get(keys, 1)
+    flex first-coefficient, row.terms.get(first-name)
+    flex second-coefficient, row.terms.get(second-name)
+
+    case
+      and
+        big-is-equal(first-coefficient, big-one())
+        big-is-equal(second-coefficient, big-minus-one())
+
+      # first - second + constant <= 0 => first - second <=
+      # -constant
+      difference-graph-add-difference
+        bind(graph, graph)
+        bind(left, first-name)
+        bind(right, second-name)
+        bind(bound, big-negate(row.constant))
+        bind(label, row.label)
+
+    case
+      and
+        big-is-equal(first-coefficient, big-minus-one())
+        big-is-equal(second-coefficient, big-one())
+
+      # second - first + constant <= 0 => second - first <=
+      # -constant
+      difference-graph-add-difference
+        bind(graph, graph)
+        bind(left, second-name)
+        bind(right, first-name)
+        bind(bound, big-negate(row.constant))
+        bind(label, row.label)
+
+# Extract `(left, right, bound)` for `left - right <= bound`
+# when a row is a 1-variable or 2-variable difference
+# constraint.
+form difference-goal-shape
+  link matched, like boolean
+  link left, like text
+  link right, like text
+  link bound, like big-integer
+
+task classify-difference-goal
+  take row, like exact-linear-row
+  like difference-goal-shape
+  mark private
+
+  flex keys, row.terms.keys()
+
+  case is-equal(keys.length, 1)
+    flex variable, get(keys, 0)
+    flex coefficient, row.terms.get(variable)
+
+    case big-is-equal(coefficient, big-one())
+      back
+        make difference-goal-shape
+          bind matched, true
+          bind left, variable
+          bind right, zero-node-name()
+          bind bound, big-negate(row.constant)
+    case big-is-equal(coefficient, big-minus-one())
+      back
+        make difference-goal-shape
+          bind matched, true
+          bind left, zero-node-name()
+          bind right, variable
+          bind bound, big-negate(row.constant)
+
+  case is-equal(keys.length, 2)
+    flex first-name, get(keys, 0)
+    flex second-name, get(keys, 1)
+    flex first-coefficient, row.terms.get(first-name)
+    flex second-coefficient, row.terms.get(second-name)
+
+    case
+      and
+        big-is-equal(first-coefficient, big-one())
+        big-is-equal(second-coefficient, big-minus-one())
+
+      back
+        make difference-goal-shape
+          bind matched, true
+          bind left, first-name
+          bind right, second-name
+          bind bound, big-negate(row.constant)
+    case
+      and
+        big-is-equal(first-coefficient, big-minus-one())
+        big-is-equal(second-coefficient, big-one())
+
+      back
+        make difference-goal-shape
+          bind matched, true
+          bind left, second-name
+          bind right, first-name
+          bind bound, big-negate(row.constant)
+
+  back
+    make difference-goal-shape
+      bind matched, false
+      bind left, ''
+      bind right, ''
+      bind bound, big-zero()
+
+# ---- 6. Exact arbitrary-precision Convex Polyhedra domain (Ax <= b) ----
+# Supports general multi-variable linear inequalities
+# (`sum(a_i * x_i) + c <= 0`) with exact `big-integer`
+# Fourier-Motzkin elimination, Euclidean GCD integer cut
+# tightening (`g * L + c <= 0  =>  L + ceil(c / g) <= 0`), sound
+# join, Cousot-Halbwachs widening, emptiness check, and
+# entailment checking.
+form polyhedron
+  link constraints, like list, like exact-linear-row
+  link empty, like boolean
+  link witness-steps, like list, like text
+
+form polyhedron-check-outcome
+  link unsatisfiable, like boolean
+  link reason, like text
+  link witness-steps, like list, like text
+
+task big-greatest-common-divisor
+  take first, like big-integer
+  take second, like big-integer
+  like big-integer
+  mark private
+
+  flex left, big-absolute(first)
+  flex right, big-absolute(second)
+
+  walk case, not(big-is-zero(right))
+    flex next-remainder, big-remainder(left, right)
+    save left, right
+    save right, next-remainder
+
+  back left
+
+task compare-polyhedron-names
+  take first, like text
+  take second, like text
+  like ordering
+  mark private
+
+  back from-texts(first, second)
+
+task polyhedron-row-signature
+  take row, like exact-linear-row
+  like text
+  mark private
+
+  flex keys, sort(row.terms.keys(), compare-polyhedron-names)
+  flex rendered, ''
+
+  walk keys
+    take key
+    flex coefficient, row.terms.get(key)
+    save rendered, '{rendered}{key}:{coefficient.text()};'
+
+  back '{rendered}={row.constant.text()}'
+
+# Normalize a polyhedron row by dividing all coefficients by
+# their GCD and applying exact integer Chvatal-Gomory ceiling
+# cut tightening on the constant.
+task normalize-polyhedron-row
+  take row, like exact-linear-row
+  like exact-linear-row
+
+  flex cleaned, make hash
+  flex divisor, big-zero()
+
+  walk row.terms.keys()
+    take variable
+    flex coefficient, row.terms.get(variable)
+    case not(big-is-zero(coefficient))
+      cleaned.set(variable, coefficient)
+
+      fork
+        case big-is-zero(divisor)
+          save divisor, big-absolute(coefficient)
+        miss
+          save divisor, big-greatest-common-divisor(divisor, coefficient)
+
+  case
+    or
+      big-is-zero(divisor)
+      big-is-equal(divisor, big-one())
+
+    back
+      make exact-linear-row
+        bind terms, cleaned
+        bind constant, row.constant
+        bind label, row.label
+
+  flex reduced, make hash
+
+  walk cleaned.keys()
+    take variable
+    reduced.set(variable, big-divide(cleaned.get(variable), divisor))
+
+  # g * L + c <= 0 => L + ceil(c / g) <= 0 for exact integers
+  flex tightened-constant, big-ceil-divide(row.constant, divisor)
+
+  back
+    make exact-linear-row
+      bind terms, reduced
+      bind constant, tightened-constant
+      bind label, row.label
+
+task polyhedron-row-is-contradiction
+  take row, like exact-linear-row
+  like boolean
+  mark private
+
+  back
+    and
+      is-equal(row.terms.keys().length, 0)
+      big-is-above(row.constant, big-zero())
+
+task polyhedron-row-is-tautology
+  take row, like exact-linear-row
+  like boolean
+  mark private
+
+  back
+    and
+      is-equal(row.terms.keys().length, 0)
+      big-is-at-most(row.constant, big-zero())
+
+task combine-polyhedron-rows
+  take positive-row, like exact-linear-row
+  take negative-row, like exact-linear-row
+  take variable, like text
+  like exact-linear-row
+  mark private
+
+  flex positive-weight, positive-row.terms.get(variable)
+  flex negative-weight, big-negate(negative-row.terms.get(variable))
+  flex factor, big-greatest-common-divisor(positive-weight, negative-weight)
+  flex scale-positive, big-divide(negative-weight, factor)
+  flex scale-negative, big-divide(positive-weight, factor)
+  flex combined, make hash
+
+  walk positive-row.terms.keys()
+    take key
+
+    case is-unequal(key, variable)
+      flex contribution, big-multiply(scale-positive, positive-row.terms.get(key))
+
+      case not(big-is-zero(contribution))
+        combined.set(key, contribution)
+
+  walk negative-row.terms.keys()
+    take key
+
+    case is-unequal(key, variable)
+      flex contribution, big-multiply(scale-negative, negative-row.terms.get(key))
+      flex existing, big-zero()
+
+      case combined.has(key)
+        save existing, combined.get(key)
+
+      flex updated, big-add(existing, contribution)
+
+      fork
+        case big-is-zero(updated)
+          combined.remove(key)
+        miss
+          combined.set(key, updated)
+
+  flex constant
+    big-add big-multiply(scale-positive, positive-row.constant)
+      big-multiply(scale-negative, negative-row.constant)
+  flex raw
+    make exact-linear-row
+      bind terms, combined
+      bind constant, constant
+      bind label, 'fm({positive-row.label},{negative-row.label}->{variable})'
+
+  back normalize-polyhedron-row(raw)
+
+task make-polyhedron-from-rows
+  take rows, like list, like exact-linear-row
+  like polyhedron
+
+  flex kept, like list, like exact-linear-row
+    make list
+  flex seen, make hash
+  flex steps, empty-steps()
+
+  walk rows
+    take raw
+    flex normalized, normalize-polyhedron-row(raw)
+    case polyhedron-row-is-contradiction(normalized)
+      steps.push 'polyhedron contradiction: {normalized.constant.text()} <= 0 from {normalized.label}'
+
+      back
+        make polyhedron
+          bind constraints, kept
+          bind empty, true
+          bind witness-steps, steps
+
+    case not(polyhedron-row-is-tautology(normalized))
+      flex signature, polyhedron-row-signature(normalized)
+
+      case not(seen.has(signature))
+        seen.set(signature, true)
+        kept.push(normalized)
+
+  back
+    make polyhedron
+      bind constraints, kept
+      bind empty, false
+      bind witness-steps, steps
+
+task make-polyhedron
+  take inequalities, like list, like inequality
+  like polyhedron
+
+  flex rows, like list, like exact-linear-row
+    make list
+  flex index, 0
+
+  walk inequalities
+    take constraint
+
+    case not(is-exact-integer-inequality(constraint))
+      back
+        make polyhedron
+          bind constraints, make list
+          bind empty, false
+          bind witness-steps, single-step('polyhedron-non-integer-skipped')
+
+    rows.push(normalize-inequality-to-row(constraint, 'poly#{index}'))
+
+    save index, add(index, 1)
+
+  back make-polyhedron-from-rows(rows)
+
+task polyhedron-add-constraint
+  take target, like polyhedron
+  take constraint, like inequality
+  take label, like text, fall 'added'
+  like polyhedron
+
+  case target.empty
+    back target
+  case not(is-exact-integer-inequality(constraint))
+    back target
+
+  flex next-rows, like list, like exact-linear-row
+    make list
+
+  walk target.constraints
+    take row
+    next-rows.push(row)
+
+  next-rows.push(normalize-inequality-to-row(constraint, label))
+  back make-polyhedron-from-rows(next-rows)
+
+# Project (eliminate) one variable from a convex polyhedron via
+# exact Fourier-Motzkin elimination with GCD integer cut
+# tightening.
+task polyhedron-project-variable
+  take target, like polyhedron
+  take variable, like text
+  take row-limit, like number, fall 256
+  like polyhedron
+
+  case target.empty
+    back target
+
+  flex positives, like list, like exact-linear-row
+    make list
+  flex negatives, like list, like exact-linear-row
+    make list
+  flex independent, like list, like exact-linear-row
+    make list
+
+  walk target.constraints
+    take row
+
+    fork
+      case row.terms.has(variable)
+        flex coefficient, row.terms.get(variable)
+
+        fork
+          case big-is-above(coefficient, big-zero())
+            positives.push(row)
+          miss
+            negatives.push(row)
+      miss
+        independent.push(row)
+
+  flex next-rows, like list, like exact-linear-row
+    make list
+  flex seen, make hash
+  flex steps, empty-steps()
+
+  walk target.witness-steps
+    take step
+    steps.push(step)
+
+  walk independent
+    take row
+    flex signature, polyhedron-row-signature(row)
+    case not(seen.has(signature))
+      seen.set(signature, true)
+      next-rows.push(row)
+
+  walk positives
+    take positive-row
+
+    walk negatives
+      take negative-row
+
+      case is-minimum(next-rows.length, row-limit)
+        halt
+
+      flex combined, combine-polyhedron-rows(positive-row, negative-row, variable)
+
+      case polyhedron-row-is-contradiction(combined)
+        steps.push 'polyhedron-fm({variable}): {combined.label} derives {combined.constant.text()} <= 0'
+
+        back
+          make polyhedron
+            bind constraints, next-rows
+            bind empty, true
+            bind witness-steps, steps
+
+      case not(polyhedron-row-is-tautology(combined))
+        flex signature, polyhedron-row-signature(combined)
+
+        case not(seen.has(signature))
+          seen.set(signature, true)
+          next-rows.push(combined)
+
+  steps.push('polyhedron-project: eliminated {variable} ({next-rows.length} rows)')
+
+  back
+    make polyhedron
+      bind constraints, next-rows
+      bind empty, false
+      bind witness-steps, steps
+
+task pick-elimination-variable
+  take rows, like list, like exact-linear-row
+  like maybe, like text
+  mark private
+
+  flex positive-counts, make hash
+  flex negative-counts, make hash
+  flex all-variables, like list, like text
+    make list
+  flex seen-variables, make hash
+
+  walk rows
+    take row
+
+    walk row.terms.keys()
+      take variable
+
+      case not(seen-variables.has(variable))
+        seen-variables.set(variable, true)
+        all-variables.push(variable)
+
+      flex coefficient, row.terms.get(variable)
+
+      fork
+        case big-is-above(coefficient, big-zero())
+          flex current, 0
+
+          case positive-counts.has(variable)
+            save current, positive-counts.get(variable)
+
+          positive-counts.set(variable, add(current, 1))
+        miss
+          flex current, 0
+
+          case negative-counts.has(variable)
+            save current, negative-counts.get(variable)
+
+          negative-counts.set(variable, add(current, 1))
+
+  case is-equal(all-variables.length, 0)
+    back make none
+
+  flex best-variable, get(all-variables, 0)
+  flex best-cost, 1000000000
+
+  walk all-variables
+    take variable
+    flex positives, 0
+    case positive-counts.has(variable)
+      save positives, positive-counts.get(variable)
+
+    flex negatives, 0
+
+    case negative-counts.has(variable)
+      save negatives, negative-counts.get(variable)
+
+    flex cost, multiply(positives, negatives)
+
+    case is-below(cost, best-cost)
+      save best-cost, cost
+      save best-variable, variable
+
+  back make some, bind value, best-variable
+
+# Decide whether a convex polyhedron is empty via minimum-degree
+# exact Fourier-Motzkin elimination with Chvatal-Gomory GCD
+# integer cut tightening.
+task polyhedron-is-empty
+  take target, like polyhedron
+  take maximum-steps, like number, fall 24
+  like polyhedron-check-outcome
+
+  case target.empty
+    back
+      make polyhedron-check-outcome
+        bind unsatisfiable, true
+        bind reason, 'polyhedron-empty'
+        bind witness-steps, target.witness-steps
+
+  flex current, target
+  flex step-count, 0
+
+  walk case, is-below(step-count, maximum-steps)
+    sift pick-elimination-variable(current.constraints)
+      case none
+        back
+          make polyhedron-check-outcome
+            bind unsatisfiable, false
+            bind reason, 'polyhedron-feasible'
+            bind witness-steps, empty-steps()
+
+      case some
+        take variable
+        save current, polyhedron-project-variable(current, variable, 256)
+
+        case current.empty
+          back
+            make polyhedron-check-outcome
+              bind unsatisfiable, true
+              bind reason, 'polyhedron-fourier-motzkin'
+              bind witness-steps, current.witness-steps
+
+    save step-count, add(step-count, 1)
+
+  back
+    make polyhedron-check-outcome
+      bind unsatisfiable, false
+      bind reason, 'polyhedron-budget-reached'
+      bind witness-steps, empty-steps()
+
+task polyhedron-entails-row
+  take target, like polyhedron
+  take goal-row, like exact-linear-row
+  like polyhedron-check-outcome
+
+  case target.empty
+    back
+      make polyhedron-check-outcome
+        bind unsatisfiable, true
+        bind reason, 'polyhedron-assumptions-contradiction'
+        bind witness-steps, target.witness-steps
+
+  flex with-negated, like list, like exact-linear-row
+    make list
+
+  walk target.constraints
+    take row
+    with-negated.push(row)
+
+  with-negated.push(negate-exact-row(goal-row))
+
+  flex augmented, make-polyhedron-from-rows(with-negated)
+  back polyhedron-is-empty(augmented, 24)
+
+task polyhedron-entails
+  take target, like polyhedron
+  take goal, like inequality
+  like polyhedron-check-outcome
+
+  case not(is-exact-integer-inequality(goal))
+    back
+      make polyhedron-check-outcome
+        bind unsatisfiable, false
+        bind reason, 'non-integer-rejected'
+        bind witness-steps, empty-steps()
+
+  flex goal-row, normalize-inequality-to-row(goal, 'goal')
+  back polyhedron-entails-row(target, goal-row)
+
+# Sound convex-hull over-approximation (`left |_| right`): keeps
+# every linear constraint of `left` entailed by `right` and vice
+# versa.
+task polyhedron-join
+  take left, like polyhedron
+  take right, like polyhedron
+  like polyhedron
+
+  case left.empty
+    back right
+  case right.empty
+    back left
+
+  flex shared, like list, like exact-linear-row
+    make list
+
+  walk left.constraints
+    take row
+    flex check-right, polyhedron-entails-row(right, row)
+    case check-right.unsatisfiable
+      shared.push(row)
+
+  walk right.constraints
+    take row
+    flex check-left, polyhedron-entails-row(left, row)
+    case check-left.unsatisfiable
+      shared.push(row)
+
+  back make-polyhedron-from-rows(shared)
+
+# Standard Cousot-Halbwachs widening (`previous \/ next`):
+# retains exactly the constraints of `previous` that remain
+# satisfied by `next`, guaranteeing finite descending chain
+# termination across arbitrary loops.
+task polyhedron-widen
+  take previous, like polyhedron
+  take next-state, like polyhedron
+  like polyhedron
+
+  case previous.empty
+    back next-state
+  case next-state.empty
+    back previous
+
+  flex kept, like list, like exact-linear-row
+    make list
+
+  walk previous.constraints
+    take row
+    flex check-next, polyhedron-entails-row(next-state, row)
+    case check-next.unsatisfiable
+      kept.push(row)
+
+  back make-polyhedron-from-rows(kept)
+
+# ---- Fast-path entry point ----
+# Decides `facts |= goal` over exact integers using 6
+# progressive sub-millisecond domains: Intervals -> LUF ->
+# DiffGraph -> 2-SAT UTVPI -> Kahn AcyclicLinear -> Exact
+# Polyhedra (Fourier-Motzkin + GCD integer cuts). Strictly
+# integer-guarded: rejects any constraint or goal with
+# non-integer or non-finite float coefficients/constants.
+task fast-relational-proves
+  take facts, like list, like inequality
+  take goal, like inequality
+  like fast-relational-result
+  mark roam
+
+  # 0. Strict integer guard
+  case not(is-exact-integer-inequality(goal))
+    back
+      make-fast-result
+        bind(proved, false)
+        bind(refuted, false)
+        bind(reason, 'non-integer-rejected')
+        bind(witness-steps, empty-steps())
+
+  flex rows, make list
+  flex fact-index, 0
+
+  walk facts
+    take fact
+
+    case not(is-exact-integer-inequality(fact))
+      back
+        make-fast-result
+          bind(proved, false)
+          bind(refuted, false)
+          bind(reason, 'non-integer-rejected')
+          bind(witness-steps, empty-steps())
+
+    flex row, normalize-inequality-to-row(fact, 'fact#{fact-index}')
+
+    case
+      and
+        is-equal(row.terms.keys().length, 0)
+        big-is-above(row.constant, big-zero())
+
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'assumptions-constant-contradiction')
+          bind(witness-steps, single-step('assumption contradiction: {row.constant.text()} <= 0'))
+
+    rows.push(row)
+
+    save fact-index, add(fact-index, 1)
+
+  flex goal-row, normalize-inequality-to-row(goal, 'goal')
+  flex has-refuted, false
+  flex refuted-reason, ''
+  flex refuted-steps, empty-steps()
+
+  case is-equal(goal-row.terms.keys().length, 0)
+    case big-is-at-most(goal-row.constant, big-zero())
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'trivial-constant')
+          bind(witness-steps, single-step('constant holds: {goal-row.constant.text()} <= 0'))
+
+    save has-refuted, true
+    save refuted-reason, 'trivial-constant-refuted'
+    save refuted-steps, single-step('constant fails: {goal-row.constant.text()} > 0')
+
+  # 1. Exact big-integer interval abstract domain
+  flex intervals, make hash
+
+  walk rows
+    take row
+
+    case not(apply-single-variable-row(intervals, row))
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'interval-assumptions-contradiction')
+          bind(witness-steps, single-step('interval contradiction from {row.label}'))
+
+  flex direct-evaluation
+    evaluate-terms-on-intervals(goal-row.terms, goal-row.constant, intervals)
+
+  case
+    and
+      direct-evaluation.has-upper
+      big-is-at-most(direct-evaluation.upper, big-zero())
+
+    back
+      make-fast-result
+        bind(proved, true)
+        bind(refuted, false)
+        bind(reason, 'interval-bound')
+        bind(witness-steps, single-step('interval evaluation: goal in {interval-text(direct-evaluation)} <= 0'))
+
+  case
+    and
+      not(has-refuted)
+      and direct-evaluation.has-lower, big-is-above(direct-evaluation.lower, big-zero())
+
+    save has-refuted, true
+    save refuted-reason, 'interval-refuted'
+    save refuted-steps
+      single-step 'interval evaluation: goal in {interval-text(direct-evaluation)} > 0'
+
+  # 2. Labeled Union-Find (`x = y + c` and `x = c` equalities)
+  flex union-find, make-labeled-union-find()
+  flex luf-paired, make hash
+  flex first-index, 0
+
+  walk rows
+    take first
+
+    case not(luf-paired.has(first-index))
+      flex first-keys, first.terms.keys()
+
+      case
+        or
+          is-equal(first-keys.length, 1)
+          is-equal(first-keys.length, 2)
+
+        flex second-index, add(first-index, 1)
+
+        walk case, is-below(second-index, rows.length)
+          case not(luf-paired.has(second-index))
+            flex second, get(rows, second-index)
+
+            case rows-are-opposite(first, second)
+              save luf-paired.{first-index}, true
+              save luf-paired.{second-index}, true
+
+              fork
+                case is-equal(first-keys.length, 1)
+                  flex variable, get(first-keys, 0)
+                  flex variable-coefficient, first.terms.get(variable)
+
+                  case
+                    or
+                      big-is-equal(variable-coefficient, big-one())
+                      big-is-equal(variable-coefficient, big-minus-one())
+
+                    flex value, first.constant
+
+                    case big-is-equal(variable-coefficient, big-one())
+                      save value, big-negate(value)
+
+                    flex outcome
+                      union-offset
+                        bind(table, union-find)
+                        bind(left, variable)
+                        bind(right, zero-node-name())
+                        bind(delta, value)
+
+                    case not(outcome.consistent)
+                      back
+                        make-fast-result
+                          bind(proved, true)
+                          bind(refuted, false)
+                          bind(reason, 'luf-assumptions-contradiction')
+                          bind(witness-steps, outcome.witness-steps)
+                miss
+                  flex left-variable, get(first-keys, 0)
+                  flex right-variable, get(first-keys, 1)
+                  flex left-coefficient, first.terms.get(left-variable)
+                  flex right-coefficient, first.terms.get(right-variable)
+
+                  case
+                    and
+                      big-is-equal(left-coefficient, big-one())
+                      big-is-equal(right-coefficient, big-minus-one())
+
+                    # left - right + constant == 0 =>
+                    # left = right - constant
+                    flex outcome
+                      union-offset
+                        bind(table, union-find)
+                        bind(left, left-variable)
+                        bind(right, right-variable)
+                        bind(delta, big-negate(first.constant))
+
+                    case not(outcome.consistent)
+                      back
+                        make-fast-result
+                          bind(proved, true)
+                          bind(refuted, false)
+                          bind(reason, 'luf-assumptions-contradiction')
+                          bind(witness-steps, outcome.witness-steps)
+
+                  case
+                    and
+                      big-is-equal(left-coefficient, big-minus-one())
+                      big-is-equal(right-coefficient, big-one())
+
+                    # right - left + constant == 0 =>
+                    # right = left - constant
+                    flex outcome
+                      union-offset
+                        bind(table, union-find)
+                        bind(left, right-variable)
+                        bind(right, left-variable)
+                        bind(delta, big-negate(first.constant))
+
+                    case not(outcome.consistent)
+                      back
+                        make-fast-result
+                          bind(proved, true)
+                          bind(refuted, false)
+                          bind(reason, 'luf-assumptions-contradiction')
+                          bind(witness-steps, outcome.witness-steps)
+
+              halt
+
+          save second-index, add(second-index, 1)
+
+    save first-index, add(first-index, 1)
+
+  # Pin @zero to [0, 0] and propagate intervals across every LUF
+  # equivalence class
+  save intervals.{zero-node-name()}, make-point-interval(big-zero())
+  flex root-intervals, make hash
+
+  walk union-find.parents.keys()
+    take variable
+    flex entry, find-representative(union-find, variable)
+    flex current, lookup-exact-interval(intervals, variable)
+    flex shifted, interval-subtract(current, make-point-interval(entry.offset))
+    flex root-current, lookup-exact-interval(root-intervals, entry.representative)
+    flex merged, interval-meet(root-current, shifted)
+    save root-intervals.{entry.representative}, merged
+
+    case merged.empty
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'luf-interval-contradiction')
+          bind(witness-steps, single-step('luf class interval contradiction on {entry.representative} via {variable}'))
+
+  walk union-find.parents.keys()
+    take variable
+    flex entry, find-representative(union-find, variable)
+    flex root-bound, lookup-exact-interval(root-intervals, entry.representative)
+    flex member-bound, interval-add(root-bound, make-point-interval(entry.offset))
+    save intervals.{variable}, member-bound
+
+  # Rewrite goal using LUF representatives
+  flex rewritten-goal, rewrite-row-with-union-find(goal-row, union-find)
+
+  case is-equal(rewritten-goal.terms.keys().length, 0)
+    case big-is-at-most(rewritten-goal.constant, big-zero())
+      flex goal-keys, goal-row.terms.keys()
+      flex steps
+        single-step 'luf telescoping reduces goal to {rewritten-goal.constant.text()} <= 0'
+
+      case is-equal(goal-keys.length, 2)
+        flex detail
+          query-difference-with-steps union-find
+            get(goal-keys, 0)
+            get(goal-keys, 1)
+
+        case detail.found
+          save steps, detail.witness-steps
+
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'luf-telescoping')
+          bind(witness-steps, steps)
+
+    case not(has-refuted)
+      save has-refuted, true
+      save refuted-reason, 'luf-telescoping-refuted'
+      save refuted-steps
+        single-step 'luf telescoping reduces goal to {rewritten-goal.constant.text()} > 0'
+
+  flex luf-evaluation
+    evaluate-terms-on-intervals rewritten-goal.terms, rewritten-goal.constant, intervals
+
+  case
+    and
+      luf-evaluation.has-upper
+      big-is-at-most(luf-evaluation.upper, big-zero())
+
+    back
+      make-fast-result
+        bind(proved, true)
+        bind(refuted, false)
+        bind(reason, 'luf-interval-bound')
+        bind(witness-steps, single-step('luf+interval evaluation: goal in {interval-text(luf-evaluation)} <= 0'))
+
+  case
+    and
+      not(has-refuted)
+      and luf-evaluation.has-lower, big-is-above(luf-evaluation.lower, big-zero())
+
+    save has-refuted, true
+    save refuted-reason, 'luf-interval-refuted'
+    save refuted-steps
+      single-step 'luf+interval evaluation: goal in {interval-text(luf-evaluation)} > 0'
+
+  # 3. Decoupled difference constraint graph (`x - y <= c`)
+  flex graph, make-difference-graph()
+
+  walk rows
+    take row
+    add-difference-row-to-graph(graph, row)
+
+  # Also add LUF equalities into the difference graph
+  walk union-find.edges
+    take edge
+    difference-graph-add-difference
+      bind(graph, graph)
+      bind(left, edge.left)
+      bind(right, edge.right)
+      bind(bound, edge.delta)
+      bind(label, 'luf-upper')
+    difference-graph-add-difference
+      bind(graph, graph)
+      bind(left, edge.right)
+      bind(right, edge.left)
+      bind(bound, big-negate(edge.delta))
+      bind(label, 'luf-lower')
+
+  flex cycle, difference-graph-check-negative-cycle(graph)
+
+  case cycle.has-negative-cycle
+    back
+      make-fast-result
+        bind(proved, true)
+        bind(refuted, false)
+        bind(reason, 'difference-graph-assumptions-contradiction')
+        bind(witness-steps, cycle.witness-steps)
+
+  # Check goal directly in difference graph (both original and
+  # LUF-rewritten)
+  flex goal-shape, classify-difference-goal(goal-row)
+
+  case goal-shape.matched
+    flex direct-path
+      difference-graph-shortest-path(graph, goal-shape.right, goal-shape.left)
+
+    case
+      and
+        direct-path.reachable
+        big-is-at-most(direct-path.distance, goal-shape.bound)
+
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'difference-graph-shortest-path')
+          bind(witness-steps, direct-path.witness-steps)
+
+    case not(has-refuted)
+      flex reverse-path
+        difference-graph-shortest-path(graph, goal-shape.left, goal-shape.right)
+      flex negated-bound, big-subtract(big-negate(goal-shape.bound), big-one())
+
+      case
+        and
+          reverse-path.reachable
+          big-is-at-most(reverse-path.distance, negated-bound)
+
+        save has-refuted, true
+        save refuted-reason, 'difference-graph-refuted'
+        save refuted-steps, reverse-path.witness-steps
+
+  flex rewritten-shape, classify-difference-goal(rewritten-goal)
+
+  case rewritten-shape.matched
+    flex rewritten-path
+      difference-graph-shortest-path graph
+        rewritten-shape.right
+        rewritten-shape.left
+
+    case
+      and
+        rewritten-path.reachable
+        big-is-at-most(rewritten-path.distance, rewritten-shape.bound)
+
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'difference-graph-shortest-path')
+          bind(witness-steps, rewritten-path.witness-steps)
+
+  # Extract sharpened single-variable bounds from difference
+  # graph into intervals
+  walk graph.nodes.keys()
+    take node
+
+    case is-unequal(node, zero-node-name())
+      flex upper-path, difference-graph-shortest-path(graph, zero-node-name(), node)
+
+      case upper-path.reachable
+        flex current, lookup-exact-interval(intervals, node)
+        save intervals.{node}
+          interval-meet(current, make-upper-interval(upper-path.distance))
+
+      flex lower-path, difference-graph-shortest-path(graph, node, zero-node-name())
+
+      case lower-path.reachable
+        flex current, lookup-exact-interval(intervals, node)
+        save intervals.{node}
+          interval-meet current
+            make-lower-interval(big-negate(lower-path.distance))
+
+  flex graph-evaluation
+    evaluate-terms-on-intervals rewritten-goal.terms, rewritten-goal.constant, intervals
+
+  case
+    and
+      graph-evaluation.has-upper
+      big-is-at-most(graph-evaluation.upper, big-zero())
+
+    back
+      make-fast-result
+        bind(proved, true)
+        bind(refuted, false)
+        bind(reason, 'difference-graph-interval-bound')
+        bind(witness-steps, single-step('difference-graph interval bound: goal in {interval-text(graph-evaluation)} <= 0'))
+
+  # 4. 2-SAT UTVPI solver (`±x ± y <= c` via doubled signed variable graph)
+  # Only needed when at least one constraint or goal is
+  # same-sign UTVPI or ±2x; pure difference systems are already
+  # completely decided by DiffGraph above.
+  flex goal-is-utvpi, is-utvpi-row(goal-row)
+  flex needs-utvpi
+    or
+      has-same-sign-utvpi-row(rows)
+      or(is-same-sign-utvpi-row(goal-row), is-same-sign-utvpi-row(rewritten-goal))
+
+  case needs-utvpi
+    flex utvpi-assumptions, utvpi-solve-rows(rows)
+
+    case utvpi-assumptions.unsatisfiable
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'utvpi-assumptions-contradiction')
+          bind(witness-steps, utvpi-assumptions.witness-steps)
+
+    # Tighten intervals with UTVPI bounds
+    walk utvpi-assumptions.intervals.keys()
+      take variable
+      flex current, lookup-exact-interval(intervals, variable)
+      flex merged, interval-meet(current, utvpi-assumptions.intervals.get(variable))
+      save intervals.{variable}, merged
+
+      case merged.empty
+        back
+          make-fast-result
+            bind(proved, true)
+            bind(refuted, false)
+            bind(reason, 'utvpi-interval-contradiction')
+            bind(witness-steps, single-step('utvpi+interval contradiction on {variable}'))
+
+    # Test `facts ∧ ¬goal` in UTVPI
+    case goal-is-utvpi
+      flex with-negated, make list
+      walk rows
+        take row
+        with-negated.push(row)
+
+      with-negated.push(negate-exact-row(goal-row))
+
+      flex check-proved, utvpi-solve-rows(with-negated)
+
+      case check-proved.unsatisfiable
+        back
+          make-fast-result
+            bind(proved, true)
+            bind(refuted, false)
+            bind(reason, 'utvpi-closure')
+            bind(witness-steps, check-proved.witness-steps)
+
+      case not(has-refuted)
+        flex with-goal, make list
+        walk rows
+          take row
+          with-goal.push(row)
+
+        with-goal.push(goal-row)
+
+        flex check-refuted, utvpi-solve-rows(with-goal)
+
+        case check-refuted.unsatisfiable
+          save has-refuted, true
+          save refuted-reason, 'utvpi-refuted'
+          save refuted-steps, check-refuted.witness-steps
+
+    flex utvpi-evaluation
+      evaluate-terms-on-intervals rewritten-goal.terms
+        rewritten-goal.constant
+        intervals
+
+    case
+      and
+        utvpi-evaluation.has-upper
+        big-is-at-most(utvpi-evaluation.upper, big-zero())
+
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'utvpi-interval-bound')
+          bind(witness-steps, single-step('utvpi interval bound: goal in {interval-text(utvpi-evaluation)} <= 0'))
+
+  # 5. Kahn acyclic linear solver
+  flex acyclic, solve-acyclic-linear(rows, intervals)
+
+  case acyclic.contradiction
+    back
+      make-fast-result
+        bind(proved, true)
+        bind(refuted, false)
+        bind(reason, 'acyclic-linear-assumptions-contradiction')
+        bind(witness-steps, acyclic.witness-steps)
+
+  case is-above(acyclic.ordered-definitions.length, 0)
+    flex substituted, back-substitute-row(goal-row, acyclic.ordered-definitions)
+    flex acyclic-evaluation
+      evaluate-terms-on-intervals substituted.terms
+        substituted.constant
+        acyclic.intervals
+
+    case
+      and
+        acyclic-evaluation.has-upper
+        big-is-at-most(acyclic-evaluation.upper, big-zero())
+
+      flex steps, acyclic.witness-steps
+
+      steps.push
+        'acyclic-substituted-goal in {interval-text(acyclic-evaluation)} <= 0'
+
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'acyclic-linear-peeling')
+          bind(witness-steps, steps)
+
+    # If back-substitution simplified goal into a difference
+    # or UTVPI form, check it
+    flex substituted-shape, classify-difference-goal(substituted)
+
+    case substituted-shape.matched
+      flex sub-path
+        difference-graph-shortest-path graph
+          substituted-shape.right
+          substituted-shape.left
+
+      case
+        and
+          sub-path.reachable
+          big-is-at-most(sub-path.distance, substituted-shape.bound)
+
+        flex steps, acyclic.witness-steps
+
+        walk sub-path.witness-steps
+          take step
+          steps.push(step)
+
+        back
+          make-fast-result
+            bind(proved, true)
+            bind(refuted, false)
+            bind(reason, 'acyclic-linear-difference')
+            bind(witness-steps, steps)
+
+    case
+      and
+        not(has-refuted)
+        and acyclic-evaluation.has-lower, big-is-above(acyclic-evaluation.lower, big-zero())
+
+      save has-refuted, true
+      save refuted-reason, 'acyclic-linear-refuted'
+      save refuted-steps
+        single-step 'acyclic-substituted-goal in {interval-text(acyclic-evaluation)} > 0'
+
+  # 6. Exact Convex Polyhedra (Fourier-Motzkin + GCD integer cuts) for bounded
+  # general linear systems (`sum(a_i * x_i) + c <= 0`) beyond
+  # UTVPI/Kahn.
+  case is-maximum(rows.length, 32)
+    flex poly, make-polyhedron-from-rows(rows)
+    flex poly-assumptions, polyhedron-is-empty(poly, 16)
+
+    case poly-assumptions.unsatisfiable
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'polyhedra-assumptions-contradiction')
+          bind(witness-steps, poly-assumptions.witness-steps)
+
+    flex poly-proved, polyhedron-entails-row(poly, goal-row)
+
+    case poly-proved.unsatisfiable
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'polyhedra-fourier-motzkin')
+          bind(witness-steps, poly-proved.witness-steps)
+
+    case not(has-refuted)
+      flex with-goal, like list, like exact-linear-row
+        make list
+
+      walk rows
+        take row
+        with-goal.push(row)
+
+      with-goal.push(goal-row)
+
+      flex poly-refuted
+        polyhedron-is-empty(make-polyhedron-from-rows(with-goal), 16)
+
+      case poly-refuted.unsatisfiable
+        save has-refuted, true
+        save refuted-reason, 'polyhedra-refuted'
+        save refuted-steps, poly-refuted.witness-steps
+
+  case has-refuted
+    back
+      make-fast-result
+        bind(proved, false)
+        bind(refuted, true)
+        bind(reason, refuted-reason)
+        bind(witness-steps, refuted-steps)
+
+  back
+    make-fast-result
+      bind(proved, false)
+      bind(refuted, false)
+      bind(reason, 'undecided')
+      bind(witness-steps, empty-steps())
+
+# ---- 7. Exact interval lattice, loop widening, and branch/loop propagation ----
+
+task safe-integer-minimum-big
+  mark private
+  like big-integer
+
+  back make-big-integer('-9007199254740991')
+
+task safe-integer-maximum-big
+  mark private
+  like big-integer
+
+  back make-big-integer('9007199254740991')
+
+# Convert an exact arbitrary-precision integer to a float ONLY when it lies
+# inside the IEEE-754 exact safe integer range [-2^53 + 1, 2^53 - 1].
+task interval-to-safe-float
+  take value, like big-integer
+  like maybe, like float
+
+  case or(big-is-below(value, safe-integer-minimum-big()), big-is-above(value, safe-integer-maximum-big()))
+    firm empty-float, like maybe, like float
+      make none
+
+    back empty-float
+
+  firm parsed, host-parse-float(value.text())
+
+  case not(is-exact-safe-integer(parsed))
+    firm rejected-float, like maybe, like float
+      make none
+
+    back rejected-float
+
+  back make some, parsed
+
+task interval-equal
+  take left, like exact-interval
+  take right, like exact-interval
+  like boolean
+
+  case and(left.empty, right.empty)
+    back true
+
+  case or(left.empty, right.empty)
+    back false
+
+  case is-unequal(left.has-lower, right.has-lower)
+    back false
+
+  case is-unequal(left.has-upper, right.has-upper)
+    back false
+
+  case and(left.has-lower, not(big-is-equal(left.lower, right.lower)))
+    back false
+
+  case and(left.has-upper, not(big-is-equal(left.upper, right.upper)))
+    back false
+
+  back true
+
+# Exact inclusion check: true when every integer in `smaller` lies in `larger`.
+task interval-is-subset
+  take smaller, like exact-interval
+  take larger, like exact-interval
+  like boolean
+
+  case smaller.empty
+    back true
+
+  case larger.empty
+    back false
+
+  case larger.has-lower
+    case not(smaller.has-lower)
+      back false
+
+    case big-is-below(smaller.lower, larger.lower)
+      back false
+
+  case larger.has-upper
+    case not(smaller.has-upper)
+      back false
+
+    case big-is-above(smaller.upper, larger.upper)
+      back false
+
+  back true
+
+# Sound Cousot-Halbwachs widening with optional threshold constants so loop
+# fixpoints terminate in finite steps while preserving key bounds like 0 or limit.
+task interval-widen-with-thresholds
+  take previous, like exact-interval
+  take next, like exact-interval
+  take thresholds, like list, like big-integer
+  like exact-interval
+
+  case previous.empty
+    back next
+
+  case next.empty
+    back previous
+
+  flex has-lower, false
+  flex lower, big-zero()
+
+  case and(previous.has-lower, next.has-lower)
+    fork
+      case big-is-at-least(next.lower, previous.lower)
+        save has-lower, true
+        save lower, previous.lower
+      miss
+        flex found-lower, false
+        flex best-lower, big-zero()
+
+        walk thresholds
+          take threshold
+
+          case big-is-at-most(threshold, next.lower)
+            case or(not(found-lower), big-is-above(threshold, best-lower))
+              save found-lower, true
+              save best-lower, threshold
+
+        case found-lower
+          save has-lower, true
+          save lower, best-lower
+
+  flex has-upper, false
+  flex upper, big-zero()
+
+  case and(previous.has-upper, next.has-upper)
+    fork
+      case big-is-at-most(next.upper, previous.upper)
+        save has-upper, true
+        save upper, previous.upper
+      miss
+        flex found-upper, false
+        flex best-upper, big-zero()
+
+        walk thresholds
+          take threshold
+
+          case big-is-at-least(threshold, next.upper)
+            case or(not(found-upper), big-is-below(threshold, best-upper))
+              save found-upper, true
+              save best-upper, threshold
+
+        case found-upper
+          save has-upper, true
+          save upper, best-upper
+
+  back
+    make-exact-interval
+      bind has-lower, has-lower
+      bind lower, lower
+      bind has-upper, has-upper
+      bind upper, upper
+
+task interval-widen
+  take previous, like exact-interval
+  take next, like exact-interval
+  like exact-interval
+
+  firm no-thresholds, like list, like big-integer
+    make list
+
+  back
+    interval-widen-with-thresholds
+      bind previous, previous
+      bind next, next
+      bind thresholds, no-thresholds
+
+# Exact interval environment threaded across branches and loops.
+form interval-environment
+  link consistent, like boolean
+  link intervals
+    like hash
+      like text
+      like exact-interval
+  link contradiction-reason, like text
+
+task make-interval-environment
+  like interval-environment
+
+  back
+    make interval-environment
+      bind consistent, true
+      bind intervals, make hash
+      bind contradiction-reason, ''
+
+task make-contradiction-environment
+  mark private
+  take reason, like text
+  like interval-environment
+
+  back
+    make interval-environment
+      bind consistent, false
+      bind intervals, make hash
+      bind contradiction-reason, reason
+
+task clone-interval-environment
+  take source, like interval-environment
+  like interval-environment
+
+  back
+    make interval-environment
+      bind consistent, source.consistent
+      bind intervals, clone-interval-table(source.intervals)
+      bind contradiction-reason, source.contradiction-reason
+
+task interval-environment-lookup
+  take environment, like interval-environment
+  take variable, like text
+  like exact-interval
+
+  case not(environment.consistent)
+    back make-empty-interval()
+
+  back lookup-exact-interval(environment.intervals, variable)
+
+task interval-environment-assign
+  take environment, like interval-environment
+  take variable, like text
+  take interval, like exact-interval
+  like interval-environment
+
+  case not(environment.consistent)
+    back environment
+
+  case interval.empty
+    back make-contradiction-environment('empty interval assigned to {variable}')
+
+  firm copied, clone-interval-table(environment.intervals)
+
+  case or(interval.has-lower, interval.has-upper)
+    save copied.{variable}, interval
+
+  case and(not(interval.has-lower), not(interval.has-upper))
+    copied.delete(variable)
+
+  back
+    make interval-environment
+      bind consistent, true
+      bind intervals, copied
+      bind contradiction-reason, ''
+
+task interval-environment-meet
+  take environment, like interval-environment
+  take variable, like text
+  take interval, like exact-interval
+  like interval-environment
+
+  case not(environment.consistent)
+    back environment
+
+  firm current, lookup-exact-interval(environment.intervals, variable)
+  firm tightened, interval-meet(current, interval)
+
+  back
+    interval-environment-assign
+      bind environment, environment
+      bind variable, variable
+      bind interval, tightened
+
+# Sound pointwise join across two branch exit environments.
+# A bound survives ONLY when bounded on BOTH reachable paths.
+task interval-environment-join
+  take left, like interval-environment
+  take right, like interval-environment
+  like interval-environment
+
+  case not(left.consistent)
+    back clone-interval-environment(right)
+
+  case not(right.consistent)
+    back clone-interval-environment(left)
+
+  flex merged, make hash
+
+  walk left.intervals.keys()
+    take variable
+
+    case right.intervals.has(variable)
+      firm combined
+        interval-join left.intervals.get(variable)
+          right.intervals.get(variable)
+
+      case or(combined.has-lower, combined.has-upper)
+        save merged.{variable}, combined
+
+  back
+    make interval-environment
+      bind consistent, true
+      bind intervals, merged
+      bind contradiction-reason, ''
+
+# Sound pointwise widening across loop iterations.
+task interval-environment-widen
+  take previous, like interval-environment
+  take next, like interval-environment
+  take thresholds, like list, like big-integer
+  like interval-environment
+
+  case not(previous.consistent)
+    back clone-interval-environment(next)
+
+  case not(next.consistent)
+    back clone-interval-environment(previous)
+
+  flex widened, make hash
+
+  walk previous.intervals.keys()
+    take variable
+
+    case next.intervals.has(variable)
+      firm grown
+        interval-widen-with-thresholds
+          bind previous, previous.intervals.get(variable)
+          bind next, next.intervals.get(variable)
+          bind thresholds, thresholds
+
+      case or(grown.has-lower, grown.has-upper)
+        save widened.{variable}, grown
+
+  back
+    make interval-environment
+      bind consistent, true
+      bind intervals, widened
+      bind contradiction-reason, ''
+
+task normalize-comparison-operator
+  take operator, like text
+  like text
+
+  sift operator
+    case 'is-below'
+      back '\<'
+    case '\<'
+      back '\<'
+    case 'is-maximum'
+      back '\<='
+    case '\<='
+      back '\<='
+    case 'is-above'
+      back '\>'
+    case '\>'
+      back '\>'
+    case 'is-minimum'
+      back '\>='
+    case '\>='
+      back '\>='
+    case 'is-equal'
+      back '=='
+    case 'is-same'
+      back '=='
+    case '=='
+      back '=='
+    case 'is-unequal'
+      back '!='
+    case 'is-different'
+      back '!='
+    case '!='
+      back '!='
+    miss
+      back ''
+
+task negate-comparison-operator
+  take operator, like text
+  like text
+
+  firm canonical, normalize-comparison-operator(operator)
+
+  sift canonical
+    case '\<'
+      back '\>='
+    case '\<='
+      back '\>'
+    case '\>'
+      back '\<='
+    case '\>='
+      back '\<'
+    case '=='
+      back '!='
+    case '!='
+      back '=='
+    miss
+      back ''
+
+task flip-comparison-operator
+  take operator, like text
+  like text
+
+  firm canonical, normalize-comparison-operator(operator)
+
+  sift canonical
+    case '\<'
+      back '\>'
+    case '\<='
+      back '\>='
+    case '\>'
+      back '\<'
+    case '\>='
+      back '\<='
+    case '=='
+      back '=='
+    case '!='
+      back '!='
+    miss
+      back ''
+
+# Refine a variable against an exact constant under a Term or symbolic comparison
+# predicate (`case is-minimum(x, 0)`, `case is-above(d, 0)`, `case is-below(i, 256)`).
+task interval-environment-refine-variable-constant
+  take environment, like interval-environment
+  take variable, like text
+  take operator, like text
+  take constant, like big-integer
+  take negated, like boolean
+  like interval-environment
+
+  case not(environment.consistent)
+    back environment
+
+  flex effective, normalize-comparison-operator(operator)
+
+  case negated
+    save effective, negate-comparison-operator(effective)
+
+  case is-absent(effective)
+    back environment
+
+  firm current, lookup-exact-interval(environment.intervals, variable)
+  firm refined
+    interval-refine-comparison
+      bind subject, current
+      bind operator, effective
+      bind bound, make-point-interval(constant)
+
+  back
+    interval-environment-assign
+      bind environment, environment
+      bind variable, variable
+      bind interval, refined
+
+# Refine both variables in a relational branch condition (`case is-below(i, n)`,
+# `case is-maximum(a, b)`) in both the true and negated branches.
+task interval-environment-refine-variable-pair
+  take environment, like interval-environment
+  take left-variable, like text
+  take operator, like text
+  take right-variable, like text
+  take negated, like boolean
+  like interval-environment
+
+  case not(environment.consistent)
+    back environment
+
+  flex effective, normalize-comparison-operator(operator)
+
+  case negated
+    save effective, negate-comparison-operator(effective)
+
+  case is-absent(effective)
+    back environment
+
+  # Same-variable self-comparison `x < x`, `x > x`, `x != x` is always false
+  case is-equal(left-variable, right-variable)
+    case or(is-equal(effective, '\<'), or(is-equal(effective, '\>'), is-equal(effective, '!=')))
+      back make-contradiction-environment('impossible self-comparison on {left-variable}')
+
+    back environment
+
+  firm left-current, lookup-exact-interval(environment.intervals, left-variable)
+  firm right-current, lookup-exact-interval(environment.intervals, right-variable)
+  firm left-refined
+    interval-refine-comparison
+      bind subject, left-current
+      bind operator, effective
+      bind bound, right-current
+  firm flipped, flip-comparison-operator(effective)
+  firm right-refined
+    interval-refine-comparison
+      bind subject, right-current
+      bind operator, flipped
+      bind bound, left-refined
+
+  firm after-left
+    interval-environment-assign
+      bind environment, environment
+      bind variable, left-variable
+      bind interval, left-refined
+
+  back
+    interval-environment-assign
+      bind environment, after-left
+      bind variable, right-variable
+      bind interval, right-refined
+
+task make-single-variable-upper-inequality
+  mark private
+  take variable, like text
+  take upper, like float
+  like inequality
+
+  flex terms, make hash
+
+  save terms.{variable}, 1.0
+
+  firm expr
+    make linear
+      bind terms, terms
+      bind constant, multiply(-1.0, upper)
+
+  back
+    make inequality
+      bind linear, expr
+      bind strict, false
+
+task make-single-variable-lower-inequality
+  mark private
+  take variable, like text
+  take lower, like float
+  like inequality
+
+  flex terms, make hash
+
+  save terms.{variable}, -1.0
+
+  firm expr
+    make linear
+      bind terms, terms
+      bind constant, lower
+
+  back
+    make inequality
+      bind linear, expr
+      bind strict, false
+
+# Materialize all finite IEEE-754 safe-integer bounds in an interval environment
+# back into `inequality` facts for surface checking.
+task interval-environment-to-inequalities
+  take environment, like interval-environment
+  like list, like inequality
+
+  flex out, like list, like inequality
+    make list
+
+  case not(environment.consistent)
+    back out
+
+  walk environment.intervals.keys()
+    take variable
+
+    case is-unequal(variable, zero-node-name())
+      firm bound, environment.intervals.get(variable)
+
+      case bound.has-lower
+        sift interval-to-safe-float(bound.lower)
+          case some
+            take lower-value
+            out.push(make-single-variable-lower-inequality(variable, lower-value))
+          case none
+            out
+
+      case bound.has-upper
+        sift interval-to-safe-float(bound.upper)
+          case some
+            take upper-value
+            out.push(make-single-variable-upper-inequality(variable, upper-value))
+          case none
+            out
+
+  back out
+
+# ---- 8. Multi-domain exact interval inference and surface discharge API ----
+
+form interval-inference-result
+  link valid, like boolean
+  link consistent, like boolean
+  link intervals
+    like hash
+      like text
+      like exact-interval
+  link contradiction-reason, like text
+
+form internal-interval-context
+  link valid, like boolean
+  link consistent, like boolean
+  link intervals
+    like hash
+      like text
+      like exact-interval
+  link contradiction-reason, like text
+  link union-find, like labeled-union-find
+  link ordered-definitions, like list, like linear-definition
+
+task make-empty-definitions
+  mark private
+  like list, like linear-definition
+
+  back make list
+
+task build-interval-context
+  mark private
+  mark roam
+  take facts, like list, like inequality
+  like internal-interval-context
+
+  flex rows, like list, like exact-linear-row
+    make list
+  flex fact-index, 0
+
+  walk facts
+    take fact
+
+    case not(is-exact-integer-inequality(fact))
+      back
+        make internal-interval-context
+          bind valid, false
+          bind consistent, true
+          bind intervals, make hash
+          bind contradiction-reason, 'non-integer-rejected'
+          bind union-find, make-labeled-union-find()
+          bind ordered-definitions, make-empty-definitions()
+
+    firm row, normalize-inequality-to-row(fact, 'fact#{fact-index}')
+
+    case and(is-equal(row.terms.keys().length, 0), big-is-above(row.constant, big-zero()))
+      back
+        make internal-interval-context
+          bind valid, true
+          bind consistent, false
+          bind intervals, make hash
+          bind contradiction-reason, 'assumptions-constant-contradiction'
+          bind union-find, make-labeled-union-find()
+          bind ordered-definitions, make-empty-definitions()
+
+    rows.push(row)
+    save fact-index, add(fact-index, 1)
+
+  # Stage 1: Single-variable exact integer tightening
+  flex intervals, make hash
+
+  walk rows
+    take row
+
+    case not(apply-single-variable-row(intervals, row))
+      back
+        make internal-interval-context
+          bind valid, true
+          bind consistent, false
+          bind intervals, intervals
+          bind contradiction-reason, 'interval-assumptions-contradiction'
+          bind union-find, make-labeled-union-find()
+          bind ordered-definitions, make-empty-definitions()
+
+  # Stage 2: Labeled Union-Find (`x = y + c` and `x = c`)
+  flex union-find, make-labeled-union-find()
+  flex luf-paired, make hash
+  flex first-index, 0
+
+  walk rows
+    take first
+
+    case not(luf-paired.has(first-index))
+      firm first-keys, first.terms.keys()
+
+      case or(is-equal(first-keys.length, 1), is-equal(first-keys.length, 2))
+        flex second-index, add(first-index, 1)
+
+        walk case, is-below(second-index, rows.length)
+          case not(luf-paired.has(second-index))
+            firm second, rows.get(second-index)
+
+            case rows-are-opposite(first, second)
+              save luf-paired.{first-index}, true
+              save luf-paired.{second-index}, true
+
+              fork
+                case is-equal(first-keys.length, 1)
+                  firm variable, first-keys.get(0)
+                  firm coefficient, first.terms.get(variable)
+
+                  case or(big-is-equal(coefficient, big-one()), big-is-equal(coefficient, big-minus-one()))
+                    flex value, first.constant
+
+                    case big-is-equal(coefficient, big-one())
+                      save value, big-negate(value)
+
+                    firm outcome
+                      union-offset
+                        bind table, union-find
+                        bind left, variable
+                        bind right, zero-node-name()
+                        bind delta, value
+
+                    case not(outcome.consistent)
+                      back
+                        make internal-interval-context
+                          bind valid, true
+                          bind consistent, false
+                          bind intervals, intervals
+                          bind contradiction-reason, 'luf-assumptions-contradiction'
+                          bind union-find, union-find
+                          bind ordered-definitions, make-empty-definitions()
+                miss
+                  firm left-variable, first-keys.get(0)
+                  firm right-variable, first-keys.get(1)
+                  firm left-coefficient, first.terms.get(left-variable)
+                  firm right-coefficient, first.terms.get(right-variable)
+
+                  case and(big-is-equal(left-coefficient, big-one()), big-is-equal(right-coefficient, big-minus-one()))
+                    firm outcome
+                      union-offset
+                        bind table, union-find
+                        bind left, left-variable
+                        bind right, right-variable
+                        bind delta, big-negate(first.constant)
+
+                    case not(outcome.consistent)
+                      back
+                        make internal-interval-context
+                          bind valid, true
+                          bind consistent, false
+                          bind intervals, intervals
+                          bind contradiction-reason, 'luf-assumptions-contradiction'
+                          bind union-find, union-find
+                          bind ordered-definitions, make-empty-definitions()
+
+                  case and(big-is-equal(left-coefficient, big-minus-one()), big-is-equal(right-coefficient, big-one()))
+                    firm outcome
+                      union-offset
+                        bind table, union-find
+                        bind left, right-variable
+                        bind right, left-variable
+                        bind delta, big-negate(first.constant)
+
+                    case not(outcome.consistent)
+                      back
+                        make internal-interval-context
+                          bind valid, true
+                          bind consistent, false
+                          bind intervals, intervals
+                          bind contradiction-reason, 'luf-assumptions-contradiction'
+                          bind union-find, union-find
+                          bind ordered-definitions, make-empty-definitions()
+
+              halt
+
+          save second-index, add(second-index, 1)
+
+    save first-index, add(first-index, 1)
+
+  save intervals.{zero-node-name()}, make-point-interval(big-zero())
+
+  flex root-intervals, make hash
+
+  walk union-find.parents.keys()
+    take variable
+
+    firm entry, find-representative(union-find, variable)
+    firm current, lookup-exact-interval(intervals, variable)
+    firm shifted, interval-subtract(current, make-point-interval(entry.offset))
+    firm root-current, lookup-exact-interval(root-intervals, entry.representative)
+    firm merged, interval-meet(root-current, shifted)
+
+    save root-intervals.{entry.representative}, merged
+
+    case merged.empty
+      back
+        make internal-interval-context
+          bind valid, true
+          bind consistent, false
+          bind intervals, intervals
+          bind contradiction-reason, 'luf-interval-contradiction'
+          bind union-find, union-find
+          bind ordered-definitions, make-empty-definitions()
+
+  walk union-find.parents.keys()
+    take variable
+
+    firm entry, find-representative(union-find, variable)
+    firm root-bound, lookup-exact-interval(root-intervals, entry.representative)
+    firm member-bound, interval-add(root-bound, make-point-interval(entry.offset))
+
+    save intervals.{variable}, member-bound
+
+  # Stage 3: Difference constraint graph (`x - y <= c`) shortest paths to @zero
+  flex graph, make-difference-graph()
+
+  walk rows
+    take row
+    add-difference-row-to-graph(graph, row)
+
+  walk union-find.edges
+    take edge
+
+    difference-graph-add-difference
+      bind graph, graph
+      bind left, edge.left
+      bind right, edge.right
+      bind bound, edge.delta
+      bind label, 'luf-upper'
+    difference-graph-add-difference
+      bind graph, graph
+      bind left, edge.right
+      bind right, edge.left
+      bind bound, big-negate(edge.delta)
+      bind label, 'luf-lower'
+
+  firm cycle, difference-graph-check-negative-cycle(graph)
+
+  case cycle.has-negative-cycle
+    back
+      make internal-interval-context
+        bind valid, true
+        bind consistent, false
+        bind intervals, intervals
+        bind contradiction-reason, 'difference-graph-assumptions-contradiction'
+        bind union-find, union-find
+        bind ordered-definitions, make-empty-definitions()
+
+  walk graph.nodes.keys()
+    take node
+
+    case is-unequal(node, zero-node-name())
+      firm upper-path, difference-graph-shortest-path(graph, zero-node-name(), node)
+
+      case upper-path.reachable
+        firm current, lookup-exact-interval(intervals, node)
+        firm tightened, interval-meet(current, make-upper-interval(upper-path.distance))
+
+        save intervals.{node}, tightened
+
+        case tightened.empty
+          back
+            make internal-interval-context
+              bind valid, true
+              bind consistent, false
+              bind intervals, intervals
+              bind contradiction-reason, 'difference-graph-interval-contradiction'
+              bind union-find, union-find
+              bind ordered-definitions, make-empty-definitions()
+
+      firm lower-path, difference-graph-shortest-path(graph, node, zero-node-name())
+
+      case lower-path.reachable
+        firm current, lookup-exact-interval(intervals, node)
+        firm tightened
+          interval-meet current
+            make-lower-interval(big-negate(lower-path.distance))
+
+        save intervals.{node}, tightened
+
+        case tightened.empty
+          back
+            make internal-interval-context
+              bind valid, true
+              bind consistent, false
+              bind intervals, intervals
+              bind contradiction-reason, 'difference-graph-interval-contradiction'
+              bind union-find, union-find
+              bind ordered-definitions, make-empty-definitions()
+
+  # Stage 4: UTVPI half-tightening when same-sign UTVPI constraints are present
+  case has-same-sign-utvpi-row(rows)
+    firm utvpi-outcome, utvpi-solve-rows(rows)
+
+    case utvpi-outcome.unsatisfiable
+      back
+        make internal-interval-context
+          bind valid, true
+          bind consistent, false
+          bind intervals, intervals
+          bind contradiction-reason, 'utvpi-assumptions-contradiction'
+          bind union-find, union-find
+          bind ordered-definitions, make-empty-definitions()
+
+    walk utvpi-outcome.intervals.keys()
+      take variable
+
+      firm current, lookup-exact-interval(intervals, variable)
+      firm merged, interval-meet(current, utvpi-outcome.intervals.get(variable))
+
+      save intervals.{variable}, merged
+
+      case merged.empty
+        back
+          make internal-interval-context
+            bind valid, true
+            bind consistent, false
+            bind intervals, intervals
+            bind contradiction-reason, 'utvpi-interval-contradiction'
+            bind union-find, union-find
+            bind ordered-definitions, make-empty-definitions()
+
+  # Stage 5: Kahn acyclic linear peeling forward propagation
+  firm acyclic, solve-acyclic-linear(rows, intervals)
+
+  case acyclic.contradiction
+    back
+      make internal-interval-context
+        bind valid, true
+        bind consistent, false
+        bind intervals, acyclic.intervals
+        bind contradiction-reason, 'acyclic-linear-assumptions-contradiction'
+        bind union-find, union-find
+        bind ordered-definitions, acyclic.ordered-definitions
+
+  back
+    make internal-interval-context
+      bind valid, true
+      bind consistent, true
+      bind intervals, acyclic.intervals
+      bind contradiction-reason, ''
+      bind union-find, union-find
+      bind ordered-definitions, acyclic.ordered-definitions
+
+# Infer tight exact `big-integer` intervals for every variable constrained by
+# `facts` across single-variable tightening, LUF, DiffGraph, UTVPI, and Kahn peeling.
+task infer-variable-intervals
+  mark roam
+  take facts, like list, like inequality
+  like interval-inference-result
+
+  firm context, build-interval-context(facts)
+
+  back
+    make interval-inference-result
+      bind valid, context.valid
+      bind consistent, context.consistent
+      bind intervals, context.intervals
+      bind contradiction-reason, context.contradiction-reason
+
+task linear-to-exact-row
+  mark private
+  take target, like linear
+  like exact-linear-row
+
+  flex terms, make hash
+
+  walk target.terms.keys()
+    take variable
+
+    firm coeff, float-to-big-integer(target.terms.get(variable))
+
+    case not(big-is-zero(coeff))
+      save terms.{variable}, coeff
+
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, float-to-big-integer(target.constant)
+      bind label, 'target'
+
+# Infer the tight exact `big-integer` interval of any exact integer linear
+# expression under `facts`.
+task infer-linear-interval
+  mark roam
+  take facts, like list, like inequality
+  take target, like linear
+  like exact-interval
+
+  case not(is-exact-integer-linear(target))
+    back make-unbounded-interval()
+
+  firm context, build-interval-context(facts)
+
+  case not(context.valid)
+    back make-unbounded-interval()
+
+  case not(context.consistent)
+    back make-empty-interval()
+
+  firm target-row, linear-to-exact-row(target)
+  flex best
+    evaluate-terms-on-intervals
+      bind terms, target-row.terms
+      bind constant, target-row.constant
+      bind intervals, context.intervals
+  firm luf-row, rewrite-row-with-union-find(target-row, context.union-find)
+  firm luf-eval
+    evaluate-terms-on-intervals
+      bind terms, luf-row.terms
+      bind constant, luf-row.constant
+      bind intervals, context.intervals
+
+  save best, interval-meet(best, luf-eval)
+
+  case is-above(context.ordered-definitions.length, 0)
+    firm substituted, back-substitute-row(target-row, context.ordered-definitions)
+    firm sub-eval
+      evaluate-terms-on-intervals
+        bind terms, substituted.terms
+        bind constant, substituted.constant
+        bind intervals, context.intervals
+
+    save best, interval-meet(best, sub-eval)
+
+  back best
+
+task negate-linear-exact
+  mark private
+  take target, like linear
+  like linear
+
+  flex terms, make hash
+
+  walk target.terms.keys()
+    take variable
+
+    save terms.{variable}, multiply(-1.0, target.terms.get(variable))
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, multiply(-1.0, target.constant)
+
+# Fast-path static non-zero divisor / disequality discharge (`target != 0`):
+# proves `target < 0` or `target > 0` or assumption contradiction over exact integers.
+task fast-relational-excludes-zero
+  mark roam
+  take facts, like list, like inequality
+  take target, like linear
+  like fast-relational-result
+
+  case not(is-exact-integer-linear(target))
+    back
+      make-fast-result
+        bind proved, false
+        bind refuted, false
+        bind reason, 'non-integer-rejected'
+        bind witness-steps, empty-steps()
+
+  firm inferred, infer-linear-interval(facts, target)
+
+  case interval-excludes-zero(inferred)
+    back
+      make-fast-result
+        bind proved, true
+        bind refuted, false
+        bind reason, 'interval-excludes-zero'
+        bind witness-steps, single-step('inferred interval {interval-text(inferred)} excludes 0')
+
+  firm strict-below
+    make inequality
+      bind linear, target
+      bind strict, true
+  firm below-check, fast-relational-proves(facts, strict-below)
+
+  case below-check.proved
+    back
+      make-fast-result
+        bind proved, true
+        bind refuted, false
+        bind reason, 'fast-relational-below-zero'
+        bind witness-steps, below-check.witness-steps
+
+  firm strict-above
+    make inequality
+      bind linear, negate-linear-exact(target)
+      bind strict, true
+  firm above-check, fast-relational-proves(facts, strict-above)
+
+  case above-check.proved
+    back
+      make-fast-result
+        bind proved, true
+        bind refuted, false
+        bind reason, 'fast-relational-above-zero'
+        bind witness-steps, above-check.witness-steps
+
+  back
+    make-fast-result
+      bind proved, false
+      bind refuted, false
+      bind reason, 'undecided'
+      bind witness-steps, empty-steps()
+
+# Fast-path static range / integer-conversion width discharge
+# (`minimum-bound <= target <= maximum-bound`) over exact integers.
+task fast-relational-within-range
+  mark roam
+  take facts, like list, like inequality
+  take target, like linear
+  take minimum-bound, like big-integer
+  take maximum-bound, like big-integer
+  like fast-relational-result
+
+  case not(is-exact-integer-linear(target))
+    back
+      make-fast-result
+        bind proved, false
+        bind refuted, false
+        bind reason, 'non-integer-rejected'
+        bind witness-steps, empty-steps()
+
+  firm inferred, infer-linear-interval(facts, target)
+
+  case interval-is-within-range(inferred, minimum-bound, maximum-bound)
+    back
+      make-fast-result
+        bind proved, true
+        bind refuted, false
+        bind reason, 'interval-within-range'
+        bind witness-steps, single-step('inferred interval {interval-text(inferred)} fits [{minimum-bound.text()}, {maximum-bound.text()}]')
+
+  # Fall back to relational entailment on both endpoints when both bounds fit safe float
+  sift interval-to-safe-float(minimum-bound)
+    case some
+      take lower-float
+
+      sift interval-to-safe-float(maximum-bound)
+        case some
+          take upper-float
+
+          firm negated, negate-linear-exact(target)
+          firm lower-linear
+            make linear
+              bind terms, negated.terms
+              bind constant, add(negated.constant, lower-float)
+          firm lower-goal
+            make inequality
+              bind linear, lower-linear
+              bind strict, false
+          firm lower-result, fast-relational-proves(facts, lower-goal)
+
+          case lower-result.proved
+            firm upper-linear
+              make linear
+                bind terms, target.terms
+                bind constant, subtract(target.constant, upper-float)
+            firm upper-goal
+              make inequality
+                bind linear, upper-linear
+                bind strict, false
+            firm upper-result, fast-relational-proves(facts, upper-goal)
+
+            case upper-result.proved
+              back
+                make-fast-result
+                  bind proved, true
+                  bind refuted, false
+                  bind reason, 'fast-relational-within-range'
+                  bind witness-steps, upper-result.witness-steps
+        case none
+          back
+            make-fast-result
+              bind proved, false
+              bind refuted, false
+              bind reason, 'undecided'
+              bind witness-steps, empty-steps()
+    case none
+      back
+        make-fast-result
+          bind proved, false
+          bind refuted, false
+          bind reason, 'undecided'
+          bind witness-steps, empty-steps()
+
+  back
+    make-fast-result
+      bind proved, false
+      bind refuted, false
+      bind reason, 'undecided'
+      bind witness-steps, empty-steps()

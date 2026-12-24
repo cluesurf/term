@@ -1,0 +1,2886 @@
+# Static optimizing compiler for declarative binary `mine.term`
+# and `mint.term` format specifications.
+#
+# Parses binary `mine` and `mint` CST declarations into a typed
+# intermediate representation, validates every structural
+# invariant, and emits maximally optimized, zero-overhead,
+# native-Rust-safe `.term` reader modules over
+# `@fate/grammar/blob`:
+#
+# - Single hoisted bounds check per contiguous fixed-width prefix
+#   (eliminating redundant per-field bounds checks and position
+#   updates across struct headers)
+# - Inline fused bitfield masks and shifts for `mine bits` (zero
+#   per-bit allocations or hash lookups)
+# - Direct `sift` jump-table dispatch for exact scalar/tag
+#   `mine case` switches
+# - Zero-copy slice bounds for `mine at`
+# - Direct typed `make <form>` construction with stacked sibling
+#   `bind` lines (never comma-chained) and zero boxed maps
+
+load @fate/base/bit
+  find shift-left
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find join
+  find length
+  find list
+  find push
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text/string
+  find repeat
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find node
+  find parse
+  find root-node
+
+load @fate/compiler/compile/mill/running
+  find text-of
+  find word-of
+
+load @fate/compiler/compile/templates
+  find expand-templates
+  find template-problem
+  find tree-template
+
+# ---- Compiler IR Forms ----
+
+form blob-compile-diagnostic
+  link code, like text
+  link message, like text
+  link rule, like text
+
+form blob-compile-bit-field
+  link name, like text
+  link bit-offset, like number
+  link bit-width, like number
+  link is-flag, like boolean
+
+form blob-compile-parameter
+  link name, like text
+  link type-name, like text
+
+form blob-compile-argument
+  link name, like text
+  link expression-text, like text
+
+form blob-compile-case-arm
+  link kind, like text
+  link literal-text, like text
+  link range-maximum-text, like text
+  link steps, like list, like blob-compile-step
+
+form blob-compile-step
+  case compile-byte
+    link expected, like maybe, like number
+    link send, like maybe, like text
+  case compile-int
+    link width, like number
+    link order, like text
+    link sign, like text
+    link send, like maybe, like text
+  case compile-tag
+    link send, like maybe, like text
+  case compile-fixed
+    link format, like text
+    link send, like maybe, like text
+  case compile-bytes
+    link width-text, like maybe, like text
+    link rest, like boolean
+    link send, like maybe, like text
+  case compile-text
+    link width-text, like text
+    link encoding, like text
+    link send, like maybe, like text
+  case compile-until
+    link terminator, like number
+    link send, like maybe, like text
+  case compile-bits
+    link width, like number
+    link order, like text
+    link fields, like list, like blob-compile-bit-field
+    link send, like maybe, like text
+  case compile-at
+    link base-text, like text
+    link offset-text, like text
+    link length-text, like maybe, like text
+    link steps, like list, like blob-compile-step
+    link send, like maybe, like text
+  case compile-mark
+    link slot-name, like text
+  case compile-let
+    link slot-name, like text
+    link expression-text, like text
+  case compile-skip
+    link width-text, like text
+    link width-number, like maybe, like number
+  case compile-check
+    link condition-text, like text
+    link code, like text
+    link message, like text
+  case compile-maybe
+    link condition-text, like text
+    link steps, like list, like blob-compile-step
+    link send, like maybe, like text
+  case compile-case
+    link subject-text, like text
+    link arms, like list, like blob-compile-case-arm
+    link send, like maybe, like text
+  case compile-list
+    link mode, like text
+    link expression-text, like text
+    link steps, like list, like blob-compile-step
+    link send, like maybe, like text
+  case compile-form
+    link target-rule, like text
+    link arguments, like list, like blob-compile-argument
+    link send, like maybe, like text
+
+form blob-compile-rule
+  link name, like text
+  link parameters, like list, like blob-compile-parameter
+  link steps, like list, like blob-compile-step
+
+form blob-compile-mint-field
+  link field-name, like text
+  link source-slot, like text
+  link fallback-text, like maybe, like text
+
+form blob-compile-mint-bind
+  link field-name, like text
+  link expression-text, like text
+  link is-plain-identifier, like boolean
+
+form blob-compile-mint-case
+  link match-name, like text
+  link target-mint, like text
+
+form blob-compile-mint
+  link name, like text
+  link form-name, like text
+  link has-make, like boolean
+  link fields, like list, like blob-compile-mint-field
+  link overrides, like list, like blob-compile-mint-bind
+  link cases, like list, like blob-compile-mint-case
+
+form blob-compile-module
+  link module-name, like text
+  link rules, like list, like blob-compile-rule
+  link mints, like list, like blob-compile-mint
+
+form blob-compile-stats
+  link hoisted-bounds-checks, like number
+  link eliminated-bounds-checks, like number
+  link inlined-bitfields, like number
+  link sift-dispatches, like number
+
+form blob-compile-result
+  link okay, like boolean
+  link source-text, like text
+  link module, like blob-compile-module
+  link stats, like blob-compile-stats
+  link diagnostics, like list, like blob-compile-diagnostic
+
+# ---- CST Navigation Helpers ----
+
+task children-of, mark private
+  take given, like node
+  like list, like node
+
+  sift given
+    case group
+      back nodes
+    miss back make list
+
+task child-at, mark private
+  take items, like list, like node
+  take index, like number
+  like maybe, like node
+
+  case is-below(index, length(items))
+    back make some, bind value, get(items, index)
+
+  back make none
+
+task word-at
+  mark private
+  mark roam
+  take items, like list, like node
+  take index, like number
+  like text
+
+  firm found, child-at(items, index)
+
+  sift found
+    case none
+      back ''
+
+    case some
+      take inner
+      firm maybe-word, word-of(inner)
+
+      sift maybe-word
+        case some
+          take value
+          back value
+
+        case none
+          sift inner
+            case group
+              take nodes, name inner-nodes
+
+              case is-equal(length(inner-nodes), 1)
+                back word-at(inner-nodes, 0)
+
+              back ''
+            miss back ''
+
+task number-of-node
+  mark private
+  mark roam
+  take given, like node
+  like maybe, like number
+
+  sift given
+    case integer
+      back make some, bind value, value
+    case radix
+      back make some, bind value, value
+
+    case group
+      firm head-name, word-at(nodes, 0)
+
+      case
+        or
+          is-equal(head-name, 'code')
+          is-equal(head-name, 'mark')
+
+        firm inner, child-at(nodes, 1)
+
+        sift inner
+          case some
+            take inner-node
+            back number-of-node(inner-node)
+          case none
+            back make none
+
+      back make none
+
+    miss back make none
+
+task string-of-node
+  mark private
+  mark roam
+  take given, like node
+  like text
+
+  sift given
+    case text
+      back text-of(given)
+
+    case name
+      firm maybe-word, word-of(given)
+
+      sift maybe-word
+        case some
+          take value
+          back value
+        case none
+          back ''
+
+    case integer
+      back '{value}'
+    case radix
+      back '{value}'
+
+    case group
+      firm head-name, word-at(nodes, 0)
+
+      case is-equal(head-name, 'read')
+        back word-at(nodes, 1)
+      case is-equal(head-name, 'term')
+        back word-at(nodes, 1)
+
+      case is-equal(head-name, 'code')
+        firm inner, child-at(nodes, 1)
+
+        sift inner
+          case some
+            take inner-node
+            back string-of-node(inner-node)
+          case none
+            back '0'
+
+      case is-equal(head-name, 'text')
+        firm inner, child-at(nodes, 1)
+
+        sift inner
+          case some
+            take inner-node
+            back string-of-node(inner-node)
+          case none
+            back ''
+
+      back render-expression-node(given)
+
+    miss back ''
+
+task render-expression-node
+  mark private
+  mark roam
+  take given, like node
+  like text
+
+  sift given
+    case integer
+      back '{value}'
+    case radix
+      back '{value}'
+    case decimal
+      back '{value}'
+    case text
+      back '\'{text-of(given)}\''
+
+    case name
+      firm maybe-word, word-of(given)
+
+      sift maybe-word
+        case some
+          take value
+          back value
+        case none
+          back ''
+
+    case group
+      firm total, length(nodes)
+
+      case is-equal(total, 0)
+        back ''
+
+      firm head-name, word-at(nodes, 0)
+
+      case is-equal(head-name, 'read')
+        back word-at(nodes, 1)
+
+      case is-equal(head-name, 'code')
+        firm inner, child-at(nodes, 1)
+
+        sift inner
+          case some
+            take inner-node
+            back render-expression-node(inner-node)
+          case none
+            back '0'
+
+      case is-equal(head-name, 'term')
+        back word-at(nodes, 1)
+
+      case is-equal(head-name, 'call')
+        firm inner, child-at(nodes, 1)
+
+        sift inner
+          case some
+            take inner-node
+            back render-expression-node(inner-node)
+          case none
+            back ''
+
+      flex rendered-arguments, like list, like text
+        make list
+      flex index, 1
+
+      walk case, is-below(index, total)
+        rendered-arguments.push(render-expression-node(get(nodes, index)))
+
+        save index, add(index, 1)
+
+      case is-equal(length(rendered-arguments), 0)
+        back head-name
+
+      back '{head-name}({join(rendered-arguments, ', ')})'
+
+    miss back ''
+
+task find-bind-node
+  mark private
+  mark roam
+  take group, like node
+  take bind-name, like text
+  like maybe, like node
+
+  walk children-of(group)
+    take child
+
+    sift child
+      case group
+        case
+          and
+            is-equal(word-at(nodes, 0), 'bind')
+            is-equal(word-at(nodes, 1), bind-name)
+
+          back child-at(nodes, 2)
+
+      miss turn next
+
+  back make none
+
+task find-send-slot
+  mark private
+  mark roam
+  take group, like node
+  like maybe, like text
+
+  walk children-of(group)
+    take child
+
+    sift child
+      case group
+        case is-equal(word-at(nodes, 0), 'send')
+          firm slot, word-at(nodes, 1)
+
+          case is-present(slot)
+            back make some, bind value, slot
+
+      miss turn next
+
+  back make none
+
+task parse-step-list
+  mark private
+  mark roam
+  take nodes, like list, like node
+  take start-index, like number
+  like list, like blob-compile-step
+
+  flex steps, like list, like blob-compile-step
+    make list
+  firm total, length(nodes)
+  flex index, start-index
+
+  walk case, is-below(index, total)
+    firm current, get(nodes, index)
+    firm kids, children-of(current)
+    firm head-name, word-at(kids, 0)
+
+    case is-equal(head-name, 'mine')
+      firm kind, word-at(kids, 1)
+      firm send-slot, find-send-slot(current)
+
+      sift kind
+        case 'byte'
+          flex expected, like maybe, like number
+            make none
+          firm maybe-third, child-at(kids, 2)
+
+          sift maybe-third
+            case some
+              take third-node
+              save expected, number-of-node(third-node)
+            case none
+              save expected, expected
+
+          steps.push
+            make compile-byte
+              bind expected, expected
+              bind send, send-slot
+
+        case 'int'
+          flex width, 4
+          firm maybe-width, find-bind-node(current, 'width')
+
+          sift maybe-width
+            case some
+              take width-node
+              firm parsed-width, number-of-node(width-node)
+
+              sift parsed-width
+                case some
+                  take whole
+                  save width, whole
+                case none
+                  save width, width
+
+            case none
+              save width, width
+
+          flex order, 'big'
+          firm maybe-order, find-bind-node(current, 'order')
+
+          sift maybe-order
+            case some
+              take order-node
+              save order, string-of-node(order-node)
+            case none
+              save order, order
+
+          flex sign, 'unsigned'
+          firm maybe-sign, find-bind-node(current, 'sign')
+
+          sift maybe-sign
+            case some
+              take sign-node
+              save sign, string-of-node(sign-node)
+            case none
+              save sign, sign
+
+          steps.push
+            make compile-int
+              bind width, width
+              bind order, order
+              bind sign, sign
+              bind send, send-slot
+
+        case 'tag'
+          steps.push
+            make compile-tag, bind send, send-slot
+
+        case 'fixed'
+          flex format, 'fixed16-16'
+          firm maybe-format, find-bind-node(current, 'format')
+
+          sift maybe-format
+            case some
+              take format-node
+              save format, string-of-node(format-node)
+            case none
+              save format, format
+
+          steps.push
+            make compile-fixed
+              bind format, format
+              bind send, send-slot
+
+        case 'bytes'
+          flex width-text, like maybe, like text
+            make none
+          flex rest, false
+          firm maybe-width, find-bind-node(current, 'width')
+
+          sift maybe-width
+            case some
+              take width-node
+              save width-text
+                make some, bind value, render-expression-node(width-node)
+            case none
+              save width-text, width-text
+
+          firm maybe-rest, find-bind-node(current, 'rest')
+
+          sift maybe-rest
+            case some
+              take rest-node
+              save rest, is-equal(string-of-node(rest-node), 'true')
+            case none
+              save rest, rest
+
+          steps.push
+            make compile-bytes
+              bind width-text, width-text
+              bind rest, rest
+              bind send, send-slot
+
+        case 'text'
+          flex width-text, '0'
+          firm maybe-width, find-bind-node(current, 'width')
+
+          sift maybe-width
+            case some
+              take width-node
+              save width-text, render-expression-node(width-node)
+            case none
+              save width-text, width-text
+
+          flex encoding, 'utf8'
+          firm maybe-encoding, find-bind-node(current, 'encoding')
+
+          sift maybe-encoding
+            case some
+              take encoding-node
+              save encoding, string-of-node(encoding-node)
+            case none
+              save encoding, encoding
+
+          steps.push
+            make compile-text
+              bind width-text, width-text
+              bind encoding, encoding
+              bind send, send-slot
+
+        case 'until'
+          flex terminator, 0
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            case
+              and
+                is-equal(word-at(inner-kids, 0), 'mine')
+                is-equal(word-at(inner-kids, 1), 'byte')
+
+              firm lit-node, child-at(inner-kids, 2)
+
+              sift lit-node
+                case some
+                  take value-node
+                  firm parsed, number-of-node(value-node)
+
+                  sift parsed
+                    case some
+                      take whole
+                      save terminator, whole
+                    case none
+                      save terminator, terminator
+
+                case none
+                  save terminator, terminator
+
+          steps.push
+            make compile-until
+              bind terminator, terminator
+              bind send, send-slot
+
+        case 'bits'
+          flex width, 1
+          firm maybe-width, find-bind-node(current, 'width')
+
+          sift maybe-width
+            case some
+              take width-node
+              firm parsed-width, number-of-node(width-node)
+
+              sift parsed-width
+                case some
+                  take whole
+                  save width, whole
+                case none
+                  save width, width
+
+            case none
+              save width, width
+
+          flex order, 'big'
+          firm maybe-order, find-bind-node(current, 'order')
+
+          sift maybe-order
+            case some
+              take order-node
+              save order, string-of-node(order-node)
+            case none
+              save order, order
+
+          flex fields, like list, like blob-compile-bit-field
+            make list
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            firm inner-head, word-at(inner-kids, 0)
+
+            case is-equal(inner-head, 'bit')
+              firm field-name, word-at(inner-kids, 1)
+              flex bit-offset, 0
+              firm offset-node, child-at(inner-kids, 2)
+
+              sift offset-node
+                case some
+                  take value-node
+                  firm parsed, number-of-node(value-node)
+
+                  sift parsed
+                    case some
+                      take whole
+                      save bit-offset, whole
+                    case none
+                      save bit-offset, bit-offset
+
+                case none
+                  save bit-offset, bit-offset
+
+              fields.push
+                make blob-compile-bit-field
+                  bind name, field-name
+                  bind bit-offset, bit-offset
+                  bind bit-width, 1
+                  bind is-flag, true
+
+            case is-equal(inner-head, 'bits')
+              firm field-name, word-at(inner-kids, 1)
+              flex bit-offset, 0
+              flex bit-width, 1
+              firm offset-node, child-at(inner-kids, 2)
+              firm width-node, child-at(inner-kids, 3)
+
+              sift offset-node
+                case some
+                  take value-node
+                  firm parsed, number-of-node(value-node)
+
+                  sift parsed
+                    case some
+                      take whole
+                      save bit-offset, whole
+                    case none
+                      save bit-offset, bit-offset
+
+                case none
+                  save bit-offset, bit-offset
+
+              sift width-node
+                case some
+                  take value-node
+                  firm parsed, number-of-node(value-node)
+
+                  sift parsed
+                    case some
+                      take whole
+                      save bit-width, whole
+                    case none
+                      save bit-width, bit-width
+
+                case none
+                  save bit-width, bit-width
+
+              fields.push
+                make blob-compile-bit-field
+                  bind name, field-name
+                  bind bit-offset, bit-offset
+                  bind bit-width, bit-width
+                  bind is-flag, false
+
+          steps.push
+            make compile-bits
+              bind width, width
+              bind order, order
+              bind fields, fields
+              bind send, send-slot
+
+        case 'at'
+          flex base-text, '0'
+          firm maybe-base, find-bind-node(current, 'base')
+
+          sift maybe-base
+            case some
+              take base-node
+              save base-text, render-expression-node(base-node)
+            case none
+              save base-text, base-text
+
+          flex offset-text, '0'
+          firm maybe-offset, find-bind-node(current, 'offset')
+
+          sift maybe-offset
+            case some
+              take offset-node
+              save offset-text, render-expression-node(offset-node)
+            case none
+              save offset-text, offset-text
+
+          flex length-text, like maybe, like text
+            make none
+          firm maybe-length, find-bind-node(current, 'length')
+
+          sift maybe-length
+            case some
+              take length-node
+              save length-text
+                make some, bind value, render-expression-node(length-node)
+            case none
+              save length-text, length-text
+
+          firm inner-steps, parse-step-list(kids, 2)
+
+          steps.push
+            make compile-at
+              bind base-text, base-text
+              bind offset-text, offset-text
+              bind length-text, length-text
+              bind steps, inner-steps
+              bind send, send-slot
+
+        case 'mark'
+          flex slot-name, ''
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            case is-equal(word-at(inner-kids, 0), 'name')
+              save slot-name, word-at(inner-kids, 1)
+
+          case is-absent(slot-name)
+            save slot-name, word-at(kids, 2)
+
+          steps.push
+            make compile-mark, bind slot-name, slot-name
+
+        case 'let'
+          flex slot-name, ''
+          flex expression-text, '0'
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            firm inner-head, word-at(inner-kids, 0)
+
+            fork
+              case is-equal(inner-head, 'name')
+                save slot-name, word-at(inner-kids, 1)
+              miss
+                case
+                  and
+                    is-unequal(inner-head, 'mine')
+                    is-unequal(inner-head, 'let')
+                    is-present(inner-head)
+
+                  save expression-text, render-expression-node(inner)
+
+          steps.push
+            make compile-let
+              bind slot-name, slot-name
+              bind expression-text, expression-text
+
+        case 'skip'
+          flex width-text, '0'
+          flex width-number, like maybe, like number
+            make none
+          firm maybe-width, find-bind-node(current, 'width')
+
+          sift maybe-width
+            case some
+              take width-node
+              save width-text, render-expression-node(width-node)
+              save width-number, number-of-node(width-node)
+            case none
+              save width-text, width-text
+
+          steps.push
+            make compile-skip
+              bind width-text, width-text
+              bind width-number, width-number
+
+        case 'check'
+          flex condition-text, 'true'
+          flex check-code, 'blob-check-failed'
+          flex check-message, 'binary invariant check failed'
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            firm inner-head, word-at(inner-kids, 0)
+
+            case is-equal(inner-head, 'test')
+              firm cond-node, child-at(inner-kids, 1)
+
+              sift cond-node
+                case some
+                  take value-node
+                  save condition-text, render-expression-node(value-node)
+                case none
+                  save condition-text, condition-text
+
+            case
+              and
+                is-equal(inner-head, 'bind')
+                is-equal(word-at(inner-kids, 1), 'code')
+
+              firm value-node, child-at(inner-kids, 2)
+
+              sift value-node
+                case some
+                  take item
+                  save check-code, string-of-node(item)
+                case none
+                  save check-code, check-code
+
+            case
+              and
+                is-equal(inner-head, 'bind')
+                is-equal(word-at(inner-kids, 1), 'message')
+
+              firm value-node, child-at(inner-kids, 2)
+
+              sift value-node
+                case some
+                  take item
+                  save check-message, string-of-node(item)
+                case none
+                  save check-message, check-message
+
+          steps.push
+            make compile-check
+              bind condition-text, condition-text
+              bind code, check-code
+              bind message, check-message
+
+        case 'maybe'
+          flex condition-text, 'true'
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            case is-equal(word-at(inner-kids, 0), 'test')
+              firm cond-node, child-at(inner-kids, 1)
+
+              sift cond-node
+                case some
+                  take value-node
+                  save condition-text, render-expression-node(value-node)
+                case none
+                  save condition-text, condition-text
+
+          firm inner-steps, parse-step-list(kids, 2)
+
+          steps.push
+            make compile-maybe
+              bind condition-text, condition-text
+              bind steps, inner-steps
+              bind send, send-slot
+
+        case 'case'
+          flex subject-text, ''
+          firm subject-node, child-at(kids, 2)
+
+          sift subject-node
+            case some
+              take value-node
+              save subject-text, render-expression-node(value-node)
+            case none
+              save subject-text, subject-text
+
+          flex arms, like list, like blob-compile-case-arm
+            make list
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            case is-equal(word-at(inner-kids, 0), 'case')
+              firm second-word, word-at(inner-kids, 1)
+              flex arm-kind, 'exact'
+              flex literal-text, ''
+              flex range-max-text, ''
+              flex body-start, 2
+
+              fork
+                case is-equal(second-word, 'else')
+                  save arm-kind, 'else'
+                  save body-start, 2
+                miss
+                  fork
+                    case is-equal(second-word, 'below')
+                      save arm-kind, 'below'
+                      firm bound-node, child-at(inner-kids, 2)
+
+                      sift bound-node
+                        case some
+                          take value-node
+                          save literal-text, render-expression-node(value-node)
+                        case none
+                          save literal-text, literal-text
+
+                      save body-start, 3
+                    miss
+                      fork
+                        case is-equal(second-word, 'above')
+                          save arm-kind, 'above'
+                          firm bound-node, child-at(inner-kids, 2)
+
+                          sift bound-node
+                            case some
+                              take value-node
+                              save literal-text
+                                render-expression-node(value-node)
+                            case none
+                              save literal-text, literal-text
+
+                          save body-start, 3
+                        miss
+                          fork
+                            case is-equal(second-word, 'range')
+                              save arm-kind, 'range'
+                              firm low-node, child-at(inner-kids, 2)
+                              firm high-node, child-at(inner-kids, 3)
+
+                              sift low-node
+                                case some
+                                  take value-node
+                                  save literal-text
+                                    render-expression-node(value-node)
+                                case none
+                                  save literal-text, literal-text
+
+                              sift high-node
+                                case some
+                                  take value-node
+                                  save range-max-text
+                                    render-expression-node(value-node)
+                                case none
+                                  save range-max-text, range-max-text
+
+                              save body-start, 4
+                            miss
+                              firm match-node, child-at(inner-kids, 1)
+
+                              sift match-node
+                                case some
+                                  take value-node
+                                  save literal-text
+                                    render-expression-node(value-node)
+                                case none
+                                  save literal-text, literal-text
+
+              firm arm-steps, parse-step-list(inner-kids, body-start)
+
+              arms.push
+                make blob-compile-case-arm
+                  bind kind, arm-kind
+                  bind literal-text, literal-text
+                  bind range-maximum-text, range-max-text
+                  bind steps, arm-steps
+
+          steps.push
+            make compile-case
+              bind subject-text, subject-text
+              bind arms, arms
+              bind send, send-slot
+
+        case 'list'
+          flex mode, 'until-end'
+          flex expression-text, ''
+          firm maybe-count, find-bind-node(current, 'count')
+
+          sift maybe-count
+            case some
+              take count-node
+              save mode, 'count'
+              save expression-text, render-expression-node(count-node)
+            case none
+              save mode, mode
+
+          firm maybe-while, find-bind-node(current, 'while')
+
+          sift maybe-while
+            case some
+              take while-node
+              save mode, 'while'
+              save expression-text, render-expression-node(while-node)
+            case none
+              save mode, mode
+
+          firm inner-steps, parse-step-list(kids, 2)
+
+          steps.push
+            make compile-list
+              bind mode, mode
+              bind expression-text, expression-text
+              bind steps, inner-steps
+              bind send, send-slot
+
+        case 'form'
+          flex target-rule, ''
+          flex arguments, like list, like blob-compile-argument
+            make list
+
+          walk kids
+            take inner
+            firm inner-kids, children-of(inner)
+            firm inner-head, word-at(inner-kids, 0)
+
+            case is-equal(inner-head, 'form')
+              save target-rule, word-at(inner-kids, 1)
+
+            case is-equal(inner-head, 'bind')
+              firm argument-name, word-at(inner-kids, 1)
+              firm value-node, child-at(inner-kids, 2)
+
+              sift value-node
+                case some
+                  take item
+                  arguments.push
+                    make blob-compile-argument
+                      bind name, argument-name
+                      bind expression-text, render-expression-node(item)
+
+                case none
+                  save target-rule, target-rule
+
+          case is-absent(target-rule)
+            firm direct-node, child-at(kids, 2)
+
+            sift direct-node
+              case some
+                take item
+
+                sift item
+                  case name
+                    save target-rule, word-at(kids, 2)
+
+                  case group
+                    take nodes, name sub-kids
+                    firm sub-head, word-at(sub-kids, 0)
+
+                    case
+                      and
+                        is-equal(length(sub-kids), 1)
+                        is-unequal(sub-head, 'form')
+                        is-unequal(sub-head, 'bind')
+                        is-unequal(sub-head, 'send')
+
+                      save target-rule, sub-head
+
+                  miss save target-rule, target-rule
+
+              case none
+                save target-rule, target-rule
+
+          steps.push
+            make compile-form
+              bind target-rule, target-rule
+              bind arguments, arguments
+              bind send, send-slot
+
+        miss
+          # Direct rule reference: `mine <rule-name>` (when
+          # not a reserved combinator word) with optional
+          # `bind` arguments.
+          case is-present(kind)
+            flex direct-arguments, like list, like blob-compile-argument
+              make list
+
+            walk kids
+              take inner
+              firm inner-kids, children-of(inner)
+              case is-equal(word-at(inner-kids, 0), 'bind')
+                firm argument-name, word-at(inner-kids, 1)
+                firm value-node, child-at(inner-kids, 2)
+
+                sift value-node
+                  case some
+                    take item
+                    direct-arguments.push
+                      make blob-compile-argument
+                        bind name, argument-name
+                        bind expression-text, render-expression-node(item)
+
+                  case none
+                    save index, index
+
+            steps.push
+              make compile-form
+                bind target-rule, kind
+                bind arguments, direct-arguments
+                bind send, send-slot
+
+    save index, add(index, 1)
+
+  back steps
+
+task parse-binary-mine-tree
+  mark private
+  mark roam
+  take tree, like root-node
+  like list, like blob-compile-rule
+
+  flex rules, like list, like blob-compile-rule
+    make list
+
+  sift tree
+    case root
+      walk nodes
+        take top
+        firm kids, children-of(top)
+        case is-equal(word-at(kids, 0), 'mine')
+          firm rule-name, word-at(kids, 1)
+          flex parameters, like list, like blob-compile-parameter
+            make list
+
+          walk kids
+            take child
+            firm child-kids, children-of(child)
+            case is-equal(word-at(child-kids, 0), 'take')
+              firm parameter-name, word-at(child-kids, 1)
+              flex type-name, 'number'
+
+              walk child-kids
+                take clause
+                firm clause-kids, children-of(clause)
+                case is-equal(word-at(clause-kids, 0), 'like')
+                  save type-name, word-at(clause-kids, 1)
+
+              parameters.push
+                make blob-compile-parameter
+                  bind name, parameter-name
+                  bind type-name, type-name
+
+          firm steps, parse-step-list(kids, 2)
+
+          rules.push
+            make blob-compile-rule
+              bind name, rule-name
+              bind parameters, parameters
+              bind steps, steps
+
+  back rules
+
+task is-plain-identifier-node, mark private
+  take given, like node
+  like boolean
+
+  sift given
+    case name
+      back true
+
+    case group
+      take nodes, name inner-nodes
+
+      case is-equal(inner-nodes.length, 1)
+        sift inner-nodes.get(0)
+          case name
+            back true
+          miss back false
+
+      back false
+
+    miss back false
+
+task parse-binary-mint-tree
+  mark private
+  mark roam
+  take tree, like root-node
+  like list, like blob-compile-mint
+
+  flex mints, like list, like blob-compile-mint
+    make list
+
+  sift tree
+    case root
+      walk nodes
+        take top
+        firm kids, children-of(top)
+        case is-equal(word-at(kids, 0), 'mint')
+          firm rule-name, word-at(kids, 1)
+          flex form-name, rule-name
+          flex has-make, false
+          flex fields, like list, like blob-compile-mint-field
+            make list
+          flex overrides, like list, like blob-compile-mint-bind
+            make list
+          flex cases, like list, like blob-compile-mint-case
+            make list
+
+          walk kids
+            take child
+            firm child-kids, children-of(child)
+            firm child-head, word-at(child-kids, 0)
+
+            case is-equal(child-head, 'like')
+              save form-name, word-at(child-kids, 1)
+
+            case is-equal(child-head, 'make')
+              save has-make, true
+              save form-name, word-at(child-kids, 1)
+
+              walk child-kids
+                take bind-child
+                firm bind-kids, children-of(bind-child)
+                case is-equal(word-at(bind-kids, 0), 'bind')
+                  firm bind-field, word-at(bind-kids, 1)
+                  firm value-node, child-at(bind-kids, 2)
+
+                  sift value-node
+                    case some
+                      take item
+                      overrides.push
+                        make blob-compile-mint-bind
+                          bind field-name, bind-field
+                          bind expression-text, render-expression-node(item)
+                          bind is-plain-identifier, is-plain-identifier-node(item)
+
+                    case none
+                      overrides.push
+                        make blob-compile-mint-bind
+                          bind field-name, bind-field
+                          bind expression-text, bind-field
+                          bind is-plain-identifier, true
+
+            case is-equal(child-head, 'case')
+              firm match-name, word-at(child-kids, 1)
+              flex target-mint, match-name
+
+              walk child-kids
+                take arm-child
+                firm arm-kids, children-of(arm-child)
+                firm arm-head, word-at(arm-kids, 0)
+
+                case
+                  or
+                    is-equal(arm-head, 'mint')
+                    is-equal(arm-head, 'make')
+
+                  save target-mint, word-at(arm-kids, 1)
+
+              cases.push
+                make blob-compile-mint-case
+                  bind match-name, match-name
+                  bind target-mint, target-mint
+
+            case is-equal(child-head, 'save')
+              firm field-name, word-at(child-kids, 1)
+              flex source-slot, field-name
+              flex has-explicit-from, false
+              flex fallback-text, like maybe, like text
+                make none
+
+              walk child-kids
+                take clause
+                firm clause-kids, children-of(clause)
+                firm clause-head, word-at(clause-kids, 0)
+
+                case is-equal(clause-head, 'from')
+                  save has-explicit-from, true
+                  save source-slot, word-at(clause-kids, 1)
+
+                case is-equal(clause-head, 'fall')
+                  firm default-node, child-at(clause-kids, 1)
+
+                  sift default-node
+                    case some
+                      take item
+                      save fallback-text
+                        make some, bind value, render-expression-node(item)
+                    case none
+                      save source-slot, source-slot
+
+              case not(has-explicit-from)
+                firm direct-expr, child-at(child-kids, 2)
+
+                sift direct-expr
+                  case some
+                    take expr-node
+                    firm expr-head, word-at(children-of(expr-node), 0)
+
+                    case
+                      and
+                        is-unequal(expr-head, 'from')
+                        is-unequal(expr-head, 'fall')
+
+                      save source-slot, render-expression-node(expr-node)
+
+                  case none
+                    save source-slot, source-slot
+
+              fields.push
+                make blob-compile-mint-field
+                  bind field-name, field-name
+                  bind source-slot, source-slot
+                  bind fallback-text, fallback-text
+
+          mints.push
+            make blob-compile-mint
+              bind name, rule-name
+              bind form-name, form-name
+              bind has-make, has-make
+              bind fields, fields
+              bind overrides, overrides
+              bind cases, cases
+
+  back mints
+
+# ---- Validation ----
+
+form compile-validation-state, mark shared
+  link diagnostics, like list, like blob-compile-diagnostic
+
+task validate-compile-steps
+  mark private
+  mark roam
+  take steps, like list, like blob-compile-step
+  take rule-names, like hash text, boolean
+  take rule-name, like text
+  take state, like compile-validation-state
+
+  walk steps
+    take step
+
+    sift step
+      case compile-int
+        take width
+
+        case
+          and
+            is-unequal(width, 1)
+            is-unequal(width, 2)
+            is-unequal(width, 3)
+            is-unequal(width, 4)
+            is-unequal(width, 8)
+
+          state.diagnostics.push
+            make blob-compile-diagnostic
+              bind code, 'blob-compile-invalid-width'
+              bind message, 'integer width {width} must be 1, 2, 3, 4, or 8'
+              bind rule, rule-name
+
+      case compile-bits
+        take width
+        take fields
+
+        case
+          and
+            is-unequal(width, 1)
+            is-unequal(width, 2)
+            is-unequal(width, 4)
+
+          state.diagnostics.push
+            make blob-compile-diagnostic
+              bind code, 'blob-compile-invalid-bits-width'
+              bind message, 'bits width {width} must be 1, 2, or 4'
+              bind rule, rule-name
+
+        firm limit-bits, multiply(width, 8)
+
+        walk fields
+          take field
+
+          case
+            or
+              is-below(field.bit-offset, 0)
+              is-maximum(field.bit-width, 0)
+              is-above(add(field.bit-offset, field.bit-width), limit-bits)
+
+            state.diagnostics.push
+              make blob-compile-diagnostic
+                bind code, 'blob-compile-bit-out-of-range'
+                bind message, 'bit field {field.name} exceeds {limit-bits}-bit width'
+                bind rule, rule-name
+
+      case compile-at
+        take steps, name inner-steps
+        validate-compile-steps(inner-steps, rule-names, rule-name, state)
+      case compile-maybe
+        take steps, name inner-steps
+        validate-compile-steps(inner-steps, rule-names, rule-name, state)
+      case compile-case
+        take arms
+
+        walk arms
+          take arm
+          validate-compile-steps(arm.steps, rule-names, rule-name, state)
+      case compile-list
+        take steps, name inner-steps
+        validate-compile-steps(inner-steps, rule-names, rule-name, state)
+
+      case compile-form
+        take target-rule
+
+        case not(rule-names.has(target-rule))
+          state.diagnostics.push
+            make blob-compile-diagnostic
+              bind code, 'blob-compile-unknown-rule'
+              bind message, 'unknown target rule {target-rule}'
+              bind rule, rule-name
+
+      miss turn next
+
+# ---- Static Fixed-Width Run Analysis & Optimizing Emitter ----
+
+form emit-buffer, mark shared
+  link lines, like list, like text
+  link counter, like number
+  link hoisted-bounds-checks, like number
+  link eliminated-bounds-checks, like number
+  link inlined-bitfields, like number
+  link sift-dispatches, like number
+
+task emit-line, mark private
+  take buffer, like emit-buffer
+  take depth, like number
+  take line, like text
+
+  firm prefix, repeat('  ', depth)
+
+  buffer.lines.push('{prefix}{line}')
+
+task next-temporary, mark private
+  take buffer, like emit-buffer
+  take stem, like text
+  like text
+
+  save buffer.counter, add(buffer.counter, 1)
+  back '{stem}-{buffer.counter}'
+
+# Determine whether a step has a statically known byte width and
+# can participate in a single hoisted bounds check without
+# per-field bounds checks or cursor position updates.
+task fixed-step-width
+  mark private
+  mark roam
+  take step, like blob-compile-step
+  like number
+
+  sift step
+    case compile-byte
+      back 1
+
+    case compile-int
+      take width
+
+      case
+        or
+          is-equal(width, 1)
+          is-equal(width, 2)
+          is-equal(width, 3)
+          is-equal(width, 4)
+
+        back width
+
+      back -1
+
+    case compile-tag
+      back 4
+    case compile-fixed
+      take format
+
+      case is-equal(format, 'f2dot14')
+        back 2
+
+      back 4
+
+    case compile-bits
+      take width
+
+      case
+        or
+          is-equal(width, 1)
+          is-equal(width, 2)
+          is-equal(width, 4)
+
+        back width
+
+      back -1
+
+    case compile-skip
+      take width-number
+
+      sift width-number
+        case some
+          take whole
+          back whole
+        case none
+          back -1
+
+    miss back -1
+
+task octet-at-expression, mark private
+  take base-name, like text
+  take offset, like number
+  like text
+
+  case is-equal(offset, 0)
+    back 'bitwise-and(get(cursor.octets, {base-name}), 255)'
+
+  back 'bitwise-and(get(cursor.octets, add({base-name}, {offset})), 255)'
+
+task emit-inline-unsigned-int, mark private
+  take buffer, like emit-buffer
+  take depth, like number
+  take slot-name, like text
+  take base-name, like text
+  take offset, like number
+  take width, like number
+  take order, like text
+
+  case is-equal(width, 1)
+    emit-line buffer
+      depth
+      'firm {slot-name}, {octet-at-expression(base-name, offset)}'
+
+    back
+
+  firm b0, octet-at-expression(base-name, offset)
+  firm b1, octet-at-expression(base-name, add(offset, 1))
+
+  case is-equal(width, 2)
+    fork
+      case is-equal(order, 'little')
+        emit-line(buffer, depth, 'firm {slot-name}, add({b0}, shift-left({b1}, 8))')
+      miss
+        emit-line(buffer, depth, 'firm {slot-name}, add(shift-left({b0}, 8), {b1})')
+
+    back
+
+  firm b2, octet-at-expression(base-name, add(offset, 2))
+
+  case is-equal(width, 3)
+    fork
+      case is-equal(order, 'little')
+        emit-line buffer
+          depth
+          'firm {slot-name}, add({b0}, add(shift-left({b1}, 8), shift-left({b2}, 16)))'
+      miss
+        emit-line buffer
+          depth
+          'firm {slot-name}, add(shift-left({b0}, 16), add(shift-left({b1}, 8), {b2}))'
+
+    back
+
+  firm b3, octet-at-expression(base-name, add(offset, 3))
+
+  fork
+    case is-equal(order, 'little')
+      emit-line buffer
+        depth
+        'firm {slot-name}, add({b0}, add(shift-left({b1}, 8), add(shift-left({b2}, 16), multiply({b3}, 16777216))))'
+    miss
+      emit-line buffer
+        depth
+        'firm {slot-name}, add(multiply({b0}, 16777216), add(shift-left({b1}, 16), add(shift-left({b2}, 8), {b3})))'
+
+task emit-inline-bitfields, mark private
+  take buffer, like emit-buffer
+  take depth, like number
+  take raw-name, like text
+  take fields, like list, like blob-compile-bit-field
+
+  walk fields
+    take field
+    save buffer.inlined-bitfields, add(buffer.inlined-bitfields, 1)
+    fork
+      case field.is-flag
+        fork
+          case is-equal(field.bit-offset, 0)
+            emit-line buffer
+              depth
+              'firm {field.name}, is-equal(bitwise-and({raw-name}, 1), 1)'
+          miss
+            emit-line buffer
+              depth
+              'firm {field.name}, is-equal(bitwise-and(unsigned-shift-right({raw-name}, {field.bit-offset}), 1), 1)'
+      miss
+        firm mask, subtract(shift-left(1, field.bit-width), 1)
+
+        fork
+          case is-equal(field.bit-offset, 0)
+            emit-line buffer
+              depth
+              'firm {field.name}, bitwise-and({raw-name}, {mask})'
+          miss
+            emit-line buffer
+              depth
+              'firm {field.name}, bitwise-and(unsigned-shift-right({raw-name}, {field.bit-offset}), {mask})'
+
+# Emit a contiguous run of fixed-width fields behind ONE hoisted
+# bounds check and ONE cursor position advance at the end.
+task emit-hoisted-fixed-run
+  mark private
+  mark roam
+  take buffer, like emit-buffer
+  take depth, like number
+  take steps, like list, like blob-compile-step
+  take start-index, like number
+  take run-length, like number
+  take total-bytes, like number
+  take rule-name, like text
+
+  firm base-name, next-temporary(buffer, 'frame-base')
+
+  save buffer.hoisted-bounds-checks, add(buffer.hoisted-bounds-checks, 1)
+  save buffer.eliminated-bounds-checks
+    add(buffer.eliminated-bounds-checks, subtract(run-length, 1))
+
+  emit-line(buffer, depth, 'firm {base-name}, cursor.position')
+  emit-line buffer
+    depth
+    'fork test, is-above(add({base-name}, {total-bytes}), cursor.limit)'
+  emit-line(buffer, add(depth, 1), 'hold')
+  emit-line(buffer, add(depth, 2), 'back')
+  emit-line(buffer, add(depth, 3), 'make-blob-failure')
+  emit-line(buffer, add(depth, 4), 'bind code, \'blob-unexpected-end\'')
+  emit-line buffer
+    add(depth, 4)
+    'bind message, \'needed {total-bytes} bytes for fixed header in {rule-name}\''
+  emit-line(buffer, add(depth, 4), 'bind offset, {base-name}')
+  emit-line(buffer, add(depth, 4), 'bind rule, \'{rule-name}\'')
+
+  flex byte-offset, 0
+  flex step-index, start-index
+  firm end-index, add(start-index, run-length)
+
+  walk case, is-below(step-index, end-index)
+    firm step, get(steps, step-index)
+
+    sift step
+      case compile-byte
+        take expected
+        take send
+        flex slot-name, next-temporary(buffer, 'octet')
+
+        sift send
+          case some
+            take named
+            save slot-name, named
+          case none
+            save slot-name, slot-name
+
+        emit-line buffer
+          depth
+          'firm {slot-name}, {octet-at-expression(base-name, byte-offset)}'
+
+        sift expected
+          case some
+            take literal
+            emit-line(buffer, depth, 'fork test, is-unequal({slot-name}, {literal})')
+            emit-line(buffer, add(depth, 1), 'hold')
+            emit-line(buffer, add(depth, 2), 'back')
+            emit-line(buffer, add(depth, 3), 'make-blob-failure')
+            emit-line(buffer, add(depth, 4), 'bind code, \'blob-byte-mismatch\'')
+            emit-line buffer
+              add(depth, 4)
+              'bind message, \'expected byte {literal} in {rule-name}\''
+            emit-line buffer
+              add(depth, 4)
+              'bind offset, add({base-name}, {byte-offset})'
+            emit-line(buffer, add(depth, 4), 'bind rule, \'{rule-name}\'')
+
+          case none
+            save byte-offset, byte-offset
+
+        save byte-offset, add(byte-offset, 1)
+
+      case compile-int
+        take width
+        take order
+        take sign
+        take send
+        flex slot-name, next-temporary(buffer, 'integer')
+
+        sift send
+          case some
+            take named
+            save slot-name, named
+          case none
+            save slot-name, slot-name
+
+        fork
+          case is-equal(sign, 'unsigned')
+            emit-inline-unsigned-int buffer
+              depth
+              slot-name
+              base-name
+              byte-offset
+              width
+              order
+          miss
+            firm raw-name, next-temporary(buffer, 'raw-signed')
+
+            emit-inline-unsigned-int buffer
+              depth
+              raw-name
+              base-name
+              byte-offset
+              width
+              order
+
+            flex sign-threshold, 128
+            flex sign-modulus, 256
+
+            fork
+              case is-equal(width, 2)
+                save sign-threshold, 32768
+                save sign-modulus, 65536
+              miss
+                fork
+                  case is-equal(width, 3)
+                    save sign-threshold, 8388608
+                    save sign-modulus, 16777216
+                  miss
+                    case is-equal(width, 4)
+                      save sign-threshold, 2147483648
+                      save sign-modulus, 4294967296
+
+            emit-line(buffer, depth, 'flex {slot-name}, {raw-name}')
+            emit-line buffer
+              depth
+              'fork test, is-minimum({raw-name}, {sign-threshold})'
+            emit-line buffer
+              add(depth, 1)
+              'hold save {slot-name}, subtract({raw-name}, {sign-modulus})'
+
+        save byte-offset, add(byte-offset, width)
+
+      case compile-tag
+        take send
+        flex slot-name, next-temporary(buffer, 'tag')
+
+        sift send
+          case some
+            take named
+            save slot-name, named
+          case none
+            save slot-name, slot-name
+
+        emit-line buffer
+          depth
+          'firm {slot-name}, blob-decode-text(slice(cursor.octets, add({base-name}, {byte-offset}), add({base-name}, {add(byte-offset, 4)})), (make ascii))'
+
+        save byte-offset, add(byte-offset, 4)
+
+      case compile-fixed
+        take format
+        take send
+        flex slot-name, next-temporary(buffer, 'fixed-value')
+
+        sift send
+          case some
+            take named
+            save slot-name, named
+          case none
+            save slot-name, slot-name
+
+        firm raw-name, next-temporary(buffer, 'fixed-raw')
+
+        fork
+          case is-equal(format, 'f2dot14')
+            emit-inline-unsigned-int buffer
+              depth
+              raw-name
+              base-name
+              byte-offset
+              2
+              'big'
+            emit-line(buffer, depth, 'flex {raw-name}-signed, {raw-name}')
+            emit-line(buffer, depth, 'fork test, is-minimum({raw-name}, 32768)')
+            emit-line buffer
+              add(depth, 1)
+              'hold save {raw-name}-signed, subtract({raw-name}, 65536)'
+            emit-line buffer
+              depth
+              'firm {slot-name}, divide(to-decimal({raw-name}-signed), 16384.0)'
+
+            save byte-offset, add(byte-offset, 2)
+          miss
+            emit-inline-unsigned-int buffer
+              depth
+              raw-name
+              base-name
+              byte-offset
+              4
+              'big'
+            emit-line(buffer, depth, 'flex {raw-name}-signed, {raw-name}')
+            emit-line(buffer, depth, 'fork test, is-minimum({raw-name}, 2147483648)')
+            emit-line buffer
+              add(depth, 1)
+              'hold save {raw-name}-signed, subtract({raw-name}, 4294967296)'
+            emit-line buffer
+              depth
+              'firm {slot-name}, divide(to-decimal({raw-name}-signed), 65536.0)'
+
+            save byte-offset, add(byte-offset, 4)
+
+      case compile-bits
+        take width
+        take order
+        take fields
+        take send
+        flex raw-name, next-temporary(buffer, 'bits-word')
+
+        sift send
+          case some
+            take named
+            save raw-name, named
+          case none
+            save raw-name, raw-name
+
+        emit-inline-unsigned-int buffer
+          depth
+          raw-name
+          base-name
+          byte-offset
+          width
+          order
+        emit-inline-bitfields(buffer, depth, raw-name, fields)
+
+        save byte-offset, add(byte-offset, width)
+
+      case compile-skip
+        take width-number
+
+        sift width-number
+          case some
+            take whole
+            save byte-offset, add(byte-offset, whole)
+          case none
+            save byte-offset, byte-offset
+
+      miss save byte-offset, byte-offset
+
+    save step-index, add(step-index, 1)
+
+  emit-line(buffer, depth, 'save cursor.position, add({base-name}, {total-bytes})')
+
+task int-reader-name, mark private
+  take width, like number
+  take order, like text
+  take sign, like text
+  like text
+
+  sift '{width}:{order}:{sign}'
+    case '1:big:unsigned'
+      back 'blob-read-u8(cursor)'
+    case '1:little:unsigned'
+      back 'blob-read-u8(cursor)'
+    case '1:big:signed'
+      back 'blob-read-i8(cursor)'
+    case '1:little:signed'
+      back 'blob-read-i8(cursor)'
+    case '2:big:unsigned'
+      back 'blob-read-u16be(cursor)'
+    case '2:big:signed'
+      back 'blob-read-i16be(cursor)'
+    case '2:little:unsigned'
+      back 'blob-read-u16le(cursor)'
+    case '2:little:signed'
+      back 'blob-read-i16le(cursor)'
+    case '3:big:unsigned'
+      back 'blob-read-u24be(cursor)'
+    case '4:big:unsigned'
+      back 'blob-read-u32be(cursor)'
+    case '4:big:signed'
+      back 'blob-read-i32be(cursor)'
+    case '4:little:unsigned'
+      back 'blob-read-u32le(cursor)'
+    case '4:little:signed'
+      back 'blob-read-i32le(cursor)'
+    case '8:big:signed'
+      back 'blob-read-i64be(cursor)'
+    case '8:big:unsigned'
+      back 'blob-read-u64be(cursor)'
+    miss back 'blob-read-int(cursor, {width}, (make {order}), (make {sign}))'
+
+task emit-unwrap-outcome, mark private
+  take buffer, like emit-buffer
+  take depth, like number
+  take outcome-name, like text
+  take slot-name, like text
+
+  emit-line(buffer, depth, 'sift {outcome-name}')
+  emit-line(buffer, add(depth, 1), 'case failure')
+  emit-line(buffer, add(depth, 2), 'take diagnostic')
+  emit-line(buffer, add(depth, 2), 'back make failure, bind diagnostic, diagnostic')
+  emit-line(buffer, add(depth, 1), 'case okay')
+  emit-line(buffer, add(depth, 2), 'take {slot-name}')
+
+task is-pure-exact-case, mark private
+  take arms, like list, like blob-compile-case-arm
+  like boolean
+
+  walk arms
+    take arm
+
+    case
+      and
+        is-unequal(arm.kind, 'exact')
+        is-unequal(arm.kind, 'else')
+
+      back false
+
+  back is-above(length(arms), 0)
+
+task emit-steps
+  mark private
+  mark roam
+  take buffer, like emit-buffer
+  take depth, like number
+  take steps, like list, like blob-compile-step
+  take rule-name, like text
+
+  firm total, length(steps)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    # Detect maximal contiguous fixed-width run for single
+    # hoisted bounds check (2+ fixed-width fields).
+    flex run-length, 0
+    flex run-bytes, 0
+    flex scan, index
+
+    walk case, is-below(scan, total)
+      firm step-width, fixed-step-width(get(steps, scan))
+
+      fork
+        case is-minimum(step-width, 0)
+          save run-length, add(run-length, 1)
+          save run-bytes, add(run-bytes, step-width)
+          save scan, add(scan, 1)
+        miss
+          save scan, total
+
+    fork
+      case
+        and
+          is-minimum(run-length, 2)
+          is-above(run-bytes, 0)
+
+        emit-hoisted-fixed-run buffer
+          depth
+          steps
+          index
+          run-length
+          run-bytes
+          rule-name
+
+        save index, add(index, run-length)
+      miss
+        firm step, get(steps, index)
+
+        sift step
+          case compile-byte
+            take expected
+            take send
+            firm outcome-name, next-temporary(buffer, 'byte-outcome')
+            flex slot-name, next-temporary(buffer, 'octet')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            sift expected
+              case some
+                take literal
+                emit-line buffer
+                  depth
+                  'firm {outcome-name}, blob-expect-byte(cursor, {literal})'
+              case none
+                emit-line buffer, depth, 'firm {outcome-name}, blob-read-byte(cursor)'
+
+            emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+          case compile-int
+            take width
+            take order
+            take sign
+            take send
+            firm outcome-name, next-temporary(buffer, 'int-outcome')
+            flex slot-name, next-temporary(buffer, 'integer')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            firm reader-call, int-reader-name(width, order, sign)
+
+            emit-line(buffer, depth, 'firm {outcome-name}, {reader-call}')
+            emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+          case compile-tag
+            take send
+            firm outcome-name, next-temporary(buffer, 'tag-outcome')
+            flex slot-name, next-temporary(buffer, 'tag')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            emit-line(buffer, depth, 'firm {outcome-name}, blob-read-tag(cursor)')
+            emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+          case compile-fixed
+            take format
+            take send
+            firm outcome-name, next-temporary(buffer, 'fixed-outcome')
+            flex slot-name, next-temporary(buffer, 'fixed-value')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            emit-line buffer
+              depth
+              'firm {outcome-name}, blob-read-fixed(cursor, (make {format}))'
+            emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+          case compile-bytes
+            take width-text
+            take rest
+            take send
+            flex slot-name, next-temporary(buffer, 'byte-slice')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            fork
+              case rest
+                emit-line(buffer, depth, 'firm {slot-name}, blob-read-rest(cursor)')
+              miss
+                firm outcome-name, next-temporary(buffer, 'bytes-outcome')
+                flex width-argument, '0'
+
+                sift width-text
+                  case some
+                    take text-value
+                    save width-argument, text-value
+                  case none
+                    save width-argument, width-argument
+
+                emit-line buffer
+                  depth
+                  'firm {outcome-name}, blob-read-bytes(cursor, {width-argument})'
+                emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+          case compile-text
+            take width-text
+            take encoding
+            take send
+            firm outcome-name, next-temporary(buffer, 'text-outcome')
+            flex slot-name, next-temporary(buffer, 'decoded-text')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            emit-line buffer
+              depth
+              'firm {outcome-name}, blob-read-text(cursor, {width-text}, (make {encoding}))'
+            emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+          case compile-until
+            take terminator
+            take send
+            firm outcome-name, next-temporary(buffer, 'until-outcome')
+            flex slot-name, next-temporary(buffer, 'delimited')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            emit-line buffer
+              depth
+              'firm {outcome-name}, blob-read-until(cursor, {terminator})'
+            emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+          case compile-bits
+            take width
+            take order
+            take fields
+            take send
+            firm outcome-name, next-temporary(buffer, 'bits-outcome')
+            flex raw-name, next-temporary(buffer, 'bits-word')
+
+            sift send
+              case some
+                take named
+                save raw-name, named
+              case none
+                save raw-name, raw-name
+
+            firm reader-call, int-reader-name(width, order, 'unsigned')
+
+            emit-line(buffer, depth, 'firm {outcome-name}, {reader-call}')
+            emit-unwrap-outcome(buffer, depth, outcome-name, raw-name)
+            emit-inline-bitfields(buffer, add(depth, 2), raw-name, fields)
+
+          case compile-at
+            take base-text
+            take offset-text
+            take length-text
+            take steps, name inner-steps
+            firm scope-outcome, next-temporary(buffer, 'scope-outcome')
+            firm scope-name, next-temporary(buffer, 'scope')
+            flex length-argument, 'make none'
+
+            sift length-text
+              case some
+                take value-text
+                save length-argument, '(make some, bind value, {value-text})'
+              case none
+                save length-argument, length-argument
+
+            emit-line(buffer, depth, 'firm {scope-outcome}')
+            emit-line(buffer, add(depth, 1), 'blob-enter-at')
+            emit-line(buffer, add(depth, 2), 'bind cursor, cursor')
+            emit-line(buffer, add(depth, 2), 'bind base, {base-text}')
+            emit-line(buffer, add(depth, 2), 'bind offset, {offset-text}')
+            emit-line(buffer, add(depth, 2), 'bind slice-length, {length-argument}')
+            emit-unwrap-outcome(buffer, depth, scope-outcome, scope-name)
+            emit-steps(buffer, add(depth, 2), inner-steps, rule-name)
+            emit-line(buffer, add(depth, 2), 'blob-leave-at(cursor, {scope-name})')
+
+          case compile-mark
+            take slot-name
+            emit-line(buffer, depth, 'firm {slot-name}, cursor.position')
+          case compile-let
+            take slot-name
+            take expression-text
+            emit-line(buffer, depth, 'firm {slot-name}, {expression-text}')
+
+          case compile-skip
+            take width-text
+            firm outcome-name, next-temporary(buffer, 'skip-outcome')
+            firm skipped-name, next-temporary(buffer, 'skipped-position')
+
+            emit-line buffer
+              depth
+              'firm {outcome-name}, blob-skip(cursor, {width-text})'
+            emit-unwrap-outcome(buffer, depth, outcome-name, skipped-name)
+
+          case compile-check
+            take condition-text
+            take code
+            take message
+            firm outcome-name, next-temporary(buffer, 'check-outcome')
+            firm passed-name, next-temporary(buffer, 'check-passed')
+
+            emit-line(buffer, depth, 'firm {outcome-name}')
+            emit-line(buffer, add(depth, 1), 'blob-check')
+            emit-line(buffer, add(depth, 2), 'bind cursor, cursor')
+            emit-line(buffer, add(depth, 2), 'bind condition, {condition-text}')
+            emit-line(buffer, add(depth, 2), 'bind code, \'{code}\'')
+            emit-line(buffer, add(depth, 2), 'bind message, \'{message}\'')
+            emit-line(buffer, add(depth, 2), 'bind rule, \'{rule-name}\'')
+            emit-unwrap-outcome(buffer, depth, outcome-name, passed-name)
+
+          case compile-maybe
+            take condition-text
+            take steps, name inner-steps
+            emit-line(buffer, depth, 'fork test, {condition-text}')
+            emit-line(buffer, add(depth, 1), 'hold')
+            emit-steps(buffer, add(depth, 2), inner-steps, rule-name)
+
+          case compile-case
+            take subject-text
+            take arms
+
+            fork
+              case is-pure-exact-case(arms)
+                save buffer.sift-dispatches, add(buffer.sift-dispatches, 1)
+
+                emit-line(buffer, depth, 'sift {subject-text}')
+
+                walk arms
+                  take arm
+
+                  fork
+                    case is-equal(arm.kind, 'else')
+                      emit-line(buffer, add(depth, 1), 'miss')
+                      emit-steps(buffer, add(depth, 2), arm.steps, rule-name)
+                    miss
+                      emit-line(buffer, add(depth, 1), 'case {arm.literal-text}')
+                      emit-steps(buffer, add(depth, 2), arm.steps, rule-name)
+              miss
+                emit-line(buffer, depth, 'fork test')
+
+                walk arms
+                  take arm
+
+                  sift arm.kind
+                    case 'else'
+                      emit-line(buffer, add(depth, 1), 'miss')
+                      emit-steps(buffer, add(depth, 2), arm.steps, rule-name)
+
+                    case 'below'
+                      emit-line buffer
+                        add(depth, 1)
+                        'hook test, is-below({subject-text}, {arm.literal-text})'
+                      emit-line(buffer, add(depth, 1), 'hold')
+                      emit-steps(buffer, add(depth, 2), arm.steps, rule-name)
+
+                    case 'above'
+                      emit-line buffer
+                        add(depth, 1)
+                        'hook test, is-above({subject-text}, {arm.literal-text})'
+                      emit-line(buffer, add(depth, 1), 'hold')
+                      emit-steps(buffer, add(depth, 2), arm.steps, rule-name)
+
+                    case 'range'
+                      emit-line buffer
+                        add(depth, 1)
+                        'hook test, and(is-minimum({subject-text}, {arm.literal-text}), is-maximum({subject-text}, {arm.range-maximum-text}))'
+                      emit-line(buffer, add(depth, 1), 'hold')
+                      emit-steps(buffer, add(depth, 2), arm.steps, rule-name)
+
+                    miss
+                      emit-line buffer
+                        add(depth, 1)
+                        'hook test, is-equal({subject-text}, {arm.literal-text})'
+                      emit-line(buffer, add(depth, 1), 'hold')
+                      emit-steps(buffer, add(depth, 2), arm.steps, rule-name)
+
+          case compile-list
+            take mode
+            take expression-text
+            take steps, name inner-steps
+
+            sift mode
+              case 'count'
+                firm index-name, next-temporary(buffer, 'list-index')
+
+                emit-line(buffer, depth, 'flex {index-name}, 0')
+                emit-line(buffer, depth, 'walk test')
+                emit-line buffer
+                  add(depth, 1)
+                  'hook test, is-below({index-name}, {expression-text})'
+                emit-line(buffer, add(depth, 1), 'hook hold')
+                emit-steps(buffer, add(depth, 2), inner-steps, rule-name)
+                emit-line buffer
+                  add(depth, 2)
+                  'save {index-name}, add({index-name}, 1)'
+
+              case 'while'
+                emit-line(buffer, depth, 'walk test')
+                emit-line buffer
+                  add(depth, 1)
+                  'hook test, and(not(blob-cursor-at-end(cursor)), {expression-text})'
+                emit-line(buffer, add(depth, 1), 'hook hold')
+                emit-steps(buffer, add(depth, 2), inner-steps, rule-name)
+
+              miss
+                emit-line(buffer, depth, 'walk test')
+                emit-line buffer
+                  add(depth, 1)
+                  'hook test, not(blob-cursor-at-end(cursor))'
+                emit-line(buffer, add(depth, 1), 'hook hold')
+                emit-steps(buffer, add(depth, 2), inner-steps, rule-name)
+
+          case compile-form
+            take target-rule
+            take arguments
+            take send
+            firm outcome-name, next-temporary(buffer, 'form-outcome')
+            flex slot-name, next-temporary(buffer, 'record')
+
+            sift send
+              case some
+                take named
+                save slot-name, named
+              case none
+                save slot-name, slot-name
+
+            fork
+              case is-below(length(arguments), 2)
+                flex call-arguments, like list, like text
+                  make list
+
+                call-arguments.push('cursor')
+
+                walk arguments
+                  take argument
+                  call-arguments.push(argument.expression-text)
+
+                emit-line buffer
+                  depth
+                  'firm {outcome-name}, read-{target-rule}({join(call-arguments, ', ')})'
+              miss
+                emit-line(buffer, depth, 'firm {outcome-name}')
+                emit-line(buffer, add(depth, 1), 'read-{target-rule}')
+                emit-line(buffer, add(depth, 2), 'bind cursor, cursor')
+
+                walk arguments
+                  take argument
+                  emit-line buffer
+                    add(depth, 2)
+                    'bind {argument.name}, {argument.expression-text}'
+
+            emit-unwrap-outcome(buffer, depth, outcome-name, slot-name)
+
+        save index, add(index, 1)
+
+form emit-binary-output, mark hide
+  link source-text, like text
+  link stats, like blob-compile-stats
+
+form slot-collector, mark shared
+  link slots, like list, like text
+  link seen, like hash text, boolean
+
+task add-unique-slot, mark private
+  take collector, like slot-collector
+  take maybe-name, like maybe, like text
+
+  sift maybe-name
+    case some
+      take named
+
+      case
+        and
+          is-present(named)
+          not(collector.seen.has(named))
+
+        collector.seen.set(named, true)
+        collector.slots.push(named)
+
+    case none
+      back
+
+task collect-rule-slots
+  mark private
+  mark roam
+  take steps, like list, like blob-compile-step
+  like list, like text
+
+  flex initial-slots, like list, like text
+    make list
+  flex initial-seen, like hash text, boolean
+    make hash
+  firm collector
+    make slot-collector
+      bind slots, initial-slots
+      bind seen, initial-seen
+
+  walk steps
+    take step
+
+    sift step
+      case compile-byte
+        take send
+        add-unique-slot(collector, send)
+      case compile-int
+        take send
+        add-unique-slot(collector, send)
+      case compile-tag
+        take send
+        add-unique-slot(collector, send)
+      case compile-fixed
+        take send
+        add-unique-slot(collector, send)
+      case compile-bytes
+        take send
+        add-unique-slot(collector, send)
+      case compile-text
+        take send
+        add-unique-slot(collector, send)
+      case compile-until
+        take send
+        add-unique-slot(collector, send)
+
+      case compile-bits
+        take fields
+        take send
+
+        sift send
+          case some
+            take named
+            firm some-name, make some, bind value, named
+
+            add-unique-slot(collector, some-name)
+          case none
+            walk fields
+              take bit-field
+              firm some-field, make some, bind value, bit-field.name
+
+              add-unique-slot(collector, some-field)
+
+      case compile-at
+        take send
+        add-unique-slot(collector, send)
+      case compile-maybe
+        take send
+        add-unique-slot(collector, send)
+      case compile-case
+        take send
+        add-unique-slot(collector, send)
+      case compile-list
+        take send
+        add-unique-slot(collector, send)
+      case compile-form
+        take send
+        add-unique-slot(collector, send)
+      miss turn next
+
+  back collector.slots
+
+task emit-mint-return
+  mark private
+  mark roam
+  take buffer, like emit-buffer
+  take rule, like blob-compile-rule
+  take mint-rule, like blob-compile-mint
+
+  case
+    and
+      not(mint-rule.has-make)
+      is-above(mint-rule.cases.length, 0)
+
+    emit-line(buffer, 1, 'back make okay, bind value, subtable')
+    back
+
+  # Emit any `save` computations that precede `make <form>`
+  case
+    and
+      mint-rule.has-make
+      is-above(mint-rule.fields.length, 0)
+
+    walk mint-rule.fields
+      take field
+
+      case is-unequal(field.source-slot, field.field-name)
+        emit-line(buffer, 1, 'firm {field.field-name}, {field.source-slot}')
+
+  emit-line(buffer, 1, 'back')
+  emit-line(buffer, 2, 'make okay')
+  emit-line(buffer, 3, 'bind value')
+  emit-line(buffer, 4, 'make {mint-rule.form-name}')
+
+  # Legacy explicit `save` list without `make` overrides or
+  # auto-binding
+  case
+    and
+      is-above(mint-rule.fields.length, 0)
+      is-equal(mint-rule.overrides.length, 0)
+
+    walk mint-rule.fields
+      take field
+      emit-line(buffer, 5, 'bind {field.field-name}, {field.source-slot}')
+
+    back
+
+  # Auto-binding: bind every `mine` `send` slot 1-to-1, applying
+  # any explicit indented `bind` overrides/renames in place.
+  firm rule-slots, collect-rule-slots(rule.steps)
+
+  flex override-by-field, like hash text, blob-compile-mint-bind
+    make hash
+  flex rename-by-source, like hash text, blob-compile-mint-bind
+    make hash
+  flex emitted-fields, like hash text, boolean
+    make hash
+
+  walk mint-rule.overrides
+    take override-item
+    override-by-field.set(override-item.field-name, override-item)
+
+    case override-item.is-plain-identifier
+      rename-by-source.set(override-item.expression-text, override-item)
+
+  walk rule-slots
+    take slot-name
+
+    fork
+      case override-by-field.has(slot-name)
+        firm override-item, override-by-field.get(slot-name)
+
+        emit-line buffer
+          5
+          'bind {override-item.field-name}, {override-item.expression-text}'
+        emitted-fields.set(override-item.field-name, true)
+      miss
+        fork
+          case rename-by-source.has(slot-name)
+            firm override-item, rename-by-source.get(slot-name)
+
+            emit-line buffer
+              5
+              'bind {override-item.field-name}, {override-item.expression-text}'
+            emitted-fields.set(override-item.field-name, true)
+          miss
+            emit-line(buffer, 5, 'bind {slot-name}, {slot-name}')
+            emitted-fields.set(slot-name, true)
+
+  walk mint-rule.overrides
+    take override-item
+
+    case not(emitted-fields.has(override-item.field-name))
+      emit-line buffer
+        5
+        'bind {override-item.field-name}, {override-item.expression-text}'
+      emitted-fields.set(override-item.field-name, true)
+
+task emit-binary-module
+  mark private
+  mark roam
+  take module, like blob-compile-module
+  like emit-binary-output
+
+  flex initial-lines, like list, like text
+    make list
+  firm buffer
+    make emit-buffer
+      bind lines, initial-lines
+      bind counter, 0
+      bind hoisted-bounds-checks, 0
+      bind eliminated-bounds-checks, 0
+      bind inlined-bitfields, 0
+      bind sift-dispatches, 0
+  flex mint-index, like hash text, blob-compile-mint
+    make hash
+
+  walk module.mints
+    take mint-rule
+    mint-index.set(mint-rule.name, mint-rule)
+
+  emit-line buffer
+    0
+    '# Generated zero-overhead binary reader for {module.module-name}'
+  emit-line(buffer, 0, 'load @fate/base/bit')
+  emit-line(buffer, 1, 'find bitwise-and')
+  emit-line(buffer, 1, 'find shift-left')
+  emit-line(buffer, 1, 'find unsigned-shift-right')
+  emit-line(buffer, 0, '')
+  emit-line(buffer, 0, 'load @fate/base/float')
+  emit-line(buffer, 1, 'find to-decimal')
+  emit-line(buffer, 0, '')
+  emit-line(buffer, 0, 'load @fate/base/list')
+  emit-line(buffer, 1, 'find get')
+  emit-line(buffer, 1, 'find slice')
+  emit-line(buffer, 0, '')
+  emit-line(buffer, 0, 'load @fate/grammar/blob')
+  emit-line(buffer, 1, 'find blob-cursor')
+  emit-line(buffer, 1, 'find blob-outcome')
+  emit-line(buffer, 1, 'find blob-cursor-at-end')
+  emit-line(buffer, 1, 'find blob-cursor-remaining')
+  emit-line(buffer, 1, 'find blob-decode-text')
+  emit-line(buffer, 1, 'find blob-enter-at')
+  emit-line(buffer, 1, 'find blob-leave-at')
+  emit-line(buffer, 1, 'find blob-read-byte')
+  emit-line(buffer, 1, 'find blob-expect-byte')
+  emit-line(buffer, 1, 'find blob-read-int')
+  emit-line(buffer, 1, 'find blob-read-u8')
+  emit-line(buffer, 1, 'find blob-read-i8')
+  emit-line(buffer, 1, 'find blob-read-u16be')
+  emit-line(buffer, 1, 'find blob-read-i16be')
+  emit-line(buffer, 1, 'find blob-read-u16le')
+  emit-line(buffer, 1, 'find blob-read-i16le')
+  emit-line(buffer, 1, 'find blob-read-u24be')
+  emit-line(buffer, 1, 'find blob-read-u32be')
+  emit-line(buffer, 1, 'find blob-read-i32be')
+  emit-line(buffer, 1, 'find blob-read-u32le')
+  emit-line(buffer, 1, 'find blob-read-i32le')
+  emit-line(buffer, 1, 'find blob-read-i64be')
+  emit-line(buffer, 1, 'find blob-read-u64be')
+  emit-line(buffer, 1, 'find blob-read-tag')
+  emit-line(buffer, 1, 'find blob-read-fixed')
+  emit-line(buffer, 1, 'find blob-read-bytes')
+  emit-line(buffer, 1, 'find blob-read-rest')
+  emit-line(buffer, 1, 'find blob-read-until')
+  emit-line(buffer, 1, 'find blob-read-text')
+  emit-line(buffer, 1, 'find blob-skip')
+  emit-line(buffer, 1, 'find blob-check')
+  emit-line(buffer, 1, 'find make-blob-failure')
+  emit-line(buffer, 0, '')
+
+  walk module.rules
+    take rule
+    emit-line(buffer, 0, 'task read-{rule.name}')
+    emit-line(buffer, 1, 'take cursor, like blob-cursor')
+
+    walk rule.parameters
+      take parameter
+      emit-line(buffer, 1, 'take {parameter.name}, like {parameter.type-name}')
+
+    fork
+      case mint-index.has(rule.name)
+        firm mint-rule, mint-index.get(rule.name)
+
+        emit-line(buffer, 1, 'like blob-outcome, head {mint-rule.form-name}')
+      miss
+        emit-line(buffer, 1, 'like blob-outcome, head boolean')
+
+    emit-line(buffer, 0, '')
+    emit-steps(buffer, 1, rule.steps, rule.name)
+
+    fork
+      case mint-index.has(rule.name)
+        firm mint-rule, mint-index.get(rule.name)
+
+        emit-mint-return(buffer, rule, mint-rule)
+      miss
+        emit-line(buffer, 1, 'back make okay, bind value, true')
+
+    emit-line(buffer, 0, '')
+
+  back
+    make emit-binary-output
+      bind source-text, join(buffer.lines, rune-to-text(10))
+      bind stats
+        make blob-compile-stats
+          bind hoisted-bounds-checks, buffer.hoisted-bounds-checks
+          bind eliminated-bounds-checks, buffer.eliminated-bounds-checks
+          bind inlined-bitfields, buffer.inlined-bitfields
+          bind sift-dispatches, buffer.sift-dispatches
+
+# ---- Public Compiler Entrypoints ----
+
+task compile-binary-grammar-source, mark roam
+  take module-name, like text
+  take mine-source, like text
+  take mint-source, like text
+  like blob-compile-result
+
+  flex initial-diagnostics, like list, like blob-compile-diagnostic
+    make list
+  firm validation, make compile-validation-state, bind diagnostics, initial-diagnostics
+  firm mine-parsed
+    parse
+      make token-source
+        bind file, '{module-name}/mine.term'
+        bind text, mine-source
+
+  case not(mine-parsed.ok)
+    validation.diagnostics.push
+      make blob-compile-diagnostic
+        bind code, 'blob-compile-mine-parse-error'
+        bind message, 'failed to parse binary mine.term source'
+        bind rule, module-name
+
+  flex mine-external-templates
+    like hash
+      like text
+      like tree-template
+    make hash
+  flex mine-external-enums
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex mine-template-problems, like list, like template-problem
+    make list
+  firm expanded-mine-tree
+    expand-templates
+      bind tree, mine-parsed.tree
+      bind external-templates, mine-external-templates
+      bind external-enums, mine-external-enums
+      bind problems, mine-template-problems
+
+  walk mine-template-problems
+    take problem
+    validation.diagnostics.push
+      make blob-compile-diagnostic
+        bind code, 'blob-compile-template-error'
+        bind message, problem.message
+        bind rule, module-name
+
+  firm rules, parse-binary-mine-tree(expanded-mine-tree)
+  flex mints, like list, like blob-compile-mint
+    make list
+
+  case is-present(mint-source)
+    firm mint-parsed
+      parse
+        make token-source
+          bind file, '{module-name}/mint.term'
+          bind text, mint-source
+
+    fork
+      case mint-parsed.ok
+        flex mint-external-templates
+          like hash
+            like text
+            like tree-template
+          make hash
+        flex mint-external-enums
+          like hash
+            like text
+            like list, like text
+          make hash
+        flex mint-template-problems, like list, like template-problem
+          make list
+        firm expanded-mint-tree
+          expand-templates
+            bind tree, mint-parsed.tree
+            bind external-templates, mint-external-templates
+            bind external-enums, mint-external-enums
+            bind problems, mint-template-problems
+
+        walk mint-template-problems
+          take problem
+          validation.diagnostics.push
+            make blob-compile-diagnostic
+              bind code, 'blob-compile-template-error'
+              bind message, problem.message
+              bind rule, module-name
+
+        save mints, parse-binary-mint-tree(expanded-mint-tree)
+      miss
+        validation.diagnostics.push
+          make blob-compile-diagnostic
+            bind code, 'blob-compile-mint-parse-error'
+            bind message, 'failed to parse binary mint.term source'
+            bind rule, module-name
+
+  flex rule-names, like hash text, boolean
+    make hash
+
+  walk rules
+    take rule
+
+    fork
+      case rule-names.has(rule.name)
+        validation.diagnostics.push
+          make blob-compile-diagnostic
+            bind code, 'blob-compile-duplicate-rule'
+            bind message, 'duplicate binary mine rule {rule.name}'
+            bind rule, rule.name
+      miss
+        rule-names.set(rule.name, true)
+
+  walk rules
+    take rule
+    validate-compile-steps(rule.steps, rule-names, rule.name, validation)
+
+  firm module
+    make blob-compile-module
+      bind module-name, module-name
+      bind rules, rules
+      bind mints, mints
+  firm zero-stats
+    make blob-compile-stats
+      bind hoisted-bounds-checks, 0
+      bind eliminated-bounds-checks, 0
+      bind inlined-bitfields, 0
+      bind sift-dispatches, 0
+
+  case is-above(length(validation.diagnostics), 0)
+    back
+      make blob-compile-result
+        bind okay, false
+        bind source-text, ''
+        bind module, module
+        bind stats, zero-stats
+        bind diagnostics, validation.diagnostics
+
+  firm emitted, emit-binary-module(module)
+
+  back
+    make blob-compile-result
+      bind okay, true
+      bind source-text, emitted.source-text
+      bind module, module
+      bind stats, emitted.stats
+      bind diagnostics, validation.diagnostics

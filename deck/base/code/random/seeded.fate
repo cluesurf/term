@@ -1,0 +1,211 @@
+# A seeded random source: the same seed gives the same sequence on
+# every backend, which the host generators cannot promise. The
+# generator is xoshiro128** (Blackman and Vigna), chosen because
+# it needs only 32-bit shifts, xors, rotations and multiplication
+# by 5 and 9, all exact below 2^53, so a JavaScript number holds
+# every intermediate value. The seed is spread over the four state
+# words by xorshift32.
+#
+# Not for secrets: `cryptography/random` is the secure source.
+# Use this for tests, simulations, procedural content and
+# anything that must replay.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find bitwise-exclusive-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/list
+  find list
+  find length
+  find get
+  find set
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find to-decimal
+
+form random-source
+  link state, like list, like number
+
+# a 32-bit word, kept unsigned
+task word-of
+  take value, like number
+  like number
+
+  back bitwise-and(value, 4294967295)
+
+task rotate-word
+  take value, like number
+  take count, like number
+  like number
+
+  back
+    word-of
+      bitwise-or(shift-left(value, count), unsigned-shift-right(value, subtract(32, count)))
+
+task xorshift-word
+  take value, like number
+  like number
+
+  flex x, value
+  save x, word-of(bitwise-exclusive-or(x, shift-left(x, 13)))
+  save x, bitwise-exclusive-or(x, unsigned-shift-right(x, 17))
+  save x, word-of(bitwise-exclusive-or(x, shift-left(x, 5)))
+
+  back x
+
+# a source whose sequence is fixed by `seed`, the same on every
+# backend
+task seeded-random
+  take seed, like number
+  like random-source
+
+  flex x, word-of(read seed)
+
+  case is-equal(x, 0)
+    save x, 2654435769
+
+  flex state, make list
+  flex k, 0
+
+  walk case, is-below(k, 4)
+    fall call subtract, code(4), read k
+    save x, xorshift-word(x)
+    state.push(x)
+    save k, add(k, 1)
+
+  back make random-source, bind state, state
+
+# the next 32-bit word, uniform over 0 to 4294967295
+task next-word
+  take source, like random-source
+  like number
+
+  firm s, source.state
+
+  # a source built by hand may carry fewer than four words; the
+  # missing ones are zero. One made by `seeded` has four, and
+  # this takes no turns
+  walk case, is-below(s.length, 4)
+    s.push(0)
+
+  flex s0, get(s, 0)
+  flex s1, get(s, 1)
+  flex s2, get(s, 2)
+  flex s3, get(s, 3)
+  firm result, word-of(multiply(rotate-word(word-of(multiply(s1, 5)), 7), 9))
+  firm t, word-of(shift-left(s1, 9))
+
+  save s2, bitwise-exclusive-or(s2, s0)
+  save s3, bitwise-exclusive-or(s3, s1)
+  save s1, bitwise-exclusive-or(s1, s2)
+  save s0, bitwise-exclusive-or(s0, s3)
+  save s2, bitwise-exclusive-or(s2, t)
+  save s3, rotate-word(s3, 11)
+
+  set(s, 0, s0)
+  set(s, 1, s1)
+  set(s, 2, s2)
+  set(s, 3, s3)
+
+  back result
+
+# the next float, uniform over 0 inclusive to 1 exclusive
+task next-fraction
+  take source, like random-source
+  like float
+
+  back divide(to-decimal(next-word(source)), 4294967296.0)
+
+# the next whole number from `low` to `high`, both included,
+# without the bias a remainder alone gives: words from the
+# incomplete last stretch are drawn again
+task between
+  take source, like random-source
+  take low, like number
+  take high, like number
+  like number
+
+  firm span, add(subtract(high, low), 1)
+
+  case is-maximum(span, 0)
+    back low
+
+  firm limit, subtract(4294967296, modulo(4294967296, span))
+
+  flex word, next-word(source)
+
+  # each draw lands in the stretch with chance below one half,
+  # so 64 draws all landing there is rarer than 2^-64; past them
+  # the word is taken as it is, which keeps the walk finite
+  # without changing any answer in practice
+  flex tries, 0
+
+  walk case, and(is-minimum(word, limit), is-below(tries, 64))
+    fall call subtract, code(64), read tries
+    save word, next-word(source)
+    save tries, add(tries, 1)
+
+  back add(low, modulo(word, span))
+
+# a new list holding the items in an order drawn from the source
+# (Fisher-Yates); the input is left as it was
+task shuffle
+  suit t
+  take source, like random-source
+  take items, like list, like t
+  like list, like t
+
+  flex out, make list
+  walk items
+    take site, name item
+    out.push(item)
+
+  flex i, subtract(length(out), 1)
+
+  walk case, is-above(i, 0)
+    fall read i
+    firm j, between(source, 0, i)
+    # j is inside 0 to i and i inside the list, always;
+    # tested, since `between` does not promise the first, and
+    # a call that writes the source leaves the prover unsure
+    # of every list's length
+    case
+      and
+        is-minimum(j, 0)
+        is-maximum(j, i)
+        is-below(i, out.length)
+
+      firm held, get(out, i)
+
+      set(out, i, get(out, j))
+      set(out, j, held)
+    save i, subtract(i, 1)
+
+  back out
+
+# one item drawn from the source, or none from an empty list
+task pick
+  suit t
+  take source, like random-source
+  take items, like list, like t
+  like maybe, like t
+
+  case is-equal(length(items), 0)
+    back make none
+
+  firm at, between(source, 0, subtract(items.length, 1))
+
+  # inside the list, always; tested, since `between` does not
+  # promise it, and its write to the source leaves the prover
+  # unsure of the list's length
+  case and(is-minimum(at, 0), is-below(at, items.length))
+    back make some, bind value, get(items, at)
+
+  back make none

@@ -1,0 +1,1251 @@
+# Multi-module TypeScript ESM tree planner and declarative `lace`
+# emitter. Maps Term modules onto a human-readable
+# `dist/<deck>/<path>.mjs` + `.d.ts` output tree with a single
+# shared `dist/_runtime/index.mjs` runtime module (zero runtime
+# shim duplication across emitted files), clean POSIX relative
+# ESM import specifiers, and acyclic parallel build waves.
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find trim
+  find starts-with
+  find ends-with
+  find split
+  find substring
+  find contains
+  find index-of
+  find to-lower-case
+
+load @fate/compiler/compile/target-source
+  find file-text
+  find unit-files
+  find module-edge
+  find tarjan-condense-modules
+
+load @fate/compiler/compile/typescript/preludes
+  find emit-shared-runtime-ts
+  find shared-runtime-imports
+
+load @fate/compiler/term/hash
+  find hash-key
+
+# One cross-module import edge attached to a TypeScript module.
+form typescript-module-import
+  link target-file, like text
+  link symbols, like list, like text
+  link is-type-only, like boolean
+    fall false
+
+# Input description for one TypeScript module entering ESM tree
+# planning.
+form typescript-module-input
+  link file, like text
+  link source-code, like text
+  link declaration-code, like text
+    fall ''
+  link imports, like list, like typescript-module-import
+    fall make list
+
+# Planned and rendered ESM module inside `dist/<deck>/<path>.mjs`.
+form typescript-esm-module
+  link source-file, like text
+  link deck-name, like text
+  link module-path, like text
+  link declaration-path, like text
+  link runtime-import, like text
+  link runtime-symbols, like list, like text
+  link dependencies, like list, like text
+  link esm-source, like text
+  link declaration-source, like text
+  link build-wave, like number
+    fall 0
+
+# Complete multi-module TypeScript ESM output tree ready to write
+# to disk.
+form typescript-esm-tree
+  link output-root, like text
+  link runtime-path, like text
+  link runtime-declaration-path, like text
+  link runtime-source, like text
+  link runtime-declaration, like text
+  link uses-runtime, like boolean
+  link package-manifest, like text
+  link modules, like list, like typescript-esm-module
+  link files, like list, like file-text
+  link parallel-waves, like list, like list, like text
+  link critical-path-length, like number
+  link edges, like list, like module-edge
+
+# Internal `lace` input records.
+form typescript-rendered-import
+  link specifier, like text
+  link symbols, like list, like text
+  link is-type-only, like boolean
+
+form typescript-esm-file-spec
+  link runtime-specifier, like text
+  link runtime-symbols, like list, like text
+  link imports, like list, like typescript-rendered-import
+  link body, like text
+
+form typescript-dts-file-spec
+  link type-imports, like list, like typescript-rendered-import
+  link body, like text
+
+form typescript-runtime-dts-spec
+  link symbols, like list, like text
+
+form typescript-export-entry
+  link export-key, like text
+  link module-target, like text
+  link types-target, like text
+
+form typescript-package-manifest-spec
+  link package-name, like text
+  link include-declarations, like boolean
+  link entries, like list, like typescript-export-entry
+
+# ---- Declarative `lace` emitters ----
+
+lace render-typescript-import-line, mark private
+  take entry, like typescript-rendered-import
+  fork
+    case entry.is-type-only
+      'import type \\\{ '
+    miss
+      'import \\\{ '
+  walk entry.symbols
+    take symbol
+    join ', '
+    '{symbol}'
+  ' \} from \'{entry.specifier}\';'
+  line
+
+lace render-typescript-esm-file
+  take spec, like typescript-esm-file-spec
+  case is-above(spec.runtime-symbols.length, 0)
+    'import \\\{ '
+    walk spec.runtime-symbols
+      take symbol
+      join ', '
+      '{symbol}'
+    ' \} from \'{spec.runtime-specifier}\';'
+    line
+  walk spec.imports
+    take entry
+    lace render-typescript-import-line(entry)
+  case or(is-above(spec.runtime-symbols.length, 0), is-above(spec.imports.length, 0))
+    line
+  '{spec.body}'
+  line
+
+lace render-typescript-dts-file
+  take spec, like typescript-dts-file-spec
+  walk spec.type-imports
+    take entry
+    lace render-typescript-import-line(entry)
+  case is-above(spec.type-imports.length, 0)
+    line
+  '{spec.body}'
+  line
+
+lace render-typescript-runtime-dts
+  take spec, like typescript-runtime-dts-spec
+  '// Generated shared runtime declarations for Term ESM output.'
+  line
+  walk spec.symbols
+    take symbol
+    'export declare const {symbol}: unknown;'
+    line
+
+lace render-typescript-export-entry, mark private
+  take entry, like typescript-export-entry
+  '    "{entry.export-key}": \\\{'
+  line
+  case is-unequal(entry.types-target, '')
+    '      "types": "{entry.types-target}",'
+    line
+  '      "import": "{entry.module-target}"'
+  line
+  '    \}'
+
+lace render-typescript-package-manifest
+  take spec, like typescript-package-manifest-spec
+  '\\\{'
+  line
+  '  "name": "{spec.package-name}",'
+  line
+  '  "type": "module",'
+  line
+  '  "sideEffects": false,'
+  line
+  '  "exports": \\\{'
+  line
+  walk spec.entries
+    take entry
+    join ',\n'
+    lace render-typescript-export-entry(entry)
+  line
+  '  \}'
+  line
+  '\}'
+  line
+
+# ---- Path normalization and relative ESM specifiers ----
+
+task normalize-slashes, mark private
+  take raw-path, like text
+  like text
+
+  firm parts, split(raw-path, '\\')
+
+  back parts.join('/')
+
+task strip-term-extension, mark private
+  take path-text, like text
+  like text
+
+  case ends-with(path-text, '.term')
+    back substring(path-text, 0, subtract(path-text.length, 5))
+
+  case ends-with(path-text, '.tree')
+    back substring(path-text, 0, subtract(path-text.length, 5))
+
+  case ends-with(path-text, '.mjs')
+    back substring(path-text, 0, subtract(path-text.length, 4))
+
+  case ends-with(path-text, '.ts')
+    back substring(path-text, 0, subtract(path-text.length, 3))
+
+  case ends-with(path-text, '.js')
+    back substring(path-text, 0, subtract(path-text.length, 3))
+
+  back path-text
+
+task sanitize-path-segment, mark private
+  take segment, like text
+  like text
+
+  firm lowered, to-lower-case(trim(segment))
+
+  case is-equal(lowered, '')
+    back 'module'
+
+  flex pieces, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, lowered.length)
+    firm slice, substring(lowered, index, add(index, 1))
+    firm safe
+      or
+        and(is-unequal(index-of('abcdefghijklmnopqrstuvwxyz0123456789-_', slice), -1), is-equal(slice.length, 1))
+        is-equal(slice, '.')
+
+    fork
+      case safe
+        pieces.push(slice)
+      miss
+        pieces.push('-')
+
+    save index, add(index, 1)
+
+  firm cleaned, pieces.join('')
+  firm is-invalid-segment
+    or
+      is-equal(cleaned, '')
+      is-equal(cleaned, '.')
+      is-equal(cleaned, '..')
+
+  case is-invalid-segment
+    back 'module'
+
+  back cleaned
+
+task extract-deck-and-subpath, mark private
+  take source-file, like text
+  like list, like text
+
+  firm normalized, normalize-slashes(trim(source-file))
+  firm stripped, strip-term-extension(normalized)
+  firm raw-parts, split(stripped, '/')
+  flex clean-parts, like list, like text
+    make list
+
+  walk raw-parts
+    take part
+    firm keep-part
+      and
+        is-unequal(part, '')
+        is-unequal(part, '.')
+        is-unequal(part, '..')
+
+    case keep-part
+      clean-parts.push(part)
+
+  flex result, like list, like text
+    make list
+
+  case is-equal(clean-parts.length, 0)
+    result.push('app')
+    result.push('index')
+    back result
+
+  # Look for `deck/<deck-name>/code/<subpath...>` pattern.
+  flex deck-marker, -1
+  flex search-index, 0
+
+  walk case, is-below(search-index, clean-parts.length)
+    case is-equal(clean-parts.get(search-index), 'deck')
+      save deck-marker, search-index
+
+    save search-index, add(search-index, 1)
+
+  firm has-deck-slot
+    and
+      is-minimum(deck-marker, 0)
+      is-below(add(deck-marker, 1), clean-parts.length)
+
+  case has-deck-slot
+    firm deck-name, sanitize-path-segment(clean-parts.get(add(deck-marker, 1)))
+    flex start-index, add(deck-marker, 2)
+
+    case and(is-below(start-index, clean-parts.length), is-equal(clean-parts.get(start-index), 'code'))
+      save start-index, add(start-index, 1)
+
+    flex tail-segments, like list, like text
+      make list
+    flex tail-index, start-index
+
+    walk case, is-below(tail-index, clean-parts.length)
+      tail-segments.push(sanitize-path-segment(clean-parts.get(tail-index)))
+      save tail-index, add(tail-index, 1)
+
+    case is-equal(tail-segments.length, 0)
+      tail-segments.push('index')
+
+    result.push(deck-name)
+    result.push(tail-segments.join('/'))
+    back result
+
+  # Look for `code/<subpath...>` without an enclosing `deck/`.
+  flex code-marker, -1
+  flex code-search, 0
+
+  walk case, is-below(code-search, clean-parts.length)
+    case is-equal(clean-parts.get(code-search), 'code')
+      save code-marker, code-search
+
+    save code-search, add(code-search, 1)
+
+  firm has-code-slot
+    and
+      is-minimum(code-marker, 0)
+      is-below(add(code-marker, 1), clean-parts.length)
+
+  case has-code-slot
+    flex deck-name, 'app'
+
+    case is-above(code-marker, 0)
+      save deck-name, sanitize-path-segment(clean-parts.get(subtract(code-marker, 1)))
+
+    flex tail-segments, like list, like text
+      make list
+    flex tail-index, add(code-marker, 1)
+
+    walk case, is-below(tail-index, clean-parts.length)
+      tail-segments.push(sanitize-path-segment(clean-parts.get(tail-index)))
+      save tail-index, add(tail-index, 1)
+
+    result.push(deck-name)
+    result.push(tail-segments.join('/'))
+    back result
+
+  # Plain relative path `<deck>/<subpath...>` or `<module>`.
+  case is-equal(clean-parts.length, 1)
+    result.push('app')
+    result.push(sanitize-path-segment(clean-parts.get(0)))
+    back result
+
+  firm first-segment, sanitize-path-segment(clean-parts.get(0))
+  flex rest-segments, like list, like text
+    make list
+  flex rest-index, 1
+
+  walk case, is-below(rest-index, clean-parts.length)
+    rest-segments.push(sanitize-path-segment(clean-parts.get(rest-index)))
+    save rest-index, add(rest-index, 1)
+
+  result.push(first-segment)
+  result.push(rest-segments.join('/'))
+  back result
+
+# Map a Term source file path to its clean ESM output path
+# `<output-root>/<deck>/<path>.mjs`.
+task typescript-module-output-path
+  take source-file, like text
+  take output-root, like text
+    fall 'dist'
+  like text
+
+  firm pair, extract-deck-and-subpath(source-file)
+  firm deck-name, pair.get(0)
+  firm relative-subpath, pair.get(1)
+  firm clean-root, trim-trailing-slashes(normalize-slashes(trim(output-root)))
+
+  case is-equal(clean-root, '')
+    back '{deck-name}/{relative-subpath}.mjs'
+
+  back '{clean-root}/{deck-name}/{relative-subpath}.mjs'
+
+# Derive the sibling `.d.ts` declaration path for an emitted `.mjs`
+# module path.
+task typescript-declaration-output-path
+  take module-path, like text
+  like text
+
+  case ends-with(module-path, '.mjs')
+    back '{substring(module-path, 0, subtract(module-path.length, 4))}.d.ts'
+
+  case ends-with(module-path, '.js')
+    back '{substring(module-path, 0, subtract(module-path.length, 3))}.d.ts'
+
+  back '{module-path}.d.ts'
+
+task trim-trailing-slashes, mark private
+  take value, like text
+  like text
+
+  flex current, value
+
+  walk case, and(is-above(current.length, 0), ends-with(current, '/'))
+    save current, substring(current, 0, subtract(current.length, 1))
+
+  back current
+
+# Compute a clean POSIX relative ESM import specifier from one
+# emitted `.mjs` path to another (always starting with `./` or
+# `../`).
+task relative-esm-specifier
+  take from-module-path, like text
+  take to-module-path, like text
+  like text
+
+  firm from-parts, split(normalize-slashes(from-module-path), '/')
+  firm to-parts, split(normalize-slashes(to-module-path), '/')
+  flex from-directories, like list, like text
+    make list
+
+  flex from-index, 0
+
+  walk case, is-below(add(from-index, 1), from-parts.length)
+    firm segment, from-parts.get(from-index)
+
+    case is-unequal(segment, '')
+      from-directories.push(segment)
+
+    save from-index, add(from-index, 1)
+
+  flex to-segments, like list, like text
+    make list
+
+  walk to-parts
+    take segment
+
+    case is-unequal(segment, '')
+      to-segments.push(segment)
+
+  flex common-length, 0
+  flex matching-prefix, true
+
+  walk case, matching-prefix
+    firm in-bounds
+      and
+        is-below(common-length, from-directories.length)
+        is-below(add(common-length, 1), to-segments.length)
+
+    fork
+      case and(in-bounds, is-equal(from-directories.get(common-length), to-segments.get(common-length)))
+        save common-length, add(common-length, 1)
+      miss
+        save matching-prefix, false
+
+  flex relative-parts, like list, like text
+    make list
+  flex climb-index, common-length
+
+  walk case, is-below(climb-index, from-directories.length)
+    relative-parts.push('..')
+    save climb-index, add(climb-index, 1)
+
+  flex descend-index, common-length
+
+  walk case, is-below(descend-index, to-segments.length)
+    relative-parts.push(to-segments.get(descend-index))
+    save descend-index, add(descend-index, 1)
+
+  firm joined, relative-parts.join('/')
+
+  case starts-with(joined, '../')
+    back joined
+
+  back './{joined}'
+
+# ---- Declaration and runtime symbol extraction ----
+
+task strip-trailing-brace, mark private
+  take header-line, like text
+  like text
+
+  flex current, trim(header-line)
+
+  case ends-with(current, '\{')
+    firm stripped
+      substring
+        bind value, current
+        bind start-index, 0
+        bind end-index, subtract(current.length, 1)
+
+    save current, trim(stripped)
+    back current
+
+  case ends-with(current, '\}')
+    flex cursor, subtract(current.length, 1)
+    flex depth, 0
+
+    walk case, is-above(cursor, -1)
+      firm character
+        substring
+          bind value, current
+          bind start-index, cursor
+          bind end-index, add(cursor, 1)
+
+      fork
+        case is-equal(character, '\}')
+          save depth, add(depth, 1)
+        case is-equal(character, '\{')
+          save depth, subtract(depth, 1)
+
+          case is-equal(depth, 0)
+            firm prefix
+              substring
+                bind value, current
+                bind start-index, 0
+                bind end-index, cursor
+
+            back trim(prefix)
+
+      save cursor, subtract(cursor, 1)
+
+  back current
+
+task extract-identifier-after, mark private
+  take line, like text
+  take prefix, like text
+  like text
+
+  case not(starts-with(line, prefix))
+    back ''
+
+  firm raw-rest
+    substring
+      bind value, line
+      bind start-index, prefix.length
+      bind end-index, line.length
+
+  firm rest, trim(raw-rest)
+  flex end-index, 0
+
+  walk case, is-below(end-index, rest.length)
+    firm character, substring(rest, end-index, add(end-index, 1))
+    firm valid, is-unequal(index-of('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$', character), -1)
+
+    case not(valid)
+      halt
+
+    save end-index, add(end-index, 1)
+
+  back
+    substring
+      bind value, rest
+      bind start-index, 0
+      bind end-index, end-index
+
+# Extract clean `.d.ts` exported declarations from emitted ESM or
+# TypeScript source when a caller does not provide custom `.d.ts`
+# text.
+task extract-typescript-declarations
+  take source-code, like text
+  like text
+
+  flex declarations, like list, like text
+    make list
+
+  walk split(source-code, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+
+    case starts-with(trimmed, 'export async function ')
+      firm raw-signature
+        substring
+          bind value, trimmed
+          bind start-index, 7
+          bind end-index, trimmed.length
+
+      firm signature, strip-trailing-brace(raw-signature)
+      declarations.push('export declare {signature};')
+
+    case starts-with(trimmed, 'export function ')
+      firm raw-signature
+        substring
+          bind value, trimmed
+          bind start-index, 7
+          bind end-index, trimmed.length
+
+      firm signature, strip-trailing-brace(raw-signature)
+      declarations.push('export declare {signature};')
+
+    case starts-with(trimmed, 'export const ')
+      firm constant-name, extract-identifier-after(trimmed, 'export const ')
+
+      case is-unequal(constant-name, '')
+        declarations.push('export declare const {constant-name}: unknown;')
+
+    case starts-with(trimmed, 'export class ')
+      firm class-name, extract-identifier-after(trimmed, 'export class ')
+
+      case is-unequal(class-name, '')
+        declarations.push('export declare class {class-name} \{\}')
+
+    case starts-with(trimmed, 'export type ')
+      declarations.push(trimmed)
+
+    case starts-with(trimmed, 'export interface ')
+      declarations.push(trimmed)
+
+  case is-equal(declarations.length, 0)
+    back 'export \{\};'
+
+  back declarations.join('\n')
+
+task extract-runtime-exported-symbols, mark private
+  take runtime-source, like text
+  like list, like text
+
+  flex symbols, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk split(runtime-source, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+    flex found, ''
+
+    fork
+      case starts-with(trimmed, 'export function ')
+        save found, extract-identifier-after(trimmed, 'export function ')
+      case starts-with(trimmed, 'export async function ')
+        save found, extract-identifier-after(trimmed, 'export async function ')
+      case starts-with(trimmed, 'export const ')
+        save found, extract-identifier-after(trimmed, 'export const ')
+      case starts-with(trimmed, 'export class ')
+        save found, extract-identifier-after(trimmed, 'export class ')
+
+    case and(is-unequal(found, ''), not(seen.has(found)))
+      seen.set(found, true)
+      symbols.push(found)
+
+  back sort(symbols, from-texts)
+
+# Strip any duplicate inline runtime-import statements pointing at
+# a stale runtime specifier so each emitted module imports cleanly
+# from `dist/_runtime/index.mjs` once.
+task strip-duplicate-runtime-imports, mark private
+  take source-code, like text
+  like text
+
+  flex kept-lines, like list, like text
+    make list
+
+  walk split(source-code, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+    firm is-old-runtime-import
+      and
+        starts-with(trimmed, 'import ')
+        or
+          contains(trimmed, '/_runtime/index.mjs')
+          contains(trimmed, '/runtime.ts')
+          contains(trimmed, '/runtime.mjs')
+
+    case not(is-old-runtime-import)
+      kept-lines.push(raw-line)
+
+  back trim(kept-lines.join('\n'))
+
+# ---- Wave computation over condensed module graph ----
+
+task compute-module-waves, mark private
+  take components, like list, like list, like text
+  take edges, like list, like module-edge
+  like list, like list, like text
+
+  flex module-to-component
+    like hash
+      like text
+      like number
+    make hash
+  flex component-index, 0
+
+  walk components
+    take component
+
+    walk component
+      take module-file
+      module-to-component.set(module-file, component-index)
+
+    save component-index, add(component-index, 1)
+
+  flex component-level
+    like hash
+      like text
+      like number
+    make hash
+  flex max-level, 0
+  flex current-index, 0
+
+  walk components
+    take component
+    flex deepest-dependency, -1
+
+    walk edges
+      take edge
+
+      case and(module-to-component.has(edge.from), module-to-component.has(edge.to))
+        firm from-component, module-to-component.get(edge.from)
+        firm to-component, module-to-component.get(edge.to)
+
+        case and(is-equal(from-component, current-index), is-unequal(to-component, current-index))
+          firm dependency-key, '{to-component}'
+
+          case component-level.has(dependency-key)
+            firm dependency-level, component-level.get(dependency-key)
+
+            case is-above(dependency-level, deepest-dependency)
+              save deepest-dependency, dependency-level
+
+    firm assigned-level, add(deepest-dependency, 1)
+    component-level.set('{current-index}', assigned-level)
+
+    case is-above(assigned-level, max-level)
+      save max-level, assigned-level
+
+    save current-index, add(current-index, 1)
+
+  flex waves, like list, like list, like text
+    make list
+  flex wave-number, 0
+
+  walk case, is-maximum(wave-number, max-level)
+    flex wave-members, like list, like text
+      make list
+    flex scan-index, 0
+
+    walk components
+      take component
+
+      case is-equal(component-level.get('{scan-index}'), wave-number)
+        walk component
+          take module-file
+          wave-members.push(module-file)
+
+      save scan-index, add(scan-index, 1)
+
+    case is-above(wave-members.length, 0)
+      waves.push(sort(wave-members, from-texts))
+
+    save wave-number, add(wave-number, 1)
+
+  back waves
+
+# ---- Main entrypoints ----
+
+# Plan and render a complete multi-module TypeScript ESM output
+# tree (`dist/<deck>/<path>.mjs`, optional `.d.ts`, once-emitted
+# `dist/_runtime/index.mjs`, and `dist/package.json`).
+task plan-typescript-esm-tree
+  take modules, like list, like typescript-module-input
+  take edges, like list, like module-edge
+  take output-root, like text
+    fall 'dist'
+  take package-name, like text
+    fall 'term-program'
+  take include-declarations, like boolean
+    fall true
+  take emit-runtime, like boolean
+    fall true
+  like typescript-esm-tree
+
+  firm clean-root, trim-trailing-slashes(normalize-slashes(trim(output-root)))
+  firm runtime-path
+    fork
+      case is-equal(clean-root, '')
+        '_runtime/index.mjs'
+      miss
+        '{clean-root}/_runtime/index.mjs'
+  firm runtime-declaration-path, typescript-declaration-output-path(runtime-path)
+
+  # Map each source file to a deterministic, collision-free output path.
+  flex input-by-file
+    like hash
+      like text
+      like typescript-module-input
+    make hash
+  flex output-path-by-file
+    like hash
+      like text
+      like text
+    make hash
+  flex deck-by-file
+    like hash
+      like text
+      like text
+    make hash
+  flex used-paths
+    like hash
+      like text
+      like boolean
+    make hash
+  flex node-files, like list, like text
+    make list
+
+  walk modules
+    take entry
+    input-by-file.set(entry.file, entry)
+    node-files.push(entry.file)
+    firm deck-pair, extract-deck-and-subpath(entry.file)
+    deck-by-file.set(entry.file, deck-pair.get(0))
+
+    firm base-path, typescript-module-output-path(entry.file, output-root)
+    flex chosen-path, base-path
+    flex suffix-index, 2
+
+    walk case, used-paths.has(chosen-path)
+      firm stem, substring(base-path, 0, subtract(base-path.length, 4))
+      save chosen-path, '{stem}-{suffix-index}.mjs'
+      save suffix-index, add(suffix-index, 1)
+
+    used-paths.set(chosen-path, true)
+    output-path-by-file.set(entry.file, chosen-path)
+
+  firm ordered-files, sort(node-files, from-texts)
+  firm condensed, tarjan-condense-modules(ordered-files, edges)
+  firm waves, compute-module-waves(condensed, edges)
+
+  flex wave-by-file
+    like hash
+      like text
+      like number
+    make hash
+  flex wave-index, 0
+
+  walk waves
+    take wave-members
+
+    walk wave-members
+      take member-file
+      wave-by-file.set(member-file, wave-index)
+
+    save wave-index, add(wave-index, 1)
+
+  # Collect direct dependency paths per module from `edges`.
+  flex dependencies-by-file
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk ordered-files
+    take file-key
+    flex empty-dependencies, like list, like text
+      make list
+    dependencies-by-file.set(file-key, empty-dependencies)
+
+  walk edges
+    take edge
+    firm known-edge
+      and
+        input-by-file.has(edge.from)
+        input-by-file.has(edge.to)
+        is-unequal(edge.from, edge.to)
+
+    case known-edge
+      firm list-so-far, dependencies-by-file.get(edge.from)
+      flex already-present, false
+
+      walk list-so-far
+        take existing
+
+        case is-equal(existing, edge.to)
+          save already-present, true
+
+      case not(already-present)
+        list-so-far.push(edge.to)
+
+  flex planned-modules, like list, like typescript-esm-module
+    make list
+  flex emitted-files, like list, like file-text
+    make list
+  flex export-entries, like list, like typescript-export-entry
+    make list
+  flex any-uses-runtime, false
+
+  walk ordered-files
+    take source-file
+    firm entry, input-by-file.get(source-file)
+    firm module-path, output-path-by-file.get(source-file)
+    firm declaration-path, typescript-declaration-output-path(module-path)
+    firm deck-name, deck-by-file.get(source-file)
+    firm cleaned-body, strip-duplicate-runtime-imports(entry.source-code)
+    firm needed-runtime, shared-runtime-imports(cleaned-body)
+    firm runtime-specifier, relative-esm-specifier(module-path, runtime-path)
+
+    case is-above(needed-runtime.length, 0)
+      save any-uses-runtime, true
+
+    flex rendered-imports, like list, like typescript-rendered-import
+      make list
+    flex rendered-type-imports, like list, like typescript-rendered-import
+      make list
+
+    walk entry.imports
+      take module-import
+
+      case and(output-path-by-file.has(module-import.target-file), is-above(module-import.symbols.length, 0))
+        firm target-path, output-path-by-file.get(module-import.target-file)
+        firm relative-specifier, relative-esm-specifier(module-path, target-path)
+        firm sorted-symbols, sort(module-import.symbols, from-texts)
+        firm rendered
+          make typescript-rendered-import
+            bind specifier, relative-specifier
+            bind symbols, sorted-symbols
+            bind is-type-only, module-import.is-type-only
+
+        rendered-imports.push(rendered)
+
+        case module-import.is-type-only
+          rendered-type-imports.push(rendered)
+
+    firm esm-spec
+      make typescript-esm-file-spec
+        bind runtime-specifier, runtime-specifier
+        bind runtime-symbols, needed-runtime
+        bind imports, rendered-imports
+        bind body, cleaned-body
+    firm esm-source, lace render-typescript-esm-file(esm-spec)
+
+    firm declaration-body
+      fork
+        case is-unequal(trim(entry.declaration-code), '')
+          trim(entry.declaration-code)
+        miss
+          extract-typescript-declarations(cleaned-body)
+
+    firm dts-spec
+      make typescript-dts-file-spec
+        bind type-imports, rendered-type-imports
+        bind body, declaration-body
+    firm declaration-source
+      fork
+        case include-declarations
+          lace render-typescript-dts-file(dts-spec)
+        miss
+          ''
+
+    firm sorted-dependencies, sort(dependencies-by-file.get(source-file), from-texts)
+    firm assigned-wave
+      fork
+        case wave-by-file.has(source-file)
+          wave-by-file.get(source-file)
+        miss
+          0
+
+    planned-modules.push
+      make typescript-esm-module
+        bind source-file, source-file
+        bind deck-name, deck-name
+        bind module-path, module-path
+        bind declaration-path, declaration-path
+        bind runtime-import, runtime-specifier
+        bind runtime-symbols, needed-runtime
+        bind dependencies, sorted-dependencies
+        bind esm-source, esm-source
+        bind declaration-source, declaration-source
+        bind build-wave, assigned-wave
+
+    emitted-files.push
+      make file-text
+        bind name, module-path
+        bind text, esm-source
+
+    case include-declarations
+      emitted-files.push
+        make file-text
+          bind name, declaration-path
+          bind text, declaration-source
+
+    firm export-prefix
+      fork
+        case is-equal(clean-root, '')
+          ''
+        miss
+          '{clean-root}/'
+    firm relative-module-from-root
+      fork
+        case and(is-unequal(export-prefix, ''), starts-with(module-path, export-prefix))
+          substring
+            bind value, module-path
+            bind start-index, export-prefix.length
+            bind end-index, module-path.length
+        miss
+          module-path
+    firm relative-dts-from-root
+      fork
+        case and(is-unequal(export-prefix, ''), starts-with(declaration-path, export-prefix))
+          substring
+            bind value, declaration-path
+            bind start-index, export-prefix.length
+            bind end-index, declaration-path.length
+        miss
+          declaration-path
+    firm export-subpath, substring(relative-module-from-root, 0, subtract(relative-module-from-root.length, 4))
+    firm module-types-target
+      fork
+        case include-declarations
+          './{relative-dts-from-root}'
+        miss
+          ''
+
+    export-entries.push
+      make typescript-export-entry
+        bind export-key, './{export-subpath}'
+        bind module-target, './{relative-module-from-root}'
+        bind types-target, module-types-target
+
+  flex runtime-source, ''
+  flex runtime-declaration, ''
+  firm should-emit-runtime, and(emit-runtime, any-uses-runtime)
+
+  case should-emit-runtime
+    save runtime-source, emit-shared-runtime-ts()
+    emitted-files.push
+      make file-text
+        bind name, runtime-path
+        bind text, runtime-source
+
+    case include-declarations
+      firm runtime-symbols, extract-runtime-exported-symbols(runtime-source)
+      firm runtime-dts-spec
+        make typescript-runtime-dts-spec
+          bind symbols, runtime-symbols
+      save runtime-declaration, lace render-typescript-runtime-dts(runtime-dts-spec)
+      emitted-files.push
+        make file-text
+          bind name, runtime-declaration-path
+          bind text, runtime-declaration
+
+    firm runtime-types-target
+      fork
+        case include-declarations
+          './_runtime/index.d.ts'
+        miss
+          ''
+
+    export-entries.push
+      make typescript-export-entry
+        bind export-key, './_runtime'
+        bind module-target, './_runtime/index.mjs'
+        bind types-target, runtime-types-target
+
+  firm manifest-spec
+    make typescript-package-manifest-spec
+      bind package-name, package-name
+      bind include-declarations, include-declarations
+      bind entries, export-entries
+  firm package-manifest, lace render-typescript-package-manifest(manifest-spec)
+  firm manifest-path
+    fork
+      case is-equal(clean-root, '')
+        'package.json'
+      miss
+        '{clean-root}/package.json'
+
+  emitted-files.push
+    make file-text
+      bind name, manifest-path
+      bind text, package-manifest
+
+  back
+    make typescript-esm-tree
+      bind output-root, output-root
+      bind runtime-path, runtime-path
+      bind runtime-declaration-path, runtime-declaration-path
+      bind runtime-source, runtime-source
+      bind runtime-declaration, runtime-declaration
+      bind uses-runtime, should-emit-runtime
+      bind package-manifest, package-manifest
+      bind modules, planned-modules
+      bind files, emitted-files
+      bind parallel-waves, waves
+      bind critical-path-length, waves.length
+      bind edges, edges
+
+# Convenience adapter from `unit-files` (as produced by
+# `target-source.term`) into `plan-typescript-esm-tree`.
+task plan-typescript-esm-from-units
+  take units, like unit-files
+  take edges, like list, like module-edge
+  take output-root, like text
+    fall 'dist'
+  take package-name, like text
+    fall 'term-program'
+  like typescript-esm-tree
+
+  flex inputs, like list, like typescript-module-input
+    make list
+
+  walk units.files
+    take unit-file
+    inputs.push
+      make typescript-module-input
+        bind file, unit-file.name
+        bind source-code, unit-file.text
+
+  back
+    plan-typescript-esm-tree
+      bind modules, inputs
+      bind edges, edges
+      bind output-root, output-root
+      bind package-name, package-name
+
+# Incremental TypeScript ESM emit diff partitioning a planned
+# multi-module tree into dirty files that must be written and
+# unchanged paths that preserve existing mtimes on disk.
+form typescript-esm-incremental-plan
+  link output-root, like text
+  link runtime-path, like text
+  link runtime-dirty, like boolean
+  link runtime-hash, like text
+  link entry-module-path, like text
+  link manifest-path, like text
+  link manifest-dirty, like boolean
+  link dirty-files, like list, like file-text
+  link clean-paths, like list, like text
+  link unit-hashes
+    like hash
+      like text
+      like text
+
+# Compute a deterministic content digest for one rendered ESM or
+# declaration file in a multi-module TypeScript output tree.
+task typescript-esm-file-digest
+  take relative-path, like text
+  take content, like text
+  like text
+
+  back hash-key('ts-esm-file-v1\n{relative-path}\n{content}')
+
+# Compare a planned TypeScript ESM tree against prior per-file
+# content hashes so incremental disk emission rewrites ONLY
+# modified modules, `_runtime/index.mjs`, or `package.json`.
+task plan-incremental-typescript-esm-tree
+  take tree, like typescript-esm-tree
+  take previous-hashes
+    like hash
+      like text
+      like text
+  take entry-source-file, like text
+    fall ''
+  like typescript-esm-incremental-plan
+
+  flex entry-module-path, ''
+
+  case is-present(entry-source-file)
+    walk tree.modules
+      take planned-module
+
+      case is-equal(planned-module.source-file, entry-source-file)
+        save entry-module-path, planned-module.module-path
+
+  case and(is-absent(entry-module-path), is-above(tree.modules.length, 0))
+    save entry-module-path, tree.modules.get(0).module-path
+
+  flex dirty-files, like list, like file-text
+    make list
+  flex clean-paths, like list, like text
+    make list
+  flex unit-hashes
+    like hash
+      like text
+      like text
+    make hash
+  flex runtime-dirty, false
+  flex runtime-hash, ''
+  flex manifest-path, ''
+  flex manifest-dirty, false
+
+  walk tree.files
+    take planned-file
+    firm digest, typescript-esm-file-digest(planned-file.name, planned-file.text)
+
+    unit-hashes.set(planned-file.name, digest)
+
+    flex unchanged, false
+
+    case previous-hashes.has(planned-file.name)
+      save unchanged, is-equal(previous-hashes.get(planned-file.name), digest)
+
+    fork
+      case unchanged
+        clean-paths.push(planned-file.name)
+      miss
+        dirty-files.push(planned-file)
+
+    case is-equal(planned-file.name, tree.runtime-path)
+      save runtime-hash, digest
+      save runtime-dirty, not(unchanged)
+
+    firm is-manifest-file
+      or
+        is-equal(planned-file.name, 'package.json')
+        ends-with(planned-file.name, '/package.json')
+
+    case is-manifest-file
+      save manifest-path, planned-file.name
+      save manifest-dirty, not(unchanged)
+
+  back
+    make typescript-esm-incremental-plan
+      bind output-root, tree.output-root
+      bind runtime-path, tree.runtime-path
+      bind runtime-dirty, runtime-dirty
+      bind runtime-hash, runtime-hash
+      bind entry-module-path, entry-module-path
+      bind manifest-path, manifest-path
+      bind manifest-dirty, manifest-dirty
+      bind dirty-files, dirty-files
+      bind clean-paths, clean-paths
+      bind unit-hashes, unit-hashes

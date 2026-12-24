@@ -1,6 +1,6 @@
 // Node QUIC and HTTP/3 transport runtime. Wraps Node's `node:http2` and
 // `fetch` networking stack behind the uniform Term QUIC / HTTP/3 contract.
-// Reached only through `@term/base/network/quic`.
+// Reached only through `@fate/base/network/quic`.
 import * as networkQuicHttp2 from 'node:http2'
 
 type NodeQuicEndpoint = {

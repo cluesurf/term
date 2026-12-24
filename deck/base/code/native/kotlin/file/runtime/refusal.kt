@@ -3,7 +3,7 @@
   // Included whole by aio.kt and blocking.kt (`// runtime-include: refusal.kt`), so each of the two objects holds its
   // own copy of this one source. A refused java.nio.file call crosses as a list of text: the POSIX code name the JVM's
   // exception stands for, the step that failed as node's `syscall` names it, and the host's own text. A call carried
-  // out answers the empty code name. Term words the note (@term/base/file/failure), never this file, and no record
+  // out answers the empty code name. Term words the note (@fate/base/file/failure), never this file, and no record
   // crosses: about 25 modules dock aio.
 
   // the POSIX code name of a refusal. The JVM has no errno: its exception class names some codes, and the reason of any

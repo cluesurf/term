@@ -1,0 +1,474 @@
+# Pillar 4: Incremental Cache and Staleness Fuzzer.
+#
+# Verifies zero stale cache reuse across:
+# - `settings-for-root` (`deck.term`, `lock.term`, `role.term`,
+#   `base/role.term`, and custom `role <path>` mutations)
+# - `canonical-content-hash` (trivia invariance vs every semantic,
+#   indentation, string, and verbatim mutation + LRU cap eviction)
+# - `parse-remembered` (incremental block reuse, sequential mutations,
+#   reverts, empty buffers, and LRU eviction vs cold `parse`)
+# - `build-graph` `request-document` (explicit empty buffer `""` vs
+#   disk contents, disk edits, `set-overlay`, and `drop-overlay`)
+
+load @fate/base/file/blocking
+  find write-path, name write-file
+
+load @fate/base/file/directory
+  find make, name make-directory
+  find remove, name remove-directory
+
+load @fate/base/file/temporary
+  find make, name make-temporary
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/compiler/compile/cache/store
+  find canonical-content-hash
+  find make-text-hashes
+
+load @fate/compiler/compile/loading
+  find source, name module-source
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @fate/compiler/format/layout
+  find structural-tree-signature
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/command/work/build/graph
+  find build-request
+  find document-of
+  find document-text-ask
+  find drop-overlay
+  find entry-ask
+  find make-build-graph
+  find set-overlay
+
+load @fate/command/work/build/session-settings
+  find settings-for-root
+
+# ---- Shared Helpers ----
+
+task list-has-path, mark private
+  take paths, like list, like text
+  take target, like text
+  like boolean
+
+  walk paths
+    take item
+
+    case is-equal(item, target)
+      back true
+
+  back false
+
+# ---- Test 01: settings-for-root Tracks Default and Mutated Custom Roles ----
+
+test '01 settings-for-root tracks base/role.term, role.term, deck.term, lock.term, and live custom role <path> mutations'
+  firm root-directory, make-temporary('directory', 'torture-cache-settings-', '', wait true)
+  firm manifest-path, path-join(root-directory, 'deck.term')
+
+  # 1. Default project without custom role still watches base/role.term and role.term
+  write-file(manifest-path, 'deck demo\n  mark \'0.1.0\'\n')
+
+  firm baseline, settings-for-root(root-directory)
+
+  want, list-has-path(baseline, path-join(root-directory, 'deck.term'))
+  want, list-has-path(baseline, path-join(root-directory, 'deck.tree'))
+  want, list-has-path(baseline, path-join(root-directory, 'lock.term'))
+  want, list-has-path(baseline, path-join(root-directory, 'role.term'))
+  want, list-has-path(baseline, path-join(root-directory, 'base/role.term'))
+  want, list-has-path(baseline, path-join(root-directory, 'base/role.tree'))
+
+  # 2. Adding custom `role ./custom/roles` registers every custom role candidate
+  write-file(manifest-path, 'deck demo\n  mark \'0.1.0\'\n  role ./custom/roles\n')
+
+  firm with-custom, settings-for-root(root-directory)
+
+  want, list-has-path(with-custom, path-join(root-directory, 'custom/roles'))
+  want, list-has-path(with-custom, path-join(root-directory, 'custom/roles.term'))
+  want, list-has-path(with-custom, path-join(root-directory, 'custom/roles/base.term'))
+  want, list-has-path(with-custom, path-join(root-directory, 'custom/roles/role.term'))
+
+  # 3. Mutating custom `role` to `./alt/policy` drops stale custom path and tracks the new path
+  write-file(manifest-path, 'deck demo\n  mark \'0.1.0\'\n  role ./alt/policy\n')
+
+  firm with-alt, settings-for-root(root-directory)
+
+  want, list-has-path(with-alt, path-join(root-directory, 'alt/policy/base.term'))
+  want, not(list-has-path(with-alt, path-join(root-directory, 'custom/roles/base.term')))
+
+  # 4. Removing custom `role` drops the old custom path immediately
+  write-file(manifest-path, 'deck demo\n  mark \'0.1.0\'\n')
+
+  firm after-clear, settings-for-root(root-directory)
+
+  want, not(list-has-path(after-clear, path-join(root-directory, 'alt/policy/base.term')))
+  want, list-has-path(after-clear, path-join(root-directory, 'base/role.term'))
+
+  remove-directory(root-directory)
+
+# ---- Test 02: canonical-content-hash Invalidation Matrix ----
+
+test '02 canonical-content-hash shares hash on pure trivia and invalidates on every semantic, indentation, string, and verbatim mutation'
+  firm hashes, make-text-hashes()
+
+  firm base-module
+    role fate
+      form user-record
+        link name, like text
+        link score, like number, fall 0
+
+      task greet
+        take user, like user-record
+        like text
+
+        back 'hello \{user.name\}'
+
+  firm trivia-only-edit
+    role fate
+      # newly added header comment
+      form user-record
+        # field comment
+        link name, like text
+
+        link score, like number, fall 0
+
+      # task comment
+      task greet
+        take user, like user-record
+        like text
+
+        # return comment
+        back 'hello \{user.name\}'
+
+  firm field-added
+    role fate
+      form user-record
+        link name, like text
+        link score, like number, fall 0
+        link active, like boolean
+
+      task greet
+        take user, like user-record
+        like text
+
+        back 'hello \{user.name\}'
+
+  firm field-renamed
+    role fate
+      form user-record
+        link handle, like text
+        link score, like number, fall 0
+
+      task greet
+        take user, like user-record
+        like text
+
+        back 'hello \{user.handle\}'
+
+  firm fall-default-changed
+    role fate
+      form user-record
+        link name, like text
+        link score, like number, fall 1
+
+      task greet
+        take user, like user-record
+        like text
+
+        back 'hello \{user.name\}'
+
+  firm task-signature-changed
+    role fate
+      form user-record
+        link name, like text
+        link score, like number, fall 0
+
+      task greet
+        take user, like user-record
+        take suffix, like text
+        like text
+
+        back 'hello \{user.name\}\{suffix\}'
+
+  firm string-literal-changed
+    role fate
+      form user-record
+        link name, like text
+        link score, like number, fall 0
+
+      task greet
+        take user, like user-record
+        like text
+
+        back 'hi    \{user.name\}'
+
+  firm mold-parent-v1
+    role fate
+      mold app-fault, like defect
+        link code-id, like number
+
+  firm mold-parent-v2
+    role fate
+      mold app-fault, like base-fault
+        link code-id, like number
+
+  firm verbatim-v1
+    role fate
+      firm note-block
+        text
+          alpha  beta
+
+  firm verbatim-v2
+    role fate
+      firm note-block
+        text
+          alpha   beta
+
+  firm h-base, canonical-content-hash(hashes, base-module)
+  firm h-trivia, canonical-content-hash(hashes, trivia-only-edit)
+  firm h-field-added, canonical-content-hash(hashes, field-added)
+  firm h-field-renamed, canonical-content-hash(hashes, field-renamed)
+  firm h-fall-changed, canonical-content-hash(hashes, fall-default-changed)
+  firm h-sig-changed, canonical-content-hash(hashes, task-signature-changed)
+  firm h-str-changed, canonical-content-hash(hashes, string-literal-changed)
+  firm h-mold-v1, canonical-content-hash(hashes, mold-parent-v1)
+  firm h-mold-v2, canonical-content-hash(hashes, mold-parent-v2)
+  firm h-verb-v1, canonical-content-hash(hashes, verbatim-v1)
+  firm h-verb-v2, canonical-content-hash(hashes, verbatim-v2)
+  firm h-empty, canonical-content-hash(hashes, '')
+
+  # Pure comment/blank-line edits share one canonical hash
+  want, is-equal(h-base, h-trivia)
+
+  # Every semantic/string/verbatim/mold mutation invalidates the hash
+  want, is-unequal(h-base, h-field-added)
+  want, is-unequal(h-base, h-field-renamed)
+  want, is-unequal(h-base, h-fall-changed)
+  want, is-unequal(h-base, h-sig-changed)
+  want, is-unequal(h-base, h-str-changed)
+  want, is-unequal(h-mold-v1, h-mold-v2)
+  want, is-unequal(h-verb-v1, h-verb-v2)
+  want, is-unequal(h-base, h-empty)
+
+  # Re-hashing base after many mutations remains deterministic
+  want, is-equal(canonical-content-hash(hashes, base-module), h-base)
+
+# ---- Test 03: parse-remembered Never Serves Stale Parse Trees ----
+
+test '03 parse-remembered matches cold parse across sequential edits, reverts, empty buffers, and small-cap LRU eviction'
+  firm memo, fresh-parse-memo(3)
+  firm file-path, 'incremental-target.term'
+
+  firm version-1
+    role fate
+      form alpha
+        link count, like number
+
+      task first-task
+        take value, like number
+        like number
+
+        back add(value, 1)
+
+      task second-task
+        take value, like number
+        like number
+
+        back multiply(value, 2)
+
+  firm version-2
+    role fate
+      form alpha
+        link count, like number
+        link label, like text
+
+      task first-task
+        take value, like number
+        like number
+
+        back add(value, 1)
+
+      task second-task
+        take value, like number
+        like number
+
+        back multiply(value, 3)
+
+  firm version-3
+    role fate
+      task only-task
+        like text
+
+        back 'replaced'
+
+  firm version-4, ''
+  firm version-5-source
+    role fate
+      task broken
+        firm x, 'unclosed
+  firm version-5, '{version-5-source}\n'
+
+  flex sequence, make list
+  sequence.push(version-1)
+  sequence.push(version-1)
+  sequence.push(version-2)
+  sequence.push(version-3)
+  sequence.push(version-4)
+  sequence.push(version-5)
+  sequence.push(version-1)
+  sequence.push(version-2)
+  sequence.push(version-4)
+
+  flex mismatches, like list, like text
+    make list
+
+  flex step, 0
+
+  walk sequence
+    take current-text
+
+    firm remembered
+      parse-remembered memo
+        make module-source
+          bind file, file-path
+          bind text, current-text
+
+    firm cold
+      parse
+        make token-source
+          bind file, file-path
+          bind text, current-text
+
+    case is-unequal(remembered.ok, cold.ok)
+      mismatches.push('step {step}: ok mismatch ({remembered.ok} vs {cold.ok})')
+
+    firm sig-remembered, structural-tree-signature(remembered.tree)
+    firm sig-cold, structural-tree-signature(cold.tree)
+
+    case is-unequal(sig-remembered, sig-cold)
+      mismatches.push('step {step}: AST signature diverged from cold parse')
+
+    save step, add(step, 1)
+
+  # Force LRU eviction across 5 distinct files with cap=3, then re-verify original file
+  flex extra, 0
+
+  walk case, is-below(extra, 5)
+    firm extra-path, 'evict-{extra}.term'
+    firm extra-text, 'task evict-{extra}\n  like number\n  back {extra}\n'
+    firm evicted-parse
+      parse-remembered memo
+        make module-source
+          bind file, extra-path
+          bind text, extra-text
+
+    case not(evicted-parse.ok)
+      mismatches.push('evict-{extra}: failed to parse')
+
+    save extra, add(extra, 1)
+
+  firm after-eviction
+    parse-remembered memo
+      make module-source
+        bind file, file-path
+        bind text, version-2
+
+  firm cold-v2
+    parse
+      make token-source
+        bind file, file-path
+        bind text, version-2
+
+  want, is-absent(mismatches.join(' | '))
+  want, is-equal(structural-tree-signature(after-eviction.tree), structural-tree-signature(cold-v2.tree))
+  want, is-above(memo.reused-blocks, 0)
+
+# ---- Test 04: build-graph request-document Explicit Empty Buffer vs Disk ----
+
+test '04 build-graph request-document honors explicit empty buffer "" over broken disk file and never leaks stale state across mutations and overlays'
+  firm root-directory, make-temporary('directory', 'torture-cache-graph-', '', wait true)
+  firm code-directory, path-join(root-directory, 'code')
+  firm manifest-path, path-join(root-directory, 'deck.term')
+  firm module-path, path-join(code-directory, 'sample.term')
+
+  make-directory(code-directory)
+  write-file(manifest-path, 'deck cache-torture\n  mark \'0.1.0\'\n')
+
+  firm broken-source
+    role fate
+      task broken-type
+        like number
+
+        back 'not-a-number'
+
+  firm valid-source
+    role fate
+      task valid-number
+        like number
+
+        back 42
+
+  # 1. Disk holds broken code -> entry-ask (reads disk) MUST fail
+  write-file(module-path, broken-source)
+
+  firm graph, make-build-graph(root-directory)
+  firm disk-broken, document-of(build-request(graph, entry-ask(module-path, '')))
+
+  want, not(disk-broken.ok)
+  want, is-above(disk-broken.problems.length, 0)
+
+  # 2. Explicit empty buffer `""` via document-text-ask (`has-text: true`) MUST NOT fall back to broken disk file!
+  firm explicit-empty, document-of(build-request(graph, document-text-ask(module-path, '')))
+
+  want, explicit-empty.ok
+  want, is-equal(explicit-empty.problems.length, 0)
+
+  # 3. Explicit valid buffer via document-text-ask overrides broken disk
+  firm explicit-valid, document-of(build-request(graph, document-text-ask(module-path, valid-source)))
+
+  want, explicit-valid.ok
+  want, is-equal(explicit-valid.problems.length, 0)
+
+  # 4. Mutate disk to valid -> entry-ask immediately observes valid disk (zero stale failure)
+  write-file(module-path, valid-source)
+
+  firm disk-valid, document-of(build-request(graph, entry-ask(module-path, '')))
+
+  want, disk-valid.ok
+  want, is-equal(disk-valid.problems.length, 0)
+
+  # 5. Overlay with broken buffer shadows clean disk, then explicit empty buffer clears it, then drop-overlay restores clean disk
+  set-overlay(graph, module-path, broken-source)
+
+  firm overlay-broken, document-of(build-request(graph, document-text-ask(module-path, broken-source)))
+
+  want, not(overlay-broken.ok)
+
+  set-overlay(graph, module-path, '')
+
+  firm overlay-empty, document-of(build-request(graph, document-text-ask(module-path, '')))
+
+  want, overlay-empty.ok
+  want, is-equal(overlay-empty.problems.length, 0)
+
+  drop-overlay(graph, module-path)
+
+  firm restored-disk, document-of(build-request(graph, entry-ask(module-path, '')))
+
+  want, restored-disk.ok
+  want, is-equal(restored-disk.problems.length, 0)
+
+  remove-directory(root-directory)

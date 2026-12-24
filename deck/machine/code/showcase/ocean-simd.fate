@@ -1,0 +1,3574 @@
+# High-throughput SIMD direct native machine-code showcase emitter
+# for `term-ocean-neon` (Apple Silicon 4-wide ARM64 NEON `f32x4`)
+# and `term-ocean-avx2` (Linux x86-64 8-wide AVX2+FMA `f32x8`).
+#
+# Emits standalone, zero-libc, zero-libm, zero-allocation native
+# ocean renderer binaries directly from Term without `rustc`,
+# `clang`, `ld`, or `codesign`:
+#
+# 1. `term-ocean-neon` (Apple Silicon ARM64 Mach-O, `< 20 KB`,
+#    signed in pure Term with SHA-256 `LC_CODE_SIGNATURE`):
+#    processes 4 horizontal pixels simultaneously via 128-bit NEON
+#    (`vfadd`/`vfsub`/`vfmul`/`vfmla`/`vfdiv`/`vfsqrt`/`vfmax`/
+#    `vfmin`/`vand`/`vdup-lane`/`vfcvtzs`), hoists sky-vs-sea
+#    classification once per scanline, evaluates branchless 4-wide
+#    Gerstner sine/cosine via IEEE-754 magic rounding, packs 4 RGB
+#    pixels per iteration into 3 aligned 32-bit stores, and batches
+#    Darwin BSD `SYS_write` syscalls.
+# 2. `term-ocean-avx2` (Linux x86-64 8-wide AVX2+FMA ELF64):
+#    processes 8 horizontal pixels simultaneously via 256-bit VEX
+#    AVX2+FMA (`vbroadcastss`/`vaddps`/`vsubps`/`vmulps`/`vdivps`/
+#    `vfmadd213ps`/`vsqrtps`/`vmaxps`/`vminps`/`vandps`/`vcvttps2dq`/
+#    `vmovups` on `ymm0..ymm15`) with an `r15`-anchored `disp8`
+#    constant pool. Emits both a strict `W^X` ELF64 (`< 7 KB`,
+#    passing `dock-audit` with zero findings) and an ultra-compact
+#    Tiny Static PIE ELF64 (`< 3 KB`) passing
+#    `verify-elf-wx-invariants`.
+
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+  find from-text
+  find join-bytes
+  find length, name bytes-length
+
+load @fate/base/float
+  find square-root
+  find tau
+  find to-decimal
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find byte-sink-offset
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u8
+  find write-u32-le
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/emit/elf
+  find elf-emit-result
+  find elf-image-input
+  find elf-relocation
+  find elf-symbol
+  find emit-elf-executable
+
+load @fate/machine/emit/macho
+  find emit-macho-executable
+  find macho-emit-result
+  find macho-image-input
+  find macho-relocation
+  find macho-symbol
+
+load @fate/machine/isa/aarch64/encode
+  find encode-a64-function
+
+load @fate/machine/isa/aarch64/form
+  find a64-cond
+  find a64-index-mode
+  find a64-inst
+  find a64-mem-width
+  find a64-reg
+  find a64-shift
+  find a64-vec-lane
+  find reg-q
+  find reg-s
+  find reg-sp
+  find reg-v
+  find reg-w
+  find reg-x
+
+load @fate/machine/isa/aarch64/peephole
+  find materialize-imm-number
+  find optimize-a64-peephole
+
+load @fate/machine/isa/aarch64/select
+  find align-stack-16
+
+load @fate/machine/isa/gpu/kernel
+  find float-to-f32-bits
+
+load @fate/machine/isa/x86-64/encode
+  find emit-vex
+  find encode-x64-inst
+
+load @fate/machine/isa/x86-64/form
+  find mem-base-disp
+  find mem-index
+  find mem-rip-symbol
+  find x64-alu-op
+  find x64-cond
+  find x64-cond-code
+  find x64-inst
+  find x64-mem
+  find x64-reg
+  find x64-reg-code
+  find x64-ss-op
+  find x64-vex-ps-op
+  find x64-width
+
+load @fate/machine/runtime/linux
+  find linux-syscall-number
+
+load @fate/machine/runtime/macos
+  find macos-bsd-syscall-number
+
+load ./ocean-math
+  find ocean-scene
+  find ocean-wave
+
+# Emitted 4-wide ARM64 NEON Mach-O ocean renderer artifact.
+form ocean-simd-macho-artifact
+  link width, like number
+  link height, like number
+  link lanes, like number
+  link ppm-header-length, like number
+  link expected-ppm-bytes, like number
+  link instruction-count, like number
+  link code-bytes, like number
+  link const-bytes, like number
+  link binary-bytes, like number
+  link emitted, like macho-emit-result
+
+# Emitted 8-wide Linux x86-64 AVX2+FMA ELF64 ocean renderer artifact.
+form ocean-simd-elf-artifact
+  link width, like number
+  link height, like number
+  link lanes, like number
+  link tiny-mode, like boolean
+  link ppm-header-length, like number
+  link expected-ppm-bytes, like number
+  link instruction-count, like number
+  link code-bytes, like number
+  link rodata-bytes, like number
+  link binary-bytes, like number
+  link emitted, like elf-emit-result
+
+# IEEE-754 binary32 magic rounding constant (`1.5 * 2^23 = 12582912.0`).
+# For all `|u| < 2^22`, `(u + magic) - magic` computes exact
+# round-to-nearest-even in 2 branchless SIMD instructions.
+firm ieee-magic-round-f32, 12582912.0
+
+# IEEE-754 binary32 absolute-value bitmask (`0x7FFFFFFF`).
+firm ieee-abs-mask-bits, 2147483647
+
+# Round `value` upward to a multiple of `alignment`.
+task simd-align-up, mark private
+  take value, like number
+  take alignment, like number
+  like number
+
+  firm remainder, modulo(value, alignment)
+
+  case is-equal(remainder, 0)
+    back value
+
+  back add(value, subtract(alignment, remainder))
+
+# ================================================================
+# 1. APPLE SILICON 4-WIDE ARM64 NEON (`f32x4`) MACH-O EMITTER
+# ================================================================
+
+# 16-byte aligned 368-byte NEON constant pool offsets (anchored in `x20`).
+firm neon-off-abs-mask, 0
+
+firm neon-off-lanes, 16
+
+firm neon-off-sin-pack, 32
+
+firm neon-off-ray-pack, 48
+
+firm neon-off-sky-a, 64
+
+firm neon-off-sky-b, 80
+
+firm neon-off-sun-pack, 96
+
+firm neon-off-halo-pack, 112
+
+firm neon-off-sea-a, 128
+
+firm neon-off-sea-b, 144
+
+firm neon-off-spec-pack, 160
+
+firm neon-off-foam-pack, 176
+
+firm neon-off-misc-pack, 192
+
+firm neon-off-dist-fog, 208
+
+firm neon-off-base-consts, 224
+
+firm neon-off-waves-base, 240
+
+# Serialize the 16-byte-aligned 368-byte NEON constant pool packing
+# 4 scalar floats per 128-bit `ldr q` load plus 32-byte wave records.
+task build-ocean-neon-const-pool, mark private
+  take scene, like ocean-scene
+  like bytes
+
+  firm sink, make-byte-sink()
+  firm inv-width, divide(1.0, to-decimal(scene.width))
+  firm inv-height, divide(1.0, to-decimal(scene.height))
+
+  # 0: abs_mask (`0x7FFFFFFF` x 4)
+  write-u32-le(sink, ieee-abs-mask-bits)
+  write-u32-le(sink, ieee-abs-mask-bits)
+  write-u32-le(sink, ieee-abs-mask-bits)
+  write-u32-le(sink, ieee-abs-mask-bits)
+
+  # 16: lane column offsets `[0.5, 1.5, 2.5, 3.5]`
+  write-u32-le(sink, float-to-f32-bits(0.5))
+  write-u32-le(sink, float-to-f32-bits(1.5))
+  write-u32-le(sink, float-to-f32-bits(2.5))
+  write-u32-le(sink, float-to-f32-bits(3.5))
+
+  # 32: sin_pack `[4.0, 0.225, 0.775, 12582912.0]`
+  write-u32-le(sink, float-to-f32-bits(4.0))
+  write-u32-le(sink, float-to-f32-bits(0.225))
+  write-u32-le(sink, float-to-f32-bits(0.775))
+  write-u32-le(sink, float-to-f32-bits(ieee-magic-round-f32))
+
+  # 48: ray_pack `[inv_width, inv_height, 1.6, horizon_ratio]`
+  write-u32-le(sink, float-to-f32-bits(inv-width))
+  write-u32-le(sink, float-to-f32-bits(inv-height))
+  write-u32-le(sink, float-to-f32-bits(1.6))
+  write-u32-le(sink, float-to-f32-bits(scene.horizon-ratio))
+
+  # 64: sky_a `[0.74, -0.65, 0.84, -0.58]`
+  write-u32-le(sink, float-to-f32-bits(0.74))
+  write-u32-le(sink, float-to-f32-bits(-0.65))
+  write-u32-le(sink, float-to-f32-bits(0.84))
+  write-u32-le(sink, float-to-f32-bits(-0.58))
+
+  # 80: sky_b `[0.93, -0.37, 2.4, 0.42]`
+  write-u32-le(sink, float-to-f32-bits(0.93))
+  write-u32-le(sink, float-to-f32-bits(-0.37))
+  write-u32-le(sink, float-to-f32-bits(2.4))
+  write-u32-le(sink, float-to-f32-bits(0.42))
+
+  # 96: sun_pack `[sun_x, sun_y, sun_z, 1.2]`
+  write-u32-le(sink, float-to-f32-bits(scene.sun-x))
+  write-u32-le(sink, float-to-f32-bits(scene.sun-y))
+  write-u32-le(sink, float-to-f32-bits(scene.sun-z))
+  write-u32-le(sink, float-to-f32-bits(1.2))
+
+  # 112: halo_pack `[0.78, 1.05, 0.48, 0.72]`
+  write-u32-le(sink, float-to-f32-bits(0.78))
+  write-u32-le(sink, float-to-f32-bits(1.05))
+  write-u32-le(sink, float-to-f32-bits(0.48))
+  write-u32-le(sink, float-to-f32-bits(0.72))
+
+  # 128: sea_a `[0.015, 0.025, 0.095, 0.145]`
+  write-u32-le(sink, float-to-f32-bits(0.015))
+  write-u32-le(sink, float-to-f32-bits(0.025))
+  write-u32-le(sink, float-to-f32-bits(0.095))
+  write-u32-le(sink, float-to-f32-bits(0.145))
+
+  # 144: sea_b `[0.165, 0.155, 0.5, 0.55]`
+  write-u32-le(sink, float-to-f32-bits(0.165))
+  write-u32-le(sink, float-to-f32-bits(0.155))
+  write-u32-le(sink, float-to-f32-bits(0.5))
+  write-u32-le(sink, float-to-f32-bits(0.55))
+
+  # 160: spec_pack `[1.45, 0.9, 0.68, 0.22]`
+  write-u32-le(sink, float-to-f32-bits(1.45))
+  write-u32-le(sink, float-to-f32-bits(0.9))
+  write-u32-le(sink, float-to-f32-bits(0.68))
+  write-u32-le(sink, float-to-f32-bits(0.22))
+
+  # 176: foam_pack `[2.6, 0.92, 0.94, 0.97]`
+  write-u32-le(sink, float-to-f32-bits(2.6))
+  write-u32-le(sink, float-to-f32-bits(0.92))
+  write-u32-le(sink, float-to-f32-bits(0.94))
+  write-u32-le(sink, float-to-f32-bits(0.97))
+
+  # 192: misc_pack `[0.018, 0.02, 0.98, 255.0]`
+  write-u32-le(sink, float-to-f32-bits(0.018))
+  write-u32-le(sink, float-to-f32-bits(0.02))
+  write-u32-le(sink, float-to-f32-bits(0.98))
+  write-u32-le(sink, float-to-f32-bits(255.0))
+
+  # 208: dist_fog `[-camera_height, 180.0, 0.0085, 0.85]`
+  write-u32-le(sink, float-to-f32-bits(subtract(0.0, scene.camera-height)))
+  write-u32-le(sink, float-to-f32-bits(180.0))
+  write-u32-le(sink, float-to-f32-bits(0.0085))
+  write-u32-le(sink, float-to-f32-bits(0.85))
+
+  # 224: base_consts `[0.0, 1.0, 0.5, 4.0]`
+  write-u32-le(sink, float-to-f32-bits(0.0))
+  write-u32-le(sink, float-to-f32-bits(1.0))
+  write-u32-le(sink, float-to-f32-bits(0.5))
+  write-u32-le(sink, float-to-f32-bits(4.0))
+
+  # 240: 4 Gerstner wave records, 32 bytes each:
+  #   `+0`:  `[dir_x, dir_z, freq_turns, amp]`
+  #   `+16`: `[phase_shift, steep, 0.35, 0.25]`
+  walk scene.waves
+    take wave
+
+    firm freq-turns, divide(1.0, wave.wavelength)
+    firm amplitude, divide(multiply(wave.steepness, wave.wavelength), tau())
+    firm speed-turns, square-root(divide(scene.gravity, multiply(tau(), wave.wavelength)))
+    firm phase-shift, multiply(speed-turns, scene.time)
+
+    write-u32-le(sink, float-to-f32-bits(wave.direction-x))
+    write-u32-le(sink, float-to-f32-bits(wave.direction-z))
+    write-u32-le(sink, float-to-f32-bits(freq-turns))
+    write-u32-le(sink, float-to-f32-bits(amplitude))
+    write-u32-le(sink, float-to-f32-bits(phase-shift))
+    write-u32-le(sink, float-to-f32-bits(wave.steepness))
+    write-u32-le(sink, float-to-f32-bits(0.35))
+    write-u32-le(sink, float-to-f32-bits(0.25))
+
+  back finish-bytes(sink)
+
+# ---- ARM64 NEON instruction builders ----
+
+task push-neon-list, mark private
+  take target, like list, like a64-inst
+  take items, like list, like a64-inst
+  like number
+
+  walk items
+    take item
+
+    target.push(item)
+
+  back 0
+
+task neon-ldr-q, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take base, like a64-reg
+  take offset, like number
+  like number
+
+  out.push
+    make ldr-fp
+      bind target, reg-q(dst)
+      bind base, base
+      bind offset, offset
+
+  back 0
+
+task neon-str-q, mark private
+  take out, like list, like a64-inst
+  take src, like number
+  take base, like a64-reg
+  take offset, like number
+  like number
+
+  out.push
+    make str-fp
+      bind source, reg-q(src)
+      bind base, base
+      bind offset, offset
+
+  back 0
+
+task neon-dup, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take src, like number
+  take element, like number
+  like number
+
+  out.push
+    make vdup-lane
+      bind destination, reg-v(dst)
+      bind source, reg-v(src)
+      bind lane, make lane-4s
+      bind element, element
+
+  back 0
+
+task neon-mov, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take src, like number
+  like number
+
+  out.push
+    make vorr
+      bind destination, reg-v(dst)
+      bind left, reg-v(src)
+      bind right, reg-v(src)
+
+  back 0
+
+task neon-fadd, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vfadd
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-fsub, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vfsub
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-fmul, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vfmul
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-fdiv, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vfdiv
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-fsqrt, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take src, like number
+  like number
+
+  out.push
+    make vfsqrt
+      bind destination, reg-v(dst)
+      bind source, reg-v(src)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-fmla, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vfmla
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-fmax, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vfmax
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-fmin, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vfmin
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+      bind lane, make lane-4s
+
+  back 0
+
+task neon-and, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take lhs, like number
+  take rhs, like number
+  like number
+
+  out.push
+    make vand
+      bind destination, reg-v(dst)
+      bind left, reg-v(lhs)
+      bind right, reg-v(rhs)
+
+  back 0
+
+task neon-fcvtzs, mark private
+  take out, like list, like a64-inst
+  take dst, like number
+  take src, like number
+  like number
+
+  out.push
+    make vfcvtzs
+      bind destination, reg-v(dst)
+      bind source, reg-v(src)
+      bind lane, make lane-4s
+
+  back 0
+
+# Emit 4-wide view ray computation into `(v8=ray_x, v9=ray_y, v10=ray_z)`
+# from `v19` (`v_col`), `v30` (`screen_v`), `v31` (`screen_v^2 + 1`),
+# `v27` (`1.0`), `v_ray_pack`, and `v_base_consts`.
+task emit-neon-ray-setup, mark private
+  take out, like list, like a64-inst
+  take ray-pack-reg, like number
+  take base-pack-reg, like number
+  like number
+
+  neon-dup(out, 2, ray-pack-reg, 0)
+  neon-dup(out, 3, base-pack-reg, 2)
+  neon-dup(out, 4, ray-pack-reg, 2)
+  neon-fmul(out, 2, 19, 2)
+  neon-fsub(out, 2, 2, 3)
+  neon-fmul(out, 2, 2, 4)
+  neon-mov(out, 3, 31)
+  neon-fmla(out, 3, 2, 2)
+  neon-fsqrt(out, 3, 3)
+  neon-fdiv(out, 10, 27, 3)
+  neon-fmul(out, 8, 2, 10)
+  neon-fmul(out, 9, 30, 10)
+
+  back 0
+
+# Subtract `amount` bytes from architectural `sp` using pure `sub-imm`
+# (`shift-12` + low 12-bit immediate) so register 31 always encodes `sp`,
+# never `xzr`.
+task emit-neon-sub-sp, mark private
+  take out, like list, like a64-inst
+  take amount, like number
+  like number
+
+  firm high-pages, divide(amount, 4096)
+  firm low-bytes, modulo(amount, 4096)
+
+  case is-above(high-pages, 0)
+    out.push
+      make sub-imm
+        bind destination, reg-sp()
+        bind source, reg-sp()
+        bind immediate, high-pages
+        bind shift-12, true
+
+  case is-above(low-bytes, 0)
+    out.push
+      make sub-imm
+        bind destination, reg-sp()
+        bind source, reg-sp()
+        bind immediate, low-bytes
+        bind shift-12, false
+
+  back 0
+
+# Build the complete 4-wide ARM64 NEON instruction sequence for
+# `term-ocean-neon`.
+task build-ocean-neon-arm64-instructions, mark private
+  take scene, like ocean-scene
+  take header-length, like number
+  like list, like a64-inst
+
+  firm row-bytes, multiply(scene.width, 3)
+  firm padded-row-bytes, multiply(simd-align-up(scene.width, 4), 3)
+  firm max-batch-rows, divide(15360, padded-row-bytes)
+
+  flex batch-rows, max-batch-rows
+
+  case is-below(batch-rows, 1)
+    save batch-rows, 1
+
+  case is-above(batch-rows, 16)
+    save batch-rows, 16
+
+  case is-above(batch-rows, scene.height)
+    save batch-rows, scene.height
+
+  firm batch-bytes, multiply(batch-rows, row-bytes)
+  firm frame-bytes, align-stack-16(add(add(48, batch-bytes), 32))
+  firm sys-write, macos-bsd-syscall-number(make write)
+  firm sys-exit, macos-bsd-syscall-number(make exit)
+  firm wave-count, scene.waves.length
+
+  flex out, like list, like a64-inst
+    make list
+
+  # ---- Entry `_main` ----
+  emit-neon-sub-sp(out, frame-bytes)
+
+  # `x19` = batch scanline buffer base (`sp + 48`, 16-byte aligned).
+  # `[sp + 0 .. sp + 47]` holds 3x 128-bit quantized RGB output regs.
+  out.push
+    make add-imm
+      bind destination, reg-x(19)
+      bind source, reg-sp()
+      bind immediate, 48
+      bind shift-12, false
+
+  # Anchor 16-byte-aligned NEON constant pool in `x20`.
+  out.push make label, bind name, 'L_neon_adr_const'
+
+  out.push
+    make adr
+      bind destination, reg-x(20)
+      bind target, 'L_neon_const_pool'
+
+  # Write P6 PPM header directly from `__cstring`.
+  out.push make label, bind name, 'L_neon_adr_header'
+
+  out.push
+    make adr
+      bind destination, reg-x(1)
+      bind target, 'L_neon_ppm_header'
+
+  push-neon-list(out, materialize-imm-number(reg-x(2), header-length))
+
+  out.push make bl, bind target, 'L_neon_write_all'
+
+  # Pin permanent 4-wide NEON constants in `v26..v29`:
+  #   `v26` = `0.0`, `v27` = `1.0`, `v28` = `0x7FFFFFFF`, `v29` = `12582912.0`.
+  neon-ldr-q(out, 0, reg-x(20), neon-off-base-consts)
+  neon-dup(out, 26, 0, 0)
+  neon-dup(out, 27, 0, 1)
+  neon-ldr-q(out, 28, reg-x(20), neon-off-abs-mask)
+  neon-ldr-q(out, 0, reg-x(20), neon-off-sin-pack)
+  neon-dup(out, 29, 0, 3)
+
+  # Loop invariants: `x21 = width`, `x22 = height`, `x26 = row_bytes`,
+  # `x28 = batch_used`, `x15 = batch_bytes`.
+  push-neon-list(out, materialize-imm-number(reg-x(21), scene.width))
+  push-neon-list(out, materialize-imm-number(reg-x(22), scene.height))
+  push-neon-list(out, materialize-imm-number(reg-x(26), row-bytes))
+  push-neon-list(out, materialize-imm-number(reg-x(15), batch-bytes))
+
+  out.push
+    make movz
+      bind destination, reg-x(23)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push
+    make movz
+      bind destination, reg-x(28)
+      bind immediate, 0
+      bind shift, 0
+
+  # ---- Outer scanline loop (`row = 0 .. height - 1`) ----
+  out.push make label, bind name, 'L_neon_row_loop'
+
+  out.push
+    make cmp-reg
+      bind left, reg-x(23)
+      bind right, reg-x(22)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make b-cond
+      bind condition, make ge
+      bind target, 'L_neon_done_all'
+
+  # Compute row-invariant `screen_v` once per scanline and splat into
+  # `v30`; hoist `screen_v^2 + 1.0` into `v31`.
+  out.push
+    make scvtf
+      bind destination, reg-s(0)
+      bind source, reg-w(23)
+
+  neon-ldr-q(out, 1, reg-x(20), neon-off-base-consts)
+  neon-ldr-q(out, 2, reg-x(20), neon-off-ray-pack)
+  neon-dup(out, 3, 1, 2)
+
+  out.push
+    make fadd
+      bind destination, reg-s(0)
+      bind left, reg-s(0)
+      bind right, reg-s(3)
+
+  neon-dup(out, 3, 2, 1)
+
+  out.push
+    make fmul
+      bind destination, reg-s(0)
+      bind left, reg-s(0)
+      bind right, reg-s(3)
+
+  neon-dup(out, 3, 2, 3)
+
+  out.push
+    make fsub
+      bind destination, reg-s(0)
+      bind left, reg-s(3)
+      bind right, reg-s(0)
+
+  neon-dup(out, 30, 0, 0)
+  neon-mov(out, 31, 27)
+  neon-fmla(out, 31, 30, 30)
+
+  # Reset column vector `v19 = [0.5, 1.5, 2.5, 3.5]`, `x24 = 0`,
+  # and scanline write pointer `x25 = x19 + x28`.
+  neon-ldr-q(out, 19, reg-x(20), neon-off-lanes)
+
+  out.push
+    make movz
+      bind destination, reg-x(24)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push
+    make add-reg
+      bind destination, reg-x(25)
+      bind left, reg-x(19)
+      bind right, reg-x(28)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  # Since `inv_len > 0`, `ray_y >= 0` holds iff `screen_v >= 0` across
+  # all 4 SIMD lanes on the entire scanline: branch ONCE per row!
+  out.push make fcmp-zero, bind source, reg-s(0)
+
+  out.push
+    make b-cond
+      bind condition, make lt
+      bind target, 'L_neon_sea_row'
+
+  # ---- 4-Wide NEON Sky Scanline (zero memory loads in inner loop) ----
+  neon-ldr-q(out, 11, reg-x(20), neon-off-sky-a)
+  neon-ldr-q(out, 12, reg-x(20), neon-off-sky-b)
+  neon-ldr-q(out, 13, reg-x(20), neon-off-sun-pack)
+  neon-ldr-q(out, 14, reg-x(20), neon-off-halo-pack)
+  neon-ldr-q(out, 15, reg-x(20), neon-off-ray-pack)
+  neon-ldr-q(out, 16, reg-x(20), neon-off-base-consts)
+
+  out.push make label, bind name, 'L_neon_sky_col_loop'
+
+  out.push
+    make cmp-reg
+      bind left, reg-x(24)
+      bind right, reg-x(21)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make b-cond
+      bind condition, make ge
+      bind target, 'L_neon_row_done'
+
+  emit-neon-ray-setup(out, 15, 16)
+
+  # `sky_t = clamp(ray_y * 2.4, 0, 1)` -> `v4`.
+  neon-dup(out, 0, 12, 2)
+  neon-fmul(out, 4, 9, 0)
+  neon-fmax(out, 4, 4, 26)
+  neon-fmin(out, 4, 4, 27)
+
+  # Base Rayleigh gradient `(v23, v24, v25)`.
+  neon-dup(out, 23, 11, 0)
+  neon-dup(out, 0, 11, 1)
+  neon-fmla(out, 23, 0, 4)
+  neon-dup(out, 24, 11, 2)
+  neon-dup(out, 0, 11, 3)
+  neon-fmla(out, 24, 0, 4)
+  neon-dup(out, 25, 12, 0)
+  neon-dup(out, 0, 12, 1)
+  neon-fmla(out, 25, 0, 4)
+
+  # Sun alignment `dot = max(ray . sun, 0)` -> `v5`, Mie halo `v6`, disc `v5`.
+  neon-dup(out, 0, 13, 0)
+  neon-fmul(out, 5, 8, 0)
+  neon-dup(out, 0, 13, 1)
+  neon-fmla(out, 5, 9, 0)
+  neon-dup(out, 0, 13, 2)
+  neon-fmla(out, 5, 10, 0)
+  neon-fmax(out, 5, 5, 26)
+  neon-fmul(out, 5, 5, 5)
+  neon-fmul(out, 5, 5, 5)
+  neon-fmul(out, 5, 5, 5)
+  neon-dup(out, 0, 12, 3)
+  neon-fmul(out, 6, 5, 0)
+  neon-fmul(out, 5, 5, 5)
+  neon-fmul(out, 5, 5, 5)
+  neon-fmul(out, 5, 5, 5)
+
+  # Add Mie halo + solar disc into `(v23, v24, v25)`.
+  neon-fadd(out, 23, 23, 6)
+  neon-dup(out, 0, 13, 3)
+  neon-fmla(out, 23, 5, 0)
+  neon-dup(out, 0, 14, 0)
+  neon-fmla(out, 24, 6, 0)
+  neon-dup(out, 0, 14, 1)
+  neon-fmla(out, 24, 5, 0)
+  neon-dup(out, 0, 14, 2)
+  neon-fmla(out, 25, 6, 0)
+  neon-dup(out, 0, 14, 3)
+  neon-fmla(out, 25, 5, 0)
+
+  out.push make bl, bind target, 'L_neon_write_4px'
+
+  out.push
+    make add-imm
+      bind destination, reg-x(24)
+      bind source, reg-x(24)
+      bind immediate, 4
+      bind shift-12, false
+
+  out.push make b, bind target, 'L_neon_sky_col_loop'
+
+  # ---- 4-Wide NEON Ocean Surface Scanline (`screen_v < 0`) ----
+  out.push make label, bind name, 'L_neon_sea_row'
+
+  out.push make label, bind name, 'L_neon_sea_col_loop'
+
+  out.push
+    make cmp-reg
+      bind left, reg-x(24)
+      bind right, reg-x(21)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make b-cond
+      bind condition, make ge
+      bind target, 'L_neon_row_done'
+
+  neon-ldr-q(out, 0, reg-x(20), neon-off-ray-pack)
+  neon-ldr-q(out, 1, reg-x(20), neon-off-base-consts)
+  emit-neon-ray-setup(out, 0, 1)
+
+  # Plane intersection `dist = clamp(-cam_y / ray_y, 0.5, 180.0)` -> `v11`.
+  neon-ldr-q(out, 0, reg-x(20), neon-off-dist-fog)
+  neon-dup(out, 2, 0, 0)
+  neon-fdiv(out, 11, 2, 9)
+  neon-dup(out, 2, 1, 2)
+  neon-fmax(out, 11, 11, 2)
+  neon-dup(out, 2, 0, 1)
+  neon-fmin(out, 11, 11, 2)
+
+  # World horizontal plane `(v12 = wx, v13 = wz)` + zero wave accumulators
+  # `(v14 = height, v15 = slope_x, v16 = slope_z, v17 = foam)`.
+  neon-fmul(out, 12, 8, 11)
+  neon-fmul(out, 13, 10, 11)
+  neon-mov(out, 14, 26)
+  neon-mov(out, 15, 26)
+  neon-mov(out, 16, 26)
+  neon-mov(out, 17, 26)
+
+  out.push
+    make add-imm
+      bind destination, reg-x(10)
+      bind source, reg-x(20)
+      bind immediate, neon-off-waves-base
+      bind shift-12, false
+
+  out.push
+    make movz
+      bind destination, reg-x(27)
+      bind immediate, wave-count
+      bind shift, 0
+
+  # 4-octave branchless 4-wide NEON Gerstner wave sum + slopes + foam.
+  out.push make label, bind name, 'L_neon_wave_loop'
+
+  neon-ldr-q(out, 4, reg-x(10), 0)
+  neon-ldr-q(out, 5, reg-x(10), 16)
+  neon-dup(out, 20, 4, 0)
+  neon-dup(out, 21, 4, 1)
+  neon-dup(out, 6, 4, 2)
+  neon-dup(out, 22, 4, 3)
+  neon-dup(out, 7, 5, 0)
+  neon-dup(out, 23, 5, 1)
+  neon-fmul(out, 18, 20, 12)
+  neon-fmla(out, 18, 21, 13)
+  neon-fmul(out, 18, 18, 6)
+  neon-fsub(out, 18, 18, 7)
+  neon-mov(out, 0, 18)
+
+  out.push make bl, bind target, 'L_neon_sin_turns'
+
+  neon-fmla(out, 14, 22, 0)
+  neon-dup(out, 4, 5, 2)
+  neon-fsub(out, 4, 0, 4)
+  neon-fmax(out, 4, 4, 26)
+  neon-fmla(out, 17, 4, 23)
+  neon-dup(out, 4, 5, 3)
+  neon-fadd(out, 0, 18, 4)
+
+  out.push make bl, bind target, 'L_neon_sin_turns'
+
+  neon-fmul(out, 4, 23, 0)
+  neon-fmla(out, 15, 4, 20)
+  neon-fmla(out, 16, 4, 21)
+
+  out.push
+    make add-imm
+      bind destination, reg-x(10)
+      bind source, reg-x(10)
+      bind immediate, 32
+      bind shift-12, false
+
+  out.push
+    make subs-imm
+      bind destination, reg-x(27)
+      bind source, reg-x(27)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push
+    make b-cond
+      bind condition, make ne
+      bind target, 'L_neon_wave_loop'
+
+  # Distance attenuation `v22 = 1 / (1 + dist * 0.018)` and unit surface
+  # normal `(v18 = nx, v20 = ny, v21 = nz)`.
+  neon-ldr-q(out, 0, reg-x(20), neon-off-misc-pack)
+  neon-dup(out, 1, 0, 0)
+  neon-mov(out, 2, 27)
+  neon-fmla(out, 2, 11, 1)
+  neon-fdiv(out, 22, 27, 2)
+  neon-fmul(out, 4, 15, 22)
+  neon-fsub(out, 4, 26, 4)
+  neon-fmul(out, 5, 16, 22)
+  neon-fsub(out, 5, 26, 5)
+  neon-mov(out, 7, 27)
+  neon-fmla(out, 7, 4, 4)
+  neon-fmla(out, 7, 5, 5)
+  neon-fsqrt(out, 7, 7)
+  neon-fdiv(out, 20, 27, 7)
+  neon-fmul(out, 18, 4, 20)
+  neon-fmul(out, 21, 5, 20)
+
+  # `ndotv = clamp(-(N . ray), 0, 1)` -> `v12`.
+  neon-fmul(out, 12, 18, 8)
+  neon-fmla(out, 12, 20, 9)
+  neon-fmla(out, 12, 21, 10)
+  neon-fsub(out, 12, 26, 12)
+  neon-fmax(out, 12, 12, 26)
+  neon-fmin(out, 12, 12, 27)
+
+  # Schlick Fresnel `v13 = 0.02 + 0.98 * (1 - ndotv)^5`.
+  neon-fsub(out, 4, 27, 12)
+  neon-fmul(out, 5, 4, 4)
+  neon-fmul(out, 5, 5, 5)
+  neon-fmul(out, 5, 5, 4)
+  neon-dup(out, 13, 0, 1)
+  neon-dup(out, 1, 0, 2)
+  neon-fmla(out, 13, 5, 1)
+
+  # Reflection vector `(v5 = rx_ref, v6 = ry_ref, v7 = rz_ref)`.
+  neon-fadd(out, 4, 12, 12)
+  neon-mov(out, 5, 8)
+  neon-fmla(out, 5, 4, 18)
+  neon-mov(out, 6, 9)
+  neon-fmla(out, 6, 4, 20)
+  neon-dup(out, 1, 0, 1)
+  neon-fmax(out, 6, 6, 1)
+  neon-fmin(out, 6, 6, 27)
+  neon-mov(out, 7, 10)
+  neon-fmla(out, 7, 4, 21)
+
+  # Sun specular glint `v16 = max(R . sun, 0)^32 * 1.45`.
+  neon-ldr-q(out, 0, reg-x(20), neon-off-sun-pack)
+  neon-dup(out, 1, 0, 0)
+  neon-fmul(out, 16, 5, 1)
+  neon-dup(out, 1, 0, 1)
+  neon-fmla(out, 16, 6, 1)
+  neon-dup(out, 1, 0, 2)
+  neon-fmla(out, 16, 7, 1)
+  neon-fmax(out, 16, 16, 26)
+  neon-fmul(out, 16, 16, 16)
+  neon-fmul(out, 16, 16, 16)
+  neon-fmul(out, 16, 16, 16)
+  neon-fmul(out, 16, 16, 16)
+  neon-fmul(out, 16, 16, 16)
+  neon-ldr-q(out, 2, reg-x(20), neon-off-spec-pack)
+  neon-dup(out, 1, 2, 0)
+  neon-fmul(out, 16, 16, 1)
+
+  # Reflected sky RGB -> `(v18 = ref_r, v20 = ref_g, v21 = ref_b)`.
+  neon-ldr-q(out, 0, reg-x(20), neon-off-sky-a)
+  neon-ldr-q(out, 1, reg-x(20), neon-off-sky-b)
+  neon-dup(out, 3, 1, 2)
+  neon-fmul(out, 6, 6, 3)
+  neon-fmax(out, 6, 6, 26)
+  neon-fmin(out, 6, 6, 27)
+  neon-dup(out, 18, 0, 0)
+  neon-dup(out, 3, 0, 1)
+  neon-fmla(out, 18, 3, 6)
+  neon-dup(out, 20, 0, 2)
+  neon-dup(out, 3, 0, 3)
+  neon-fmla(out, 20, 3, 6)
+  neon-dup(out, 21, 1, 0)
+  neon-dup(out, 3, 1, 1)
+  neon-fmla(out, 21, 3, 6)
+
+  # Deep water body + subsurface scatter -> `(v23, v24, v25)`.
+  neon-ldr-q(out, 3, reg-x(20), neon-off-sea-a)
+  neon-ldr-q(out, 4, reg-x(20), neon-off-sea-b)
+  neon-dup(out, 5, 4, 2)
+  neon-fadd(out, 6, 14, 5)
+  neon-dup(out, 5, 4, 3)
+  neon-fmul(out, 6, 6, 5)
+  neon-fmax(out, 6, 6, 26)
+  neon-fmin(out, 6, 6, 27)
+  neon-dup(out, 23, 3, 0)
+  neon-dup(out, 5, 3, 1)
+  neon-fmla(out, 23, 6, 5)
+  neon-dup(out, 24, 3, 2)
+  neon-dup(out, 5, 3, 3)
+  neon-fmla(out, 24, 6, 5)
+  neon-dup(out, 25, 4, 0)
+  neon-dup(out, 5, 4, 1)
+  neon-fmla(out, 25, 6, 5)
+
+  # Fresnel blend + sun specular glint (`v2` still holds `spec_pack`).
+  neon-fsub(out, 4, 18, 23)
+  neon-fmla(out, 23, 4, 13)
+  neon-fsub(out, 4, 20, 24)
+  neon-fmla(out, 24, 4, 13)
+  neon-fsub(out, 4, 21, 25)
+  neon-fmla(out, 25, 4, 13)
+  neon-fadd(out, 23, 23, 16)
+  neon-dup(out, 4, 2, 1)
+  neon-fmla(out, 24, 16, 4)
+  neon-dup(out, 4, 2, 2)
+  neon-fmla(out, 25, 16, 4)
+
+  # Whitecap crest foam blend (`v2` = `spec_pack`, `v3` = `foam_pack`).
+  neon-ldr-q(out, 3, reg-x(20), neon-off-foam-pack)
+  neon-dup(out, 4, 2, 3)
+  neon-fsub(out, 6, 17, 4)
+  neon-dup(out, 4, 3, 0)
+  neon-fmul(out, 6, 6, 4)
+  neon-fmax(out, 6, 6, 26)
+  neon-dup(out, 4, 3, 1)
+  neon-fmin(out, 6, 6, 4)
+  neon-fmul(out, 6, 6, 22)
+  neon-dup(out, 4, 2, 1)
+  neon-fsub(out, 4, 4, 23)
+  neon-fmla(out, 23, 4, 6)
+  neon-dup(out, 4, 3, 2)
+  neon-fsub(out, 4, 4, 24)
+  neon-fmla(out, 24, 4, 6)
+  neon-dup(out, 4, 3, 3)
+  neon-fsub(out, 4, 4, 25)
+  neon-fmla(out, 25, 4, 6)
+
+  # Atmospheric horizon haze (`v0` = `sky_a`, `v1` = `sky_b`).
+  neon-ldr-q(out, 2, reg-x(20), neon-off-dist-fog)
+  neon-dup(out, 4, 2, 2)
+  neon-fmul(out, 6, 11, 4)
+  neon-fmax(out, 6, 6, 26)
+  neon-dup(out, 4, 2, 3)
+  neon-fmin(out, 6, 6, 4)
+  neon-dup(out, 4, 0, 0)
+  neon-fsub(out, 4, 4, 23)
+  neon-fmla(out, 23, 4, 6)
+  neon-dup(out, 4, 0, 2)
+  neon-fsub(out, 4, 4, 24)
+  neon-fmla(out, 24, 4, 6)
+  neon-dup(out, 4, 1, 0)
+  neon-fsub(out, 4, 4, 25)
+  neon-fmla(out, 25, 4, 6)
+
+  out.push make bl, bind target, 'L_neon_write_4px'
+
+  out.push
+    make add-imm
+      bind destination, reg-x(24)
+      bind source, reg-x(24)
+      bind immediate, 4
+      bind shift-12, false
+
+  out.push make b, bind target, 'L_neon_sea_col_loop'
+
+  # ---- Row completion & batched scanline flush ----
+  out.push make label, bind name, 'L_neon_row_done'
+
+  out.push
+    make add-reg
+      bind destination, reg-x(28)
+      bind left, reg-x(28)
+      bind right, reg-x(26)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make cmp-reg
+      bind left, reg-x(28)
+      bind right, reg-x(15)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make b-cond
+      bind condition, make lt
+      bind target, 'L_neon_next_row'
+
+  out.push
+    make mov
+      bind destination, reg-x(1)
+      bind source, reg-x(19)
+
+  out.push
+    make mov
+      bind destination, reg-x(2)
+      bind source, reg-x(28)
+
+  out.push make bl, bind target, 'L_neon_write_all'
+
+  out.push
+    make movz
+      bind destination, reg-x(28)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push make label, bind name, 'L_neon_next_row'
+
+  out.push
+    make add-imm
+      bind destination, reg-x(23)
+      bind source, reg-x(23)
+      bind immediate, 1
+      bind shift-12, false
+
+  out.push make b, bind target, 'L_neon_row_loop'
+
+  # ---- Flush remaining buffered rows & clean Darwin `SYS_exit(0)` ----
+  out.push make label, bind name, 'L_neon_done_all'
+
+  out.push
+    make cbz
+      bind source, reg-x(28)
+      bind target, 'L_neon_exit_now'
+
+  out.push
+    make mov
+      bind destination, reg-x(1)
+      bind source, reg-x(19)
+
+  out.push
+    make mov
+      bind destination, reg-x(2)
+      bind source, reg-x(28)
+
+  out.push make bl, bind target, 'L_neon_write_all'
+
+  out.push make label, bind name, 'L_neon_exit_now'
+
+  out.push
+    make movz
+      bind destination, reg-x(0)
+      bind immediate, 0
+      bind shift, 0
+
+  out.push
+    make movz
+      bind destination, reg-x(16)
+      bind immediate, sys-exit
+      bind shift, 0
+
+  out.push make svc, bind immediate, 128
+
+  # ---- Leaf helper: `L_neon_write_4px` ----
+  # Quantizes 4-wide `(v23=R, v24=G, v25=B)` into RGB8, packs 12 bytes
+  # into 3 aligned `str w` writes at `[x25 + 0..8]`, advances `x25 += 12`
+  # and `v19 += [4.0, 4.0, 4.0, 4.0]`. Preserves `v11..v16` for Sky loop.
+  out.push make label, bind name, 'L_neon_write_4px'
+
+  neon-ldr-q(out, 0, reg-x(20), neon-off-misc-pack)
+  neon-dup(out, 0, 0, 3)
+  neon-fmax(out, 23, 23, 26)
+  neon-fmin(out, 23, 23, 27)
+  neon-fmul(out, 23, 23, 0)
+  neon-fcvtzs(out, 23, 23)
+  neon-fmax(out, 24, 24, 26)
+  neon-fmin(out, 24, 24, 27)
+  neon-fmul(out, 24, 24, 0)
+  neon-fcvtzs(out, 24, 24)
+  neon-fmax(out, 25, 25, 26)
+  neon-fmin(out, 25, 25, 27)
+  neon-fmul(out, 25, 25, 0)
+  neon-fcvtzs(out, 25, 25)
+  neon-str-q(out, 23, reg-sp(), 0)
+  neon-str-q(out, 24, reg-sp(), 16)
+  neon-str-q(out, 25, reg-sp(), 32)
+
+  # Load 64-bit pairs: `(x0={r0,r1}, x1={r2,r3})`, `(x2={g0,g1}, x3={g2,g3})`,
+  # `(x4={b0,b1}, x5={b2,b3})`.
+  out.push
+    make ldp
+      bind first, reg-x(0)
+      bind second, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 0
+      bind mode, make index-offset
+
+  out.push
+    make ldp
+      bind first, reg-x(2)
+      bind second, reg-x(3)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make index-offset
+
+  out.push
+    make ldp
+      bind first, reg-x(4)
+      bind second, reg-x(5)
+      bind base, reg-sp()
+      bind offset, 32
+      bind mode, make index-offset
+
+  # Word 0: `[r0, g0, b0, r1]` -> `[x25 + 0]`
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(0)
+      bind right, reg-w(2)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 8
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(6)
+      bind right, reg-w(4)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 16
+
+  out.push
+    make lsr-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(0)
+      bind amount, 32
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(6)
+      bind right, reg-w(7)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 24
+
+  out.push
+    make str-imm
+      bind source, reg-w(6)
+      bind base, reg-x(25)
+      bind offset, 0
+      bind width, make width-32
+
+  # Word 1: `[g1, b1, r2, g2]` -> `[x25 + 4]`
+  out.push
+    make lsr-imm
+      bind destination, reg-x(6)
+      bind source, reg-x(2)
+      bind amount, 32
+
+  out.push
+    make lsr-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(4)
+      bind amount, 32
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(6)
+      bind right, reg-w(7)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 8
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(6)
+      bind right, reg-w(1)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 16
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(6)
+      bind right, reg-w(3)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 24
+
+  out.push
+    make str-imm
+      bind source, reg-w(6)
+      bind base, reg-x(25)
+      bind offset, 4
+      bind width, make width-32
+
+  # Word 2: `[b2, r3, g3, b3]` -> `[x25 + 8]`
+  out.push
+    make lsr-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(1)
+      bind amount, 32
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(5)
+      bind right, reg-w(7)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 8
+
+  out.push
+    make lsr-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(3)
+      bind amount, 32
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(6)
+      bind right, reg-w(7)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 16
+
+  out.push
+    make lsr-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(5)
+      bind amount, 32
+
+  out.push
+    make orr-reg
+      bind destination, reg-w(6)
+      bind left, reg-w(6)
+      bind right, reg-w(7)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 24
+
+  out.push
+    make str-imm
+      bind source, reg-w(6)
+      bind base, reg-x(25)
+      bind offset, 8
+      bind width, make width-32
+
+  out.push
+    make add-imm
+      bind destination, reg-x(25)
+      bind source, reg-x(25)
+      bind immediate, 12
+      bind shift-12, false
+
+  # Advance 4-lane column vector `v19 += [4.0, 4.0, 4.0, 4.0]`.
+  neon-ldr-q(out, 0, reg-x(20), neon-off-base-consts)
+  neon-dup(out, 0, 0, 3)
+  neon-fadd(out, 19, 19, 0)
+
+  out.push make ret, bind target, reg-x(30)
+
+  # ---- Leaf helper: `L_neon_sin_turns(v0) -> v0` ----
+  # Branchless 4-wide periodic sine `sin(2 * pi * u)` using IEEE-754
+  # magic rounding (`v29 = 12582912.0`). Clobbers only `v0..v3`.
+  out.push make label, bind name, 'L_neon_sin_turns'
+
+  neon-ldr-q(out, 3, reg-x(20), neon-off-sin-pack)
+  neon-fadd(out, 1, 0, 29)
+  neon-fsub(out, 1, 1, 29)
+  neon-fsub(out, 0, 0, 1)
+  neon-fadd(out, 0, 0, 0)
+  neon-and(out, 1, 0, 28)
+  neon-fsub(out, 1, 27, 1)
+  neon-dup(out, 2, 3, 0)
+  neon-fmul(out, 0, 0, 2)
+  neon-fmul(out, 0, 0, 1)
+  neon-and(out, 1, 0, 28)
+  neon-dup(out, 2, 3, 2)
+  neon-dup(out, 3, 3, 1)
+  neon-fmla(out, 2, 1, 3)
+  neon-fmul(out, 0, 0, 2)
+
+  out.push make ret, bind target, reg-x(30)
+
+  # ---- Leaf helper: `L_neon_write_all(x1 = ptr, x2 = len)` ----
+  out.push make label, bind name, 'L_neon_write_all'
+
+  out.push make label, bind name, 'L_neon_write_loop'
+
+  out.push
+    make cbz
+      bind source, reg-x(2)
+      bind target, 'L_neon_write_done'
+
+  out.push
+    make movz
+      bind destination, reg-x(0)
+      bind immediate, 1
+      bind shift, 0
+
+  out.push
+    make movz
+      bind destination, reg-x(16)
+      bind immediate, sys-write
+      bind shift, 0
+
+  out.push make svc, bind immediate, 128
+
+  out.push
+    make cmp-imm
+      bind source, reg-x(0)
+      bind immediate, 0
+      bind shift-12, false
+
+  out.push
+    make b-cond
+      bind condition, make le
+      bind target, 'L_neon_write_done'
+
+  out.push
+    make add-reg
+      bind destination, reg-x(1)
+      bind left, reg-x(1)
+      bind right, reg-x(0)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  out.push
+    make sub-reg
+      bind destination, reg-x(2)
+      bind left, reg-x(2)
+      bind right, reg-x(0)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  out.push make b, bind target, 'L_neon_write_loop'
+
+  out.push make label, bind name, 'L_neon_write_done'
+
+  out.push make ret, bind target, reg-x(30)
+
+  back out
+
+# Emit a standalone, pure-Term SHA-256 signed Apple Silicon 4-wide ARM64
+# NEON Mach-O binary (`< 20 KB`) that renders `scene` live to `stdout`
+# as a binary `P6` PPM ocean image and exits `0`.
+task emit-ocean-arm64-neon-macho
+  take scene, like ocean-scene
+  like ocean-simd-macho-artifact
+
+  firm header-text, 'P6\n{scene.width} {scene.height}\n255\n'
+  firm header-bytes, from-text(header-text)
+  firm header-length, bytes-length(header-bytes)
+  firm cstring-bytes, from-text('{header-text}\u0000')
+  firm const-bytes, build-ocean-neon-const-pool(scene)
+  firm empty-bytes, from-text('')
+  firm raw-insts, build-ocean-neon-arm64-instructions(scene, header-length)
+  firm optimized, optimize-a64-peephole(raw-insts)
+
+  # Pad `.text` with `nop` to a 16-byte boundary so `__TEXT,__const` is
+  # guaranteed 16-byte aligned for all 128-bit NEON `ldr q` loads.
+  flex padded-insts, like list, like a64-inst
+    make list
+
+  flex real-count, 0
+
+  walk optimized
+    take inst
+
+    padded-insts.push(inst)
+
+    sift inst
+      case label
+        save real-count, real-count
+      miss
+        save real-count, add(real-count, 1)
+
+  firm rem, modulo(real-count, 4)
+
+  case is-above(rem, 0)
+    flex pad-needed, subtract(4, rem)
+
+    walk case, is-above(pad-needed, 0)
+      padded-insts.push(make nop)
+      save pad-needed, subtract(pad-needed, 1)
+
+  firm encoded, encode-a64-function(padded-insts)
+  firm adr-const-offset, encoded.label-offsets.get-or('L_neon_adr_const', 0)
+  firm adr-header-offset, encoded.label-offsets.get-or('L_neon_adr_header', 0)
+
+  flex symbols, like list, like macho-symbol
+    make list
+
+  symbols.push
+    make macho-symbol
+      bind name, 'L_neon_const_pool'
+      bind section, make const-data
+      bind offset, 0
+      bind is-external, false
+
+  symbols.push
+    make macho-symbol
+      bind name, 'L_neon_ppm_header'
+      bind section, make cstring
+      bind offset, 0
+      bind is-external, false
+
+  flex relocations, like list, like macho-relocation
+    make list
+
+  relocations.push
+    make macho-relocation
+      bind kind, make aarch64-adr-21
+      bind at-offset, adr-const-offset
+      bind target-symbol, 'L_neon_const_pool'
+      bind addend, 0
+
+  relocations.push
+    make macho-relocation
+      bind kind, make aarch64-adr-21
+      bind at-offset, adr-header-offset
+      bind target-symbol, 'L_neon_ppm_header'
+      bind addend, 0
+
+  flex imports, like list, like text
+    make list
+
+  firm emitted
+    emit-macho-executable
+      make macho-image-input
+        bind architecture, make aarch64
+        bind identifier, 'term-ocean-neon'
+        bind text-bytes, encoded.code
+        bind const-bytes, const-bytes
+        bind cstring-bytes, cstring-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, 0
+        bind entry-symbol-name, '_main'
+        bind symbols, symbols
+        bind relocations, relocations
+        bind libsystem-imports, imports
+
+  firm expected-ppm
+    add(header-length, multiply(multiply(scene.width, scene.height), 3))
+
+  back
+    make ocean-simd-macho-artifact
+      bind width, scene.width
+      bind height, scene.height
+      bind lanes, 4
+      bind ppm-header-length, header-length
+      bind expected-ppm-bytes, expected-ppm
+      bind instruction-count, divide(bytes-length(encoded.code), 4)
+      bind code-bytes, bytes-length(encoded.code)
+      bind const-bytes, bytes-length(const-bytes)
+      bind binary-bytes, bytes-length(emitted.binary)
+      bind emitted, emitted
+
+# ================================================================
+# 2. LINUX X86-64 8-WIDE AVX2+FMA (`ymm` `f32x8`) ELF64 EMITTER
+# ================================================================
+
+# Constant pool offsets anchored at `r15 = const_pool + 128` so every
+# scalar f32 constant (`0..212`) uses a compact 1-byte `disp8`.
+firm avx-pool-bias, 128
+
+firm avx-off-zero, 0
+
+firm avx-off-one, 4
+
+firm avx-off-two, 8
+
+firm avx-off-four, 12
+
+firm avx-off-half, 16
+
+firm avx-off-quarter, 20
+
+firm avx-off-sin-p, 24
+
+firm avx-off-sin-q, 28
+
+firm avx-off-aspect, 32
+
+firm avx-off-horizon, 36
+
+firm avx-off-neg-cam-y, 40
+
+firm avx-off-max-dist, 44
+
+firm avx-off-sky-scale, 48
+
+firm avx-off-sky-hr, 52
+
+firm avx-off-sky-dr, 56
+
+firm avx-off-sky-hg, 60
+
+firm avx-off-sky-dg, 64
+
+firm avx-off-sky-hb, 68
+
+firm avx-off-sky-db, 72
+
+firm avx-off-sun-x, 76
+
+firm avx-off-sun-y, 80
+
+firm avx-off-sun-z, 84
+
+firm avx-off-halo-w, 88
+
+firm avx-off-disc-r, 92
+
+firm avx-off-halo-g, 96
+
+firm avx-off-disc-g, 100
+
+firm avx-off-halo-b, 104
+
+firm avx-off-disc-b, 108
+
+firm avx-off-crest-th, 112
+
+firm avx-off-atten-k, 116
+
+firm avx-off-f0, 120
+
+firm avx-off-one-minus-f0, 124
+
+firm avx-off-sss-scale, 128
+
+firm avx-off-sea-r0, 132
+
+firm avx-off-sea-rs, 136
+
+firm avx-off-sea-g0, 140
+
+firm avx-off-sea-gs, 144
+
+firm avx-off-sea-b0, 148
+
+firm avx-off-sea-bs, 152
+
+firm avx-off-spec-k, 156
+
+firm avx-off-spec-g-foam-r, 160
+
+firm avx-off-spec-b, 164
+
+firm avx-off-foam-th, 168
+
+firm avx-off-foam-gain, 172
+
+firm avx-off-foam-max, 176
+
+firm avx-off-foam-g, 180
+
+firm avx-off-foam-b, 184
+
+firm avx-off-fog-k, 188
+
+firm avx-off-fog-max, 192
+
+firm avx-off-byte-scale, 196
+
+firm avx-off-inv-width, 200
+
+firm avx-off-inv-height, 204
+
+firm avx-off-magic-round, 208
+
+firm avx-off-eight, 212
+
+firm avx-off-waves-base, 224
+
+firm avx-off-lanes-8, 320
+
+firm avx-off-abs-mask-8, 352
+
+firm avx-off-ppm-header, 384
+
+# 32-byte `ymm` stack scratch slots relative to `rbp` (all `disp8`).
+firm avx-slot-screen-v, -128
+
+firm avx-slot-vy2-p1, -96
+
+firm avx-slot-col, -64
+
+firm avx-slot-ray-x, -32
+
+firm avx-slot-ray-y, 0
+
+firm avx-slot-ray-z, 32
+
+firm avx-slot-dist, 64
+
+firm avx-slot-atten, 96
+
+# Build the compact 384-byte AVX2 constant pool: 54 scalar f32 entries
+# (`vbroadcastss` with `disp8`), 4 Gerstner waves (96 bytes), 8-lane
+# column offsets (32 bytes), and 8-lane `abs_mask` (32 bytes).
+task build-ocean-avx2-const-pool, mark private
+  take scene, like ocean-scene
+  like bytes
+
+  firm sink, make-byte-sink()
+  firm inv-width, divide(1.0, to-decimal(scene.width))
+  firm inv-height, divide(1.0, to-decimal(scene.height))
+
+  write-u32-le(sink, float-to-f32-bits(0.0))
+  write-u32-le(sink, float-to-f32-bits(1.0))
+  write-u32-le(sink, float-to-f32-bits(2.0))
+  write-u32-le(sink, float-to-f32-bits(4.0))
+  write-u32-le(sink, float-to-f32-bits(0.5))
+  write-u32-le(sink, float-to-f32-bits(0.25))
+  write-u32-le(sink, float-to-f32-bits(0.225))
+  write-u32-le(sink, float-to-f32-bits(0.775))
+  write-u32-le(sink, float-to-f32-bits(1.6))
+  write-u32-le(sink, float-to-f32-bits(scene.horizon-ratio))
+  write-u32-le(sink, float-to-f32-bits(subtract(0.0, scene.camera-height)))
+  write-u32-le(sink, float-to-f32-bits(180.0))
+  write-u32-le(sink, float-to-f32-bits(2.4))
+  write-u32-le(sink, float-to-f32-bits(0.74))
+  write-u32-le(sink, float-to-f32-bits(-0.65))
+  write-u32-le(sink, float-to-f32-bits(0.84))
+  write-u32-le(sink, float-to-f32-bits(-0.58))
+  write-u32-le(sink, float-to-f32-bits(0.93))
+  write-u32-le(sink, float-to-f32-bits(-0.37))
+  write-u32-le(sink, float-to-f32-bits(scene.sun-x))
+  write-u32-le(sink, float-to-f32-bits(scene.sun-y))
+  write-u32-le(sink, float-to-f32-bits(scene.sun-z))
+  write-u32-le(sink, float-to-f32-bits(0.42))
+  write-u32-le(sink, float-to-f32-bits(1.2))
+  write-u32-le(sink, float-to-f32-bits(0.78))
+  write-u32-le(sink, float-to-f32-bits(1.05))
+  write-u32-le(sink, float-to-f32-bits(0.48))
+  write-u32-le(sink, float-to-f32-bits(0.72))
+  write-u32-le(sink, float-to-f32-bits(0.35))
+  write-u32-le(sink, float-to-f32-bits(0.018))
+  write-u32-le(sink, float-to-f32-bits(0.02))
+  write-u32-le(sink, float-to-f32-bits(0.98))
+  write-u32-le(sink, float-to-f32-bits(0.55))
+  write-u32-le(sink, float-to-f32-bits(0.015))
+  write-u32-le(sink, float-to-f32-bits(0.025))
+  write-u32-le(sink, float-to-f32-bits(0.095))
+  write-u32-le(sink, float-to-f32-bits(0.145))
+  write-u32-le(sink, float-to-f32-bits(0.165))
+  write-u32-le(sink, float-to-f32-bits(0.155))
+  write-u32-le(sink, float-to-f32-bits(1.45))
+  write-u32-le(sink, float-to-f32-bits(0.9))
+  write-u32-le(sink, float-to-f32-bits(0.68))
+  write-u32-le(sink, float-to-f32-bits(0.22))
+  write-u32-le(sink, float-to-f32-bits(2.6))
+  write-u32-le(sink, float-to-f32-bits(0.92))
+  write-u32-le(sink, float-to-f32-bits(0.94))
+  write-u32-le(sink, float-to-f32-bits(0.97))
+  write-u32-le(sink, float-to-f32-bits(0.0085))
+  write-u32-le(sink, float-to-f32-bits(0.85))
+  write-u32-le(sink, float-to-f32-bits(255.0))
+  write-u32-le(sink, float-to-f32-bits(inv-width))
+  write-u32-le(sink, float-to-f32-bits(inv-height))
+  write-u32-le(sink, float-to-f32-bits(ieee-magic-round-f32))
+  write-u32-le(sink, float-to-f32-bits(8.0))
+  write-u32-le(sink, 0)
+  write-u32-le(sink, 0)
+
+  # 224: 4 Gerstner waves * 24 bytes = 96 bytes (`224..319`)
+  walk scene.waves
+    take wave
+
+    firm freq-turns, divide(1.0, wave.wavelength)
+    firm amplitude, divide(multiply(wave.steepness, wave.wavelength), tau())
+    firm speed-turns, square-root(divide(scene.gravity, multiply(tau(), wave.wavelength)))
+    firm phase-shift, multiply(speed-turns, scene.time)
+
+    write-u32-le(sink, float-to-f32-bits(wave.direction-x))
+    write-u32-le(sink, float-to-f32-bits(wave.direction-z))
+    write-u32-le(sink, float-to-f32-bits(freq-turns))
+    write-u32-le(sink, float-to-f32-bits(amplitude))
+    write-u32-le(sink, float-to-f32-bits(phase-shift))
+    write-u32-le(sink, float-to-f32-bits(wave.steepness))
+
+  # 320: 8-lane column offsets `[0.5, 1.5, ..., 7.5]`
+  write-u32-le(sink, float-to-f32-bits(0.5))
+  write-u32-le(sink, float-to-f32-bits(1.5))
+  write-u32-le(sink, float-to-f32-bits(2.5))
+  write-u32-le(sink, float-to-f32-bits(3.5))
+  write-u32-le(sink, float-to-f32-bits(4.5))
+  write-u32-le(sink, float-to-f32-bits(5.5))
+  write-u32-le(sink, float-to-f32-bits(6.5))
+  write-u32-le(sink, float-to-f32-bits(7.5))
+
+  # 352: 8-lane `abs_mask` (`0x7FFFFFFF` x 8)
+  flex mask-index, 0
+
+  walk case, is-below(mask-index, 8)
+    write-u32-le(sink, ieee-abs-mask-bits)
+    save mask-index, add(mask-index, 1)
+
+  back finish-bytes(sink)
+
+# ---- Compact 256-bit VEX AVX2 + standard x86-64 stream encoder ----
+
+form avx2-op, mark hide
+  case std
+    link inst, like x64-inst
+  case label-mark
+    link name, like text
+  case jmp-sym
+    link target, like text
+  case jcc-sym
+    link condition, like x64-cond
+    link target, like text
+  case call-sym
+    link target, like text
+  case lea-const-pool
+    link destination, like x64-reg
+    link symbol, like text
+  case vbroadcastss-rm
+    link destination, like x64-reg
+    link base, like x64-reg
+    link displacement, like number
+  case vmovups-rr
+    link destination, like x64-reg
+    link source, like x64-reg
+  case vmovups-rm
+    link destination, like x64-reg
+    link base, like x64-reg
+    link displacement, like number
+  case vmovups-mr
+    link base, like x64-reg
+    link displacement, like number
+    link source, like x64-reg
+  case vsqrtps-rr
+    link destination, like x64-reg
+    link source, like x64-reg
+  case vmaxps-rrr
+    link destination, like x64-reg
+    link first, like x64-reg
+    link second, like x64-reg
+  case vminps-rrr
+    link destination, like x64-reg
+    link first, like x64-reg
+    link second, like x64-reg
+  case vandps-rrr
+    link destination, like x64-reg
+    link first, like x64-reg
+    link second, like x64-reg
+  case vxorps-rrr
+    link destination, like x64-reg
+    link first, like x64-reg
+    link second, like x64-reg
+  case vcvttps2dq-rr
+    link destination, like x64-reg
+    link source, like x64-reg
+  case vzeroupper
+
+form avx2-encoded-stream, mark hide
+  link code, like bytes
+  link const-reloc-offset, like number
+  link instruction-count, like number
+
+task avx-fits-i8, mark private
+  take value, like number
+  like boolean
+
+  back and(is-minimum(value, -128), is-maximum(value, 127))
+
+task avx-pack-modrm, mark private
+  take mode, like number
+  take reg-low, like number
+  take rm-low, like number
+  like number
+
+  firm mode-bits, shift-left(bitwise-and(mode, 3), 6)
+  firm reg-bits, shift-left(bitwise-and(reg-low, 7), 3)
+  firm rm-bits, bitwise-and(rm-low, 7)
+
+  back bitwise-or(mode-bits, bitwise-or(reg-bits, rm-bits))
+
+# Emit ModRM + optional SIB + disp8/disp32 for `[base + displacement]`.
+task emit-avx-base-disp-tail, mark private
+  take sink, like byte-sink
+  take reg-code, like number
+  take base, like x64-reg
+  take displacement, like number
+  like byte-sink
+
+  firm base-code, x64-reg-code(base)
+  firm base-low, bitwise-and(base-code, 7)
+  firm needs-sib, is-equal(base-low, 4)
+
+  flex mode, 2
+  flex disp-size, 4
+
+  fork
+    case and(is-equal(displacement, 0), is-unequal(base-low, 5))
+      save mode, 0
+      save disp-size, 0
+    case avx-fits-i8(displacement)
+      save mode, 1
+      save disp-size, 1
+    miss
+      save mode, 2
+      save disp-size, 4
+
+  write-u8(sink, avx-pack-modrm(mode, reg-code, base-low))
+
+  case needs-sib
+    write-u8(sink, 36)
+
+  fork
+    case is-equal(disp-size, 1)
+      write-u8(sink, bitwise-and(displacement, 255))
+    case is-equal(disp-size, 4)
+      write-u32-le(sink, bitwise-and(displacement, 4294967295))
+
+  back sink
+
+# Emit a 256-bit VEX `ymmD, ymmA, ymmB` 3-register instruction.
+task emit-vex-ymm-rrr, mark private
+  take sink, like byte-sink
+  take map-select, like number
+  take prefix-pp, like number
+  take opcode, like number
+  take dst, like x64-reg
+  take first, like x64-reg
+  take second, like x64-reg
+  like byte-sink
+
+  firm dst-code, x64-reg-code(dst)
+  firm first-code, x64-reg-code(first)
+  firm second-code, x64-reg-code(second)
+
+  emit-vex
+    bind sink, sink
+    bind map-select, map-select
+    bind prefix-pp, prefix-pp
+    bind wide, 0
+    bind vector-length, 1
+    bind rex-r, unsigned-shift-right(dst-code, 3)
+    bind rex-x, 0
+    bind rex-b, unsigned-shift-right(second-code, 3)
+    bind vvvv-code, first-code
+  write-u8(sink, opcode)
+  write-u8(sink, avx-pack-modrm(3, dst-code, second-code))
+
+  back sink
+
+# Emit a 256-bit VEX `ymmD, ymmS` 2-register instruction (`vvvv = 0`).
+task emit-vex-ymm-rr, mark private
+  take sink, like byte-sink
+  take map-select, like number
+  take prefix-pp, like number
+  take opcode, like number
+  take dst, like x64-reg
+  take src, like x64-reg
+  like byte-sink
+
+  firm dst-code, x64-reg-code(dst)
+  firm src-code, x64-reg-code(src)
+
+  emit-vex
+    bind sink, sink
+    bind map-select, map-select
+    bind prefix-pp, prefix-pp
+    bind wide, 0
+    bind vector-length, 1
+    bind rex-r, unsigned-shift-right(dst-code, 3)
+    bind rex-x, 0
+    bind rex-b, unsigned-shift-right(src-code, 3)
+    bind vvvv-code, 0
+  write-u8(sink, opcode)
+  write-u8(sink, avx-pack-modrm(3, dst-code, src-code))
+
+  back sink
+
+# Emit a 256-bit VEX memory load/store/broadcast with `[base + disp]`.
+task emit-vex-ymm-mem, mark private
+  take sink, like byte-sink
+  take map-select, like number
+  take prefix-pp, like number
+  take opcode, like number
+  take vec-reg, like x64-reg
+  take base, like x64-reg
+  take displacement, like number
+  like byte-sink
+
+  firm vec-code, x64-reg-code(vec-reg)
+  firm base-code, x64-reg-code(base)
+
+  emit-vex
+    bind sink, sink
+    bind map-select, map-select
+    bind prefix-pp, prefix-pp
+    bind wide, 0
+    bind vector-length, 1
+    bind rex-r, unsigned-shift-right(vec-code, 3)
+    bind rex-x, 0
+    bind rex-b, unsigned-shift-right(base-code, 3)
+    bind vvvv-code, 0
+  write-u8(sink, opcode)
+  emit-avx-base-disp-tail(sink, vec-code, base, displacement)
+
+  back sink
+
+# Emit one non-branch `avx2-op` into `sink`.
+task emit-avx2-nonbranch, mark private
+  take sink, like byte-sink
+  take op, like avx2-op
+  like byte-sink
+
+  sift op
+    case std
+      take inst
+      write-bytes(sink, encode-x64-inst(inst))
+      back sink
+
+    case lea-const-pool
+      take destination
+      take symbol
+      firm lea-inst
+        make lea
+          bind destination, destination
+          bind memory, mem-rip-symbol(symbol, 0)
+
+      write-bytes(sink, encode-x64-inst(lea-inst))
+      back sink
+
+    case vbroadcastss-rm
+      take destination
+      take base
+      take displacement
+      # VEX.256.66.0F38.W0 18 /r (`map=2, pp=1, op=24`)
+      back emit-vex-ymm-mem(sink, 2, 1, 24, destination, base, displacement)
+
+    case vmovups-rr
+      take destination
+      take source
+      # VEX.256.0F.WIG 10 /r (`map=1, pp=0, op=16`)
+      back emit-vex-ymm-rr(sink, 1, 0, 16, destination, source)
+
+    case vmovups-rm
+      take destination
+      take base
+      take displacement
+      # VEX.256.0F.WIG 10 /r (`map=1, pp=0, op=16`)
+      back emit-vex-ymm-mem(sink, 1, 0, 16, destination, base, displacement)
+
+    case vmovups-mr
+      take base
+      take displacement
+      take source
+      # VEX.256.0F.WIG 11 /r (`map=1, pp=0, op=17`)
+      back emit-vex-ymm-mem(sink, 1, 0, 17, source, base, displacement)
+
+    case vsqrtps-rr
+      take destination
+      take source
+      # VEX.256.0F.WIG 51 /r (`map=1, pp=0, op=81`)
+      back emit-vex-ymm-rr(sink, 1, 0, 81, destination, source)
+
+    case vmaxps-rrr
+      take destination
+      take first
+      take second
+      # VEX.256.0F.WIG 5F /r (`map=1, pp=0, op=95`)
+      back emit-vex-ymm-rrr(sink, 1, 0, 95, destination, first, second)
+
+    case vminps-rrr
+      take destination
+      take first
+      take second
+      # VEX.256.0F.WIG 5D /r (`map=1, pp=0, op=93`)
+      back emit-vex-ymm-rrr(sink, 1, 0, 93, destination, first, second)
+
+    case vandps-rrr
+      take destination
+      take first
+      take second
+      # VEX.256.0F.WIG 54 /r (`map=1, pp=0, op=84`)
+      back emit-vex-ymm-rrr(sink, 1, 0, 84, destination, first, second)
+
+    case vxorps-rrr
+      take destination
+      take first
+      take second
+      # VEX.256.0F.WIG 57 /r (`map=1, pp=0, op=87`)
+      back emit-vex-ymm-rrr(sink, 1, 0, 87, destination, first, second)
+
+    case vcvttps2dq-rr
+      take destination
+      take source
+      # VEX.256.F3.0F.WIG 5B /r (`map=1, pp=2, op=91`)
+      back emit-vex-ymm-rr(sink, 1, 2, 91, destination, source)
+
+    case vzeroupper
+      # VEX.128.0F.WIG 77 -> `C5 F8 77`
+      write-u8(sink, 197)
+      write-u8(sink, 248)
+      write-u8(sink, 119)
+      back sink
+
+    miss
+      back sink
+
+# Two-pass monotone branch-relaxing encoder for `avx2-op` streams.
+task encode-avx2-stream, mark private
+  take ops, like list, like avx2-op
+  like avx2-encoded-stream
+
+  firm total, ops.length
+
+  flex branch-long, like list, like boolean
+    make list
+  flex fixed-sizes, like list, like number
+    make list
+  flex real-inst-count, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm item, ops.get(index)
+
+    branch-long.push(false)
+
+    sift item
+      case label-mark
+        fixed-sizes.push(0)
+      case jmp-sym
+        save real-inst-count, add(real-inst-count, 1)
+        fixed-sizes.push(-1)
+      case jcc-sym
+        save real-inst-count, add(real-inst-count, 1)
+        fixed-sizes.push(-1)
+      case call-sym
+        save real-inst-count, add(real-inst-count, 1)
+        fixed-sizes.push(5)
+      miss
+        save real-inst-count, add(real-inst-count, 1)
+
+        firm probe, make-byte-sink()
+
+        emit-avx2-nonbranch(probe, item)
+        fixed-sizes.push(byte-sink-offset(probe))
+
+    save index, add(index, 1)
+
+  # Monotone branch relaxation (`rel8` -> `rel32`).
+  flex label-offsets
+    like hash
+      like text
+      like number
+    make hash
+  flex op-offsets, like list, like number
+    make list
+  flex changed, true
+  flex pass-count, 0
+
+  walk case, and(changed, is-below(pass-count, 16))
+    save changed, false
+    save label-offsets, make hash
+    save op-offsets, make list
+
+    flex cursor, 0
+    flex scan, 0
+
+    walk case, is-below(scan, total)
+      firm item, ops.get(scan)
+
+      op-offsets.push(cursor)
+
+      sift item
+        case label-mark
+          take name
+          label-offsets.set(name, cursor)
+        case jmp-sym
+          fork
+            case branch-long.get(scan)
+              save cursor, add(cursor, 5)
+            miss
+              save cursor, add(cursor, 2)
+        case jcc-sym
+          fork
+            case branch-long.get(scan)
+              save cursor, add(cursor, 6)
+            miss
+              save cursor, add(cursor, 2)
+        miss
+          save cursor, add(cursor, fixed-sizes.get(scan))
+
+      save scan, add(scan, 1)
+
+    flex check-idx, 0
+
+    walk case, is-below(check-idx, total)
+      case not(branch-long.get(check-idx))
+        firm item, ops.get(check-idx)
+        firm cur-off, op-offsets.get(check-idx)
+
+        sift item
+          case jmp-sym
+            take target
+            firm tgt, label-offsets.get-or(target, 0)
+            firm delta, subtract(tgt, add(cur-off, 2))
+
+            case not(avx-fits-i8(delta))
+              branch-long.set(check-idx, true)
+              save changed, true
+
+          case jcc-sym
+            take target
+            firm tgt, label-offsets.get-or(target, 0)
+            firm delta, subtract(tgt, add(cur-off, 2))
+
+            case not(avx-fits-i8(delta))
+              branch-long.set(check-idx, true)
+              save changed, true
+
+          miss
+            save changed, changed
+
+      save check-idx, add(check-idx, 1)
+
+    save pass-count, add(pass-count, 1)
+
+  # Final emission pass.
+  firm sink, make-byte-sink()
+
+  flex const-reloc-offset, 0
+  flex emit-idx, 0
+
+  walk case, is-below(emit-idx, total)
+    firm item, ops.get(emit-idx)
+    firm cur-off, byte-sink-offset(sink)
+
+    sift item
+      case label-mark
+        save const-reloc-offset, const-reloc-offset
+
+      case lea-const-pool
+        # `lea r15, [rip + disp32]` encodes 3 prefix/op/modrm bytes + 4-byte disp32.
+        save const-reloc-offset, add(cur-off, 3)
+        emit-avx2-nonbranch(sink, item)
+
+      case jmp-sym
+        take target
+        firm tgt, label-offsets.get-or(target, 0)
+
+        fork
+          case branch-long.get(emit-idx)
+            firm delta, subtract(tgt, add(cur-off, 5))
+
+            write-u8(sink, 233)
+            write-u32-le(sink, bitwise-and(delta, 4294967295))
+          miss
+            firm delta, subtract(tgt, add(cur-off, 2))
+
+            write-u8(sink, 235)
+            write-u8(sink, bitwise-and(delta, 255))
+
+      case jcc-sym
+        take condition
+        take target
+        firm tgt, label-offsets.get-or(target, 0)
+        firm cc, x64-cond-code(condition)
+
+        fork
+          case branch-long.get(emit-idx)
+            firm delta, subtract(tgt, add(cur-off, 6))
+
+            write-u8(sink, 15)
+            write-u8(sink, add(128, cc))
+            write-u32-le(sink, bitwise-and(delta, 4294967295))
+          miss
+            firm delta, subtract(tgt, add(cur-off, 2))
+
+            write-u8(sink, add(112, cc))
+            write-u8(sink, bitwise-and(delta, 255))
+
+      case call-sym
+        take target
+        firm tgt, label-offsets.get-or(target, 0)
+        firm delta, subtract(tgt, add(cur-off, 5))
+
+        write-u8(sink, 232)
+        write-u32-le(sink, bitwise-and(delta, 4294967295))
+
+      miss
+        emit-avx2-nonbranch(sink, item)
+
+    save emit-idx, add(emit-idx, 1)
+
+  back
+    make avx2-encoded-stream
+      bind code, finish-bytes(sink)
+      bind const-reloc-offset, const-reloc-offset
+      bind instruction-count, real-inst-count
+
+# ---- AVX2 helper builders ----
+
+task avx-pool-disp, mark private
+  take offset, like number
+  like number
+
+  back subtract(offset, avx-pool-bias)
+
+task avx-pool-mem, mark private
+  take offset, like number
+  like x64-mem
+
+  firm base-r15, make r15
+
+  back mem-base-disp(base-r15, avx-pool-disp(offset))
+
+task avx-slot-mem, mark private
+  take slot-offset, like number
+  like x64-mem
+
+  firm base-rbp, make rbp
+
+  back mem-base-disp(base-rbp, slot-offset)
+
+task avx-std, mark private
+  take out, like list, like avx2-op
+  take inst, like x64-inst
+  like number
+
+  out.push make std, bind inst, inst
+  back 0
+
+task avx-bcast-pool, mark private
+  take out, like list, like avx2-op
+  take dst, like x64-reg
+  take pool-offset, like number
+  like number
+
+  out.push
+    make vbroadcastss-rm
+      bind destination, dst
+      bind base, make r15
+      bind displacement, avx-pool-disp(pool-offset)
+
+  back 0
+
+task avx-bcast-base, mark private
+  take out, like list, like avx2-op
+  take dst, like x64-reg
+  take base, like x64-reg
+  take displacement, like number
+  like number
+
+  out.push
+    make vbroadcastss-rm
+      bind destination, dst
+      bind base, base
+      bind displacement, displacement
+
+  back 0
+
+task avx-load-slot, mark private
+  take out, like list, like avx2-op
+  take dst, like x64-reg
+  take slot-offset, like number
+  like number
+
+  out.push
+    make vmovups-rm
+      bind destination, dst
+      bind base, make rbp
+      bind displacement, slot-offset
+
+  back 0
+
+task avx-store-slot, mark private
+  take out, like list, like avx2-op
+  take slot-offset, like number
+  take src, like x64-reg
+  like number
+
+  out.push
+    make vmovups-mr
+      bind base, make rbp
+      bind displacement, slot-offset
+      bind source, src
+
+  back 0
+
+task avx-mov, mark private
+  take out, like list, like avx2-op
+  take dst, like x64-reg
+  take src, like x64-reg
+  like number
+
+  out.push
+    make vmovups-rr
+      bind destination, dst
+      bind source, src
+
+  back 0
+
+task avx-ps-rrr, mark private
+  take out, like list, like avx2-op
+  take op, like x64-vex-ps-op
+  take dst, like x64-reg
+  take first, like x64-reg
+  take second, like x64-reg
+  like number
+
+  avx-std
+    out
+    make vex-ps-rrr
+      bind operation, op
+      bind destination, dst
+      bind source-first, first
+      bind source-second, second
+
+  back 0
+
+task avx-ps-slot, mark private
+  take out, like list, like avx2-op
+  take op, like x64-vex-ps-op
+  take dst, like x64-reg
+  take first, like x64-reg
+  take slot-offset, like number
+  like number
+
+  avx-std
+    out
+    make vex-ps-rrm
+      bind operation, op
+      bind destination, dst
+      bind source-first, first
+      bind memory, avx-slot-mem(slot-offset)
+
+  back 0
+
+task avx-max, mark private
+  take out, like list, like avx2-op
+  take dst, like x64-reg
+  take first, like x64-reg
+  take second, like x64-reg
+  like number
+
+  out.push
+    make vmaxps-rrr
+      bind destination, dst
+      bind first, first
+      bind second, second
+
+  back 0
+
+task avx-min, mark private
+  take out, like list, like avx2-op
+  take dst, like x64-reg
+  take first, like x64-reg
+  take second, like x64-reg
+  like number
+
+  out.push
+    make vminps-rrr
+      bind destination, dst
+      bind first, first
+      bind second, second
+
+  back 0
+
+# Emit 8-wide AVX2+FMA view ray setup into `(ymm0=ray_x, ymm1=ray_y,
+# ymm3=ray_z)` and spill to `[rbp + slot_ray_{x,y,z}]`.
+task emit-avx2-ray-setup, mark private
+  take out, like list, like avx2-op
+  like number
+
+  firm y0, make ymm0
+  firm y1, make ymm1
+  firm y3, make ymm3
+  firm y14, make ymm14
+  firm op-mul, make op-vmulps
+  firm op-sub, make op-vsubps
+  firm op-div, make op-vdivps
+  firm op-fma, make op-vfmadd213ps
+
+  avx-load-slot(out, y0, avx-slot-col)
+  avx-bcast-pool(out, y1, avx-off-inv-width)
+  avx-ps-rrr(out, op-mul, y0, y0, y1)
+  avx-bcast-pool(out, y1, avx-off-half)
+  avx-ps-rrr(out, op-sub, y0, y0, y1)
+  avx-bcast-pool(out, y1, avx-off-aspect)
+  avx-ps-rrr(out, op-mul, y0, y0, y1)
+  avx-mov(out, y3, y0)
+  avx-ps-slot(out, op-fma, y3, y0, avx-slot-vy2-p1)
+
+  out.push
+    make vsqrtps-rr
+      bind destination, y3
+      bind source, y3
+
+  avx-ps-rrr(out, op-div, y3, y14, y3)
+  avx-ps-rrr(out, op-mul, y0, y0, y3)
+  avx-load-slot(out, y1, avx-slot-screen-v)
+  avx-ps-rrr(out, op-mul, y1, y1, y3)
+  avx-store-slot(out, avx-slot-ray-x, y0)
+  avx-store-slot(out, avx-slot-ray-y, y1)
+  avx-store-slot(out, avx-slot-ray-z, y3)
+
+  back 0
+
+# Build the complete 8-wide Linux x86-64 AVX2+FMA instruction stream
+# for `term-ocean-avx2` (used for both strict `W^X` ELF64 and Tiny
+# Static PIE ELF64).
+task build-ocean-avx2-ops, mark private
+  take scene, like ocean-scene
+  take header-length, like number
+  like list, like avx2-op
+
+  firm row-bytes, multiply(scene.width, 3)
+  firm padded-row-bytes, multiply(simd-align-up(scene.width, 8), 3)
+  firm scratch-offset, simd-align-up(add(padded-row-bytes, 16), 32)
+  firm frame-bytes, simd-align-up(add(scratch-offset, 256), 32)
+  firm sys-write
+    linux-syscall-number
+      bind architecture, make x86-64
+      bind operation, make write
+
+  firm sys-exit-group
+    linux-syscall-number
+      bind architecture, make x86-64
+      bind operation, make exit-group
+
+  firm wave-count, scene.waves.length
+  firm r-rbx, make rbx
+  firm r-rbp, make rbp
+  firm r-rcx, make rcx
+  firm r-r10, make r10
+  firm r-r14, make r14
+  firm r-r15, make r15
+  firm x0, make xmm0
+  firm x1, make xmm1
+  firm y0, make ymm0
+  firm y1, make ymm1
+  firm y2, make ymm2
+  firm y3, make ymm3
+  firm y4, make ymm4
+  firm y5, make ymm5
+  firm y6, make ymm6
+  firm y7, make ymm7
+  firm y8, make ymm8
+  firm y9, make ymm9
+  firm y10, make ymm10
+  firm y11, make ymm11
+  firm y12, make ymm12
+  firm y13, make ymm13
+  firm y14, make ymm14
+  firm y15, make ymm15
+  firm op-add, make op-vaddps
+  firm op-sub, make op-vsubps
+  firm op-mul, make op-vmulps
+  firm op-div, make op-vdivps
+  firm op-fma, make op-vfmadd213ps
+
+  flex out, like list, like avx2-op
+    make list
+
+  # ---- Entry `_start` ----
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-sub
+      bind width, make w64
+      bind destination, make rsp
+      bind immediate, frame-bytes
+
+  avx-std
+    out
+    make mov-rr
+      bind width, make w64
+      bind destination, r-rbx
+      bind source, make rsp
+
+  # Anchor `rbp` at `rbx + scratch_offset + 128` so all 8 YMM scratch
+  # slots (`-128..+96`) encode with 1-byte `disp8`.
+  avx-std
+    out
+    make lea
+      bind destination, r-rbp
+      bind memory, mem-base-disp(r-rbx, add(scratch-offset, 128))
+
+  # Anchor `r15` at `const_pool + 128` for compact `disp8` broadcasts.
+  out.push
+    make lea-const-pool
+      bind destination, r-r15
+      bind symbol, 'const_pool'
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, r-r15
+      bind immediate, avx-pool-bias
+
+  # Pin permanent 256-bit AVX2 constants:
+  # `ymm13 = 0.0`, `ymm14 = 1.0`, `ymm15 = abs_mask (0x7FFFFFFF x 8)`.
+  out.push
+    make vxorps-rrr
+      bind destination, y13
+      bind first, y13
+      bind second, y13
+
+  avx-bcast-pool(out, y14, avx-off-one)
+
+  out.push
+    make vmovups-rm
+      bind destination, y15
+      bind base, r-r15
+      bind displacement, avx-pool-disp(avx-off-abs-mask-8)
+
+  # Write P6 PPM header via direct Linux `SYS_write`.
+  avx-std
+    out
+    make lea
+      bind destination, make rsi
+      bind memory, avx-pool-mem(avx-off-ppm-header)
+
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, make rdx
+      bind immediate, header-length
+
+  out.push make call-sym, bind target, 'L_avx_write_all'
+
+  # Loop invariants: `r8 = width`, `r9 = height`, `r12 = 0 (row)`.
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, make r8
+      bind immediate, scene.width
+
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, make r9
+      bind immediate, scene.height
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-xor
+      bind width, make w32
+      bind destination, make r12
+      bind source, make r12
+
+  # ---- Outer scanline loop (`r12 = 0 .. height - 1`) ----
+  out.push make label-mark, bind name, 'L_avx_row_loop'
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, make r12
+      bind source, make r9
+
+  out.push
+    make jcc-sym
+      bind condition, make ge
+      bind target, 'L_avx_done_all'
+
+  # Compute row-invariant `screen_v` and broadcast across all 8 lanes.
+  avx-std
+    out
+    make cvtsi2ss-rr
+      bind destination, x0
+      bind source, make r12
+
+  avx-std
+    out
+    make sse-ss-rm
+      bind operation, make op-addss
+      bind destination, x0
+      bind memory, avx-pool-mem(avx-off-half)
+
+  avx-std
+    out
+    make sse-ss-rm
+      bind operation, make op-mulss
+      bind destination, x0
+      bind memory, avx-pool-mem(avx-off-inv-height)
+
+  avx-std
+    out
+    make movss-rm
+      bind destination, x1
+      bind memory, avx-pool-mem(avx-off-horizon)
+
+  avx-std
+    out
+    make sse-ss-rr
+      bind operation, make op-subss
+      bind destination, x1
+      bind source, x0
+
+  avx-std
+    out
+    make movss-mr
+      bind memory, avx-slot-mem(avx-slot-screen-v)
+      bind source, x1
+
+  avx-bcast-base(out, y0, r-rbp, avx-slot-screen-v)
+  avx-store-slot(out, avx-slot-screen-v, y0)
+  avx-mov(out, y1, y0)
+  avx-ps-rrr(out, op-fma, y1, y0, y14)
+  avx-store-slot(out, avx-slot-vy2-p1, y1)
+
+  # Reset column vector `[0.5 .. 7.5]`, `r13 = 0`, `r14 = rbx`.
+  out.push
+    make vmovups-rm
+      bind destination, y0
+      bind base, r-r15
+      bind displacement, avx-pool-disp(avx-off-lanes-8)
+
+  avx-store-slot(out, avx-slot-col, y0)
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-xor
+      bind width, make w32
+      bind destination, make r13
+      bind source, make r13
+
+  avx-std
+    out
+    make mov-rr
+      bind width, make w64
+      bind destination, r-r14
+      bind source, r-rbx
+
+  # Branch ONCE per scanline into 8-wide Sky or 8-wide Sea loop.
+  avx-std
+    out
+    make movss-rm
+      bind destination, x0
+      bind memory, avx-slot-mem(avx-slot-screen-v)
+
+  avx-std
+    out
+    make ucomiss-rm
+      bind left, x0
+      bind memory, avx-pool-mem(avx-off-zero)
+
+  out.push
+    make jcc-sym
+      bind condition, make b
+      bind target, 'L_avx_sea_col_loop'
+
+  # ---- 8-Wide AVX2+FMA Sky Loop (`screen_v >= 0`) ----
+  out.push make label-mark, bind name, 'L_avx_sky_col_loop'
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, make r13
+      bind source, make r8
+
+  out.push
+    make jcc-sym
+      bind condition, make ge
+      bind target, 'L_avx_flush_row'
+
+  emit-avx2-ray-setup(out)
+
+  # `sky_t = clamp(ray_y * 2.4, 0, 1)` -> `ymm4`.
+  avx-bcast-pool(out, y2, avx-off-sky-scale)
+  avx-ps-rrr(out, op-mul, y4, y1, y2)
+  avx-max(out, y4, y4, y13)
+  avx-min(out, y4, y4, y14)
+
+  # Base sky gradient `(ymm5=R, ymm6=G, ymm12=B)`.
+  avx-bcast-pool(out, y5, avx-off-sky-dr)
+  avx-bcast-pool(out, y2, avx-off-sky-hr)
+  avx-ps-rrr(out, op-fma, y5, y4, y2)
+  avx-bcast-pool(out, y6, avx-off-sky-dg)
+  avx-bcast-pool(out, y2, avx-off-sky-hg)
+  avx-ps-rrr(out, op-fma, y6, y4, y2)
+  avx-bcast-pool(out, y12, avx-off-sky-db)
+  avx-bcast-pool(out, y2, avx-off-sky-hb)
+  avx-ps-rrr(out, op-fma, y12, y4, y2)
+
+  # Sun alignment `dot = max(ray . sun, 0)` -> `ymm4`, halo `ymm2`, disc `ymm4`.
+  avx-bcast-pool(out, y4, avx-off-sun-x)
+  avx-ps-rrr(out, op-mul, y4, y4, y0)
+  avx-bcast-pool(out, y2, avx-off-sun-y)
+  avx-ps-rrr(out, op-fma, y2, y1, y4)
+  avx-bcast-pool(out, y4, avx-off-sun-z)
+  avx-ps-rrr(out, op-fma, y4, y3, y2)
+  avx-max(out, y4, y4, y13)
+  avx-ps-rrr(out, op-mul, y4, y4, y4)
+  avx-ps-rrr(out, op-mul, y4, y4, y4)
+  avx-ps-rrr(out, op-mul, y4, y4, y4)
+  avx-bcast-pool(out, y0, avx-off-halo-w)
+  avx-ps-rrr(out, op-mul, y2, y4, y0)
+  avx-ps-rrr(out, op-mul, y4, y4, y4)
+  avx-ps-rrr(out, op-mul, y4, y4, y4)
+  avx-ps-rrr(out, op-mul, y4, y4, y4)
+
+  # Add Mie halo (`ymm2`) + solar disc (`ymm4`) into `(ymm5, ymm6, ymm12)`.
+  avx-ps-rrr(out, op-add, y5, y5, y2)
+  avx-bcast-pool(out, y0, avx-off-disc-r)
+  avx-ps-rrr(out, op-fma, y0, y4, y5)
+  avx-mov(out, y5, y0)
+  avx-bcast-pool(out, y0, avx-off-halo-g)
+  avx-ps-rrr(out, op-fma, y0, y2, y6)
+  avx-bcast-pool(out, y1, avx-off-disc-g)
+  avx-ps-rrr(out, op-fma, y1, y4, y0)
+  avx-mov(out, y6, y1)
+  avx-bcast-pool(out, y0, avx-off-halo-b)
+  avx-ps-rrr(out, op-fma, y0, y2, y12)
+  avx-bcast-pool(out, y1, avx-off-disc-b)
+  avx-ps-rrr(out, op-fma, y1, y4, y0)
+  avx-mov(out, y12, y1)
+
+  out.push make call-sym, bind target, 'L_avx_write_8px'
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, make r13
+      bind immediate, 8
+
+  out.push make jmp-sym, bind target, 'L_avx_sky_col_loop'
+
+  # ---- 8-Wide AVX2+FMA Ocean Surface Loop (`screen_v < 0`) ----
+  out.push make label-mark, bind name, 'L_avx_sea_col_loop'
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, make r13
+      bind source, make r8
+
+  out.push
+    make jcc-sym
+      bind condition, make ge
+      bind target, 'L_avx_flush_row'
+
+  emit-avx2-ray-setup(out)
+
+  # `dist = clamp(-cam_y / ray_y, 0.5, 180.0)` -> `[rbp + slot_dist]`.
+  avx-bcast-pool(out, y2, avx-off-neg-cam-y)
+  avx-ps-rrr(out, op-div, y2, y2, y1)
+  avx-bcast-pool(out, y4, avx-off-half)
+  avx-max(out, y2, y2, y4)
+  avx-bcast-pool(out, y4, avx-off-max-dist)
+  avx-min(out, y2, y2, y4)
+  avx-store-slot(out, avx-slot-dist, y2)
+
+  # `ymm4 = wx`, `ymm5 = wz`, zero accumulators `ymm6..ymm9`.
+  avx-ps-rrr(out, op-mul, y4, y0, y2)
+  avx-ps-rrr(out, op-mul, y5, y3, y2)
+  avx-mov(out, y6, y13)
+  avx-mov(out, y7, y13)
+  avx-mov(out, y8, y13)
+  avx-mov(out, y9, y13)
+
+  avx-std
+    out
+    make lea
+      bind destination, r-r10
+      bind memory, avx-pool-mem(avx-off-waves-base)
+
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, r-rcx
+      bind immediate, wave-count
+
+  # 4-octave branchless 8-wide AVX2+FMA Gerstner wave loop.
+  out.push make label-mark, bind name, 'L_avx_wave_loop'
+
+  avx-bcast-base(out, y11, r-r10, 0)
+  avx-bcast-base(out, y12, r-r10, 4)
+  avx-ps-rrr(out, op-mul, y10, y11, y4)
+  avx-mov(out, y0, y12)
+  avx-ps-rrr(out, op-fma, y0, y5, y10)
+  avx-bcast-base(out, y1, r-r10, 8)
+  avx-ps-rrr(out, op-mul, y10, y0, y1)
+  avx-bcast-base(out, y1, r-r10, 16)
+  avx-ps-rrr(out, op-sub, y10, y10, y1)
+  avx-mov(out, y0, y10)
+
+  out.push make call-sym, bind target, 'L_avx_sin_turns'
+
+  avx-bcast-base(out, y1, r-r10, 12)
+  avx-ps-rrr(out, op-fma, y1, y0, y6)
+  avx-mov(out, y6, y1)
+  avx-bcast-pool(out, y1, avx-off-crest-th)
+  avx-ps-rrr(out, op-sub, y0, y0, y1)
+  avx-max(out, y0, y0, y13)
+  avx-bcast-base(out, y2, r-r10, 20)
+  avx-ps-rrr(out, op-fma, y0, y2, y9)
+  avx-mov(out, y9, y0)
+  avx-bcast-pool(out, y0, avx-off-quarter)
+  avx-ps-rrr(out, op-add, y0, y10, y0)
+
+  out.push make call-sym, bind target, 'L_avx_sin_turns'
+
+  avx-bcast-base(out, y2, r-r10, 20)
+  avx-ps-rrr(out, op-mul, y0, y0, y2)
+  avx-ps-rrr(out, op-fma, y11, y0, y7)
+  avx-mov(out, y7, y11)
+  avx-ps-rrr(out, op-fma, y12, y0, y8)
+  avx-mov(out, y8, y12)
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, r-r10
+      bind immediate, 24
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-sub
+      bind width, make w32
+      bind destination, r-rcx
+      bind immediate, 1
+
+  out.push
+    make jcc-sym
+      bind condition, make ne
+      bind target, 'L_avx_wave_loop'
+
+  # Distance attenuation -> `[rbp + slot_atten]` and unit surface
+  # normal `(ymm10=nx, ymm11=ny, ymm12=nz)`.
+  avx-bcast-pool(out, y0, avx-off-atten-k)
+  avx-load-slot(out, y1, avx-slot-dist)
+  avx-ps-rrr(out, op-fma, y0, y1, y14)
+  avx-ps-rrr(out, op-div, y0, y14, y0)
+  avx-store-slot(out, avx-slot-atten, y0)
+  avx-ps-rrr(out, op-mul, y4, y7, y0)
+  avx-ps-rrr(out, op-sub, y4, y13, y4)
+  avx-ps-rrr(out, op-mul, y5, y8, y0)
+  avx-ps-rrr(out, op-sub, y5, y13, y5)
+  avx-mov(out, y0, y4)
+  avx-ps-rrr(out, op-fma, y0, y4, y14)
+  avx-mov(out, y1, y5)
+  avx-ps-rrr(out, op-fma, y1, y5, y0)
+
+  out.push
+    make vsqrtps-rr
+      bind destination, y1
+      bind source, y1
+
+  avx-ps-rrr(out, op-div, y11, y14, y1)
+  avx-ps-rrr(out, op-mul, y10, y4, y11)
+  avx-ps-rrr(out, op-mul, y12, y5, y11)
+
+  # `ndotv = clamp(-(N . ray), 0, 1)` -> `ymm3`.
+  avx-ps-slot(out, op-mul, y0, y10, avx-slot-ray-x)
+  avx-load-slot(out, y1, avx-slot-ray-y)
+  avx-ps-rrr(out, op-fma, y1, y11, y0)
+  avx-load-slot(out, y2, avx-slot-ray-z)
+  avx-ps-rrr(out, op-fma, y2, y12, y1)
+  avx-ps-rrr(out, op-sub, y3, y13, y2)
+  avx-max(out, y3, y3, y13)
+  avx-min(out, y3, y3, y14)
+
+  # Reflection vector `(ymm4=rx_ref, ymm5=ry_ref, ymm2=rz_ref)`.
+  avx-ps-rrr(out, op-add, y0, y3, y3)
+  avx-mov(out, y4, y10)
+  avx-ps-slot(out, op-fma, y4, y0, avx-slot-ray-x)
+  avx-mov(out, y5, y11)
+  avx-ps-slot(out, op-fma, y5, y0, avx-slot-ray-y)
+  avx-bcast-pool(out, y1, avx-off-f0)
+  avx-max(out, y5, y5, y1)
+  avx-min(out, y5, y5, y14)
+  avx-mov(out, y2, y12)
+  avx-ps-slot(out, op-fma, y2, y0, avx-slot-ray-z)
+
+  # Schlick Fresnel -> `ymm10`.
+  avx-ps-rrr(out, op-sub, y0, y14, y3)
+  avx-ps-rrr(out, op-mul, y1, y0, y0)
+  avx-ps-rrr(out, op-mul, y1, y1, y1)
+  avx-ps-rrr(out, op-mul, y1, y1, y0)
+  avx-bcast-pool(out, y10, avx-off-one-minus-f0)
+  avx-bcast-pool(out, y0, avx-off-f0)
+  avx-ps-rrr(out, op-fma, y10, y1, y0)
+
+  # Sun specular glint (`spec_dot^32 * 1.45`) -> `ymm11`.
+  avx-bcast-pool(out, y0, avx-off-sun-x)
+  avx-ps-rrr(out, op-mul, y11, y4, y0)
+  avx-bcast-pool(out, y0, avx-off-sun-y)
+  avx-ps-rrr(out, op-fma, y0, y5, y11)
+  avx-bcast-pool(out, y1, avx-off-sun-z)
+  avx-ps-rrr(out, op-fma, y1, y2, y0)
+  avx-max(out, y11, y1, y13)
+  avx-ps-rrr(out, op-mul, y11, y11, y11)
+  avx-ps-rrr(out, op-mul, y11, y11, y11)
+  avx-ps-rrr(out, op-mul, y11, y11, y11)
+  avx-ps-rrr(out, op-mul, y11, y11, y11)
+  avx-ps-rrr(out, op-mul, y11, y11, y11)
+  avx-bcast-pool(out, y0, avx-off-spec-k)
+  avx-ps-rrr(out, op-mul, y11, y11, y0)
+
+  # Reflected sky RGB -> `(ymm4=ref_r, ymm7=ref_g, ymm8=ref_b)`.
+  avx-bcast-pool(out, y0, avx-off-sky-scale)
+  avx-ps-rrr(out, op-mul, y3, y5, y0)
+  avx-max(out, y3, y3, y13)
+  avx-min(out, y3, y3, y14)
+  avx-bcast-pool(out, y4, avx-off-sky-dr)
+  avx-bcast-pool(out, y0, avx-off-sky-hr)
+  avx-ps-rrr(out, op-fma, y4, y3, y0)
+  avx-bcast-pool(out, y7, avx-off-sky-dg)
+  avx-bcast-pool(out, y0, avx-off-sky-hg)
+  avx-ps-rrr(out, op-fma, y7, y3, y0)
+  avx-bcast-pool(out, y8, avx-off-sky-db)
+  avx-bcast-pool(out, y0, avx-off-sky-hb)
+  avx-ps-rrr(out, op-fma, y8, y3, y0)
+
+  # Deep water body + subsurface scatter -> `(ymm5=R, ymm6=G, ymm12=B)`.
+  avx-bcast-pool(out, y0, avx-off-half)
+  avx-ps-rrr(out, op-add, y3, y6, y0)
+  avx-bcast-pool(out, y0, avx-off-sss-scale)
+  avx-ps-rrr(out, op-mul, y3, y3, y0)
+  avx-max(out, y3, y3, y13)
+  avx-min(out, y3, y3, y14)
+  avx-bcast-pool(out, y5, avx-off-sea-rs)
+  avx-bcast-pool(out, y0, avx-off-sea-r0)
+  avx-ps-rrr(out, op-fma, y5, y3, y0)
+  avx-bcast-pool(out, y6, avx-off-sea-gs)
+  avx-bcast-pool(out, y0, avx-off-sea-g0)
+  avx-ps-rrr(out, op-fma, y6, y3, y0)
+  avx-bcast-pool(out, y12, avx-off-sea-bs)
+  avx-bcast-pool(out, y0, avx-off-sea-b0)
+  avx-ps-rrr(out, op-fma, y12, y3, y0)
+
+  # Fresnel blend + sun specular glint.
+  avx-ps-rrr(out, op-sub, y4, y4, y5)
+  avx-ps-rrr(out, op-fma, y4, y10, y5)
+  avx-ps-rrr(out, op-add, y5, y4, y11)
+  avx-ps-rrr(out, op-sub, y7, y7, y6)
+  avx-ps-rrr(out, op-fma, y7, y10, y6)
+  avx-bcast-pool(out, y0, avx-off-spec-g-foam-r)
+  avx-ps-rrr(out, op-fma, y0, y11, y7)
+  avx-mov(out, y6, y0)
+  avx-ps-rrr(out, op-sub, y8, y8, y12)
+  avx-ps-rrr(out, op-fma, y8, y10, y12)
+  avx-bcast-pool(out, y0, avx-off-spec-b)
+  avx-ps-rrr(out, op-fma, y0, y11, y8)
+  avx-mov(out, y12, y0)
+
+  # Whitecap crest foam blend.
+  avx-bcast-pool(out, y0, avx-off-foam-th)
+  avx-ps-rrr(out, op-sub, y3, y9, y0)
+  avx-bcast-pool(out, y0, avx-off-foam-gain)
+  avx-ps-rrr(out, op-mul, y3, y3, y0)
+  avx-max(out, y3, y3, y13)
+  avx-bcast-pool(out, y0, avx-off-foam-max)
+  avx-min(out, y3, y3, y0)
+  avx-ps-slot(out, op-mul, y3, y3, avx-slot-atten)
+  avx-bcast-pool(out, y0, avx-off-spec-g-foam-r)
+  avx-ps-rrr(out, op-sub, y0, y0, y5)
+  avx-ps-rrr(out, op-fma, y0, y3, y5)
+  avx-mov(out, y5, y0)
+  avx-bcast-pool(out, y0, avx-off-foam-g)
+  avx-ps-rrr(out, op-sub, y0, y0, y6)
+  avx-ps-rrr(out, op-fma, y0, y3, y6)
+  avx-mov(out, y6, y0)
+  avx-bcast-pool(out, y0, avx-off-foam-b)
+  avx-ps-rrr(out, op-sub, y0, y0, y12)
+  avx-ps-rrr(out, op-fma, y0, y3, y12)
+  avx-mov(out, y12, y0)
+
+  # Atmospheric horizon haze.
+  avx-bcast-pool(out, y0, avx-off-fog-k)
+  avx-ps-slot(out, op-mul, y3, y0, avx-slot-dist)
+  avx-max(out, y3, y3, y13)
+  avx-bcast-pool(out, y0, avx-off-fog-max)
+  avx-min(out, y3, y3, y0)
+  avx-bcast-pool(out, y0, avx-off-sky-hr)
+  avx-ps-rrr(out, op-sub, y0, y0, y5)
+  avx-ps-rrr(out, op-fma, y0, y3, y5)
+  avx-mov(out, y5, y0)
+  avx-bcast-pool(out, y0, avx-off-sky-hg)
+  avx-ps-rrr(out, op-sub, y0, y0, y6)
+  avx-ps-rrr(out, op-fma, y0, y3, y6)
+  avx-mov(out, y6, y0)
+  avx-bcast-pool(out, y0, avx-off-sky-hb)
+  avx-ps-rrr(out, op-sub, y0, y0, y12)
+  avx-ps-rrr(out, op-fma, y0, y3, y12)
+  avx-mov(out, y12, y0)
+
+  out.push make call-sym, bind target, 'L_avx_write_8px'
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, make r13
+      bind immediate, 8
+
+  out.push make jmp-sym, bind target, 'L_avx_sea_col_loop'
+
+  # ---- Flush scanline to stdout ----
+  out.push make label-mark, bind name, 'L_avx_flush_row'
+
+  avx-std
+    out
+    make mov-rr
+      bind width, make w64
+      bind destination, make rsi
+      bind source, r-rbx
+
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, make rdx
+      bind immediate, row-bytes
+
+  out.push make call-sym, bind target, 'L_avx_write_all'
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, make r12
+      bind immediate, 1
+
+  out.push make jmp-sym, bind target, 'L_avx_row_loop'
+
+  # ---- Clean Linux `SYS_exit_group(0)` ----
+  out.push make label-mark, bind name, 'L_avx_done_all'
+
+  out.push(make vzeroupper)
+
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, make rax
+      bind immediate, sys-exit-group
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-xor
+      bind width, make w32
+      bind destination, make rdi
+      bind source, make rdi
+
+  avx-std(out, make syscall)
+
+  # ---- Leaf helper: `L_avx_write_8px` ----
+  # Quantizes 8-wide `(ymm5=R, ymm6=G, ymm12=B)` into RGB8, interleaves
+  # 24 bytes into `[r14 .. r14 + 23]`, advances `r14 += 24`, and steps
+  # `[rbp + slot_col] += 8.0`.
+  out.push make label-mark, bind name, 'L_avx_write_8px'
+
+  avx-bcast-pool(out, y0, avx-off-byte-scale)
+  avx-max(out, y5, y5, y13)
+  avx-min(out, y5, y5, y14)
+  avx-ps-rrr(out, op-mul, y5, y5, y0)
+
+  out.push
+    make vcvttps2dq-rr
+      bind destination, y5
+      bind source, y5
+
+  avx-store-slot(out, avx-slot-ray-x, y5)
+  avx-max(out, y6, y6, y13)
+  avx-min(out, y6, y6, y14)
+  avx-ps-rrr(out, op-mul, y6, y6, y0)
+
+  out.push
+    make vcvttps2dq-rr
+      bind destination, y6
+      bind source, y6
+
+  avx-store-slot(out, avx-slot-ray-y, y6)
+  avx-max(out, y12, y12, y13)
+  avx-min(out, y12, y12, y14)
+  avx-ps-rrr(out, op-mul, y12, y12, y0)
+
+  out.push
+    make vcvttps2dq-rr
+      bind destination, y12
+      bind source, y12
+
+  avx-store-slot(out, avx-slot-ray-z, y12)
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-xor
+      bind width, make w32
+      bind destination, r-rcx
+      bind source, r-rcx
+
+  out.push make label-mark, bind name, 'L_avx_pack_loop'
+
+  avx-std
+    out
+    make mov-rm
+      bind width, make w32
+      bind destination, make rax
+      bind memory, mem-index(r-rbp, r-rcx, 4, avx-slot-ray-x)
+
+  avx-std
+    out
+    make mov-mr
+      bind width, make w8
+      bind memory, mem-base-disp(r-r14, 0)
+      bind source, make rax
+
+  avx-std
+    out
+    make mov-rm
+      bind width, make w32
+      bind destination, make rax
+      bind memory, mem-index(r-rbp, r-rcx, 4, avx-slot-ray-y)
+
+  avx-std
+    out
+    make mov-mr
+      bind width, make w8
+      bind memory, mem-base-disp(r-r14, 1)
+      bind source, make rax
+
+  avx-std
+    out
+    make mov-rm
+      bind width, make w32
+      bind destination, make rax
+      bind memory, mem-index(r-rbp, r-rcx, 4, avx-slot-ray-z)
+
+  avx-std
+    out
+    make mov-mr
+      bind width, make w8
+      bind memory, mem-base-disp(r-r14, 2)
+      bind source, make rax
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, r-r14
+      bind immediate, 3
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, r-rcx
+      bind immediate, 1
+
+  avx-std
+    out
+    make alu-ri
+      bind operation, make op-cmp
+      bind width, make w64
+      bind destination, r-rcx
+      bind immediate, 8
+
+  out.push
+    make jcc-sym
+      bind condition, make b
+      bind target, 'L_avx_pack_loop'
+
+  # Advance 8-lane column vector `[rbp + slot_col] += 8.0`.
+  avx-load-slot(out, y0, avx-slot-col)
+  avx-bcast-pool(out, y1, avx-off-eight)
+  avx-ps-rrr(out, op-add, y0, y0, y1)
+  avx-store-slot(out, avx-slot-col, y0)
+
+  avx-std(out, make ret)
+
+  # ---- Leaf helper: `L_avx_sin_turns(ymm0) -> ymm0` ----
+  # Branchless 8-wide periodic sine `sin(2 * pi * u)` using IEEE-754
+  # magic rounding + FMA. Clobbers only `ymm0..ymm3`.
+  out.push make label-mark, bind name, 'L_avx_sin_turns'
+
+  avx-bcast-pool(out, y1, avx-off-magic-round)
+  avx-ps-rrr(out, op-add, y2, y0, y1)
+  avx-ps-rrr(out, op-sub, y2, y2, y1)
+  avx-ps-rrr(out, op-sub, y0, y0, y2)
+  avx-ps-rrr(out, op-add, y0, y0, y0)
+
+  out.push
+    make vandps-rrr
+      bind destination, y1
+      bind first, y0
+      bind second, y15
+
+  avx-ps-rrr(out, op-sub, y1, y14, y1)
+  avx-bcast-pool(out, y2, avx-off-four)
+  avx-ps-rrr(out, op-mul, y0, y0, y2)
+  avx-ps-rrr(out, op-mul, y0, y0, y1)
+
+  out.push
+    make vandps-rrr
+      bind destination, y1
+      bind first, y0
+      bind second, y15
+
+  avx-bcast-pool(out, y2, avx-off-sin-p)
+  avx-bcast-pool(out, y3, avx-off-sin-q)
+  avx-ps-rrr(out, op-fma, y2, y1, y3)
+  avx-ps-rrr(out, op-mul, y0, y0, y2)
+
+  avx-std(out, make ret)
+
+  # ---- Leaf helper: `L_avx_write_all(rsi = ptr, rdx = len)` ----
+  out.push make label-mark, bind name, 'L_avx_write_all'
+
+  out.push make label-mark, bind name, 'L_avx_write_loop'
+
+  avx-std
+    out
+    make test-rr
+      bind width, make w64
+      bind left, make rdx
+      bind right, make rdx
+
+  out.push
+    make jcc-sym
+      bind condition, make le
+      bind target, 'L_avx_write_done'
+
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, make rax
+      bind immediate, sys-write
+
+  avx-std
+    out
+    make mov-ri
+      bind width, make w32
+      bind destination, make rdi
+      bind immediate, 1
+
+  avx-std(out, make syscall)
+
+  avx-std
+    out
+    make test-rr
+      bind width, make w64
+      bind left, make rax
+      bind right, make rax
+
+  out.push
+    make jcc-sym
+      bind condition, make le
+      bind target, 'L_avx_write_done'
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-add
+      bind width, make w64
+      bind destination, make rsi
+      bind source, make rax
+
+  avx-std
+    out
+    make alu-rr
+      bind operation, make op-sub
+      bind width, make w64
+      bind destination, make rdx
+      bind source, make rax
+
+  out.push make jmp-sym, bind target, 'L_avx_write_loop'
+
+  out.push make label-mark, bind name, 'L_avx_write_done'
+
+  avx-std(out, make ret)
+
+  back out
+
+# Shared ELF64 packaging helper for strict `W^X` and Tiny Static PIE
+# 8-wide AVX2+FMA `term-ocean-avx2` binaries.
+task emit-ocean-avx2-elf-with-mode, mark private
+  take scene, like ocean-scene
+  take tiny-mode, like boolean
+  like ocean-simd-elf-artifact
+
+  firm header-text, 'P6\n{scene.width} {scene.height}\n255\n'
+  firm header-bytes, from-text(header-text)
+  firm header-length, bytes-length(header-bytes)
+  firm const-bytes, build-ocean-avx2-const-pool(scene)
+  firm const-length, bytes-length(const-bytes)
+  firm empty-bytes, from-text('')
+
+  flex rodata-parts, like list, like bytes
+    make list
+
+  rodata-parts.push(const-bytes)
+  rodata-parts.push(header-bytes)
+
+  firm rodata-bytes, join-bytes(rodata-parts)
+  firm ops, build-ocean-avx2-ops(scene, header-length)
+  firm encoded, encode-avx2-stream(ops)
+
+  flex symbols, like list, like elf-symbol
+    make list
+
+  symbols.push
+    make elf-symbol
+      bind name, 'const_pool'
+      bind section, make rodata
+      bind offset, 0
+      bind size, const-length
+      bind is-global, false
+
+  symbols.push
+    make elf-symbol
+      bind name, 'ppm_header'
+      bind section, make rodata
+      bind offset, const-length
+      bind size, header-length
+      bind is-global, false
+
+  flex relocations, like list, like elf-relocation
+    make list
+
+  relocations.push
+    make elf-relocation
+      bind kind, make x86-64-relative-32
+      bind at-offset, encoded.const-reloc-offset
+      bind target-symbol, 'const_pool'
+      bind addend, 0
+
+  firm file-kind
+    fork
+      case tiny-mode
+        make static-pie
+      miss
+        make executable
+
+  firm emitted
+    emit-elf-executable
+      make elf-image-input
+        bind machine, make x86-64
+        bind kind, file-kind
+        bind text-bytes, encoded.code
+        bind rodata-bytes, rodata-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind entry-offset, 0
+        bind entry-symbol-name, '_start'
+        bind symbols, symbols
+        bind relocations, relocations
+        bind tiny-mode, tiny-mode
+
+  firm expected-ppm
+    add(header-length, multiply(multiply(scene.width, scene.height), 3))
+
+  back
+    make ocean-simd-elf-artifact
+      bind width, scene.width
+      bind height, scene.height
+      bind lanes, 8
+      bind tiny-mode, tiny-mode
+      bind ppm-header-length, header-length
+      bind expected-ppm-bytes, expected-ppm
+      bind instruction-count, encoded.instruction-count
+      bind code-bytes, bytes-length(encoded.code)
+      bind rodata-bytes, bytes-length(rodata-bytes)
+      bind binary-bytes, bytes-length(emitted.binary)
+      bind emitted, emitted
+
+# Emit a standalone strict `W^X` Linux x86-64 8-wide AVX2+FMA ELF64
+# binary (`< 7 KB`) passing `dock-audit` and `objdump`.
+task emit-ocean-x86-64-avx2-elf
+  take scene, like ocean-scene
+  like ocean-simd-elf-artifact
+
+  back emit-ocean-avx2-elf-with-mode(scene, false)
+
+# Emit an ultra-compact Tiny Static PIE Linux x86-64 8-wide AVX2+FMA
+# ELF64 binary (`< 3 KB`) passing `verify-elf-wx-invariants`.
+task emit-ocean-x86-64-avx2-tiny-pie-elf
+  take scene, like ocean-scene
+  like ocean-simd-elf-artifact
+
+  back emit-ocean-avx2-elf-with-mode(scene, true)

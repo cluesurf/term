@@ -1,0 +1,839 @@
+# Constant Pool and Read-Only Immutability Analysis.
+#
+# Classifies compile-time scalar literal lists and static string
+# literals and proves read-only immutability fail-closed across
+# a program or function body. Consumed by `ir/hoist-constants`,
+# `compile/proof-elide`, and all five codegen backends.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find boolean-type
+  find expression
+  find float-type
+  find number-type
+  find statement
+  find statement-span
+  find string-type
+  find type
+
+load @fate/compiler/compile/node/children
+  find node-children
+  find node-handle
+
+load @fate/compiler/compile/emit-helpers
+  find type-and-span
+
+# ---- public forms ----
+
+# Summary of one provably read-only top-level constant literal
+# list (`element-kind` is `'string'`, `'integer'`, `'float'`, or
+# `'boolean'`). `file-local` is true when every reader resides in
+# the same source file as the declaration.
+form constant-list-summary
+  link name, like text
+  link element-kind, like text
+  link length, like number
+  link file-local, like boolean
+
+# Program-wide read-only constant summary consumed by
+# `proof-elide` and all five codegen backends.
+form constant-pool-facts
+  link readonly-literal-lists, like hash text, constant-list-summary
+  link readonly-static-strings, like hash text, text
+  link file-local-strings, like hash text, boolean
+  link string-pool, like list text
+
+# Shared walk state for proving read-only list and string usage.
+form readonly-usage-state, mark shared
+  link tracked, like hash text, boolean
+  link string-tracked, like hash text, boolean
+  link disqualified, like hash text, boolean
+  link assigned-strings, like hash text, boolean
+  link declared-file, like hash text, text
+  link cross-file, like hash text, boolean
+  link skip-pushes, like hash text, number
+  link track-locals, like boolean
+  link current-file, like text
+  link string-seen, like hash text, boolean
+  link string-pool, like list text
+
+# ---- literal and type classification ----
+
+# Return the scalar literal kind (`'string'`, `'integer'`,
+# `'float'`, `'boolean'`) of `node`, or `''` for any non-literal.
+task scalar-literal-kind
+  take node, like expression
+  like text
+
+  sift node
+    case string
+      back 'string'
+    case integer
+      back 'integer'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    miss back ''
+
+# Return a canonical collision-free key for one scalar literal.
+task scalar-literal-key
+  take node, like expression
+  like text
+
+  sift node
+    case string
+      take value
+      back 's:{value.length}:{value}'
+    case integer
+      take value
+      take digits
+      case is-present(digits)
+        back 'i:{digits}'
+      back 'i:{value}'
+    case float
+      take value
+      back 'f:{value}'
+    case boolean
+      take value
+      case value
+        back 'b:1'
+      back 'b:0'
+    miss back ''
+
+# True when `spreads` contains any spread marker.
+task array-has-spreads
+  take spreads, like list boolean
+  like boolean
+
+  walk spreads
+    take flag
+    case flag
+      back true
+  back false
+
+# Return the shared scalar element kind (`'string'`, `'integer'`,
+# `'float'`, or `'boolean'`) if `node` is a non-empty homogeneous
+# spread-free literal array, otherwise `''`.
+task is-homogeneous-literal-array
+  take node, like expression
+  like text
+
+  sift node
+    case array
+      take items
+      take spreads
+      case or(is-same(items.length, 0), array-has-spreads(spreads))
+        back ''
+      firm first-kind, scalar-literal-kind(items.get(0))
+      case is-absent(first-kind)
+        back ''
+      walk items
+        take item
+        case is-different(scalar-literal-kind(item), first-kind)
+          back ''
+      back first-kind
+    miss back ''
+
+# True when `declared-type` is absent or an `array` whose element
+# is a concrete plain scalar matching `element-kind` (with empty
+# integer width so narrow `u8`/`i32` tables keep their exact
+# element type and `unknown`/`dynamic` tables keep boxing).
+task is-plain-scalar-list-type
+  take declared-type, like maybe type
+  take element-kind, like text
+  like boolean
+
+  sift declared-type
+    case none
+      back true
+    case some
+      take known
+      sift known
+        case array
+          take element
+          sift element
+            case string
+              back is-same(element-kind, 'string')
+            case number
+              take width
+              back and(is-same(element-kind, 'integer'), is-absent(width))
+            case float
+              back is-same(element-kind, 'float')
+            case boolean
+              back is-same(element-kind, 'boolean')
+            case named
+              take name
+              back and(is-same(element-kind, 'string'), is-same(name, 'text'))
+            miss back false
+        miss back false
+
+# True when `declared-type` is absent or plain `string`/`text`.
+task is-plain-string-type
+  take declared-type, like maybe type
+  like boolean
+
+  sift declared-type
+    case none
+      back true
+    case some
+      take known
+      sift known
+        case string
+          back true
+        case named
+          take name
+          back is-same(name, 'text')
+        miss back false
+
+# Build the canonical `type.array` for one scalar element kind.
+task scalar-array-type
+  take element-kind, like text
+  like maybe type
+
+  flex element, string-type()
+  fork
+    case is-same(element-kind, 'string')
+      save element, string-type()
+    case is-same(element-kind, 'integer')
+      save element, number-type()
+    case is-same(element-kind, 'float')
+      save element, float-type()
+    case is-same(element-kind, 'boolean')
+      save element, boolean-type()
+    miss back make none
+
+  firm built
+    make type.array
+      bind element, element
+  back make some, built
+
+# Extract the source filename from a `span`, or `''`.
+task span-file-of
+  take location, like span
+  like text
+
+  sift location.file
+    case some
+      take written
+      back written
+    case none
+      back ''
+
+# ---- read-only usage analysis (fail-closed via node-children) ----
+
+task copy-flags, mark private
+  take source, like hash text, boolean
+  like hash text, boolean
+
+  flex copied, like hash text, boolean
+    make hash
+  walk source.keys()
+    take key
+    copied.set(key, source.get(key))
+  back copied
+
+task tracked-variable-name, mark private
+  take node, like expression
+  take state, like readonly-usage-state
+  take shadowed, like hash text, boolean
+  like text
+
+  sift node
+    case variable
+      take name
+      case and(state.tracked.has(name), not(shadowed.has(name)))
+        back name
+      back ''
+    miss back ''
+
+task note-tracked-read, mark private
+  take name, like text
+  take state, like readonly-usage-state
+
+  case state.declared-file.has(name)
+    firm origin-file, state.declared-file.get(name)
+    case and(is-present(state.current-file), is-different(origin-file, state.current-file))
+      state.cross-file.set(name, true)
+
+task record-pooled-string, mark private
+  take value, like text
+  take state, like readonly-usage-state
+
+  case and(is-present(value), not(state.string-seen.has(value)))
+    state.string-seen.set(value, true)
+    state.string-pool.push(value)
+
+# roam-reason: mutually recursive structural AST traversal via node-children over finite programs
+task visit-expression-readonly, mark private
+  mark roam
+  take node, like expression
+  take state, like readonly-usage-state
+  take shadowed, like hash text, boolean
+
+  firm handle
+    make node-handle.expression-handle
+      bind node, node
+  visit-readonly-handle
+    bind handle, handle
+    bind state, state
+    bind shadowed, shadowed
+
+# roam-reason: mutually recursive structural AST traversal over finite maybe-expression nodes
+task visit-maybe-expression-readonly, mark private
+  mark roam
+  take value, like maybe expression
+  take state, like readonly-usage-state
+  take shadowed, like hash text, boolean
+
+  sift value
+    case some
+      take inner
+      visit-expression-readonly
+        bind node, inner
+        bind state, state
+        bind shadowed, shadowed
+    case none
+      back
+
+# roam-reason: mutually recursive structural AST traversal over finite maybe-block nodes
+task visit-maybe-block-readonly, mark private
+  mark roam
+  take value, like maybe list statement
+  take state, like readonly-usage-state
+  take shadowed, like hash text, boolean
+
+  sift value
+    case some
+      take body
+      visit-readonly-block
+        bind block, body
+        bind state, state
+        bind shadowed, copy-flags(shadowed)
+    case none
+      back
+
+# Exhaustive fail-closed AST walk using `node-children`. Every
+# bare mention of a tracked list outside `.length`, `.{index}`,
+# `.get(index)`, `.at(index)`, or `for-each` iterable immediately
+# disqualifies that list.
+# roam-reason: mutually recursive structural AST traversal via node-children over finite programs
+task visit-readonly-handle, mark private
+  mark roam
+  take handle, like node-handle
+  take state, like readonly-usage-state
+  take shadowed, like hash text, boolean
+
+  sift handle
+    case expression-handle
+      take node
+      sift node
+        case string
+          take value
+          record-pooled-string(value, state)
+          back
+        case template
+          take parts
+          walk parts
+            take part
+            sift part
+              case chunk
+                take value, name chunk-text
+                record-pooled-string(chunk-text, state)
+              case value
+                take value, name inner
+                visit-expression-readonly
+                  bind node, inner
+                  bind state, state
+                  bind shadowed, shadowed
+          back
+        case variable
+          take name
+          case not(shadowed.has(name))
+            case state.tracked.has(name)
+              state.disqualified.set(name, true)
+            case state.string-tracked.has(name)
+              note-tracked-read(name, state)
+          back
+        case member
+          take target
+          take name, name member-name
+          take index
+          firm tracked-name
+            tracked-variable-name
+              bind node, target
+              bind state, state
+              bind shadowed, shadowed
+          case is-present(tracked-name)
+            sift index
+              case some
+                take index-expression
+                note-tracked-read(tracked-name, state)
+                visit-expression-readonly
+                  bind node, index-expression
+                  bind state, state
+                  bind shadowed, shadowed
+                back
+              case none
+                case is-same(member-name, 'length')
+                  note-tracked-read(tracked-name, state)
+                  back
+                state.disqualified.set(tracked-name, true)
+                back
+        case call
+          take callee
+          take args, name call-arguments
+          take lace-into
+          sift callee
+            case member
+              take target
+              take name, name method-name
+              take index
+              sift index
+                case none
+                  firm tracked-name
+                    tracked-variable-name
+                      bind node, target
+                      bind state, state
+                      bind shadowed, shadowed
+                  case
+                    and
+                      is-present(tracked-name)
+                      or(is-same(method-name, 'get'), is-same(method-name, 'at'))
+                      is-same(call-arguments.length, 1)
+                    note-tracked-read(tracked-name, state)
+                    visit-expression-readonly
+                      bind node, call-arguments.get(0)
+                      bind state, state
+                      bind shadowed, shadowed
+                    visit-maybe-expression-readonly
+                      bind value, lace-into
+                      bind state, state
+                      bind shadowed, shadowed
+                    back
+                case some
+                  firm idle, 0
+            miss firm idle, 0
+        case closure
+          take params, name closure-parameters
+          take body
+          firm inner-shadow, copy-flags(shadowed)
+          walk closure-parameters
+            take parameter
+            inner-shadow.set(parameter.name, true)
+          visit-readonly-block
+            bind block, body
+            bind state, state
+            bind shadowed, inner-shadow
+          back
+        miss firm idle, 0
+
+      walk node-children(handle, type-and-span())
+        take child
+        visit-readonly-handle
+          bind handle, child
+          bind state, state
+          bind shadowed, shadowed
+
+    case statement-handle
+      take node
+      firm previous-file, state.current-file
+      firm node-file, span-file-of(statement-span(node))
+      case is-present(node-file)
+        save state.current-file, node-file
+
+      sift node
+        case let
+          take name
+          take init
+          visit-expression-readonly
+            bind node, init
+            bind state, state
+            bind shadowed, shadowed
+          case not(and(state.track-locals, state.tracked.has(name)))
+            shadowed.set(name, true)
+        case assign
+          take target
+          take value
+          sift target
+            case variable
+              take name
+              case not(shadowed.has(name))
+                case state.tracked.has(name)
+                  state.disqualified.set(name, true)
+                case state.string-tracked.has(name)
+                  state.assigned-strings.set(name, true)
+            case member
+              take target, name target-root
+              firm root-name
+                tracked-variable-name
+                  bind node, target-root
+                  bind state, state
+                  bind shadowed, shadowed
+              case is-present(root-name)
+                state.disqualified.set(root-name, true)
+              visit-expression-readonly
+                bind node, target
+                bind state, state
+                bind shadowed, shadowed
+            miss
+              visit-expression-readonly
+                bind node, target
+                bind state, state
+                bind shadowed, shadowed
+          visit-expression-readonly
+            bind node, value
+            bind state, state
+            bind shadowed, shadowed
+        case if
+          take branches
+          take otherwise
+          walk branches
+            take branch
+            visit-expression-readonly
+              bind node, branch.cond
+              bind state, state
+              bind shadowed, shadowed
+            visit-readonly-block
+              bind block, branch.body
+              bind state, state
+              bind shadowed, copy-flags(shadowed)
+          visit-maybe-block-readonly
+            bind value, otherwise
+            bind state, state
+            bind shadowed, shadowed
+        case while
+          take cond, name condition-expression
+          take body
+          take must, name invariants
+          take down, name measure
+          visit-expression-readonly
+            bind node, condition-expression
+            bind state, state
+            bind shadowed, shadowed
+          walk invariants
+            take invariant
+            visit-expression-readonly
+              bind node, invariant
+              bind state, state
+              bind shadowed, shadowed
+          visit-maybe-expression-readonly
+            bind value, measure
+            bind state, state
+            bind shadowed, shadowed
+          visit-readonly-block
+            bind block, body
+            bind state, state
+            bind shadowed, copy-flags(shadowed)
+        case for-each
+          take item
+          take index, name index-name
+          take iterable
+          take body
+          take must, name invariants
+          firm tracked-iterable
+            tracked-variable-name
+              bind node, iterable
+              bind state, state
+              bind shadowed, shadowed
+          fork
+            case is-present(tracked-iterable)
+              note-tracked-read(tracked-iterable, state)
+            miss
+              visit-expression-readonly
+                bind node, iterable
+                bind state, state
+                bind shadowed, shadowed
+          firm loop-shadow, copy-flags(shadowed)
+          loop-shadow.set(item, true)
+          case is-present(index-name)
+            loop-shadow.set(index-name, true)
+          walk invariants
+            take invariant
+            visit-expression-readonly
+              bind node, invariant
+              bind state, state
+              bind shadowed, loop-shadow
+          visit-readonly-block
+            bind block, body
+            bind state, state
+            bind shadowed, loop-shadow
+        case match
+          take subject
+          take cases
+          take otherwise
+          visit-expression-readonly
+            bind node, subject
+            bind state, state
+            bind shadowed, shadowed
+          walk cases
+            take arm
+            firm arm-shadow, copy-flags(shadowed)
+            walk arm.binds
+              take bound
+              arm-shadow.set(bound, true)
+            visit-maybe-expression-readonly
+              bind value, arm.guard
+              bind state, state
+              bind shadowed, arm-shadow
+            visit-readonly-block
+              bind block, arm.body
+              bind state, state
+              bind shadowed, arm-shadow
+          visit-maybe-block-readonly
+            bind value, otherwise
+            bind state, state
+            bind shadowed, shadowed
+        case guard
+          take body
+          take catches
+          take finally
+          visit-readonly-block
+            bind block, body
+            bind state, state
+            bind shadowed, copy-flags(shadowed)
+          walk catches
+            take clause
+            firm catch-shadow, copy-flags(shadowed)
+            catch-shadow.set(clause.name, true)
+            visit-readonly-block
+              bind block, clause.body
+              bind state, state
+              bind shadowed, catch-shadow
+          visit-maybe-block-readonly
+            bind value, finally
+            bind state, state
+            bind shadowed, shadowed
+        case function
+          take params, name function-parameters
+          take body
+          take have, name preconditions
+          take must, name postconditions
+          take down, name measure
+          firm inner-shadow, copy-flags(shadowed)
+          walk function-parameters
+            take parameter
+            visit-maybe-expression-readonly
+              bind value, parameter.fallback
+              bind state, state
+              bind shadowed, shadowed
+            inner-shadow.set(parameter.name, true)
+          walk preconditions
+            take precondition
+            visit-expression-readonly
+              bind node, precondition
+              bind state, state
+              bind shadowed, inner-shadow
+          walk postconditions
+            take postcondition
+            visit-expression-readonly
+              bind node, postcondition
+              bind state, state
+              bind shadowed, inner-shadow
+          visit-maybe-expression-readonly
+            bind value, measure
+            bind state, state
+            bind shadowed, inner-shadow
+          visit-readonly-block
+            bind block, body
+            bind state, state
+            bind shadowed, inner-shadow
+        miss
+          walk node-children(handle, type-and-span())
+            take child
+            visit-readonly-handle
+              bind handle, child
+              bind state, state
+              bind shadowed, shadowed
+
+      save state.current-file, previous-file
+
+    miss
+      walk node-children(handle, type-and-span())
+        take child
+        visit-readonly-handle
+          bind handle, child
+          bind state, state
+          bind shadowed, shadowed
+
+# Walk a statement block checking read-only usage for every
+# binding tracked in `state`.
+task visit-readonly-block, mark roam
+  take block, like list statement
+  take state, like readonly-usage-state
+  take shadowed, like hash text, boolean
+
+  flex position, 0
+  walk case, is-below(position, block.length)
+    firm entry, block.get(position)
+    case state.track-locals
+      sift entry
+        case let
+          take name
+          take init
+          case state.tracked.has(name)
+            visit-expression-readonly
+              bind node, init
+              bind state, state
+              bind shadowed, shadowed
+            firm skip-count, state.skip-pushes.get-or(name, 0)
+            save position, add(position, add(1, skip-count))
+            turn next
+        miss firm idle, 0
+
+    firm entry-handle
+      make node-handle.statement-handle
+        bind node, entry
+    visit-readonly-handle
+      bind handle, entry-handle
+      bind state, state
+      bind shadowed, shadowed
+    save position, add(position, 1)
+
+# ---- public program constant-pool analysis ----
+
+# Analyze `program` for provably read-only top-level constant
+# literal lists, immutable top-level static strings, and the
+# deduplicated static string pool.
+task analyze-constant-pool, mark roam
+  take program, like list statement
+  like constant-pool-facts
+
+  flex candidate-lists, like hash text, constant-list-summary
+    make hash
+  flex candidate-strings, like hash text, text
+    make hash
+  flex list-tracked, like hash text, boolean
+    make hash
+  flex string-tracked, like hash text, boolean
+    make hash
+  flex declared-file, like hash text, text
+    make hash
+  flex top-declared-count, like hash text, number
+    make hash
+
+  walk program
+    take top
+    sift top
+      case let
+        take name
+        take init
+        take mutable
+        take span, name binding-span
+        take type, name binding-type
+        take foreign
+        take stub-export
+        take masked
+
+        top-declared-count.set(name, add(top-declared-count.get-or(name, 0), 1))
+        case or(mutable, is-present(foreign), is-present(stub-export), masked)
+          turn next
+
+        firm origin-file, span-file-of(binding-span)
+        sift init
+          case string
+            take value
+            case is-plain-string-type(binding-type)
+              candidate-strings.set(name, value)
+              string-tracked.set(name, true)
+              declared-file.set(name, origin-file)
+          case array
+            take items
+            firm element-kind, is-homogeneous-literal-array(init)
+            case and(is-present(element-kind), is-plain-scalar-list-type(binding-type, element-kind))
+              candidate-lists.set name
+                make constant-list-summary
+                  bind name, name
+                  bind element-kind, element-kind
+                  bind length, items.length
+                  bind file-local, true
+              list-tracked.set(name, true)
+              declared-file.set(name, origin-file)
+          miss firm idle, 0
+      miss firm idle, 0
+
+  walk top-declared-count.keys()
+    take name
+    case is-above(top-declared-count.get(name), 1)
+      list-tracked.delete(name)
+      string-tracked.delete(name)
+
+  firm usage-state
+    make readonly-usage-state
+      bind tracked, list-tracked
+      bind string-tracked, string-tracked
+      bind disqualified, make hash
+      bind assigned-strings, make hash
+      bind declared-file, declared-file
+      bind cross-file, make hash
+      bind skip-pushes, make hash
+      bind track-locals, false
+      bind current-file, ''
+      bind string-seen, make hash
+      bind string-pool, make list
+
+  flex empty-shadow, like hash text, boolean
+    make hash
+
+  walk program
+    take top
+    sift top
+      case let
+        take init
+        take span, name binding-span
+        save usage-state.current-file, span-file-of(binding-span)
+        visit-expression-readonly
+          bind node, init
+          bind state, usage-state
+          bind shadowed, empty-shadow
+      miss
+        firm top-handle
+          make node-handle.statement-handle
+            bind node, top
+        visit-readonly-handle
+          bind handle, top-handle
+          bind state, usage-state
+          bind shadowed, empty-shadow
+
+  flex readonly-lists, like hash text, constant-list-summary
+    make hash
+  walk list-tracked.keys()
+    take name
+    case not(usage-state.disqualified.has(name))
+      firm summary, candidate-lists.get(name)
+      readonly-lists.set name
+        make constant-list-summary
+          bind name, summary.name
+          bind element-kind, summary.element-kind
+          bind length, summary.length
+          bind file-local, not(usage-state.cross-file.has(name))
+
+  flex readonly-strings, like hash text, text
+    make hash
+  flex file-local-strings, like hash text, boolean
+    make hash
+  walk string-tracked.keys()
+    take name
+    case not(usage-state.assigned-strings.has(name))
+      firm text-value, candidate-strings.get(name)
+      readonly-strings.set(name, text-value)
+      file-local-strings.set(name, not(usage-state.cross-file.has(name)))
+      record-pooled-string(text-value, usage-state)
+
+  back
+    make constant-pool-facts
+      bind readonly-literal-lists, readonly-lists
+      bind readonly-static-strings, readonly-strings
+      bind file-local-strings, file-local-strings
+      bind string-pool, usage-state.string-pool

@@ -1,0 +1,345 @@
+# Strict sift link field checking, explicit link <field>, name
+# <local> renames, bare value-head local resolution, and
+# deterministic sure auto-fixes
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find fix
+
+load @fate/compiler/fixing
+  find fixable
+  find fixes-of
+  find apply-fixes
+  find verified-fixes-of
+
+load @fate/compiler/check/repair-verify
+  find repair-safety-rank
+  find repair-safety-allows-automatic
+  find classify-repair-safety
+  find check-source-in-memory
+
+load ../support/compiling
+  find compile-text
+  find emit-text
+
+task no-exports
+  take name, like text
+  like list, like text
+
+  back make list
+
+task compile-ts
+  take source-text, like text
+  like text
+
+  firm outcome, compile-text(source-text)
+
+  case not(outcome.ok)
+    back 'ERROR'
+
+  back emit-text(outcome, 'typescript')
+
+task find-diagnostic-named
+  take diagnostics, like list, like diagnostic
+  take target-name, like text
+  like maybe, like diagnostic
+
+  walk diagnostics
+    take item
+
+    case is-equal(item.name, target-name)
+      back make some, item
+
+  back make none
+
+# ---- 1. Strict sift link checking & explicit rename ----
+
+test 'misspelled link on multi-field variant emits hard unknown-arm-field with did-you-mean and sure auto-fix'
+  flex source-text
+    role fate
+      form binary
+        case pair
+          link left, like number
+          link right, like number
+
+      task sum-pair
+        take input, like binary
+        like number
+        sift input
+          case pair
+            take lft
+            take right
+            back add(lft, right)
+  flex result, check-source-in-memory('probe.term', source-text)
+  flex found-option, find-diagnostic-named(result.diagnostics, 'unknown-arm-field')
+  flex has-diagnostic, false
+  flex has-suggestion, false
+  flex has-rename-hint, false
+  flex has-sure-fix, false
+  flex fixed-cleanly, false
+
+  sift found-option
+    case some
+      take found
+      save has-diagnostic, true
+      save has-suggestion, text-contains(found.message, 'did you mean `left`')
+      save has-rename-hint, text-contains(found.hint, 'take <field>, name <local>')
+      flex offered, fixes-of(found, source-text, false, no-exports)
+
+      case is-above(offered.length, 0)
+        flex first-fix, offered.get(0)
+        save has-sure-fix, first-fix.sure
+        flex applied, apply-fixes(source-text, offered)
+        save fixed-cleanly
+          and
+            is-equal(applied.applied.length, 1)
+            text-contains(applied.text, 'take left')
+            not(text-contains(applied.text, 'take lft'))
+
+    case none
+      save has-diagnostic, false
+
+  want not(result.ok)
+  want has-diagnostic
+  want has-suggestion
+  want has-rename-hint
+  want has-sure-fix
+  want fixed-cleanly
+
+test 'explicit link <field>, name <local> compiles cleanly and binds declared fields under chosen locals'
+  flex source-text
+    role fate
+      form binary
+        case pair
+          link left, like number
+          link right, like number
+
+      task diff-pair
+        take input, like binary
+        like number
+        sift input
+          case pair
+            take right, name rhs
+            take left, name lhs
+            back subtract(lhs, rhs)
+  flex result, check-source-in-memory('probe.term', source-text)
+  flex emitted, compile-ts(source-text)
+
+  want result.ok
+  want is-equal(result.diagnostics.length, 0)
+  want text-contains(emitted, 'const rhs = input.right')
+  want text-contains(emitted, 'const lhs = input.left')
+
+test 'multi-field link with non-matching names never falls back to positional destructuring'
+  flex source-text
+    role fate
+      form binary
+        case pair
+          link left, like number
+          link right, like number
+
+      task bad-positional
+        take input, like binary
+        like number
+        sift input
+          case pair
+            take alpha
+            take beta
+            back add(alpha, beta)
+  flex result, check-source-in-memory('probe.term', source-text)
+  flex found-option, find-diagnostic-named(result.diagnostics, 'unknown-arm-field')
+  flex has-diagnostic, false
+  flex has-rename-hint, false
+
+  sift found-option
+    case some
+      take found
+      save has-diagnostic, true
+      save has-rename-hint, text-contains(found.hint, 'take <field>, name <local>')
+    case none
+      save has-diagnostic, false
+
+  want not(result.ok)
+  want has-diagnostic
+  want has-rename-hint
+
+test 'single-field variant supports shorthand rename, explicit rename, and rejects wrong explicit field'
+  flex ok-source
+    role fate
+      form box
+        case wrapped
+          link value, like number
+        case empty
+
+      task read-shorthand
+        take item, like box
+        like number
+        sift item
+          case wrapped
+            take inner
+            back inner
+          case empty
+            back 0
+
+      task read-explicit
+        take item, like box
+        like number
+        sift item
+          case wrapped
+            take value, name inner
+            back inner
+          case empty
+            back 0
+  flex ok-result, check-source-in-memory('probe.term', ok-source)
+  flex bad-source
+    role fate
+      form box
+        case wrapped
+          link value, like number
+        case empty
+
+      task read-wrong-explicit
+        take item, like box
+        like number
+        sift item
+          case wrapped
+            take valu, name inner
+            back inner
+          case empty
+            back 0
+  flex bad-result, check-source-in-memory('probe.term', bad-source)
+  flex found-option, find-diagnostic-named(bad-result.diagnostics, 'unknown-arm-field')
+  flex has-diagnostic, false
+  flex has-suggestion, false
+  flex repair-verified, false
+
+  sift found-option
+    case some
+      take found
+      save has-diagnostic, true
+      save has-suggestion, text-contains(found.message, 'did you mean `value`')
+      flex verified
+        verified-fixes-of('probe.term', found, bad-source, false, no-exports)
+
+      case is-above(verified.length, 0)
+        flex first-verified, verified.get(0)
+        save repair-verified
+          and
+            first-verified.verified
+            first-verified.sure
+            text-contains(first-verified.candidate-text, 'take value, name inner')
+
+    case none
+      save has-diagnostic, false
+
+  want ok-result.ok
+  want is-equal(ok-result.diagnostics.length, 0)
+  want not(bad-result.ok)
+  want has-diagnostic
+  want has-suggestion
+  want repair-verified
+
+# ---- 2. Bare value-head collision resolution & auto-fix ----
+
+test 'bare value-head locals (text, code, term, read, make, bind, link, wait, hook) resolve cleanly when in scope'
+  flex source-text
+    role fate
+      task sum-all-value-heads
+        take text, like number
+        take code, like number
+        take term, like number
+        take read, like number
+        take make, like number
+        take bind, like number
+        take link, like number
+        take wait, like number
+        take hook, like number
+        like number
+        flex a, add(text, code)
+        flex b, add(term, read)
+        flex c, add(make, bind)
+        flex d, add(link, wait)
+        back add(add(a, b), add(add(c, d), hook))
+  flex result, check-source-in-memory('probe.term', source-text)
+
+  want result.ok
+  want is-equal(result.diagnostics.length, 0)
+
+test 'bare value-head keywords without a local in scope emit bare-value-word with sure auto-fix'
+  flex source-text
+    role fate
+      task unbound-heads
+        like number
+        flex a, text
+        flex b, code
+        flex c, term
+        back 0
+  flex result, check-source-in-memory('probe.term', source-text)
+  flex bare-count, 0
+  flex saw-empty-text-hint, false
+  flex saw-stale-angle, false
+  flex all-sure-fixes, true
+
+  walk result.diagnostics
+    take item
+
+    fork test, is-equal(item.name, 'bare-value-word')
+      hold
+        save bare-count, add(bare-count, 1)
+
+        fork test, text-contains(item.message, '`text`')
+          hold
+            fork test, text-contains(item.message, '`\'\'` for the empty text')
+              hold
+                save saw-empty-text-hint, true
+
+            fork test, text-contains(item.message, '`<>`')
+              hold
+                save saw-stale-angle, true
+
+        flex offered, fixes-of(item, source-text, false, no-exports)
+
+        fork
+          case is-equal(offered.length, 0)
+            save all-sure-fixes, false
+          miss
+            flex first-fix, offered.get(0)
+
+            fork test
+              not
+                and(first-fix.sure, text-contains(first-fix.title, 'Write `read '))
+              hold
+                save all-sure-fixes, false
+
+  want not(result.ok)
+  want is-equal(bare-count, 3)
+  want saw-empty-text-hint
+  want not(saw-stale-angle)
+  want all-sure-fixes
+
+test 'fixable catalog and RepairSafety lattice classify unknown-arm-field and bare-value-word as automatic sure fixes'
+  flex catalog, fixable()
+  flex dummy-fix
+    make fix
+      bind title, 'sample'
+      bind sure, true
+      bind edits, make list
+  flex arm-safety, classify-repair-safety('unknown-arm-field', dummy-fix)
+  flex word-safety, classify-repair-safety('bare-value-word', dummy-fix)
+
+  want catalog.has('unknown-arm-field')
+  want catalog.has('bare-value-word')
+  want is-equal(repair-safety-rank(arm-safety), 1)
+  want is-equal(repair-safety-rank(word-safety), 1)
+  want repair-safety-allows-automatic(arm-safety)
+  want repair-safety-allows-automatic(word-safety)

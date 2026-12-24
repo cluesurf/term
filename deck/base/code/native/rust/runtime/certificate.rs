@@ -1,5 +1,5 @@
 // X.509 certificate inspection and chain verification over the x509-parser crate.
-// Reached only through @term/base/cryptography/certificate.
+// Reached only through @fate/base/cryptography/certificate.
 mod certificate {
     pub fn is_valid_pem(pem_text: String) -> bool {
         match x509_parser::pem::parse_x509_pem(pem_text.as_bytes()) {

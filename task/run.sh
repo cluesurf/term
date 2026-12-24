@@ -15,7 +15,11 @@ if [ $# -lt 1 ]; then
   exit 2
 fi
 
-export TERM_ROOT="${TERM_ROOT:-$ROOT}"
+ROOT_OVERRIDE="${FATE_ROOT:-${TERM_ROOT:-$ROOT}}"
+export TERM_ROOT="$ROOT_OVERRIDE"
+if [ -n "${FATE_ROOT:-}" ]; then
+  export FATE_ROOT="$ROOT_OVERRIDE"
+fi
 
 TARGET=$1
 shift
@@ -29,15 +33,34 @@ case "$TARGET" in
 esac
 case "$TARGET" in
   *.tree)
+    FATE_ALT="${TARGET%.tree}.fate"
     TERM_ALT="${TARGET%.tree}.term"
-    if [ -e "$TERM_ALT" ]; then
+    if [ -e "$FATE_ALT" ]; then
+      TARGET="$FATE_ALT"
+    elif [ -e "$TERM_ALT" ]; then
       TARGET="$TERM_ALT"
+    fi
+    ;;
+  *.term)
+    if [ ! -e "$TARGET" ]; then
+      FATE_ALT="${TARGET%.term}.fate"
+      if [ -e "$FATE_ALT" ]; then
+        TARGET="$FATE_ALT"
+      fi
+    fi
+    ;;
+  *.fate)
+    if [ ! -e "$TARGET" ]; then
+      TERM_ALT="${TARGET%.fate}.term"
+      if [ -e "$TERM_ALT" ]; then
+        TARGET="$TERM_ALT"
+      fi
     fi
     ;;
 esac
 
-STRICT="${TERM_VERIFY_STRICT:-0}"
-REQUIRE_NATIVE="${TERM_REQUIRE_NATIVE:-0}"
+STRICT="${FATE_VERIFY_STRICT:-${TERM_VERIFY_STRICT:-0}}"
+REQUIRE_NATIVE="${FATE_REQUIRE_NATIVE:-${TERM_REQUIRE_NATIVE:-0}}"
 
 sha256_file() {
   if [ ! -f "$1" ]; then
@@ -187,7 +210,13 @@ json_section_pairs() {
 
 NATIVE_BIN=""
 NATIVE_REL=""
-if [ -x "$ROOT/host/native/term" ]; then
+if [ -x "$ROOT/host/native/fate" ]; then
+  NATIVE_BIN="$ROOT/host/native/fate"
+  NATIVE_REL="host/native/fate"
+elif [ -x "$ROOT/host/native/fate.exe" ]; then
+  NATIVE_BIN="$ROOT/host/native/fate.exe"
+  NATIVE_REL="host/native/fate.exe"
+elif [ -x "$ROOT/host/native/term" ]; then
   NATIVE_BIN="$ROOT/host/native/term"
   NATIVE_REL="host/native/term"
 elif [ -x "$ROOT/host/native/term.exe" ]; then
@@ -195,19 +224,27 @@ elif [ -x "$ROOT/host/native/term.exe" ]; then
   NATIVE_REL="host/native/term.exe"
 fi
 
+resolve_port_manifest() {
+  if [ -f "$ROOT/.base/@fate/code/port-build.json" ]; then
+    printf '%s' "$ROOT/.base/@fate/code/port-build.json"
+  else
+    printf '%s' "$ROOT/.base/@fate/code/port-build.json"
+  fi
+}
+
 check_native_freshness() {
   native_manifest="$ROOT/host/native/artifact-manifest.json"
-  port_manifest="$ROOT/.base/@term/code/port-build.json"
+  port_manifest=$(resolve_port_manifest)
   node_manifest="$ROOT/host/artifact-manifest.json"
   current_port_hash=$(sha256_file "$port_manifest")
 
   if [ ! -f "$native_manifest" ]; then
     if [ "$STRICT" = "1" ] && [ -f "$ROOT/host/line.js" ] && [ -f "$node_manifest" ]; then
-      echo "task/run.sh: host/native/term has no artifact-manifest.json under TERM_VERIFY_STRICT=1; checking host/line.js instead" >&2
+      echo "task/run.sh: $NATIVE_REL has no artifact-manifest.json under FATE_VERIFY_STRICT/TERM_VERIFY_STRICT=1; checking host/line.js instead" >&2
       return 10
     fi
     if [ "$STRICT" = "1" ]; then
-      echo "task/run.sh: host/native/term is missing host/native/artifact-manifest.json under TERM_VERIFY_STRICT=1. Run: pnpm run make:native or pnpm run make:cli" >&2
+      echo "task/run.sh: $NATIVE_REL is missing host/native/artifact-manifest.json under FATE_VERIFY_STRICT/TERM_VERIFY_STRICT=1. Run: pnpm run make:native or pnpm run make:cli" >&2
       return 3
     fi
     return 0
@@ -221,18 +258,21 @@ check_native_freshness() {
   schema_val=$(json_schema_value "$native_manifest")
   expected_bin_hash=$(json_section_string "$native_manifest" "outputHashes" "$NATIVE_REL")
   if [ -z "$expected_bin_hash" ]; then
+    expected_bin_hash=$(json_section_string "$native_manifest" "outputHashes" "host/native/fate")
+  fi
+  if [ -z "$expected_bin_hash" ]; then
     expected_bin_hash=$(json_section_string "$native_manifest" "outputHashes" "host/native/term")
   fi
   actual_bin_hash=$(sha256_file "$NATIVE_BIN")
 
   if [ "$schema_val" != "1" ] || { [ -n "$expected_bin_hash" ] && [ "$expected_bin_hash" != "$actual_bin_hash" ]; }; then
-    echo "task/run.sh: host/native/term hash does not match host/native/artifact-manifest.json; falling back to fresh host/line.js" >&2
+    echo "task/run.sh: $NATIVE_REL hash does not match host/native/artifact-manifest.json; falling back to fresh host/line.js" >&2
     return 10
   fi
 
   manifest_port_hash=$(json_string_field "$native_manifest" "portManifestHash")
   if [ -n "$current_port_hash" ] && [ -n "$manifest_port_hash" ] && [ "$manifest_port_hash" != "$current_port_hash" ]; then
-    echo "task/run.sh: host/native/term is stale relative to .base/@term/code/port-build.json; using fresh host/line.js" >&2
+    echo "task/run.sh: $NATIVE_REL is stale relative to port-build.json; using fresh host/line.js" >&2
     return 10
   fi
 
@@ -242,7 +282,7 @@ check_native_freshness() {
 check_node_freshness() {
   manifest_path="$ROOT/host/artifact-manifest.json"
   line_path="$ROOT/host/line.js"
-  port_manifest="$ROOT/.base/@term/code/port-build.json"
+  port_manifest=$(resolve_port_manifest)
 
   if [ ! -f "$manifest_path" ]; then
     echo "task/run.sh: host/artifact-manifest.json is missing under TERM_VERIFY_STRICT=1. Run: pnpm run make:cli" >&2
@@ -270,7 +310,7 @@ check_node_freshness() {
   current_port_hash=$(sha256_file "$port_manifest")
   manifest_port_hash=$(json_string_field "$manifest_path" "portManifestHash")
   if [ -n "$current_port_hash" ] && [ "$manifest_port_hash" != "$current_port_hash" ]; then
-    echo "task/run.sh: host/line.js is stale relative to .base/@term/code/port-build.json. Run: pnpm run make:cli" >&2
+    echo "task/run.sh: host/line.js is stale relative to .base/@fate/code/port-build.json. Run: pnpm run make:cli" >&2
     return 3
   fi
 
@@ -326,9 +366,13 @@ if [ -f "$ROOT/host/line.js" ] && command -v node >/dev/null 2>&1; then
   fi
 fi
 
-# 3. Native `term` on PATH when non-strict and no fresh workspace executable exists
-if [ "$STRICT" != "1" ] && command -v term >/dev/null 2>&1; then
-  exec term run "$TARGET" "$@"
+# 3. Native `fate` or `term` on PATH when non-strict and no fresh workspace executable exists
+if [ "$STRICT" != "1" ]; then
+  if command -v fate >/dev/null 2>&1; then
+    exec fate run "$TARGET" "$@"
+  elif command -v term >/dev/null 2>&1; then
+    exec term run "$TARGET" "$@"
+  fi
 fi
 
 # 4. Last-resort fallback: host/line.js or error
@@ -339,12 +383,12 @@ if [ -f "$ROOT/host/line.js" ]; then
   if command -v node >/dev/null 2>&1; then
     exec node "$ROOT/host/line.js" run "$TARGET" "$@"
   fi
-  echo "task/run.sh: no native term binary found and optional fallback node binary is unavailable. Run: pnpm run make:native" >&2
+  echo "task/run.sh: no native fate/term binary found and optional fallback node binary is unavailable. Run: pnpm run make:native" >&2
   exit 1
 elif [ "$STRICT" = "1" ]; then
-  echo "task/run.sh: TERM_VERIFY_STRICT=1 refuses PATH fallback and no workspace Term executable was found (checked host/native/term and host/line.js). Run: pnpm run make:native or pnpm run make:cli" >&2
+  echo "task/run.sh: FATE_VERIFY_STRICT/TERM_VERIFY_STRICT=1 refuses PATH fallback and no workspace executable was found (checked host/native/fate, host/native/term, and host/line.js). Run: pnpm run make:native or pnpm run make:cli" >&2
   exit 3
 else
-  echo "task/run.sh: no Term executable found (checked host/native/term, term on PATH, and host/line.js). Run: pnpm make:native" >&2
+  echo "task/run.sh: no executable found (checked host/native/fate, host/native/term, fate/term on PATH, and host/line.js). Run: pnpm make:native" >&2
   exit 1
 fi

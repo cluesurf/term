@@ -1,0 +1,804 @@
+# The unit build worker, running over @fate/base/task/worker.
+# Ported from call/code/separate-worker.ts.
+#
+# Each job is one module compiled as its own entry through
+# `compile-separate-entry`, sharing `.base/@fate/code/cache` on
+# disk and exchanging JSON text messages through
+# @fate/base/task/worker.
+#
+# Surface: `node:fs`, `global:Date`, `node:worker_threads` and all
+# node-only binds are gone, replaced by @fate/base clock,
+# file/blocking, task/worker, json, float, truth and
+# ./worker-codec.
+load @fate/base/clock
+  find now-monotonic
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-text
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-array
+  find is-object
+  find is-text
+  find make-array
+  find make-null
+  find make-object
+  find parse, name parse-json
+  find push-item
+  find set-field
+  find format, name stringify-json
+
+load @fate/base/list
+  find sort
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/task/worker
+  find receive-from-starter
+  find send-to-starter
+
+load @fate/compiler/compile/cache/store
+  find normalize-cache-target
+  find set-async-write
+
+load @fate/command/work/cache/node-compile-cache
+  find compile-cache-state
+
+load @fate/command/work/build/graph
+  find build-graph
+  find make-build-graph
+
+load @fate/command/work/build/input
+  find buildable
+
+load @fate/command/work/build/deck-finding
+  find deck-finder
+  find make-deck-finder
+
+load @fate/command/work/build/role-reading
+  find role-reader
+  find make-role-reader
+  find role-of
+
+load @fate/command/work/build/host-faces
+  find session-face
+  find face-build-session
+  find face-deck-finder
+  find face-role-reader
+  find face-lean-reader
+
+load @fate/command/work/build/unit/naming
+  find is-whole-file
+  find unit-slug
+  find entry-shim
+
+load @fate/command/make-plan
+  find shim-export
+
+load @fate/command/work/cache/compile-store
+  find project-cache
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find root-node
+  find parse-result
+
+load @fate/compiler/compile/loading
+  find source, name worker-module-source
+
+load @fate/compiler/compile/loading-parses
+  find parse-memo
+  find fresh-one-shot-parse-memo
+  find parse-remembered
+  find release-one-shot-parses
+
+load @fate/compiler/compile/separate-units
+  find separate-answer
+
+load @fate/compiler/compile/program/emit
+  find emitted-module
+
+load @fate/command/work/build/separate/compiling
+  find compile-separate-entry
+  find separate-entry-options
+  find separate-answer-of
+  find box-module-url
+  find streamed-rust-unit
+  find decode-streamed-rust-metadata
+
+load @fate/command/work/workers/worker-codec
+  find decode-text-list
+  find encode-diagnostics
+  find encode-dynamic-diagnostics
+  find encode-owed-dynamic
+  find encode-text-list
+  find error-message
+  find json-bool-or
+  find json-int-or
+  find json-str-or
+
+# Bounded per-worker native-heap caps so 8 to 16 persistent OS
+# worker threads in one native process never hold duplicate
+# copies of the entire module graph.
+firm worker-mills, 128
+
+firm worker-units, 256
+
+firm worker-parse-memo-cap, 64
+
+form worker-cache-budget
+  link mills, like number
+  link units, like number
+  link parse-memo, like number
+
+task worker-cache-limits
+  like worker-cache-budget
+
+  back
+    make worker-cache-budget
+      bind mills, worker-mills
+      bind units, worker-units
+      bind parse-memo, worker-parse-memo-cap
+
+form unit-source
+  link file, like text
+  link text, like text
+
+form unit-separate-ask
+  link resolve, like dynamic
+  link cache, like dynamic
+  link modules
+    like task
+      take module, like text
+      like text
+  link role-of, like dynamic
+  link lean-of, like dynamic
+  link deck-of, like dynamic
+  link parsed, like dynamic
+  link units, like dynamic
+  link walked, like dynamic
+  link env, like text
+  link answer-as-import, like boolean
+  link answer-under-proof, like boolean
+
+form unit-worker-ready
+  link graph, like build-graph
+  link session, like session-face
+  link cache, like dynamic
+  link finder, like deck-finder
+  link deck-of, like dynamic
+  link reader, like role-reader
+  link role-of, like dynamic
+  link lean-of, like dynamic
+  link parse-memo, like parse-memo
+  link parsed-fn, like dynamic
+
+# the project this worker is ready for, its target backend, its
+# version map from `init`, and the modules/rolls already sent
+form unit-worker-held, mark shared
+  link root, like text
+  link target, like text
+  link version, like dynamic
+  link ready, like maybe, like unit-worker-ready
+  link sent
+    like hash
+      like text
+      like boolean
+  link sent-rolls
+    like hash
+      like text
+      like boolean
+
+# the name of this worker's entry task for
+# @fate/base/task/worker `start-worker`
+task unit-worker-name
+  like text
+
+  back 'unit-worker-entry'
+
+task as-module-hash, mark private
+  take val, like dynamic
+  like hash
+    like text
+    like dynamic
+
+  back val
+
+task as-session-face, mark private
+  take val, like dynamic
+  like session-face
+
+  back val
+
+task decode-shim-exports, mark private
+  take raw, like dynamic
+  like list, like shim-export
+
+  flex out, like list, like shim-export
+    make list
+
+  case not(is-array(raw))
+    back out
+
+  firm count, array-size(raw)
+  flex i, 0
+
+  walk case, is-below(i, count)
+    firm item, array-item(raw, i)
+
+    out.push
+      make shim-export
+        bind name, json-str-or(item, 'name', '')
+        bind exported, json-str-or(item, 'exported', '')
+        bind file, json-str-or(item, 'file', '')
+        bind type, json-bool-or(item, 'type', false)
+
+    save i, add(i, 1)
+
+  back out
+
+task make-worker-parse-fn
+  mark private
+  take memo, like parse-memo
+  like task
+    take given, like worker-module-source
+    like parse-result
+
+  back
+    task
+      take given, like worker-module-source
+      like parse-result
+
+      fork
+        mark unsafe
+        back parse-remembered(memo, given)
+
+      halt take
+        take problem
+        firm ignored, problem.note
+        firm empty-tree
+          make root
+            bind nodes, make list
+
+        back
+          make parse-result
+            bind ok, false
+            bind tree, empty-tree
+            bind diagnostics, make list
+
+task box-worker-parse-fn
+  mark private
+  take parse-fn
+    like task
+      take given, like worker-module-source
+      like parse-result
+  like dynamic
+
+  back parse-fn
+
+task extract-worker-emitted-code
+  mark private
+  take value, like dynamic
+  like text
+
+  sift value
+    case emitted-module
+      back value.code
+    miss
+      back json-str-or(value, 'code', '')
+
+task build-rust-unit-reply-result
+  mark private
+  take file, like text
+  take result, like dynamic
+  like dynamic
+
+  firm res-obj, make-object()
+
+  sift separate-answer-of(result)
+    case some
+      take typed-answer
+
+      sift typed-answer.refused
+        case some
+          take refused-diagnostics
+
+          set-field(res-obj, 'ok', from-boolean(false))
+          set-field(res-obj, 'streamed', from-boolean(false))
+          set-field(res-obj, 'outputPath', from-text(''))
+          set-field(res-obj, 'interfaceHash', from-text(''))
+          set-field(res-obj, 'byteCount', from-number(to-decimal(0)))
+          set-field(res-obj, 'rolls', make-array())
+          set-field(res-obj, 'modules', make-array())
+          set-field res-obj
+            'diagnostics'
+            encode-diagnostics(refused-diagnostics)
+
+          back res-obj
+
+        case none
+          flex output-path, ''
+          flex interface-hash, typed-answer.closure-key
+          flex byte-count, 0
+          flex streamed, false
+
+          case typed-answer.modules.has(file)
+            firm raw-entry, typed-answer.modules.get(file)
+            firm entry-code, extract-worker-emitted-code(raw-entry)
+
+            sift decode-streamed-rust-metadata(entry-code)
+              case some
+                take summary
+                save output-path, summary.output-path
+                save interface-hash, summary.interface-hash
+                save byte-count, summary.byte-count
+                save streamed, true
+              case none
+                save byte-count, entry-code.length
+
+          set-field(res-obj, 'ok', from-boolean(true))
+          set-field(res-obj, 'streamed', from-boolean(streamed))
+          set-field(res-obj, 'outputPath', from-text(output-path))
+          set-field(res-obj, 'interfaceHash', from-text(interface-hash))
+          set-field(res-obj, 'byteCount', from-number(to-decimal(byte-count)))
+          set-field(res-obj, 'modules', make-array())
+          set-field(res-obj, 'rolls', make-array())
+          set-field(res-obj, 'exports', make-array())
+          set-field(res-obj, 'shim', from-text(''))
+          set-field(res-obj, 'diagnostics', make-array())
+          set-field res-obj
+            'warnings'
+            encode-diagnostics(typed-answer.warnings)
+          set-field(res-obj, 'built', encode-text-list(typed-answer.built))
+          set-field(res-obj, 'reused', encode-text-list(typed-answer.reused))
+          set-field(res-obj, 'closureKey', from-text(typed-answer.closure-key))
+
+          back res-obj
+
+    case none
+      firm ok, json-bool-or(result, 'ok', false)
+
+      fork
+        case ok
+          firm output-path, json-str-or(result, 'outputPath', '')
+          firm closure-key, json-str-or(result, 'closureKey', '')
+          flex interface-hash, json-str-or(result, 'interfaceHash', '')
+
+          case is-absent(interface-hash)
+            save interface-hash, closure-key
+
+          firm byte-count, json-int-or(result, 'byteCount', 0)
+          firm streamed, json-bool-or(result, 'streamed', is-present(output-path))
+
+          set-field(res-obj, 'ok', from-boolean(true))
+          set-field(res-obj, 'streamed', from-boolean(streamed))
+          set-field(res-obj, 'outputPath', from-text(output-path))
+          set-field(res-obj, 'interfaceHash', from-text(interface-hash))
+          set-field(res-obj, 'byteCount', from-number(to-decimal(byte-count)))
+          set-field(res-obj, 'modules', make-array())
+          set-field(res-obj, 'rolls', make-array())
+          set-field(res-obj, 'exports', make-array())
+          set-field(res-obj, 'shim', from-text(''))
+          set-field(res-obj, 'diagnostics', make-array())
+          set-field res-obj
+            'warnings'
+            encode-dynamic-diagnostics(get-field(result, 'warnings'))
+          set-field res-obj
+            'built'
+            encode-text-list(decode-text-list(get-field(result, 'built')))
+          set-field res-obj
+            'reused'
+            encode-text-list(decode-text-list(get-field(result, 'reused')))
+          set-field(res-obj, 'closureKey', from-text(closure-key))
+
+          back res-obj
+
+        miss
+          set-field(res-obj, 'ok', from-boolean(false))
+          set-field(res-obj, 'streamed', from-boolean(false))
+          set-field(res-obj, 'outputPath', from-text(''))
+          set-field(res-obj, 'interfaceHash', from-text(''))
+          set-field(res-obj, 'byteCount', from-number(to-decimal(0)))
+          set-field(res-obj, 'rolls', make-array())
+          set-field(res-obj, 'modules', make-array())
+          set-field res-obj
+            'diagnostics'
+            encode-dynamic-diagnostics(get-field(result, 'diagnostics'))
+
+          back res-obj
+
+task worker-result-built-count
+  mark private
+  take result, like dynamic
+  like number
+
+  sift separate-answer-of(result)
+    case some
+      take typed-answer
+
+      sift typed-answer.refused
+        case some
+          back 0
+        case none
+          back typed-answer.built.length
+
+    case none
+      firm ok, json-bool-or(result, 'ok', false)
+      firm built-raw, get-field(result, 'built')
+
+      case and(ok, is-array(built-raw))
+        back array-size(built-raw)
+
+      back 0
+
+task make-ready, mark private
+  take held, like unit-worker-held
+  take root, like text
+  take target, like text
+  like unit-worker-ready
+
+  case
+    and
+      is-equal(held.root, root)
+      is-equal(held.target, target)
+
+    sift held.ready
+      case some
+        take kept
+        back kept
+      case none
+        firm idle, 0
+
+  save held.root, root
+  save held.target, target
+  save held.sent, make hash
+  save held.sent-rolls, make hash
+  firm graph, make-build-graph(root)
+  firm session, as-session-face(face-build-session(graph.session))
+  firm cache, project-cache(root, held.version, worker-mills)
+  firm finder, make-deck-finder()
+  firm deck-of, face-deck-finder(finder)
+  firm reader, make-role-reader(root)
+  firm role-fn, face-role-reader(reader)
+  firm lean-fn, face-lean-reader(reader)
+  firm memo, fresh-one-shot-parse-memo(worker-parse-memo-cap)
+  firm parsed-fn, box-worker-parse-fn(make-worker-parse-fn(memo))
+  firm ready
+    make unit-worker-ready
+      bind graph, graph
+      bind session, session
+      bind cache, cache
+      bind finder, finder
+      bind deck-of, deck-of
+      bind reader, reader
+      bind role-of, role-fn
+      bind lean-of, lean-fn
+      bind parse-memo, memo
+      bind parsed-fn, parsed-fn
+  save held.ready, make some, ready
+
+  back ready
+
+task role-text, mark private
+  take reader, like role-reader
+  take file, like text
+  like text
+
+  sift role-of(reader, file)
+    case some
+      take role
+      back role
+    case none
+      back ''
+
+task fresh-modules-json, mark private
+  take held, like unit-worker-held
+  take result, like dynamic
+  like dynamic
+
+  firm out, make-array()
+  firm mods, as-module-hash(get-field(result, 'modules'))
+
+  walk sort(mods.keys(), from-texts)
+    take mod-file
+
+    case not(held.sent.has(mod-file))
+      save held.sent.{mod-file}, true
+      firm emit-val, mods.get(mod-file)
+      firm emit-obj, make-object()
+
+      set-field(emit-obj, 'code', from-text(json-str-or(emit-val, 'code', '')))
+
+      firm pair, make-array()
+
+      push-item(pair, from-text(mod-file))
+      push-item(pair, emit-obj)
+      push-item(out, pair)
+
+  back out
+
+task fresh-rolls-json, mark private
+  take held, like unit-worker-held
+  take result, like dynamic
+  like dynamic
+
+  firm out, make-array()
+  firm rolls, get-field(result, 'rolls')
+
+  case not(is-array(rolls))
+    back out
+
+  firm count, array-size(rolls)
+  flex i, 0
+
+  walk case, is-below(i, count)
+    firm pair, array-item(rolls, i)
+
+    case is-array(pair)
+      firm label-val, array-item(pair, 0)
+
+      case is-text(label-val)
+        firm label, as-text(label-val)
+
+        case not(held.sent-rolls.has(label))
+          save held.sent-rolls.{label}, true
+
+          push-item(out, pair)
+
+    save i, add(i, 1)
+
+  back out
+
+task make-spent-json, mark private
+  take building, like number
+  take rolling, like number
+  like dynamic
+
+  firm obj, make-object()
+
+  set-field(obj, 'building', from-number(to-decimal(building)))
+  set-field(obj, 'rolling', from-number(to-decimal(rolling)))
+
+  back obj
+
+task send-whole, mark private
+  take file, like text
+  like void
+
+  firm obj, make-object()
+
+  set-field(obj, 'file', from-text(file))
+  set-field(obj, 'whole', from-boolean(true))
+  send-to-starter(stringify-json(obj))
+
+task send-fault, mark private
+  take file, like text
+  take error, like text
+  like void
+
+  firm obj, make-object()
+
+  set-field(obj, 'file', from-text(file))
+  set-field(obj, 'error', from-text(error))
+  send-to-starter(stringify-json(obj))
+
+task handle-unit-message, mark private
+  take held, like unit-worker-held
+  take raw, like text
+  like void
+
+  firm job, parse-json(raw)
+  firm kind, json-str-or(job, 'type', '')
+
+  case is-equal(kind, 'init')
+    save held.version, get-field(job, 'version')
+    back void
+
+  case is-unequal(kind, 'job')
+    back void
+
+  firm root, json-str-or(job, 'root', '')
+  firm file, json-str-or(job, 'file', '')
+  firm target, normalize-cache-target(json-str-or(job, 'target', 'node'))
+  firm profile, json-str-or(job, 'profile', '')
+  firm async-write, json-bool-or(job, 'asyncWrite', false)
+  firm entry, json-bool-or(job, 'entry', false)
+  firm imported, json-bool-or(job, 'asImport', false)
+  firm proved, json-bool-or(job, 'underProof', false)
+  firm stream-output-directory, json-str-or(job, 'streamOutputDirectory', '')
+  firm is-rust-job, is-equal(target, 'rust')
+
+  fork
+    mark unsafe
+    firm ready
+      make-ready
+        bind held, held
+        bind root, root
+        bind target, target
+    case async-write
+      set-async-write(compile-cache-state(ready.cache), true)
+
+    case is-above(ready.graph.session.units.length(), worker-units)
+      ready.graph.session.units.clear()
+
+    case is-above(ready.graph.session.walked.length(), worker-units)
+      ready.graph.session.walked.clear()
+
+    flex text, read-file(file)
+    case entry
+      firm role, role-text(ready.reader, file)
+      firm unit, buildable(file, text, role)
+
+      sift unit
+        case refused
+          take faults
+          send-whole(file)
+
+          back void
+
+        case readable
+          take text, name unit-text
+          take generated, name was-generated
+          take unit, name preprocessed
+
+          case is-whole-file(file, unit-text, role)
+            send-whole(file)
+            back void
+
+          save text, unit-text
+    firm built-at, now-monotonic().to-milliseconds()
+    firm modules
+      task
+        take module, like text
+        like text
+
+        back './{unit-slug(root, module, ready.finder)}'
+    firm ask
+      make separate-entry-options
+        bind resolve, ready.session.resolve
+        bind cache, ready.cache
+        bind modules, box-module-url(modules)
+        bind role-of, ready.role-of
+        bind lean-of, ready.lean-of
+        bind deck-of, ready.deck-of
+        bind parsed, ready.parsed-fn
+        bind units, ready.session.units
+        bind walked, ready.session.walked
+        bind explain, void
+        bind env, target
+        bind keep-program, false
+        bind answer-as-import, imported
+        bind answer-under-proof, proved
+        bind is-clean, void
+        bind target, target
+        bind stream-output-directory, stream-output-directory
+    firm unit-source-input
+      make token-source
+        bind file, file
+        bind text, text
+    firm result, compile-separate-entry(unit-source-input, ask)
+    firm building, subtract(now-monotonic().to-milliseconds(), built-at)
+    firm rolled-at, now-monotonic().to-milliseconds()
+    firm rolling, subtract(now-monotonic().to-milliseconds(), rolled-at)
+    firm built-count, worker-result-built-count(result)
+    firm reply, make-object()
+
+    set-field(reply, 'file', from-text(file))
+    set-field(reply, 'target', from-text(target))
+    set-field(reply, 'profile', from-text(profile))
+    set-field(reply, 'built', from-number(to-decimal(built-count)))
+    set-field(reply, 'spent', make-spent-json(building, rolling))
+
+    fork
+      case is-rust-job
+        firm rust-res, build-rust-unit-reply-result(file, result)
+        set-field(reply, 'result', rust-res)
+        release-one-shot-parses(ready.parse-memo, '')
+      miss
+        firm ok, json-bool-or(result, 'ok', false)
+        firm built-raw, get-field(result, 'built')
+
+        case entry
+          fork
+            case ok
+              firm fresh-mods, fresh-modules-json(held, result)
+              firm fresh-rolls, fresh-rolls-json(held, result)
+              firm slug
+                task
+                  take module, like text
+                  like text
+
+                  back unit-slug(root, module, ready.finder)
+              firm shim
+                entry-shim root
+                  file
+                  decode-shim-exports(get-field(result, 'exports'))
+                  slug
+              firm res-obj, make-object()
+
+              set-field(res-obj, 'ok', from-boolean(true))
+              set-field(res-obj, 'modules', fresh-mods)
+              set-field(res-obj, 'rolls', fresh-rolls)
+              set-field(res-obj, 'exports', make-array())
+              set-field(res-obj, 'shim', from-text(shim))
+              set-field res-obj
+                'warnings'
+                encode-dynamic-diagnostics(get-field(result, 'warnings'))
+
+              firm claims-raw, get-field(result, 'openClaims')
+
+              case is-array(claims-raw)
+                set-field res-obj
+                  'openClaims'
+                  encode-text-list(decode-text-list(claims-raw))
+
+              firm owed-json, encode-owed-dynamic(get-field(result, 'obligations'))
+
+              case is-object(owed-json)
+                set-field(res-obj, 'obligations', owed-json)
+
+              set-field res-obj, 'built', encode-text-list(decode-text-list(built-raw))
+              set-field res-obj
+                'reused'
+                encode-text-list(decode-text-list(get-field(result, 'reused')))
+              set-field res-obj
+                'closureKey'
+                from-text(json-str-or(result, 'closureKey', ''))
+              set-field(reply, 'result', res-obj)
+            miss
+              firm res-obj, make-object()
+
+              set-field(res-obj, 'ok', from-boolean(false))
+              set-field(res-obj, 'rolls', make-array())
+              set-field res-obj
+                'diagnostics'
+                encode-dynamic-diagnostics(get-field(result, 'diagnostics'))
+              set-field(reply, 'result', res-obj)
+    send-to-starter(stringify-json(reply))
+
+  halt take
+    take error
+    send-fault(file, error-message(error))
+
+# worker entry point registered in the program's worker dispatch
+# table
+task unit-worker-entry, mark worker
+  like void
+
+  firm initial-ready, like maybe, like unit-worker-ready
+    make none
+  firm held
+    make unit-worker-held
+      bind root, ''
+      bind target, 'node'
+      bind version, make-null()
+      bind ready, initial-ready
+      bind sent, make hash
+      bind sent-rolls, make hash
+  flex going, true
+
+  walk case, going
+    firm got, receive-from-starter()
+
+    sift got
+      case some
+        take raw
+        handle-unit-message(held, raw)
+      case none
+        save going, false

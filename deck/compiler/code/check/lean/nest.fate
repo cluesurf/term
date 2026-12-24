@@ -1,0 +1,627 @@
+# A lean label that names no parameter is a nested call
+# (note/project/term/mill/lean.md, "position first, then the
+# name").
+#
+# Under lean a child of a call whose head is a plain name is
+# read by the mill as a LABEL, its children built as an array,
+# because the mill cannot know the callee's parameters. The
+# resolver and the checker can. A head that names a parameter of
+# the callee is that parameter. A head that names something
+# callable in scope (a task, a method, a form, a variant) is a
+# nested call or construction of it, written positionally:
+#
+#   back join(join(root, <.base>), home)
+#
+# is `join(join(root, ".base"), home)`, not a call to `join`
+# with a parameter called `join`. Until 2026-10-02 only the
+# first half existed, and `pnpm term:lean-equal` found 21 of the
+# CLI's 29 .tree files failing on the second
+# (self-hosting-0013). The data DSL lean was built on never
+# nests a call inside a call.
+#
+# This module is the one rewrite both phases share:
+# `check/resolve.ts` applies it first, where the scope is known,
+# so the nested callee resolves (and an imported one counts as
+# used); `check/infer.ts` applies it again for a head the
+# resolver cannot see as callable, a form or a variant, which
+# only the checker's tables hold.
+#
+# Ported from check/lean-nest.ts (self-hosting, 2026-10-05). The
+# original asked two predicates of the caller's scope; here
+# `lean-labels` answers the labels that could be nested and the
+# caller answers which of them to nest, asking its scope in the
+# same order, and `nest-lean-calls` rewrites those, writing the
+# call it is handed (D1).
+load @fate/base/list
+  find list
+  find get
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/parser/member-path
+  find has-member-separator
+
+load @fate/compiler/compile/node
+  find binary-op
+  find expression
+  find expression-span
+  find unary-op
+
+load @fate/compiler/compile/surface
+  find binary-builtin-op
+  find is-binary-builtin
+
+load @fate/compiler/base/collection-helpers
+  find has-number
+
+# a label of a lean call that may be a nested call: its
+# argument's place, the name it was written with, and the name
+# it calls (the imported name where the written one is an import
+# alias)
+form lean-label
+  link at, like number
+  link written, like text
+  link name, like text
+  # written call-shaped, `name(<x>)`, rather than `name <x>`
+  # (decision 009)
+  link shaped, like boolean
+
+# The builtins a bare head folds to an operator, the way the
+# mill folds them (`foldBuiltin` in compile/mint-bridge):
+# `subtract a, b` is `a - b`, never a call to a task named
+# `subtract`. A nested one rebuilt here has to fold the same way
+# or it reaches the checker as a call to nothing. `not` is the
+# unary one: without it `bits/push(not(x))`, a label under a
+# callee with no parameters on record, was refused as a property
+# naming nothing (deck/test/code/abstraction-refinement.tree,
+# 2026-10-05, test/check/lean-not-argument.ts)
+task is-foldable
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-binary-builtin(name)
+      is-equal(name, 'increment')
+      is-equal(name, 'decrement')
+      is-equal(name, 'not')
+
+# the labels of a lean call a nested call could stand for, in
+# argument order: a label written over an array of values, with
+# a name. The caller keeps those that name no parameter of the
+# callee and name something callable
+task lean-labels
+  take node, like expression
+  like list, like lean-label
+
+  flex out, make list
+
+  sift node
+    case call
+      case not(any-lean(node))
+        back out
+
+      firm written-names, texts-of-names(node)
+      firm aliases, texts-of-aliases(node)
+      firm flags, flags-of(node)
+      firm shapes, shaped-of(node)
+
+      walk args
+        take arg
+        take at
+        firm written, text-at(written-names, at)
+        firm imported, text-at(aliases, at)
+        flex called, imported
+
+        case is-absent(called)
+          save called, written
+
+        case
+          and
+            flag-at(flags, at)
+            is-present(written)
+            is-present(called)
+            is-equal(arg.form, 'array')
+
+          firm label
+            make lean-label
+              bind at, at
+              bind written, written
+              bind name, called
+              bind shaped, flag-at(shapes, at)
+
+          out.push(label)
+
+    miss back out
+
+  back out
+
+# Rewrite the lean labels at `chosen` into positional nested
+# calls, writing them into the call. Answers how many it
+# rewrote. The nested call's own property-shaped arguments
+# become labels again, so its own arrangement decides them by
+# ITS signature, which is what makes the rule recursive. Its
+# TypeScript callers read the call they handed in, which is the
+# call written; a Term caller takes the call back from
+# `lean-calls-nested`
+task nest-lean-calls
+  take node, like expression
+  take chosen, like list, like number
+  like number
+
+  firm done, lean-calls-nested(node, chosen)
+  back done.rewritten
+
+# the call with the lean labels at `chosen` nested, and how many
+# were
+form nesting
+  link node, like expression
+  link rewritten, like number
+
+task lean-calls-nested
+  take node, like expression
+  take chosen, like list, like number
+  like nesting
+
+  firm untouched
+    make nesting
+      bind node, node
+      bind rewritten, 0
+
+  sift node
+    case call
+      case not(any-lean(node))
+        back untouched
+
+      # `''` is no label and no alias (compile/node.tree,
+      # `names`)
+      firm names-out, texts-of-names(node)
+
+      case is-equal(names-out.length, 0)
+        walk args
+          take arg
+          names-out.push('')
+
+      firm flags-out, flags-of(node)
+      firm shapes-out, shaped-of(node)
+      firm aliases-out, texts-of-aliases(node)
+      flex args-out, make list
+      flex rewritten, 0
+
+      walk args
+        take arg
+        take at
+
+        case not(has-number(chosen, at))
+          args-out.push(arg)
+          turn next
+
+        firm written, text-at(names-out, at)
+        firm imported, text-at(aliases-out, at)
+        flex called, imported
+
+        case is-absent(called)
+          save called, written
+
+        case is-above(aliases-out.length, at)
+          set(aliases-out, at, '')
+
+        set(names-out, at, '')
+        set(flags-out, at, false)
+
+        case is-above(shapes-out.length, at)
+          set(shapes-out, at, false)
+
+        save rewritten, add(rewritten, 1)
+
+        args-out.push(nested(arg, called, written, imported))
+
+      save node.args, args-out
+      save node.names, names-out
+      save node.lean-names, flags-out
+
+      case is-above(shapes-out.length, 0)
+        save node.lean-shaped, shapes-out
+
+      case is-above(aliases-out.length, 0)
+        save node.lean-aliases, aliases-out
+
+      back
+        make nesting
+          bind node, node
+          bind rewritten, rewritten
+
+    miss back untouched
+
+# the label's array as a nested call of `called`, or the
+# operator it folds to
+task nested, mark private
+  take arg, like expression
+  take called, like text
+  take written, like text
+  take imported, like text
+  like expression
+
+  firm items, items-of(arg)
+  firm at, expression-span(arg)
+  flex folded
+    fold called
+      items
+      at
+
+  case is-unequal(folded.form, 'array')
+    back folded
+
+  flex inner-names, make list
+  flex inner-aliases, make list
+  flex inner-args, make list
+
+  walk items
+    take item
+    firm label-name, label-name-of(item)
+
+    inner-names.push(label-name)
+    inner-aliases.push(label-imported-of(item))
+
+    fork
+      case is-absent(label-name)
+        inner-args.push(item)
+      miss
+        inner-args.push(label-value-of(item))
+
+  flex callee-alias, ''
+
+  case is-present(imported)
+    save callee-alias, written
+
+  firm callee, variable-at(called, at, callee-alias)
+  back nested-call(callee, inner-args, at, inner-names, inner-aliases)
+
+task nested-call, mark private
+  take callee, like expression
+  take args, like list, like expression
+  take at, like span
+  take inner-names, like list, like text
+  take inner-aliases, like list, like text
+  like expression
+
+  firm any-name, any-text(inner-names)
+  firm any-alias, any-text(inner-aliases)
+  flex flags, make list
+  walk inner-names
+    take one
+    flags.push(is-present(one))
+
+  case and(any-name, any-alias)
+    back
+      make expression.call
+        bind callee, callee
+        bind args, args
+        bind span, at
+        bind lean, true
+        bind names, inner-names
+        bind lean-names, flags
+        bind lean-aliases, inner-aliases
+  case any-name
+    back
+      make expression.call
+        bind callee, callee
+        bind args, args
+        bind span, at
+        bind lean, true
+        bind names, inner-names
+        bind lean-names, flags
+  case any-alias
+    back
+      make expression.call
+        bind callee, callee
+        bind args, args
+        bind span, at
+        bind lean, true
+        bind lean-aliases, inner-aliases
+
+  back
+    make expression.call
+      bind callee, callee
+      bind args, args
+      bind span, at
+      bind lean, true
+
+task variable-at, mark private
+  take name, like text
+  take at, like span
+  take alias, like text
+  like expression
+
+  case is-absent(alias)
+    back
+      make expression.variable
+        bind name, name
+        bind span, at
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, at
+      bind alias, alias
+
+# the operator a builtin head folds to, or the array as it was
+# where it folds to none
+task fold, mark private
+  take name, like text
+  take args, like list, like expression
+  take at, like span
+  like expression
+
+  case and(or(is-equal(name, 'and'), is-equal(name, 'or')), is-minimum(args.length, 2))
+    firm operator, binary-builtin-op(name)
+    flex folded, get(args, 0)
+    flex index, 1
+
+    walk case, is-below(index, args.length)
+      save folded
+        make expression.binary
+          bind op, operator
+          bind left, folded
+          bind right, get(args, index)
+          bind span, at
+      save index, add(index, 1)
+
+    back folded
+
+  case and(is-binary-builtin(name), is-equal(args.length, 2))
+    back
+      make expression.binary
+        bind op, binary-builtin-op(name)
+        bind left, get(args, 0)
+        bind right, get(args, 1)
+        bind span, at
+
+  case
+    and
+      or(is-equal(name, 'increment'), is-equal(name, 'decrement'))
+      is-equal(args.length, 1)
+
+    flex op, make plus
+
+    case is-equal(name, 'decrement')
+      save op, make minus
+
+    firm one
+      make expression.integer
+        bind value, 1
+        bind span, at
+
+    back
+      make expression.binary
+        bind op, op
+        bind left, get(args, 0)
+        bind right, one
+        bind span, at
+
+  case and(is-equal(name, 'not'), is-equal(args.length, 1))
+    flex op, make not
+
+    back
+      make expression.unary
+        bind op, op
+        bind operand, get(args, 0)
+        bind span, at
+
+  back
+    make expression.array
+      bind items, args
+      bind span, at
+
+# An argument that was itself written as a property head
+# (`key <x>`), which the mill built as a one-word lean call,
+# read back as the label it was: its name, `<>` where it is no
+# such label. A call that already carries labels of its own is a
+# real nested call and stays.
+#
+# One ambiguity is accepted and written down: an EXPLICIT
+# `call key` inside a lean call, where `key` is also a parameter
+# of the call it sits in, reads as that parameter.
+# `bind key, ...` is the long form that forces it. The label is
+# the name the call was WRITTEN with: a callee renamed from an
+# import alias (`rope-text` to `to-string`) reads back as its
+# alias, and the imported name is kept, so the nested call keeps
+# its `lean-aliases` (`trim(rope-text(value))` inside
+# `parse-float(...)` named nothing once a second module defined
+# `to-string`, the engine port, 2026-10-04)
+task label-name-of, mark private
+  take item, like expression
+  like text
+
+  sift item
+    case call
+      case not(lean)
+        back ''
+      case any-text(texts-of-names(item))
+        back ''
+
+      sift callee
+        case variable
+          case has-member-separator(name)
+            back ''
+          case is-present(alias)
+            back alias
+
+          back name
+
+        miss back ''
+
+    miss back ''
+
+# the imported name a label was written as an alias of, `<>`
+# where it was not
+task label-imported-of, mark private
+  take item, like expression
+  like text
+
+  case is-equal(label-name-of(item), '')
+    back ''
+
+  sift item
+    case call
+      sift callee
+        case variable
+          case is-present(alias)
+            back name
+
+          back ''
+        miss back ''
+
+    miss back ''
+
+# a label's values, as the array the mill would have built under
+# it
+task label-value-of, mark private
+  take item, like expression
+  like expression
+
+  sift item
+    case call
+      flex values, make list
+      walk args
+        take value
+        values.push(value)
+
+      back
+        make expression.array
+          bind items, values
+          bind span, span
+
+    miss back item
+
+task items-of, mark private
+  take arg, like expression
+  like list, like expression
+
+  flex out, make list
+
+  sift arg
+    case array
+      walk items
+        take item
+        out.push(item)
+    miss back out
+
+  back out
+
+# does the call carry a lean label at all
+task any-lean, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case call
+      case not(lean)
+        back false
+
+      walk lean-names
+        take flag
+
+        case flag
+          back true
+
+      back false
+
+    miss back false
+
+# a call's `names`, `lean-aliases` and `lean-names`, each copied
+# by a walk, so the call's own lists are only read
+task texts-of-names, mark private
+  take node, like expression
+  like list, like text
+
+  flex out, make list
+
+  sift node
+    case call
+      walk names
+        take one
+        out.push(one)
+    miss back out
+
+  back out
+
+task texts-of-aliases, mark private
+  take node, like expression
+  like list, like text
+
+  flex out, make list
+
+  sift node
+    case call
+      walk lean-aliases
+        take one
+        out.push(one)
+    miss back out
+
+  back out
+
+task flags-of, mark private
+  take node, like expression
+  like list, like boolean
+
+  flex out, make list
+
+  sift node
+    case call
+      walk lean-names
+        take one
+        out.push(one)
+    miss back out
+
+  back out
+
+# which lean labels were written call-shaped, `name(<x>)`
+# (compile/node.tree `lean-shaped`)
+task shaped-of, mark private
+  take node, like expression
+  like list, like boolean
+
+  flex out, make list
+
+  sift node
+    case call
+      walk lean-shaped
+        take one
+        out.push(one)
+    miss back out
+
+  back out
+
+task text-at, mark private
+  take values, like list, like text
+  take at, like number
+  like text
+
+  case is-below(at, values.length)
+    back get(values, at)
+
+  back ''
+
+task flag-at, mark private
+  take values, like list, like boolean
+  take at, like number
+  like boolean
+
+  case is-below(at, values.length)
+    back get(values, at)
+
+  back false
+
+task any-text, mark private
+  take values, like list, like text
+  like boolean
+
+  walk values
+    take one
+
+    case is-present(one)
+      back true
+
+  back false

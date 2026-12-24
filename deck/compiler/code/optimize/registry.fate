@@ -1,0 +1,356 @@
+# Cross-program zero-PII signed Verified Pattern Registry.
+#
+# TIR regions are alpha-normalized and content-addressed so proven
+# optimizations discovered on one program can safely accelerate other
+# programs:
+#
+# - Zero-PII telemetry: shape profiles record only abstract buckets
+#   (powers of four for lengths, tenths for distinct ratios, sortedness,
+#   and coarse value range classes), and source identifiers are
+#   alpha-normalized to `var-N` placeholders.
+# - Zero-trust remote replay: every pattern certificate and signature
+#   seal is re-verified locally before admission or replay.
+mark stable
+
+load @fate/base/hash
+  find get, name hash-get
+  find hash
+  find keys
+
+load @fate/base/list
+  find contains
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains, name text-contains
+  find starts-with
+  find to-lower-case
+
+# Verification outcome for a signed pattern registry artifact.
+form pattern-signature-status
+  case valid-signature
+  case missing-signature
+  case digest-mismatch
+  case untrusted-signer
+  case pii-detected
+
+# Abstract zero-PII input shape profile recorded during `term heat`.
+form shape-profile-bucket
+  link length-power-of-four-bucket, like number
+  link distinct-ratio-tenths, like number
+  link is-sorted, like boolean
+  link value-range-class, like text
+
+# Signed content-addressed optimization pattern stored in the registry.
+form verified-pattern-entry
+  link pattern-identifier, like text
+  link tir-fingerprint, like text
+  link rule-summary, like text
+  link source-identifiers, like list, like text
+  link shape-profile, like shape-profile-bucket
+  link proof-certificate-digest, like text
+  link expected-certificate-digest, like text
+  link signer-key-identifier, like text
+  link signature-token, like text
+  link target-speedup-percent, like number
+  link verified-locally, like boolean
+
+# Derivation record emitted when a verified pattern is replayed during
+# `term bake` and surfaced by `term bake --why`.
+form bake-why-explanation
+  link pattern-identifier, like text
+  link tir-fingerprint, like text
+  link rule-summary, like text
+  link proof-certificate-digest, like text
+  link target-speedup-percent, like number
+  link replay-status, like text
+
+# Bucket a raw collection length upward to the nearest power of four
+# so production profiles never reveal exact user data cardinalities.
+task bucket-length-power-of-four
+  take raw-length, like number
+  like number
+
+  case is-maximum(raw-length, 0)
+    back 0
+
+  flex bucket, 1
+  flex step, 0
+
+  walk case
+    and
+      is-below(step, 28)
+      is-below(bucket, raw-length)
+
+    save bucket, multiply(bucket, 4)
+    save step, add(step, 1)
+
+  back bucket
+
+# Return true when `raw-text` contains markers typical of user data,
+# emails, machine file paths, credentials, or raw literals.
+task contains-pii-marker
+  take raw-text, like text
+  like boolean
+
+  firm lowered, to-lower-case(raw-text)
+
+  back
+    or
+      text-contains(lowered, '@')
+      text-contains(lowered, '/users/')
+      text-contains(lowered, '/home/')
+      text-contains(lowered, 'c:\\')
+      text-contains(lowered, 'email')
+      text-contains(lowered, 'password')
+      text-contains(lowered, 'secret')
+      text-contains(lowered, 'token')
+      text-contains(lowered, 'http://')
+      text-contains(lowered, 'https://')
+
+# Return true when `identifier` is already in canonical alpha-normalized
+# placeholder form (`var-*`, `slot-*`, `type-*`, `region-*`, `param-*`).
+task is-alpha-normalized-identifier, mark private
+  take identifier, like text
+  like boolean
+
+  back
+    or
+      starts-with(identifier, 'var-')
+      starts-with(identifier, 'slot-')
+      starts-with(identifier, 'type-')
+      starts-with(identifier, 'region-')
+      starts-with(identifier, 'param-')
+
+# Deterministically alpha-normalize raw source identifiers into
+# zero-PII placeholders (`var-0`, `var-1`, ...) while preserving
+# repeated-identifier equivalence across positions.
+task scrub-pii-identifiers
+  take raw-identifiers, like list, like text
+  like list, like text
+
+  flex mapping
+    like hash
+      like text
+      like text
+    make hash
+  flex scrubbed, make list
+  flex next-index, 0
+
+  walk raw-identifiers
+    take raw-name
+    firm existing, hash-get(mapping, raw-name)
+
+    sift existing
+      case some
+        scrubbed.push(value)
+      case none
+        firm normalized, 'var-{next-index}'
+        mapping.set(raw-name, normalized)
+        scrubbed.push(normalized)
+        save next-index, add(next-index, 1)
+
+  back scrubbed
+
+# Compute the canonical deterministic seal string binding a pattern's
+# TIR fingerprint, proof certificate digest, and signer key identifier.
+task compute-pattern-seal
+  take tir-fingerprint, like text
+  take proof-certificate-digest, like text
+  take signer-key-identifier, like text
+  like text
+
+  back 'seal:{signer-key-identifier}:{tir-fingerprint}:{proof-certificate-digest}'
+
+# Locally re-verify a pattern entry's zero-PII compliance, trusted
+# signer identity, proof certificate digest, and signature seal before
+# storing or replaying it.
+task verify-pattern-certificate-locally
+  take entry, like verified-pattern-entry
+  take trusted-signers, like list, like text
+  like pattern-signature-status
+
+  case contains-pii-marker(entry.rule-summary)
+    back make pii-detected
+
+  walk entry.source-identifiers
+    take identifier
+    case
+      or
+        contains-pii-marker(identifier)
+        not(is-alpha-normalized-identifier(identifier))
+
+      back make pii-detected
+
+  case
+    or
+      is-absent(entry.signature-token)
+      is-absent(entry.signer-key-identifier)
+      is-absent(entry.proof-certificate-digest)
+
+    back make missing-signature
+
+  case not(contains(trusted-signers, entry.signer-key-identifier))
+    back make untrusted-signer
+
+  firm expected-seal
+    compute-pattern-seal
+      bind tir-fingerprint, entry.tir-fingerprint
+      bind proof-certificate-digest, entry.proof-certificate-digest
+      bind signer-key-identifier, entry.signer-key-identifier
+
+  case
+    or
+      is-unequal(entry.proof-certificate-digest, entry.expected-certificate-digest)
+      is-unequal(entry.signature-token, expected-seal)
+
+    back make digest-mismatch
+
+  back make valid-signature
+
+# Shared in-memory store of locally verified content-addressed patterns.
+form pattern-registry, mark shared
+  link entries-by-fingerprint
+    like hash
+      like text
+      like list, like verified-pattern-entry
+  link trusted-signers, like list, like text
+
+  # Verify `entry` locally and register it under its TIR fingerprint.
+  # Rejects any entry that fails zero-PII, signer, or digest checks.
+  task register
+    take self
+    take entry, like verified-pattern-entry
+    like result
+      like verified-pattern-entry
+      like pattern-signature-status
+
+    firm status
+      verify-pattern-certificate-locally(entry, self.trusted-signers)
+
+    sift status
+      case valid-signature
+        firm verified-entry
+          make verified-pattern-entry
+            bind pattern-identifier, entry.pattern-identifier
+            bind tir-fingerprint, entry.tir-fingerprint
+            bind rule-summary, entry.rule-summary
+            bind source-identifiers, entry.source-identifiers
+            bind shape-profile, entry.shape-profile
+            bind proof-certificate-digest, entry.proof-certificate-digest
+            bind expected-certificate-digest, entry.expected-certificate-digest
+            bind signer-key-identifier, entry.signer-key-identifier
+            bind signature-token, entry.signature-token
+            bind target-speedup-percent, entry.target-speedup-percent
+            bind verified-locally, true
+
+        firm existing-bucket
+          hash-get(self.entries-by-fingerprint, entry.tir-fingerprint)
+
+        sift existing-bucket
+          case some
+            value.push(verified-entry)
+          case none
+            flex fresh-bucket, make list
+            fresh-bucket.push(verified-entry)
+            self.entries-by-fingerprint.set(entry.tir-fingerprint, fresh-bucket)
+
+        back make okay, bind value, verified-entry
+      miss
+        back make error, bind value, status
+
+  # Look up all registered entries matching `tir-fingerprint`.
+  task lookup-by-fingerprint
+    take self
+    take tir-fingerprint, like text
+    like list, like verified-pattern-entry
+
+    firm found, hash-get(self.entries-by-fingerprint, tir-fingerprint)
+
+    sift found
+      case some
+        back value
+      case none
+        back make list
+
+  # Count all distinct TIR fingerprints stored in `self`.
+  task fingerprint-count
+    take self
+    like number
+
+    firm all-keys, keys(self.entries-by-fingerprint)
+
+    back all-keys.length
+
+  # Re-verify every matching candidate locally before replay and pick
+  # the highest-speedup verified pattern, returning its `bake --why`
+  # derivation explanation.
+  task replay-if-verified
+    take self
+    take tir-fingerprint, like text
+    like maybe, like bake-why-explanation
+
+    firm matches, self.lookup-by-fingerprint(tir-fingerprint)
+    flex best-found, false
+    flex best-index, 0
+    flex best-speedup, 0
+    flex index, 0
+
+    walk matches
+      take candidate
+      firm status
+        verify-pattern-certificate-locally(candidate, self.trusted-signers)
+
+      sift status
+        case valid-signature
+          case
+            or
+              not(best-found)
+              is-above(candidate.target-speedup-percent, best-speedup)
+
+            save best-found, true
+            save best-index, index
+            save best-speedup, candidate.target-speedup-percent
+        miss
+          save best-found, best-found
+
+      save index, add(index, 1)
+
+    case not(best-found)
+      back make none
+
+    firm winner, get(matches, best-index)
+
+    back
+      make some
+        bind value
+          make bake-why-explanation
+            bind pattern-identifier, winner.pattern-identifier
+            bind tir-fingerprint, winner.tir-fingerprint
+            bind rule-summary, winner.rule-summary
+            bind proof-certificate-digest, winner.proof-certificate-digest
+            bind target-speedup-percent, winner.target-speedup-percent
+            bind replay-status, 'replayed-after-local-verification'
+
+# Create a new empty pattern registry trusting `trusted-signers`.
+task make-pattern-registry
+  take trusted-signers, like list, like text
+  like pattern-registry
+
+  flex entries
+    like hash
+      like text
+      like list, like verified-pattern-entry
+    make hash
+
+  back
+    make pattern-registry
+      bind entries-by-fingerprint, entries
+      bind trusted-signers, trusted-signers

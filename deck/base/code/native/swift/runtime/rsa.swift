@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 // RSA over Apple Security framework (2048/3072/4096-bit keys; PSS, OAEP-SHA256, PKCS#1 v1.5).
-// Enforces a 2048-bit minimum modulus fail-closed. Reached only through @term/base/cryptography/rsa.
+// Enforces a 2048-bit minimum modulus fail-closed. Reached only through @fate/base/cryptography/rsa.
 enum rsa {
     private static func decodePemBody(_ pem: String) -> Data? {
         let body = pem

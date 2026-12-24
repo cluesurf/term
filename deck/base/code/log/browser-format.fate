@@ -1,0 +1,936 @@
+# Pure-Term Chrome DevTools `%c` formatter and non-DOM edge JSON
+# dispatcher for browser and Cloudflare Worker log events.
+# Produces a flat list of `browser-console-op` instructions so
+# `native/browser/runtime/log.ts` stays a minimal `console.*`
+# transport shim.
+mark stable
+
+load @fate/base/float
+  find to-number
+
+load @fate/base/json
+  find array-item, name json-array-item
+  find array-size, name json-array-size
+  find as-boolean, name json-as-boolean
+  find as-number, name json-as-number
+  find as-text, name json-as-text
+  find format, name json-format
+  find get-field, name json-get-field
+  find is-array, name json-is-array
+  find is-boolean, name json-is-boolean
+  find is-null, name json-is-null
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find json-kind
+  find make-object, name json-make-object
+  find object-keys, name json-object-keys
+  find parse, name json-parse
+  find set-field, name json-set-field
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/text
+  find contains
+
+form browser-console-op
+  case raw
+    link level, like text
+    link message, like text
+  case styled
+    link level, like text
+    link pattern, like text
+    link styles, like list, like text
+    link inspectable-json, like text
+  case group-open
+    link pattern, like text
+    link styles, like list, like text
+  case group-close
+  case inspect
+    link payload-json, like text
+
+# ---- CSS styles and level labels ----
+
+task style-mono, mark private
+  like text
+
+  back 'font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px;'
+
+task style-time, mark private
+  like text
+
+  back '{style-mono()} color: #8A8F95;'
+
+task style-dim, mark private
+  like text
+
+  back '{style-mono()} color: #8A8F95;'
+
+task style-scope, mark private
+  like text
+
+  back '{style-mono()} background: rgba(128,128,128,0.14); color: inherit; padding: 0 4px; border-radius: 2px;'
+
+task style-message, mark private
+  like text
+
+  back '{style-mono()} color: inherit; font-weight: 500;'
+
+task style-inherit, mark private
+  like text
+
+  back '{style-mono()} color: inherit;'
+
+task style-error-text, mark private
+  like text
+
+  back '{style-mono()} color: #EF4444; font-weight: 600;'
+
+task level-style, mark private
+  take level, like text
+  like text
+
+  firm mono, style-mono()
+
+  firm is-low
+    or
+      is-equal(level, 'trace')
+      is-equal(level, 'debug')
+
+  case is-low
+    back '{mono} color: #8A8F95; font-weight: 600;'
+  case is-equal(level, 'info')
+    back '{mono} color: #3B82F6; font-weight: 600;'
+  case is-equal(level, 'warn')
+    back '{mono} color: #D97706; font-weight: 600;'
+  case is-equal(level, 'error')
+    back '{mono} color: #EF4444; font-weight: 600;'
+  case is-equal(level, 'fatal')
+    back '{mono} color: #FFFFFF; background: #DC2626; padding: 0 4px; border-radius: 2px; font-weight: 700;'
+
+  back '{mono} color: #3B82F6; font-weight: 600;'
+
+task level-label, mark private
+  take level, like text
+  like text
+
+  case is-equal(level, 'trace')
+    back 'TRACE'
+  case is-equal(level, 'debug')
+    back 'DEBUG'
+  case is-equal(level, 'info')
+    back 'INFO '
+  case is-equal(level, 'warn')
+    back 'WARN '
+  case is-equal(level, 'error')
+    back 'ERROR'
+  case is-equal(level, 'fatal')
+    back 'FATAL'
+
+  back 'INFO '
+
+# ---- Pure JSON value and text formatting helpers ----
+
+task is-json-primitive, mark private
+  take value, like dynamic
+  like boolean
+
+  case json-is-null(value)
+    back true
+  case json-is-text(value)
+    back true
+  case json-is-boolean(value)
+    back true
+  case is-equal(json-kind(value), 'number')
+    back true
+
+  back false
+
+task has-whitespace, mark private
+  take value, like text
+  like boolean
+
+  case contains(value, ' ')
+    back true
+  case contains(value, '\t')
+    back true
+  case contains(value, '\n')
+    back true
+  case contains(value, '\r')
+    back true
+
+  back false
+
+task format-inline-value, mark private
+  take value, like dynamic
+  like text
+
+  case json-is-null(value)
+    back 'none'
+
+  case json-is-text(value)
+    firm text-value, json-as-text(value)
+
+    firm needs-quotes
+      or
+        is-absent(text-value)
+        has-whitespace(text-value)
+
+    case needs-quotes
+      back json-format(value)
+
+    back text-value
+
+  case json-is-boolean(value)
+    case json-as-boolean(value)
+      back 'true'
+
+    back 'false'
+
+  back json-format(value)
+
+task is-stdlib-frame, mark private
+  take frame, like text
+  like boolean
+
+  case contains(frame, '@fate/base')
+    back true
+  case contains(frame, 'deck/base/')
+    back true
+  case contains(frame, 'node:internal')
+    back true
+  case contains(frame, 'node_modules/')
+    back true
+
+  back false
+
+task repeat-text, mark private
+  take piece, like text
+  take count, like number
+  like text
+
+  case is-maximum(count, 0)
+    back ''
+
+  flex parts, like list, like text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    parts.push(piece)
+
+    save index, add(index, 1)
+
+  back join(parts, '')
+
+task pad-left-four, mark private
+  take value, like number
+  like text
+
+  firm rendered, '{value}'
+  firm width, rendered.length
+
+  case is-below(width, 4)
+    back '{repeat-text(' ', subtract(4, width))}{rendered}'
+
+  back rendered
+
+task optional-text-field, mark private
+  take object, like dynamic
+  take key, like text
+  like text
+
+  firm value, json-get-field(object, key)
+
+  case json-is-text(value)
+    back json-as-text(value)
+
+  back ''
+
+task integer-field-or, mark private
+  take object, like dynamic
+  take key, like text
+  take fallback, like number
+  like number
+
+  firm value, json-get-field(object, key)
+
+  case is-equal(json-kind(value), 'number')
+    back to-number(json-as-number(value))
+
+  back fallback
+
+form tree-stack-item, mark hide
+  link value, like dynamic
+  link indent, like text
+  link depth, like number
+  link heading, like text
+  link leaf-only, like boolean
+
+task format-tree-lines, mark private
+  take value, like dynamic
+  take indent, like text
+  take max-depth, like number
+  like list, like text
+
+  flex output, like list, like text
+    make list
+
+  flex stack, like list, like tree-stack-item
+    make list
+
+  stack.push
+    make tree-stack-item
+      bind value, value
+      bind indent, indent
+      bind depth, 0
+      bind heading, ''
+      bind leaf-only, false
+
+  flex steps, 0
+
+  walk case, is-below(steps, 4096)
+    case is-equal(stack.length, 0)
+      halt
+
+    firm top-index, subtract(stack.length, 1)
+    firm current, stack.get(top-index)
+
+    stack.pop()
+
+    case is-present(current.heading)
+      output.push(current.heading)
+
+    case not(current.leaf-only)
+      firm child-indent, '{current.indent}  '
+
+      fork
+        case is-minimum(current.depth, max-depth)
+          output.push('{current.indent}{format-inline-value(current.value)}')
+        miss
+          fork
+            case json-is-array(current.value)
+              firm total, json-array-size(current.value)
+              flex reverse-index, 0
+
+              walk case, is-below(reverse-index, total)
+                firm item-index, subtract(subtract(total, 1), reverse-index)
+                firm item, json-array-item(current.value, item-index)
+
+                fork
+                  case is-json-primitive(item)
+                    stack.push
+                      make tree-stack-item
+                        bind value, item
+                        bind indent, current.indent
+                        bind depth, max-depth
+                        bind heading, '{current.indent}- {format-inline-value(item)}'
+                        bind leaf-only, true
+                  miss
+                    stack.push
+                      make tree-stack-item
+                        bind value, item
+                        bind indent, child-indent
+                        bind depth, add(current.depth, 1)
+                        bind heading, '{current.indent}-'
+                        bind leaf-only, false
+
+                save reverse-index, add(reverse-index, 1)
+            case json-is-object(current.value)
+              firm keys, json-object-keys(current.value)
+              firm key-total, keys.length
+              flex reverse-index, 0
+
+              walk case, is-below(reverse-index, key-total)
+                firm key-index, subtract(subtract(key-total, 1), reverse-index)
+                firm key, keys.get(key-index)
+                firm entry, json-get-field(current.value, key)
+
+                fork
+                  case is-json-primitive(entry)
+                    stack.push
+                      make tree-stack-item
+                        bind value, entry
+                        bind indent, current.indent
+                        bind depth, max-depth
+                        bind heading
+                          '{current.indent}{key}  {format-inline-value(entry)}'
+                        bind leaf-only, true
+                  miss
+                    stack.push
+                      make tree-stack-item
+                        bind value, entry
+                        bind indent, child-indent
+                        bind depth, add(current.depth, 1)
+                        bind heading, '{current.indent}{key}'
+                        bind leaf-only, false
+
+                save reverse-index, add(reverse-index, 1)
+            miss
+              output.push '{current.indent}{format-inline-value(current.value)}'
+
+    save steps, add(steps, 1)
+
+  back output
+
+task build-inspectable-json, mark private
+  take payload, like dynamic
+  like text
+
+  firm inspectable, json-make-object()
+  flex count, 0
+  firm fields, json-get-field(payload, 'fields')
+
+  case json-is-object(fields)
+    firm keys, json-object-keys(fields)
+
+    walk keys
+      take key
+
+      json-set-field
+        bind value, inspectable
+        bind key, key
+        bind field, json-get-field(fields, key)
+
+      save count, add(count, 1)
+
+  firm request-id, optional-text-field(payload, 'request_id')
+
+  case is-present(request-id)
+    json-set-field
+      bind value, inspectable
+      bind key, 'request_id'
+      bind field, json-get-field(payload, 'request_id')
+
+    save count, add(count, 1)
+
+  firm trace-id, optional-text-field(payload, 'trace_id')
+
+  case is-present(trace-id)
+    json-set-field
+      bind value, inspectable
+      bind key, 'trace_id'
+      bind field, json-get-field(payload, 'trace_id')
+
+    save count, add(count, 1)
+
+  firm span-id, optional-text-field(payload, 'span_id')
+
+  case is-present(span-id)
+    json-set-field
+      bind value, inspectable
+      bind key, 'span_id'
+      bind field, json-get-field(payload, 'span_id')
+
+    save count, add(count, 1)
+
+  firm duration-field, json-get-field(payload, 'duration_ms')
+
+  firm has-duration
+    and
+      is-equal(json-kind(duration-field), 'number')
+      is-minimum(json-as-number(duration-field), 0.0)
+
+  case has-duration
+    json-set-field
+      bind value, inspectable
+      bind key, 'duration_ms'
+      bind field, duration-field
+
+    save count, add(count, 1)
+
+  case is-above(count, 0)
+    back json-format(inspectable)
+
+  back ''
+
+task single-style-list, mark private
+  take style, like text
+  like list, like text
+
+  flex styles, like list, like text
+    make list
+
+  styles.push(style)
+  back styles
+
+task pair-style-list, mark private
+  take first, like text
+  take second, like text
+  like list, like text
+
+  flex styles, like list, like text
+    make list
+
+  styles.push(first)
+  styles.push(second)
+
+  back styles
+
+task format-site-location, mark private
+  take file, like text
+  take line, like number
+  take column, like number
+  like text
+
+  case is-above(line, 0)
+    case is-above(column, 0)
+      back '{file}:{line}:{column}'
+
+    back '{file}:{line}'
+
+  back file
+
+task append-error-ops, mark private
+  take error-node, like dynamic
+  take ops, like list, like browser-console-op
+  like list, like browser-console-op
+
+  flex out, ops
+  flex kind, optional-text-field(error-node, 'kind')
+
+  case is-absent(kind)
+    save kind, 'error'
+
+  firm code, optional-text-field(error-node, 'code')
+  firm message, optional-text-field(error-node, 'message')
+  flex head, '{kind}: {message}'
+
+  case is-present(code)
+    save head, '{kind}[{code}]: {message}'
+
+  out.push
+    make browser-console-op.styled
+      bind level, 'log'
+      bind pattern, '%c  {head}'
+      bind styles, single-style-list(style-error-text())
+      bind inspectable-json, ''
+
+  firm file, optional-text-field(error-node, 'file')
+  firm line, integer-field-or(error-node, 'line', 0)
+  firm column, integer-field-or(error-node, 'column', 0)
+
+  case is-present(file)
+    firm location
+      format-site-location
+        bind file, file
+        bind line, line
+        bind column, column
+
+    out.push
+      make browser-console-op.styled
+        bind level, 'log'
+        bind pattern, '%c  at %c{location}'
+        bind styles, pair-style-list(style-dim(), style-inherit())
+        bind inspectable-json, ''
+
+  firm source-lines, json-get-field(error-node, 'source_lines')
+  firm source-count, json-array-size(source-lines)
+
+  firm has-source
+    and
+      json-is-array(source-lines)
+      is-above(source-count, 0)
+
+  case has-source
+    flex start-line, 1
+
+    case is-above(line, 0)
+      save start-line, line
+
+    flex span, integer-field-or(error-node, 'span_length', 1)
+
+    case is-maximum(span, 0)
+      save span, 1
+
+    flex index, 0
+
+    walk case, is-below(index, source-count)
+      firm line-label, pad-left-four(add(start-line, index))
+      firm line-text, json-as-text(json-array-item(source-lines, index))
+
+      out.push
+        make browser-console-op.styled
+          bind level, 'log'
+          bind pattern, '%c  {line-label} | %c{line-text}'
+          bind styles, pair-style-list(style-dim(), style-inherit())
+          bind inspectable-json, ''
+
+      firm show-caret, and(is-equal(index, 0), is-above(column, 0))
+
+      case show-caret
+        firm pad, repeat-text(' ', subtract(column, 1))
+        firm carets, repeat-text('^', span)
+
+        out.push
+          make browser-console-op.styled
+            bind level, 'log'
+            bind pattern, '%c       | %c{pad}{carets}'
+            bind styles, pair-style-list(style-dim(), style-error-text())
+            bind inspectable-json, ''
+
+      save index, add(index, 1)
+
+  firm hint, optional-text-field(error-node, 'hint')
+
+  case is-present(hint)
+    out.push
+      make browser-console-op.styled
+        bind level, 'log'
+        bind pattern, '%c  hint: {hint}'
+        bind styles, single-style-list(style-dim())
+        bind inspectable-json, ''
+
+  firm frames, json-get-field(error-node, 'frames')
+  firm frame-count, json-array-size(frames)
+
+  firm has-frames
+    and
+      json-is-array(frames)
+      is-above(frame-count, 0)
+
+  case has-frames
+    flex user-frames, like list, like text
+      make list
+
+    flex stdlib-frames, like list, like text
+      make list
+
+    flex index, 0
+
+    walk case, is-below(index, frame-count)
+      firm frame-text, json-as-text(json-array-item(frames, index))
+
+      fork
+        case is-stdlib-frame(frame-text)
+          stdlib-frames.push(frame-text)
+        miss
+          user-frames.push(frame-text)
+
+      save index, add(index, 1)
+
+    walk user-frames
+      take frame-text
+
+      out.push
+        make browser-console-op.styled
+          bind level, 'log'
+          bind pattern, '%c  at {frame-text}'
+          bind styles, single-style-list(style-inherit())
+          bind inspectable-json, ''
+
+    case is-above(stdlib-frames.length, 0)
+      firm stdlib-total, stdlib-frames.length
+
+      out.push
+        make browser-console-op.group-open
+          bind pattern, '%c  stdlib frames ({stdlib-total})'
+          bind styles, single-style-list(style-dim())
+
+      walk stdlib-frames
+        take frame-text
+
+        out.push
+          make browser-console-op.styled
+            bind level, 'log'
+            bind pattern, '%c  at {frame-text}'
+            bind styles, single-style-list(style-dim())
+            bind inspectable-json, ''
+
+      out.push(make browser-console-op.group-close)
+
+  firm causes, json-get-field(error-node, 'causes')
+  firm cause-count, json-array-size(causes)
+
+  firm has-causes
+    and
+      json-is-array(causes)
+      is-above(cause-count, 0)
+
+  case has-causes
+    flex index, 0
+
+    walk case, is-below(index, cause-count)
+      firm cause, json-array-item(causes, index)
+      flex cause-kind, optional-text-field(cause, 'kind')
+
+      case is-absent(cause-kind)
+        save cause-kind, 'cause'
+
+      firm cause-code, optional-text-field(cause, 'code')
+      firm cause-message, optional-text-field(cause, 'message')
+      flex cause-head, '{cause-kind}: {cause-message}'
+
+      case is-present(cause-code)
+        save cause-head, '{cause-kind}[{cause-code}]: {cause-message}'
+
+      out.push
+        make browser-console-op.styled
+          bind level, 'log'
+          bind pattern, '%c  caused by: {cause-head}'
+          bind styles, single-style-list(style-dim())
+          bind inspectable-json, ''
+
+      firm cause-file, optional-text-field(cause, 'file')
+
+      case is-present(cause-file)
+        firm cause-location
+          format-site-location
+            bind file, cause-file
+            bind line, integer-field-or(cause, 'line', 0)
+            bind column, integer-field-or(cause, 'column', 0)
+
+        out.push
+          make browser-console-op.styled
+            bind level, 'log'
+            bind pattern, '%c    at %c{cause-location}'
+            bind styles, pair-style-list(style-dim(), style-inherit())
+            bind inspectable-json, ''
+
+      save index, add(index, 1)
+
+  back out
+
+task append-expanded-details, mark private
+  take fields, like dynamic
+  take has-fields, like boolean
+  take inspectable-json, like text
+  take error-node, like dynamic
+  take has-error, like boolean
+  take ops, like list, like browser-console-op
+  like list, like browser-console-op
+
+  flex out, ops
+
+  case has-fields
+    firm tree-lines
+      format-tree-lines
+        bind value, fields
+        bind indent, '  '
+        bind max-depth, 16
+
+    walk tree-lines
+      take line-text
+
+      out.push
+        make browser-console-op.styled
+          bind level, 'log'
+          bind pattern, '%c{line-text}'
+          bind styles, single-style-list(style-inherit())
+          bind inspectable-json, ''
+
+  case is-present(inspectable-json)
+    out.push
+      make browser-console-op.inspect, bind payload-json, inspectable-json
+
+  case has-error
+    save out, append-error-ops(error-node, out)
+
+  back out
+
+# Build the sequence of console operations for a JSON-encoded
+# browser log event payload. In non-DOM edge runtimes (`is-dom`
+# is false), returns a single raw JSON emission with zero `%c`.
+task build-browser-console-ops, mark roam
+  take event-json, like text
+  take is-dom, like boolean
+  like list, like browser-console-op
+
+  flex ops, like list, like browser-console-op
+    make list
+
+  flex parsed, json-make-object()
+  flex parse-ok, false
+
+  fork
+    mark unsafe
+    save parsed, json-parse(event-json)
+    save parse-ok, json-is-object(parsed)
+
+  halt take
+    take failure
+
+    read failure
+
+  case not(parse-ok)
+    ops.push
+      make browser-console-op.raw
+        bind level, 'log'
+        bind message, event-json
+
+    back ops
+
+  flex level, optional-text-field(parsed, 'level')
+
+  case is-absent(level)
+    save level, 'info'
+
+  case not(is-dom)
+    ops.push
+      make browser-console-op.raw
+        bind level, level
+        bind message, event-json
+
+    back ops
+
+  firm time-text, optional-text-field(parsed, 'time_short')
+  firm label, level-label(level)
+  firm scope, optional-text-field(parsed, 'scope')
+  firm message, optional-text-field(parsed, 'message')
+
+  flex pattern, '%c{time-text}  %c{label}'
+  flex styles, pair-style-list(style-time(), level-style(level))
+
+  case is-present(scope)
+    save pattern, '{pattern}  %c{scope}'
+
+    styles.push(style-scope())
+
+  save pattern, '{pattern}  %c{message}'
+
+  styles.push(style-message())
+
+  firm duration-field, json-get-field(parsed, 'duration_ms')
+
+  firm has-duration
+    and
+      is-equal(json-kind(duration-field), 'number')
+      is-minimum(json-as-number(duration-field), 0.0)
+
+  case has-duration
+    firm duration-text, json-format(duration-field)
+    save pattern, '{pattern}  %c{duration-text}ms'
+
+    styles.push(style-dim())
+
+  firm fields, json-get-field(parsed, 'fields')
+  firm fields-is-object, json-is-object(fields)
+
+  flex field-keys, like list, like text
+    make list
+
+  case fields-is-object
+    save field-keys, json-object-keys(fields)
+
+  firm entry-count, field-keys.length
+  firm has-fields, is-above(entry-count, 0)
+  firm inspectable-json, build-inspectable-json(parsed)
+  firm has-inspectable, is-present(inspectable-json)
+  firm error-node, json-get-field(parsed, 'error')
+  firm has-error, json-is-object(error-node)
+  flex all-primitive, true
+
+  walk field-keys
+    take key
+
+    case not(is-json-primitive(json-get-field(fields, key)))
+      save all-primitive, false
+
+  firm is-flat-short
+    and
+      not(has-error)
+      and is-maximum(entry-count, 4), all-primitive
+
+  flex inline-text, ''
+  firm show-inline, and(is-flat-short, has-fields)
+
+  case show-inline
+    flex pairs, like list, like text
+      make list
+
+    walk field-keys
+      take key
+
+      firm rendered-value, format-inline-value(json-get-field(fields, key))
+
+      pairs.push('{key}={rendered-value}')
+
+    save inline-text, join(pairs, ' ')
+
+  firm is-severe
+    or
+      is-equal(level, 'error')
+      is-equal(level, 'fatal')
+
+  case is-severe
+    case is-present(inline-text)
+      save pattern, '{pattern}  %c{inline-text}'
+
+      styles.push(style-dim())
+
+    firm severe-inline
+      and
+        has-inspectable
+        and not(has-error), is-flat-short
+
+    case severe-inline
+      ops.push
+        make browser-console-op.styled
+          bind level, 'error'
+          bind pattern, pattern
+          bind styles, styles
+          bind inspectable-json, inspectable-json
+
+      back ops
+
+    ops.push
+      make browser-console-op.styled
+        bind level, 'error'
+        bind pattern, pattern
+        bind styles, styles
+        bind inspectable-json, ''
+
+    firm has-severe-details, or(has-error, has-inspectable)
+
+    case has-severe-details
+      ops.push
+        make browser-console-op.group-open
+          bind pattern, '%c  details'
+          bind styles, single-style-list(style-dim())
+
+      save ops
+        append-expanded-details
+          bind fields, fields
+          bind has-fields, has-fields
+          bind inspectable-json, inspectable-json
+          bind error-node, error-node
+          bind has-error, has-error
+          bind ops, ops
+
+      ops.push(make browser-console-op.group-close)
+
+    back ops
+
+  case is-flat-short
+    case is-present(inline-text)
+      save pattern, '{pattern}  %c{inline-text}'
+
+      styles.push(style-dim())
+
+    ops.push
+      make browser-console-op.styled
+        bind level, level
+        bind pattern, pattern
+        bind styles, styles
+        bind inspectable-json, inspectable-json
+
+    back ops
+
+  ops.push
+    make browser-console-op.group-open
+      bind pattern, pattern
+      bind styles, styles
+
+  save ops
+    append-expanded-details
+      bind fields, fields
+      bind has-fields, has-fields
+      bind inspectable-json, inspectable-json
+      bind error-node, error-node
+      bind has-error, has-error
+      bind ops, ops
+
+  ops.push(make browser-console-op.group-close)
+  back ops

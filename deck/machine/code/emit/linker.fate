@@ -1,0 +1,1879 @@
+# Pure-Term relocatable object linker, static archive builder,
+# and system `ld` / `lld` invocation planner for `@fate/machine`.
+#
+# Links independently compiled Mach-O `MH_OBJECT`, ELF64 `ET_REL`,
+# and Windows COFF `.obj` artifacts into verified standalone
+# executables (ad-hoc SHA-256 signed Mach-O, strict W^X / Tiny
+# PIE ELF64, or PE32+), verifies cross-unit symbol completeness,
+# packs deterministic POSIX `!<arch>\n` static archives, and
+# builds deterministic system linker invocation specs.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name linker-bytes-length
+  find slice, name linker-bytes-slice
+  find to-text, name linker-bytes-to-text
+
+load @fate/base/hash
+  find get-or
+  find hash
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u32-le
+  find write-u8
+  find write-utf8
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-count
+  find substring
+  find trim
+
+load @fate/machine/emit/elf
+  find elf-file-kind
+  find elf-image-input
+  find elf-machine
+  find elf-object-input
+  find elf-relocation
+  find elf-relocation-kind
+  find elf-section-kind
+  find elf-symbol
+  find emit-elf-executable
+  find emit-elf-object
+  find read-elf-object
+  find verify-elf-object
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/macho
+  find emit-macho-executable
+  find emit-macho-object
+  find macho-architecture
+  find macho-image-input
+  find macho-object-input
+  find macho-relocation
+  find macho-relocation-kind
+  find macho-section-kind
+  find macho-symbol
+  find read-macho-object
+  find verify-macho-code-signature
+  find verify-macho-object
+
+load @fate/machine/emit/object
+  find align-object-offset
+  find build-standard-object-sections
+  find collect-object-symbol-sets
+  find object-architecture
+  find object-architecture-for-target
+  find object-artifact
+  find object-format
+  find object-format-for-target
+  find object-relocation
+  find object-relocation-kind
+  find object-section
+  find object-section-kind
+  find object-section-payload
+  find object-section-size
+  find object-symbol
+
+load @fate/machine/emit/pe
+  find coff-object-input
+  find coff-relocation
+  find coff-relocation-kind
+  find coff-section-kind
+  find coff-symbol
+  find emit-coff-object
+  find emit-pe-executable
+  find pe-architecture
+  find pe-image-input
+  find pe-relocation
+  find pe-relocation-kind
+  find pe-section-kind
+  find pe-subsystem
+  find pe-symbol
+  find read-coff-object
+  find verify-coff-object
+  find verify-pe-headers
+
+# Input bundle for emitting one relocatable `.o` unit artifact.
+form unit-object-emit-input
+  link module-name, like text
+  link target-name, like text
+  link content-hash, like text
+  link interface-hash, like text
+  link text-bytes, like bytes
+  link rodata-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+    fall 0
+  link symbols, like list, like object-symbol
+  link relocations, like list, like object-relocation
+  link entry-symbol, like text
+    fall ''
+  link entry-offset, like number
+    fall 0
+  link assembly, like text
+    fall ''
+
+# Linker configuration for combining relocatable `.o` artifacts
+# into a verified standalone executable.
+form link-object-options
+  link target-name, like text
+  link entry-symbol, like text
+  link identifier, like text
+    fall 'term-program'
+  link tiny-elf, like boolean
+    fall false
+  link dynamic-imports, like list, like text
+    fall make list
+  link unwind-bytes, like maybe, like bytes
+    fall make none
+
+# Result of linking a list of relocatable `.o` artifacts into a
+# native executable image.
+form link-object-result
+  link ok, like boolean
+  link binary, like bytes
+  link entry-symbol, like text
+  link text-bytes, like bytes
+  link rodata-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+  link symbol-count, like number
+  link relocation-count, like number
+  link signature-verified, like boolean
+  link wx-verified, like boolean
+  link diagnostics, like list, like text
+
+# Deterministic system linker (`ld` / `ld.lld` / `lld-link`)
+# command specification for linking `.o` files on disk.
+form system-linker-spec
+  link target-name, like text
+  link executable, like text
+  link arguments, like list, like text
+  link object-paths, like list, like text
+  link output-path, like text
+  link entry-symbol, like text
+
+# Verification summary of cross-unit symbol definitions and
+# relocation completeness across a set of `.o` artifacts.
+form link-graph-check
+  link ok, like boolean
+  link defined-external-count, like number
+  link resolved-relocation-count, like number
+  link unresolved-symbols, like list, like text
+  link duplicate-symbols, like list, like text
+  link diagnostics, like list, like text
+
+# Internal merged section buffers and rebased symbol/relocation
+# tables shared across all target executable emitters.
+form merged-link-image
+  mark hide
+  link ok, like boolean
+  link text-bytes, like bytes
+  link rodata-bytes, like bytes
+  link data-bytes, like bytes
+  link bss-size, like number
+  link entry-offset, like number
+  link symbols, like list, like object-symbol
+  link relocations, like list, like object-relocation
+  link diagnostics, like list, like text
+
+# ---- Format Conversion Helpers ----
+
+task to-macho-arch
+  mark private
+  take arch, like object-architecture
+  like macho-architecture
+
+  sift arch
+    case aarch64
+      back make macho-architecture.aarch64
+    miss
+      back make macho-architecture.x86-64
+
+task from-macho-arch
+  mark private
+  take arch, like macho-architecture
+  like object-architecture
+
+  sift arch
+    case aarch64
+      back make object-architecture.aarch64
+    case x86-64
+      back make object-architecture.x86-64
+
+task to-elf-machine
+  mark private
+  take arch, like object-architecture
+  like elf-machine
+
+  sift arch
+    case aarch64
+      back make elf-machine.aarch64
+    case riscv64
+      back make elf-machine.riscv64
+    case x86-64
+      back make elf-machine.x86-64
+
+task from-elf-machine
+  mark private
+  take machine, like elf-machine
+  like object-architecture
+
+  sift machine
+    case aarch64
+      back make object-architecture.aarch64
+    case riscv64
+      back make object-architecture.riscv64
+    miss
+      back make object-architecture.x86-64
+
+task to-pe-arch
+  mark private
+  take arch, like object-architecture
+  like pe-architecture
+
+  sift arch
+    case aarch64
+      back make pe-architecture.aarch64
+    miss
+      back make pe-architecture.x86-64
+
+task from-pe-arch
+  mark private
+  take arch, like pe-architecture
+  like object-architecture
+
+  sift arch
+    case aarch64
+      back make object-architecture.aarch64
+    miss
+      back make object-architecture.x86-64
+
+task to-macho-section
+  mark private
+  take kind, like object-section-kind
+  like macho-section-kind
+
+  sift kind
+    case text
+      back make macho-section-kind.text
+    case rodata
+      back make macho-section-kind.const-data
+    case data
+      back make macho-section-kind.data
+    case bss
+      back make macho-section-kind.data
+
+task from-macho-section
+  mark private
+  take kind, like macho-section-kind
+  like object-section-kind
+
+  sift kind
+    case text
+      back make object-section-kind.text
+    case const-data
+      back make object-section-kind.rodata
+    case cstring
+      back make object-section-kind.rodata
+    case data
+      back make object-section-kind.data
+
+task to-elf-section
+  mark private
+  take kind, like object-section-kind
+  like elf-section-kind
+
+  sift kind
+    case text
+      back make elf-section-kind.text
+    case rodata
+      back make elf-section-kind.rodata
+    case data
+      back make elf-section-kind.data
+    case bss
+      back make elf-section-kind.bss
+
+task from-elf-section
+  mark private
+  take kind, like elf-section-kind
+  like object-section-kind
+
+  sift kind
+    case text
+      back make object-section-kind.text
+    case rodata
+      back make object-section-kind.rodata
+    case data
+      back make object-section-kind.data
+    case bss
+      back make object-section-kind.bss
+
+task to-coff-section
+  mark private
+  take kind, like object-section-kind
+  like coff-section-kind
+
+  sift kind
+    case text
+      back make coff-section-kind.text
+    case rodata
+      back make coff-section-kind.rdata
+    case data
+      back make coff-section-kind.data
+    case bss
+      back make coff-section-kind.bss
+
+task from-coff-section
+  mark private
+  take kind, like coff-section-kind
+  like object-section-kind
+
+  sift kind
+    case text
+      back make object-section-kind.text
+    case rdata
+      back make object-section-kind.rodata
+    case data
+      back make object-section-kind.data
+    case bss
+      back make object-section-kind.bss
+
+task to-macho-reloc-kind
+  mark private
+  take kind, like object-relocation-kind
+  like macho-relocation-kind
+
+  sift kind
+    case aarch64-adr-21
+      back make macho-relocation-kind.aarch64-adr-21
+    case aarch64-call-26
+      back make macho-relocation-kind.aarch64-call-26
+    case x86-64-relative-32
+      back make macho-relocation-kind.x86-64-relative-32
+    case x86-64-absolute-64
+      back make macho-relocation-kind.x86-64-absolute-64
+    case riscv-jal-21
+      back make macho-relocation-kind.x86-64-relative-32
+
+task from-macho-reloc-kind
+  mark private
+  take kind, like macho-relocation-kind
+  like object-relocation-kind
+
+  sift kind
+    case aarch64-adr-21
+      back make object-relocation-kind.aarch64-adr-21
+    case aarch64-call-26
+      back make object-relocation-kind.aarch64-call-26
+    case x86-64-relative-32
+      back make object-relocation-kind.x86-64-relative-32
+    case x86-64-absolute-64
+      back make object-relocation-kind.x86-64-absolute-64
+
+task to-elf-reloc-kind
+  mark private
+  take kind, like object-relocation-kind
+  like elf-relocation-kind
+
+  sift kind
+    case aarch64-adr-21
+      back make elf-relocation-kind.aarch64-adr-21
+    case aarch64-call-26
+      back make elf-relocation-kind.aarch64-call-26
+    case x86-64-relative-32
+      back make elf-relocation-kind.x86-64-relative-32
+    case x86-64-absolute-64
+      back make elf-relocation-kind.x86-64-absolute-64
+    case riscv-jal-21
+      back make elf-relocation-kind.riscv-jal-21
+
+task from-elf-reloc-kind
+  mark private
+  take kind, like elf-relocation-kind
+  like object-relocation-kind
+
+  sift kind
+    case aarch64-adr-21
+      back make object-relocation-kind.aarch64-adr-21
+    case aarch64-call-26
+      back make object-relocation-kind.aarch64-call-26
+    case x86-64-relative-32
+      back make object-relocation-kind.x86-64-relative-32
+    case x86-64-absolute-64
+      back make object-relocation-kind.x86-64-absolute-64
+    case absolute-32
+      back make object-relocation-kind.x86-64-relative-32
+    case riscv-jal-21
+      back make object-relocation-kind.riscv-jal-21
+
+task to-coff-reloc-kind
+  mark private
+  take kind, like object-relocation-kind
+  like coff-relocation-kind
+
+  sift kind
+    case aarch64-adr-21
+      back make coff-relocation-kind.aarch64-adr-21
+    case aarch64-call-26
+      back make coff-relocation-kind.aarch64-call-26
+    case x86-64-absolute-64
+      back make coff-relocation-kind.x86-64-absolute-64
+    miss
+      back make coff-relocation-kind.x86-64-relative-32
+
+task from-coff-reloc-kind
+  mark private
+  take kind, like coff-relocation-kind
+  like object-relocation-kind
+
+  sift kind
+    case aarch64-adr-21
+      back make object-relocation-kind.aarch64-adr-21
+    case aarch64-call-26
+      back make object-relocation-kind.aarch64-call-26
+    case x86-64-absolute-64
+      back make object-relocation-kind.x86-64-absolute-64
+    case x86-64-relative-32
+      back make object-relocation-kind.x86-64-relative-32
+
+# ---- Unified Relocatable `.o` Emit, Verify, and Read ----
+
+# Emit a target-appropriate relocatable `.o` artifact
+# (Mach-O `MH_OBJECT`, ELF64 `ET_REL`, or Windows COFF `.obj`)
+# from `input`.
+task emit-unit-object
+  take input, like unit-object-emit-input
+  like object-artifact
+
+  firm format, object-format-for-target(input.target-name)
+  firm arch, object-architecture-for-target(input.target-name)
+  firm sections
+    build-standard-object-sections
+      bind text-bytes, input.text-bytes
+      bind rodata-bytes, input.rodata-bytes
+      bind data-bytes, input.data-bytes
+      bind bss-size, input.bss-size
+  firm sym-sets, collect-object-symbol-sets(input.symbols, input.relocations)
+
+  flex raw-object, from-text('')
+
+  sift format
+    case macho-object
+      flex macho-syms, like list, like macho-symbol
+        make list
+
+      walk input.symbols
+        take sym
+
+        case sym.is-defined
+          macho-syms.push
+            make macho-symbol
+              bind name, sym.name
+              bind section, to-macho-section(sym.section)
+              bind offset, sym.offset
+              bind is-external, sym.is-external
+
+      flex macho-relocs, like list, like macho-relocation
+        make list
+
+      walk input.relocations
+        take rel
+
+        macho-relocs.push
+          make macho-relocation
+            bind kind, to-macho-reloc-kind(rel.kind)
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm emitted
+        emit-macho-object
+          make macho-object-input
+            bind architecture, to-macho-arch(arch)
+            bind text-bytes, input.text-bytes
+            bind const-bytes, input.rodata-bytes
+            bind data-bytes, input.data-bytes
+            bind bss-size, input.bss-size
+            bind symbols, macho-syms
+            bind relocations, macho-relocs
+            bind undefined-symbols, sym-sets.imported-symbols
+
+      save raw-object, emitted.binary
+
+    case elf-relocatable
+      flex elf-syms, like list, like elf-symbol
+        make list
+
+      walk input.symbols
+        take sym
+
+        case sym.is-defined
+          elf-syms.push
+            make elf-symbol
+              bind name, sym.name
+              bind section, to-elf-section(sym.section)
+              bind offset, sym.offset
+              bind size, sym.size
+              bind is-global, sym.is-external
+
+      flex elf-relocs, like list, like elf-relocation
+        make list
+
+      walk input.relocations
+        take rel
+
+        elf-relocs.push
+          make elf-relocation
+            bind kind, to-elf-reloc-kind(rel.kind)
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm emitted
+        emit-elf-object
+          make elf-object-input
+            bind machine, to-elf-machine(arch)
+            bind text-bytes, input.text-bytes
+            bind rodata-bytes, input.rodata-bytes
+            bind data-bytes, input.data-bytes
+            bind bss-size, input.bss-size
+            bind symbols, elf-syms
+            bind relocations, elf-relocs
+            bind undefined-symbols, sym-sets.imported-symbols
+
+      save raw-object, emitted.binary
+
+    case coff-object
+      flex coff-syms, like list, like coff-symbol
+        make list
+
+      walk input.symbols
+        take sym
+
+        coff-syms.push
+          make coff-symbol
+            bind name, sym.name
+            bind section, to-coff-section(sym.section)
+            bind offset, sym.offset
+            bind is-external, sym.is-external
+            bind is-defined, sym.is-defined
+
+      flex coff-relocs, like list, like coff-relocation
+        make list
+
+      walk input.relocations
+        take rel
+
+        coff-relocs.push
+          make coff-relocation
+            bind kind, to-coff-reloc-kind(rel.kind)
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm emitted
+        emit-coff-object
+          make coff-object-input
+            bind architecture, to-pe-arch(arch)
+            bind text-bytes, input.text-bytes
+            bind rdata-bytes, input.rodata-bytes
+            bind data-bytes, input.data-bytes
+            bind bss-size, input.bss-size
+            bind symbols, coff-syms
+            bind relocations, coff-relocs
+            bind undefined-symbols, sym-sets.imported-symbols
+
+      save raw-object, emitted.binary
+
+  back
+    make object-artifact
+      bind module-name, input.module-name
+      bind target-name, input.target-name
+      bind format, format
+      bind architecture, arch
+      bind content-hash, input.content-hash
+      bind interface-hash, input.interface-hash
+      bind object-bytes, raw-object
+      bind sections, sections
+      bind symbols, input.symbols
+      bind relocations, input.relocations
+      bind exported-symbols, sym-sets.exported-symbols
+      bind imported-symbols, sym-sets.imported-symbols
+      bind entry-symbol, input.entry-symbol
+      bind entry-offset, input.entry-offset
+      bind assembly, input.assembly
+      bind from-cache, false
+
+# Verify raw `.o` binary bytes against the expected container
+# `format`.
+task verify-unit-object
+  take format, like object-format
+  take raw-bytes, like bytes
+  like boolean
+
+  sift format
+    case macho-object
+      back verify-macho-object(raw-bytes)
+    case elf-relocatable
+      back verify-elf-object(raw-bytes)
+    case coff-object
+      back verify-coff-object(raw-bytes)
+
+# Hydrate a cached relocatable `.o` binary from disk back into a
+# verified `object-artifact`, returning `none` if the bytes fail
+# format verification.
+task read-unit-object
+  take module-name, like text
+  take target-name, like text
+  take content-hash, like text
+  take interface-hash, like text
+  take raw-bytes, like bytes
+  like maybe, like object-artifact
+
+  firm format, object-format-for-target(target-name)
+
+  sift format
+    case macho-object
+      firm parsed, read-macho-object(raw-bytes)
+
+      case not(parsed.ok)
+        back make none
+
+      firm arch, from-macho-arch(parsed.architecture)
+      firm sections
+        build-standard-object-sections
+          bind text-bytes, parsed.text-bytes
+          bind rodata-bytes, parsed.const-bytes
+          bind data-bytes, parsed.data-bytes
+          bind bss-size, parsed.bss-size
+
+      flex symbols, like list, like object-symbol
+        make list
+
+      walk parsed.symbols
+        take sym
+
+        symbols.push
+          make object-symbol
+            bind name, sym.name
+            bind section, from-macho-section(sym.section)
+            bind offset, sym.offset
+            bind size, 0
+            bind is-external, sym.is-external
+            bind is-defined, true
+
+      walk parsed.undefined-symbols
+        take undef-name
+
+        symbols.push
+          make object-symbol
+            bind name, undef-name
+            bind section, make object-section-kind.text
+            bind offset, 0
+            bind size, 0
+            bind is-external, true
+            bind is-defined, false
+
+      flex relocations, like list, like object-relocation
+        make list
+
+      walk parsed.relocations
+        take rel
+
+        relocations.push
+          make object-relocation
+            bind kind, from-macho-reloc-kind(rel.kind)
+            bind section, make object-section-kind.text
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm sym-sets, collect-object-symbol-sets(symbols, relocations)
+
+      firm loaded
+        make object-artifact
+          bind module-name, module-name
+          bind target-name, target-name
+          bind format, format
+          bind architecture, arch
+          bind content-hash, content-hash
+          bind interface-hash, interface-hash
+          bind object-bytes, raw-bytes
+          bind sections, sections
+          bind symbols, symbols
+          bind relocations, relocations
+          bind exported-symbols, sym-sets.exported-symbols
+          bind imported-symbols, sym-sets.imported-symbols
+          bind entry-symbol, ''
+          bind entry-offset, 0
+          bind assembly, ''
+          bind from-cache, true
+
+      back make some, bind value, loaded
+
+    case elf-relocatable
+      firm parsed, read-elf-object(raw-bytes)
+
+      case not(parsed.ok)
+        back make none
+
+      firm arch, from-elf-machine(parsed.machine)
+      firm sections
+        build-standard-object-sections
+          bind text-bytes, parsed.text-bytes
+          bind rodata-bytes, parsed.rodata-bytes
+          bind data-bytes, parsed.data-bytes
+          bind bss-size, parsed.bss-size
+
+      flex symbols, like list, like object-symbol
+        make list
+
+      walk parsed.symbols
+        take sym
+
+        symbols.push
+          make object-symbol
+            bind name, sym.name
+            bind section, from-elf-section(sym.section)
+            bind offset, sym.offset
+            bind size, sym.size
+            bind is-external, sym.is-global
+            bind is-defined, true
+
+      walk parsed.undefined-symbols
+        take undef-name
+
+        symbols.push
+          make object-symbol
+            bind name, undef-name
+            bind section, make object-section-kind.text
+            bind offset, 0
+            bind size, 0
+            bind is-external, true
+            bind is-defined, false
+
+      flex relocations, like list, like object-relocation
+        make list
+
+      walk parsed.relocations
+        take rel
+
+        relocations.push
+          make object-relocation
+            bind kind, from-elf-reloc-kind(rel.kind)
+            bind section, make object-section-kind.text
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm sym-sets, collect-object-symbol-sets(symbols, relocations)
+
+      firm loaded
+        make object-artifact
+          bind module-name, module-name
+          bind target-name, target-name
+          bind format, format
+          bind architecture, arch
+          bind content-hash, content-hash
+          bind interface-hash, interface-hash
+          bind object-bytes, raw-bytes
+          bind sections, sections
+          bind symbols, symbols
+          bind relocations, relocations
+          bind exported-symbols, sym-sets.exported-symbols
+          bind imported-symbols, sym-sets.imported-symbols
+          bind entry-symbol, ''
+          bind entry-offset, 0
+          bind assembly, ''
+          bind from-cache, true
+
+      back make some, bind value, loaded
+
+    case coff-object
+      firm parsed, read-coff-object(raw-bytes)
+
+      case not(parsed.ok)
+        back make none
+
+      firm arch, from-pe-arch(parsed.architecture)
+      firm sections
+        build-standard-object-sections
+          bind text-bytes, parsed.text-bytes
+          bind rodata-bytes, parsed.rdata-bytes
+          bind data-bytes, parsed.data-bytes
+          bind bss-size, parsed.bss-size
+
+      flex symbols, like list, like object-symbol
+        make list
+
+      walk parsed.symbols
+        take sym
+
+        symbols.push
+          make object-symbol
+            bind name, sym.name
+            bind section, from-coff-section(sym.section)
+            bind offset, sym.offset
+            bind size, 0
+            bind is-external, sym.is-external
+            bind is-defined, sym.is-defined
+
+      walk parsed.undefined-symbols
+        take undef-name
+
+        symbols.push
+          make object-symbol
+            bind name, undef-name
+            bind section, make object-section-kind.text
+            bind offset, 0
+            bind size, 0
+            bind is-external, true
+            bind is-defined, false
+
+      flex relocations, like list, like object-relocation
+        make list
+
+      walk parsed.relocations
+        take rel
+
+        relocations.push
+          make object-relocation
+            bind kind, from-coff-reloc-kind(rel.kind)
+            bind section, make object-section-kind.text
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm sym-sets, collect-object-symbol-sets(symbols, relocations)
+
+      firm loaded
+        make object-artifact
+          bind module-name, module-name
+          bind target-name, target-name
+          bind format, format
+          bind architecture, arch
+          bind content-hash, content-hash
+          bind interface-hash, interface-hash
+          bind object-bytes, raw-bytes
+          bind sections, sections
+          bind symbols, symbols
+          bind relocations, relocations
+          bind exported-symbols, sym-sets.exported-symbols
+          bind imported-symbols, sym-sets.imported-symbols
+          bind entry-symbol, ''
+          bind entry-offset, 0
+          bind assembly, ''
+          bind from-cache, true
+
+      back make some, bind value, loaded
+
+# ---- Cross-Unit Link Graph Verification & Merging ----
+
+# Write ISA-appropriate NOP padding into `sink` until `cursor`
+# reaches `aligned`.
+task write-text-nop-padding
+  mark private
+  take sink, like byte-sink
+  take architecture, like object-architecture
+  take cursor, like number
+  take aligned, like number
+  like number
+
+  case is-maximum(aligned, cursor)
+    back cursor
+
+  firm delta, subtract(aligned, cursor)
+
+  sift architecture
+    case aarch64
+      firm words, divide(delta, 4)
+      flex word-idx, 0
+
+      walk case, is-below(word-idx, words)
+        fall subtract(words, word-idx)
+
+        write-u32-le(sink, 3573751839)
+        save word-idx, add(word-idx, 1)
+
+      firm tail, modulo(delta, 4)
+      flex tail-idx, 0
+
+      walk case, is-below(tail-idx, tail)
+        fall subtract(tail, tail-idx)
+
+        write-u8(sink, 0)
+        save tail-idx, add(tail-idx, 1)
+    miss
+      flex byte-idx, 0
+
+      walk case, is-below(byte-idx, delta)
+        fall subtract(delta, byte-idx)
+
+        write-u8(sink, 144)
+        save byte-idx, add(byte-idx, 1)
+
+  back aligned
+
+# Write `count` zero padding bytes into `sink`.
+task write-zero-bytes
+  mark private
+  take sink, like byte-sink
+  take count, like number
+  like byte-sink
+
+  flex idx, 0
+
+  walk case, is-below(idx, count)
+    fall subtract(count, idx)
+
+    write-u8(sink, 0)
+    save idx, add(idx, 1)
+
+  back sink
+
+# Verify that all `.o` artifacts in `artifacts` pass container
+# verification, export no duplicate external symbols, and
+# resolve every relocation against either unit-local symbols,
+# cross-unit exports, or `allowed-externals`.
+task verify-link-graph-completeness
+  take artifacts, like list, like object-artifact
+  take allowed-externals, like list, like text
+  like link-graph-check
+
+  flex diagnostics, like list, like text
+    make list
+
+  flex duplicate-symbols, like list, like text
+    make list
+
+  flex unresolved-symbols, like list, like text
+    make list
+
+  flex global-defined
+    like hash
+      like text
+      like text
+    make hash
+
+  flex allowed-map
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk allowed-externals
+    take name
+
+    allowed-map.set(name, true)
+
+  flex defined-external-count, 0
+
+  walk artifacts
+    take artifact
+
+    case not(verify-unit-object(artifact.format, artifact.object-bytes))
+      diagnostics.push 'relocatable object verification failed for unit "{artifact.module-name}"'
+
+    walk artifact.symbols
+      take sym
+
+      case and(sym.is-defined, sym.is-external)
+        fork
+          case global-defined.has(sym.name)
+            firm prev-owner, global-defined.get(sym.name)
+
+            duplicate-symbols.push(sym.name)
+            diagnostics.push 'duplicate external symbol "{sym.name}" in "{artifact.module-name}" and "{prev-owner}"'
+          miss
+            global-defined.set(sym.name, artifact.module-name)
+            save defined-external-count, add(defined-external-count, 1)
+
+  flex resolved-relocation-count, 0
+
+  flex unresolved-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk artifacts
+    take artifact
+
+    flex local-defined
+      like hash
+        like text
+        like boolean
+      make hash
+
+    walk artifact.symbols
+      take sym
+
+      case sym.is-defined
+        local-defined.set(sym.name, true)
+
+    walk artifact.relocations
+      take rel
+
+      firm is-resolved
+        or
+          local-defined.has(rel.target-symbol)
+          global-defined.has(rel.target-symbol)
+          allowed-map.has(rel.target-symbol)
+
+      fork
+        case is-resolved
+          save resolved-relocation-count, add(resolved-relocation-count, 1)
+        miss
+          case not(unresolved-seen.has(rel.target-symbol))
+            unresolved-seen.set(rel.target-symbol, true)
+            unresolved-symbols.push(rel.target-symbol)
+            diagnostics.push 'unresolved symbol "{rel.target-symbol}" referenced by unit "{artifact.module-name}"'
+
+  back
+    make link-graph-check
+      bind ok, is-equal(diagnostics.length, 0)
+      bind defined-external-count, defined-external-count
+      bind resolved-relocation-count, resolved-relocation-count
+      bind unresolved-symbols, unresolved-symbols
+      bind duplicate-symbols, duplicate-symbols
+      bind diagnostics, diagnostics
+
+# Merge ordered relocatable `.o` artifacts into unified section
+# buffers with unit-scoped local symbol isolation and rebased
+# cross-unit relocations.
+task merge-object-artifacts
+  mark private
+  take artifacts, like list, like object-artifact
+  take architecture, like object-architecture
+  take entry-symbol, like text
+  take dynamic-imports, like list, like text
+  like merged-link-image
+
+  flex diagnostics, like list, like text
+    make list
+
+  firm text-sink, make-byte-sink()
+  firm rodata-sink, make-byte-sink()
+  firm data-sink, make-byte-sink()
+
+  flex text-cursor, 0
+  flex rodata-cursor, 0
+  flex data-cursor, 0
+  flex bss-cursor, 0
+
+  flex merged-symbols, like list, like object-symbol
+    make list
+
+  flex merged-relocations, like list, like object-relocation
+    make list
+
+  flex global-owners
+    like hash
+      like text
+      like text
+    make hash
+
+  flex allowed-dynamic
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk dynamic-imports
+    take dyn-name
+
+    allowed-dynamic.set(dyn-name, true)
+
+  flex entry-offset, -1
+  flex unit-idx, 0
+  firm unit-total, artifacts.length
+
+  walk case, is-below(unit-idx, unit-total)
+    fall subtract(unit-total, unit-idx)
+
+    firm artifact, artifacts.get(unit-idx)
+
+    case not(verify-unit-object(artifact.format, artifact.object-bytes))
+      diagnostics.push 'relocatable object verification failed for unit "{artifact.module-name}"'
+
+    firm unit-text, object-section-payload(artifact.sections, make object-section-kind.text)
+    firm unit-rodata, object-section-payload(artifact.sections, make object-section-kind.rodata)
+    firm unit-data, object-section-payload(artifact.sections, make object-section-kind.data)
+    firm unit-bss-size, object-section-size(artifact.sections, make object-section-kind.bss)
+
+    firm unit-text-len, linker-bytes-length(unit-text)
+    firm unit-rodata-len, linker-bytes-length(unit-rodata)
+    firm unit-data-len, linker-bytes-length(unit-data)
+
+    firm text-aligned, align-object-offset(text-cursor, 16)
+    save text-cursor
+      write-text-nop-padding
+        bind sink, text-sink
+        bind architecture, architecture
+        bind cursor, text-cursor
+        bind aligned, text-aligned
+    firm text-base, text-cursor
+
+    write-bytes(text-sink, unit-text)
+    save text-cursor, add(text-cursor, unit-text-len)
+
+    firm rodata-aligned, align-object-offset(rodata-cursor, 16)
+
+    case is-above(rodata-aligned, rodata-cursor)
+      write-zero-bytes(rodata-sink, subtract(rodata-aligned, rodata-cursor))
+      save rodata-cursor, rodata-aligned
+
+    firm rodata-base, rodata-cursor
+
+    write-bytes(rodata-sink, unit-rodata)
+    save rodata-cursor, add(rodata-cursor, unit-rodata-len)
+
+    firm data-aligned, align-object-offset(data-cursor, 8)
+
+    case is-above(data-aligned, data-cursor)
+      write-zero-bytes(data-sink, subtract(data-aligned, data-cursor))
+      save data-cursor, data-aligned
+
+    firm data-base, data-cursor
+
+    write-bytes(data-sink, unit-data)
+    save data-cursor, add(data-cursor, unit-data-len)
+
+    firm bss-aligned, align-object-offset(bss-cursor, 8)
+    firm bss-base, bss-aligned
+    save bss-cursor, add(bss-base, unit-bss-size)
+
+    # Track unit-local symbol renames so identical local names
+    # (e.g. `__term_rodata_0`, `__closure_fn_0`) across units
+    # never collide during static linking.
+    flex local-rename
+      like hash
+        like text
+        like text
+      make hash
+
+    walk artifact.symbols
+      take sym
+
+      case sym.is-defined
+        flex section-base, text-base
+        firm sym-sec, sym.section
+
+        sift sym-sec
+          case text
+            save section-base, text-base
+          case rodata
+            save section-base, rodata-base
+          case data
+            save section-base, data-base
+          case bss
+            save section-base, bss-base
+
+        firm rebased-offset, add(section-base, sym.offset)
+        flex merged-name, sym.name
+
+        fork
+          case sym.is-external
+            fork
+              case global-owners.has(sym.name)
+                firm owner, global-owners.get(sym.name)
+                diagnostics.push 'duplicate external symbol "{sym.name}" in "{artifact.module-name}" and "{owner}"'
+              miss
+                global-owners.set(sym.name, artifact.module-name)
+
+            case is-equal(sym.name, entry-symbol)
+              save entry-offset, rebased-offset
+          miss
+            save merged-name, '__u{unit-idx}__{sym.name}'
+            local-rename.set(sym.name, merged-name)
+
+        merged-symbols.push
+          make object-symbol
+            bind name, merged-name
+            bind section, sym.section
+            bind offset, rebased-offset
+            bind size, sym.size
+            bind is-external, is-equal(merged-name, entry-symbol)
+            bind is-defined, true
+
+    walk artifact.relocations
+      take rel
+
+      firm target-name, local-rename.get-or(rel.target-symbol, rel.target-symbol)
+
+      merged-relocations.push
+        make object-relocation
+          bind kind, rel.kind
+          bind section, rel.section
+          bind at-offset, add(text-base, rel.at-offset)
+          bind target-symbol, target-name
+          bind addend, rel.addend
+
+    save unit-idx, add(unit-idx, 1)
+
+  # Verify every merged relocation resolves to a defined symbol
+  # or declared dynamic import.
+  flex all-defined
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk merged-symbols
+    take sym
+
+    all-defined.set(sym.name, true)
+
+  walk merged-relocations
+    take rel
+
+    firm resolved
+      or
+        all-defined.has(rel.target-symbol)
+        allowed-dynamic.has(rel.target-symbol)
+
+    case not(resolved)
+      diagnostics.push 'unresolved cross-unit relocation symbol "{rel.target-symbol}" at .text+{rel.at-offset}'
+
+  case is-below(entry-offset, 0)
+    save entry-offset, 0
+
+  back
+    make merged-link-image
+      bind ok, is-equal(diagnostics.length, 0)
+      bind text-bytes, finish-bytes(text-sink)
+      bind rodata-bytes, finish-bytes(rodata-sink)
+      bind data-bytes, finish-bytes(data-sink)
+      bind bss-size, bss-cursor
+      bind entry-offset, entry-offset
+      bind symbols, merged-symbols
+      bind relocations, merged-relocations
+      bind diagnostics, diagnostics
+
+# Link a list of independently compiled relocatable `.o`
+# artifacts into a final verified executable (Mach-O 64-bit,
+# ELF64 strict W^X / Tiny PIE, or Windows PE32+).
+task link-object-artifacts
+  take artifacts, like list, like object-artifact
+  take options, like link-object-options
+  like link-object-result
+
+  firm empty-bytes, from-text('')
+
+  flex diagnostics, like list, like text
+    make list
+
+  case is-equal(artifacts.length, 0)
+    diagnostics.push('cannot link empty relocatable object list')
+
+    back
+      make link-object-result
+        bind ok, false
+        bind binary, empty-bytes
+        bind entry-symbol, options.entry-symbol
+        bind text-bytes, empty-bytes
+        bind rodata-bytes, empty-bytes
+        bind data-bytes, empty-bytes
+        bind bss-size, 0
+        bind symbol-count, 0
+        bind relocation-count, 0
+        bind signature-verified, false
+        bind wx-verified, false
+        bind diagnostics, diagnostics
+
+  firm format, object-format-for-target(options.target-name)
+  firm arch, object-architecture-for-target(options.target-name)
+
+  firm merged
+    merge-object-artifacts
+      bind artifacts, artifacts
+      bind architecture, arch
+      bind entry-symbol, options.entry-symbol
+      bind dynamic-imports, options.dynamic-imports
+
+  case not(merged.ok)
+    back
+      make link-object-result
+        bind ok, false
+        bind binary, empty-bytes
+        bind entry-symbol, options.entry-symbol
+        bind text-bytes, merged.text-bytes
+        bind rodata-bytes, merged.rodata-bytes
+        bind data-bytes, merged.data-bytes
+        bind bss-size, merged.bss-size
+        bind symbol-count, merged.symbols.length
+        bind relocation-count, merged.relocations.length
+        bind signature-verified, false
+        bind wx-verified, false
+        bind diagnostics, merged.diagnostics
+
+  sift format
+    case macho-object
+      flex macho-syms, like list, like macho-symbol
+        make list
+
+      walk merged.symbols
+        take sym
+
+        macho-syms.push
+          make macho-symbol
+            bind name, sym.name
+            bind section, to-macho-section(sym.section)
+            bind offset, sym.offset
+            bind is-external, sym.is-external
+
+      flex macho-relocs, like list, like macho-relocation
+        make list
+
+      walk merged.relocations
+        take rel
+
+        macho-relocs.push
+          make macho-relocation
+            bind kind, to-macho-reloc-kind(rel.kind)
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm emitted
+        emit-macho-executable
+          make macho-image-input
+            bind architecture, to-macho-arch(arch)
+            bind identifier, options.identifier
+            bind text-bytes, merged.text-bytes
+            bind const-bytes, merged.rodata-bytes
+            bind cstring-bytes, empty-bytes
+            bind data-bytes, merged.data-bytes
+            bind bss-size, merged.bss-size
+            bind entry-offset, merged.entry-offset
+            bind entry-symbol-name, options.entry-symbol
+            bind symbols, macho-syms
+            bind relocations, macho-relocs
+            bind libsystem-imports, options.dynamic-imports
+            bind unwind-bytes, options.unwind-bytes
+
+      firm sig-ok, and(emitted.ok, verify-macho-code-signature(emitted.binary))
+
+      back
+        make link-object-result
+          bind ok, and(emitted.ok, sig-ok)
+          bind binary, emitted.binary
+          bind entry-symbol, options.entry-symbol
+          bind text-bytes, merged.text-bytes
+          bind rodata-bytes, merged.rodata-bytes
+          bind data-bytes, merged.data-bytes
+          bind bss-size, merged.bss-size
+          bind symbol-count, merged.symbols.length
+          bind relocation-count, merged.relocations.length
+          bind signature-verified, sig-ok
+          bind wx-verified, true
+          bind diagnostics, emitted.diagnostics
+
+    case elf-relocatable
+      flex elf-syms, like list, like elf-symbol
+        make list
+
+      walk merged.symbols
+        take sym
+
+        elf-syms.push
+          make elf-symbol
+            bind name, sym.name
+            bind section, to-elf-section(sym.section)
+            bind offset, sym.offset
+            bind size, sym.size
+            bind is-global, sym.is-external
+
+      flex elf-relocs, like list, like elf-relocation
+        make list
+
+      walk merged.relocations
+        take rel
+
+        elf-relocs.push
+          make elf-relocation
+            bind kind, to-elf-reloc-kind(rel.kind)
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm has-writable
+        or
+          is-above(linker-bytes-length(merged.data-bytes), 0)
+          is-above(merged.bss-size, 0)
+
+      firm effective-tiny
+        and
+          options.tiny-elf
+          not(has-writable)
+          is-equal(options.dynamic-imports.length, 0)
+
+      flex file-kind, make elf-file-kind.executable
+
+      case effective-tiny
+        save file-kind, make elf-file-kind.static-pie
+
+      firm emitted
+        emit-elf-executable
+          make elf-image-input
+            bind machine, to-elf-machine(arch)
+            bind kind, file-kind
+            bind text-bytes, merged.text-bytes
+            bind rodata-bytes, merged.rodata-bytes
+            bind data-bytes, merged.data-bytes
+            bind bss-size, merged.bss-size
+            bind entry-offset, merged.entry-offset
+            bind entry-symbol-name, options.entry-symbol
+            bind symbols, elf-syms
+            bind relocations, elf-relocs
+            bind tiny-mode, effective-tiny
+            bind dynamic-imports, options.dynamic-imports
+            bind eh-frame-bytes, options.unwind-bytes
+
+      firm wx-ok, and(emitted.ok, verify-elf-wx-invariants(emitted.binary))
+
+      back
+        make link-object-result
+          bind ok, and(emitted.ok, wx-ok)
+          bind binary, emitted.binary
+          bind entry-symbol, options.entry-symbol
+          bind text-bytes, merged.text-bytes
+          bind rodata-bytes, merged.rodata-bytes
+          bind data-bytes, merged.data-bytes
+          bind bss-size, merged.bss-size
+          bind symbol-count, merged.symbols.length
+          bind relocation-count, merged.relocations.length
+          bind signature-verified, true
+          bind wx-verified, wx-ok
+          bind diagnostics, emitted.diagnostics
+
+    case coff-object
+      flex pe-syms, like list, like pe-symbol
+        make list
+
+      walk merged.symbols
+        take sym
+
+        flex pe-sec, make pe-section-kind.text
+        firm sym-sec, sym.section
+
+        sift sym-sec
+          case text
+            save pe-sec, make pe-section-kind.text
+          case rodata
+            save pe-sec, make pe-section-kind.rdata
+          case data
+            save pe-sec, make pe-section-kind.data
+          case bss
+            save pe-sec, make pe-section-kind.data
+
+        pe-syms.push
+          make pe-symbol
+            bind name, sym.name
+            bind section, pe-sec
+            bind offset, sym.offset
+
+      flex pe-relocs, like list, like pe-relocation
+        make list
+
+      walk merged.relocations
+        take rel
+
+        flex pe-kind, make pe-relocation-kind.x86-64-relative-32
+        firm rel-kind, rel.kind
+
+        sift rel-kind
+          case x86-64-absolute-64
+            save pe-kind, make pe-relocation-kind.x86-64-absolute-64
+          miss
+            save pe-kind, make pe-relocation-kind.x86-64-relative-32
+
+        pe-relocs.push
+          make pe-relocation
+            bind kind, pe-kind
+            bind at-offset, rel.at-offset
+            bind target-symbol, rel.target-symbol
+            bind addend, rel.addend
+
+      firm emitted
+        emit-pe-executable
+          make pe-image-input
+            bind architecture, to-pe-arch(arch)
+            bind subsystem, make pe-subsystem.console
+            bind text-bytes, merged.text-bytes
+            bind rdata-bytes, merged.rodata-bytes
+            bind data-bytes, merged.data-bytes
+            bind entry-offset, merged.entry-offset
+            bind import-dll, 'kernel32.dll'
+            bind import-symbols, options.dynamic-imports
+            bind symbols, pe-syms
+            bind relocations, pe-relocs
+
+      firm headers-ok, and(emitted.ok, verify-pe-headers(emitted.binary))
+
+      back
+        make link-object-result
+          bind ok, and(emitted.ok, headers-ok)
+          bind binary, emitted.binary
+          bind entry-symbol, options.entry-symbol
+          bind text-bytes, merged.text-bytes
+          bind rodata-bytes, merged.rodata-bytes
+          bind data-bytes, merged.data-bytes
+          bind bss-size, merged.bss-size
+          bind symbol-count, merged.symbols.length
+          bind relocation-count, merged.relocations.length
+          bind signature-verified, headers-ok
+          bind wx-verified, true
+          bind diagnostics, emitted.diagnostics
+
+# ---- Deterministic POSIX `!<arch>\n` Static Archive Builder ----
+
+# Write an ASCII field padded with spaces to exact `width`
+# octets (truncated if longer).
+task write-ar-padded-field
+  mark private
+  take sink, like byte-sink
+  take value, like text
+  take width, like number
+  like byte-sink
+
+  firm raw, from-text(value)
+  firm raw-len, linker-bytes-length(raw)
+  flex copy-len, raw-len
+
+  case is-above(copy-len, width)
+    save copy-len, width
+
+  flex idx, 0
+
+  walk case, is-below(idx, copy-len)
+    fall subtract(copy-len, idx)
+
+    firm octet
+      byte-at-or
+        bind value, raw
+        bind index, idx
+        bind fallback, 32
+
+    write-u8(sink, octet)
+    save idx, add(idx, 1)
+
+  flex pad-idx, copy-len
+
+  walk case, is-below(pad-idx, width)
+    fall subtract(width, pad-idx)
+
+    write-u8(sink, 32)
+    save pad-idx, add(pad-idx, 1)
+
+  back sink
+
+# Pack `artifacts` into a deterministic POSIX `ar` static
+# archive (`!<arch>\n`) with zeroed timestamps/ownership so
+# identical unit objects yield bit-identical `.a` archives.
+task build-static-archive-bytes
+  take artifacts, like list, like object-artifact
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-utf8(sink, '!<arch>\n')
+
+  walk artifacts
+    take artifact
+
+    firm member-len, linker-bytes-length(artifact.object-bytes)
+    flex member-name, '{artifact.module-name}.o'
+
+    case is-above(rune-count(member-name), 15)
+      firm short-hash
+        substring
+          bind value, artifact.content-hash
+          bind start-index, 0
+          bind end-index, 12
+
+      save member-name, '{short-hash}.o'
+
+    # 60-byte POSIX ar member header
+    write-ar-padded-field
+      bind sink, sink
+      bind value, '{member-name}/'
+      bind width, 16
+    write-ar-padded-field
+      bind sink, sink
+      bind value, '0'
+      bind width, 12
+    write-ar-padded-field
+      bind sink, sink
+      bind value, '0'
+      bind width, 6
+    write-ar-padded-field
+      bind sink, sink
+      bind value, '0'
+      bind width, 6
+    write-ar-padded-field
+      bind sink, sink
+      bind value, '100644'
+      bind width, 8
+    write-ar-padded-field
+      bind sink, sink
+      bind value, '{member-len}'
+      bind width, 10
+    write-u8(sink, 96)
+    write-u8(sink, 10)
+
+    write-bytes(sink, artifact.object-bytes)
+
+    case is-unequal(modulo(member-len, 2), 0)
+      write-u8(sink, 10)
+
+  back finish-bytes(sink)
+
+# Parse an unsigned ASCII decimal integer from `text`, returning
+# `-1` on invalid characters.
+task parse-ascii-decimal
+  mark private
+  take raw, like text
+  like number
+
+  firm trimmed, trim(raw)
+  firm raw-bytes, from-text(trimmed)
+  firm total, linker-bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back -1
+
+  flex acc, 0
+  flex idx, 0
+
+  walk case, is-below(idx, total)
+    fall subtract(total, idx)
+
+    firm ch
+      byte-at-or
+        bind value, raw-bytes
+        bind index, idx
+        bind fallback, 0
+
+    case or(is-below(ch, 48), is-above(ch, 57))
+      back -1
+
+    save acc, add(multiply(acc, 10), subtract(ch, 48))
+    save idx, add(idx, 1)
+
+  back acc
+
+# Verify structural integrity of a POSIX `!<arch>\n` static
+# archive and confirm every member header trailer and byte range
+# reaches EOF cleanly. When `expected-members > 0`, also asserts
+# the exact member count.
+task verify-static-archive
+  take archive, like bytes
+  take expected-members, like number
+    fall 0
+  like boolean
+
+  firm total, linker-bytes-length(archive)
+
+  case is-below(total, 8)
+    back false
+
+  firm header-slice
+    linker-bytes-slice
+      bind value, archive
+      bind start, 0
+      bind end, 8
+
+  case is-unequal(linker-bytes-to-text(header-slice), '!<arch>\n')
+    back false
+
+  flex cursor, 8
+  flex members, 0
+
+  walk case, is-below(cursor, total)
+    fall subtract(total, cursor)
+
+    case is-above(add(cursor, 60), total)
+      back false
+
+    firm trailer-zero
+      byte-at-or
+        bind value, archive
+        bind index, add(cursor, 58)
+        bind fallback, 0
+
+    firm trailer-one
+      byte-at-or
+        bind value, archive
+        bind index, add(cursor, 59)
+        bind fallback, 0
+
+    case or(is-unequal(trailer-zero, 96), is-unequal(trailer-one, 10))
+      back false
+
+    firm size-slice
+      linker-bytes-slice
+        bind value, archive
+        bind start, add(cursor, 48)
+        bind end, add(cursor, 58)
+
+    firm member-size, parse-ascii-decimal(linker-bytes-to-text(size-slice))
+
+    case is-below(member-size, 0)
+      back false
+
+    firm payload-end, add(add(cursor, 60), member-size)
+
+    case is-above(payload-end, total)
+      back false
+
+    flex next-cursor, payload-end
+
+    case is-unequal(modulo(member-size, 2), 0)
+      save next-cursor, add(next-cursor, 1)
+
+    save cursor, next-cursor
+    save members, add(members, 1)
+
+  case is-above(expected-members, 0)
+    back is-equal(members, expected-members)
+
+  back is-above(members, 0)
+
+# ---- System Linker (`ld` / `ld.lld` / `lld-link`) Spec Planner ----
+
+# Build a deterministic argv specification for invoking the
+# platform system linker (`ld` on macOS, `ld.lld` on Linux,
+# `lld-link` on Windows) over cached `.o` files on disk.
+task plan-system-linker-invocation
+  take target-name, like text
+  take entry-symbol, like text
+  take object-paths, like list, like text
+  take output-path, like text
+  take dynamic-libraries, like list, like text
+  like system-linker-spec
+
+  firm format, object-format-for-target(target-name)
+  firm arch, object-architecture-for-target(target-name)
+
+  flex executable, 'ld.lld'
+  flex arguments, like list, like text
+    make list
+
+  sift format
+    case macho-object
+      save executable, 'ld'
+
+      flex darwin-arch, 'arm64'
+
+      sift arch
+        case aarch64
+          save darwin-arch, 'arm64'
+        miss
+          save darwin-arch, 'x86_64'
+
+      arguments.push('-arch')
+      arguments.push(darwin-arch)
+      arguments.push('-platform_version')
+      arguments.push('macos')
+      arguments.push('14.0.0')
+      arguments.push('14.0.0')
+      arguments.push('-e')
+      arguments.push(entry-symbol)
+      arguments.push('-o')
+      arguments.push(output-path)
+
+      walk object-paths
+        take object-path
+
+        arguments.push(object-path)
+
+      arguments.push('-lSystem')
+
+      walk dynamic-libraries
+        take library
+
+        arguments.push('-l{library}')
+
+    case elf-relocatable
+      save executable, 'ld.lld'
+
+      flex emulation, 'elf_x86_64'
+
+      sift arch
+        case aarch64
+          save emulation, 'aarch64linux'
+        case riscv64
+          save emulation, 'elf64lriscv'
+        miss
+          save emulation, 'elf_x86_64'
+
+      arguments.push('-m')
+      arguments.push(emulation)
+      arguments.push('-z')
+      arguments.push('noexecstack')
+      arguments.push('-e')
+      arguments.push(entry-symbol)
+      arguments.push('-o')
+      arguments.push(output-path)
+
+      walk object-paths
+        take object-path
+
+        arguments.push(object-path)
+
+      walk dynamic-libraries
+        take library
+
+        arguments.push('-l{library}')
+
+    case coff-object
+      save executable, 'lld-link'
+
+      flex coff-machine, '/MACHINE:X64'
+
+      sift arch
+        case aarch64
+          save coff-machine, '/MACHINE:ARM64'
+        miss
+          save coff-machine, '/MACHINE:X64'
+
+      arguments.push(coff-machine)
+      arguments.push('/SUBSYSTEM:CONSOLE')
+      arguments.push('/ENTRY:{entry-symbol}')
+      arguments.push('/OUT:{output-path}')
+
+      walk object-paths
+        take object-path
+
+        arguments.push(object-path)
+
+      arguments.push('kernel32.lib')
+
+      walk dynamic-libraries
+        take library
+
+        arguments.push(library)
+
+  back
+    make system-linker-spec
+      bind target-name, target-name
+      bind executable, executable
+      bind arguments, arguments
+      bind object-paths, object-paths
+      bind output-path, output-path
+      bind entry-symbol, entry-symbol

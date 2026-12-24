@@ -1,0 +1,1063 @@
+# `term lint`: lint `.term` files. `--fix` applies the autofixes
+# in place, otherwise the findings are reported, and the run exits
+# non-zero while an error-severity finding remains (so it gates
+# CI). Beside the compiler's rules (analyze), the findings that
+# need the FILESYSTEM live here: L050 manifest-code-version and
+# L051 manifest-bear (the manifest's old spellings, fixable), L052
+# ambiguous-load (a package path naming a file in the code root
+# AND the package root), and L055 manifest-inert (a manifest field
+# no tool reads).
+#
+# Ported from call/code/lint.ts. lint-words.term holds the
+# decisions beside the parser and the rules, loaded, and so is the
+# one parser (parser/tree), and the mill's span reader. The rules
+# are the compiler's analysis (make/analyzer.term, where
+# make/code/analyze.ts was docked). The files walk, the role
+# readers, the project resolver and the manifest name are the
+# build and small lanes' ports, the manifest spellings are
+# @fate/package's spelling port, and every item prints through the
+# output library.
+#
+# Typed, on @fate/base: files are read and written through file,
+# paths made through path, the role and lean flag read through the
+# build lane's typed role-of and lean-of, a load resolved through
+# its typed resolve-in-project, every finding the rules' own
+# lint-finding, columns and the fix splice counted in UTF-16 units
+# by make/fixing.term, and the run printed through printer.term's
+# typed tasks. report-problems and problem-entry are still
+# printer-input.term's moves them into printer.term.
+load @fate/base/list
+  find get
+
+load @fate/base/text
+  find contains
+  find rune-count
+  find rune-at
+  find rune-code-at
+
+load @fate/base/text/number
+  find parse-integer
+
+load @fate/base/path
+  find relative-path
+  find resolve-path
+
+load @fate/base/file
+  find read, name read-file
+  find write, name write-file
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/tree
+  find parse
+  find render-head
+  find node
+  find root-node
+
+load @fate/compiler/parser/token
+  find token
+  find token-source
+  find tokenize
+  find token-kind
+
+load @fate/command/lint-words
+  find is-inert
+  find inert-message
+  find manifest-code
+  find is-package-load
+  find ambiguous-message
+  find lint-verdict
+
+# the files, the role and lean readers, the manifest's name and
+# the resolver: the build and small lanes' ports, where files.ts,
+# role-of.ts, manifest-name.ts and make.ts were docked
+load @fate/command/work/build/tree/gathering
+  find collect-tree-files
+
+load @fate/command/work/build/role-reading
+  find role-reader
+  find make-role-reader
+  find role-of
+  find lean-of
+
+load @fate/command/work/build/project/resolving
+  find project-resolver
+  find make-project-resolver
+  find resolve-in-project
+  find source
+
+load @fate/compiler/manifest-read
+  find manifest-name
+
+load @fate/command/work/output/printer
+  find count
+  find show-path
+  find run-opening
+  find open-typed-run
+  find item-input
+  find make-typed-item
+  find report-typed
+  find run-closing
+  find close-typed-run
+  find no-tallies
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find marker
+  find span
+  find position
+  find severity
+
+# a finding of the compiler's rules, the one shape every finding
+# here takes, and its fix
+load @fate/compiler/lint/lint-lines
+  find lint-finding
+  find text-edit, name span-edit
+  find apply-fixes-counted
+
+# a text as its UTF-16 units, the units a column counts in
+load @fate/compiler/fixing
+  find units-of
+
+# a batch of diagnostics as problem items, still the node-only
+# face's moves it into printer.term
+load @fate/command/work/output/printer-input
+  find problem-entry
+  find report-problems
+
+# the manifest's old spellings, @fate/package's spelling port,
+# where the package manager's face was docked
+load @fate/package/spelling
+  find manifest-spellings
+
+load @fate/command/work/item/event
+  find tally
+
+# the mill's span reader, compile/mill-running.term's, where
+# compile/mill-run.ts was docked
+load @fate/compiler/compile/mill/running
+  find span-of-node
+
+load @fate/compiler/analyzer
+  find analysis
+  find analyze
+  find apply-lint
+  find lint-asked
+  find preserves-comments
+
+# ---- the values the analysis takes ----
+# the role a role reader gives a file as the analysis takes it:
+# absent for none (make/code/analyze.ts `role ??
+# undefined`), the role's text for one
+task role-given, mark private
+  take found, like maybe, like text
+  like dynamic
+
+  sift found
+    case some
+      take one
+      back one
+    case none
+      back void
+
+# the view catalog, which only a `view` document reads: absent
+# here, as the analysis was always asked
+task no-catalog, mark private
+  like dynamic
+
+  back void
+
+form lint-ask
+  link root, like text
+  link paths, like list, like text
+  link fix, like boolean
+
+# where a node's caret goes: its first token's span, nothing for
+# a node that holds none
+task span-at, mark private
+  take one, like node
+  like maybe, like span
+
+  back span-of-node(one)
+
+# a text's length in UTF-16 units, as a column counts it
+task units, mark private
+  take value, like text
+  like number
+
+  firm all, units-of(value)
+  back all.length
+
+# the number of a rule code, its digits read in base 10
+# (`parseInt(code.replace(/\D/g, ''), 10)`): `L003` -> 3
+task code-number, mark private
+  take code, like text
+  like number
+
+  flex digits, ''
+  flex at, 0
+  firm size, rune-count(code)
+
+  walk case, is-below(at, size)
+    firm point, rune-code-at(code, at)
+
+    case and(not(is-below(point, 48)), not(is-above(point, 57)))
+      save digits, '{digits}{rune-at(code, at)}'
+
+    save at, add(at, 1)
+
+  back parse-integer(digits)
+
+# what the rules are asked here, make/code/analyze.ts's
+# `askedOf` of the empty config: no severities, and no `lean` of
+# the caller's, so the file's own stands
+task no-config, mark private
+  like lint-asked
+
+  back
+    make lint-asked
+      bind lean, make none
+
+# ---- the shapes a finding is made of ----
+#
+# Every finding is the rules' own lint-finding
+# (make/code/lint/lint-lines.term): the manifest's and the
+# loads' are warnings made here, a fix given only where `--fix`
+# resolves one the role and the lean flag a file's role rule
+# gives it
+form readers
+  link role, like maybe, like text
+  link lean, like boolean
+
+form catalog-entry
+  link code, like text
+  link name, like text
+  link severity, like text
+  link docs, like text
+  link fixable, like boolean
+
+# a warning with no fix, from its start and the UTF-16 length of
+# the word it names
+task unfixed-warning, mark private
+  take rule, like text
+  take code, like text
+  take message, like text
+  take start, like position
+  take size, like number
+  like lint-finding
+
+  firm end
+    make position
+      bind line, start.line
+      bind column, add(start.column, size)
+
+  back
+    make lint-finding
+      bind rule, rule
+      bind code, code
+      bind severity, make warning
+      bind message, message
+      bind span
+        make span
+          bind start, start
+          bind end, end
+      bind fix, make none
+
+# ---- the run's close ----
+# the closing item: the verdict, the counts, a `next` field when
+# there is one
+task close-lint, mark private
+  take verdict, like text
+  take counts, like list, like tally
+  take next, like text
+  like void
+
+  close-typed-run
+    make run-closing
+      bind verdict, verdict
+      bind counts, counts
+      bind next, next
+
+# ---- the catalog ----
+# the four manifest and load findings as catalog entries, for
+# `term show kink`, which lists them beside the driver's
+# (make/code/lint/lint.ts `lintCatalog`). Kept here, next to the
+# checks, so a new one is added in one place. It was the
+# constant MANIFEST_CATALOG
+task manifest-catalog
+  like list, like catalog-entry
+
+  flex out, make list
+
+  out.push
+    make catalog-entry
+      bind code, 'L050'
+      bind name, 'manifest-code-version'
+      bind severity, 'warning'
+      bind docs
+        'a manifest\'s `code <version>` (or a link\'s `code <range>`) is the old spelling of `mark`'
+      bind fixable, true
+  out.push
+    make catalog-entry
+      bind code, 'L051'
+      bind name, 'manifest-bear'
+      bind severity, 'warning'
+      bind docs
+        'a manifest\'s `bear ./dir` is the old spelling of the code root, `code ./dir`'
+      bind fixable, true
+  out.push
+    make catalog-entry
+      bind code, 'L052'
+      bind name, 'ambiguous-load'
+      bind severity, 'warning'
+      bind docs
+        'a package path names a file in the package\'s code root AND one in its package root. The code root wins, and `base <dir>` under the load picks the package root'
+      bind fixable, false
+  out.push
+    make catalog-entry
+      bind code, 'L055'
+      bind name, 'manifest-inert'
+      bind severity, 'warning'
+      bind docs
+        'a manifest field no tool reads, which looks like it chooses something and chooses nothing'
+      bind fixable, false
+  out.push
+    make catalog-entry
+      bind code, 'L056'
+      bind name, 'no-escaped-multiline-text'
+      bind severity, 'warning'
+      bind docs
+        'a single-line text literal with escaped newlines should be written as an indented `text` block or `role <lang>` block'
+      bind fixable, false
+
+  back out
+
+# ---- reading the tree ----
+# the head word of a group, or the empty text when the node is
+# no group or its first node is no name
+task head-of, mark private
+  take one, like node
+  like text
+
+  sift one
+    case group
+      case is-above(nodes.length, 0)
+        firm first, get(nodes, 0)
+
+        sift first
+          case name
+            back render-head(first)
+          miss back ''
+
+    miss back ''
+
+  back ''
+
+# the nodes a group holds, the empty list for any other node
+task nodes-of, mark private
+  take one, like node
+  like list, like node
+
+  flex none, make list
+
+  sift one
+    case group
+      back nodes
+    miss back none
+
+  back none
+
+# the top-level groups of an already-parsed syntax tree
+task top-groups-from-tree, mark private
+  take tree, like root-node
+  like list, like node
+
+  flex out, make list
+
+  sift tree
+    case root
+      walk nodes
+        take one
+
+        sift one
+          case group
+            out.push(one)
+          miss turn next
+
+  back out
+
+# the top-level groups of a parsed text, the empty list when it
+# does not parse
+task top-groups, mark private
+  take text, like text
+  take file, like text
+  like list, like node
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file
+        bind text, text
+
+  case not(parsed.ok)
+    back make list
+
+  back top-groups-from-tree(parsed.tree)
+
+# whether an analysis's top-level groups declare a package name
+# (matches `manifest-name` without re-parsing)
+task has-deck-in-groups, mark private
+  take groups, like list, like node
+  like boolean
+
+  walk groups
+    take group
+
+    case is-equal(head-of(group), 'deck')
+      firm parts, nodes-of(group)
+
+      case is-above(parts.length, 1)
+        case is-unequal(head-of(get(parts, 1)), '')
+          back true
+
+  back false
+
+task analysis-parse-diagnostic-count, mark private
+  take result, like analysis
+  like number
+
+  sift result.held
+    case code-held
+      back parsed.length
+    case view-held
+      back parsed.length
+    case mill-held
+      back parsed.length
+    case data-held
+      back 0
+
+# ---- findings that need the filesystem ----
+# whether this text declares no package name, so it is not a
+# manifest (manifest-name.ts `manifestName` answered undefined)
+task names-no-deck, mark private
+  take text, like text
+  take file, like text
+  like boolean
+
+  sift manifest-name(text, file)
+    case some
+      back false
+    case none
+      back true
+
+task inert-manifest-fields-from-groups, mark private
+  take groups, like list, like node
+  like list, like lint-finding
+
+  flex out, like list, like lint-finding
+    make list
+
+  case not(has-deck-in-groups(groups))
+    back out
+
+  walk groups
+    take root
+
+    case is-equal(head-of(root), 'deck')
+      firm fields, nodes-of(root)
+
+      # the deck's name, then its fields
+      flex at, 2
+
+      walk case, is-below(at, fields.length)
+        firm field, get(fields, at)
+        save at, add(at, 1)
+        firm word, head-of(field)
+        firm named, nodes-of(field)
+
+        case
+          and
+            is-present(word)
+            is-inert(word)
+            is-above(named.length, 0)
+
+          sift span-at(get(named, 0))
+            case some
+              take value
+              out.push
+                unfixed-warning('manifest-inert', 'L055', inert-message(word), value.start, units(word))
+            case none
+              turn next
+
+  back out
+
+# L055 manifest-inert: a manifest field the grammar accepts and
+# the writer keeps, which no tool reads. No `--fix`, because the
+# line may record an intent, and deleting it is the author's
+# call
+task inert-manifest-fields
+  take text, like text
+  take file, like text
+  like list, like lint-finding
+
+  back inert-manifest-fields-from-groups(top-groups(text, file))
+
+task manifest-findings-for-deck, mark private
+  take text, like text
+  take file, like text
+  like list, like lint-finding
+
+  flex out, like list, like lint-finding
+    make list
+
+  firm spellings, manifest-spellings(text, file)
+
+  walk spellings
+    take found
+    firm spot
+      make span
+        bind start
+          make position
+            bind line, found.line
+            bind column, found.column
+        bind end
+          make position
+            bind line, found.line
+            bind column, found.end
+    flex fix
+      make span-edit
+        bind span, spot
+        bind text, found.text
+
+    case found.whole-line
+      firm whole
+        make span
+          bind start
+            make position
+              bind line, found.line
+              bind column, 0
+          bind end
+            make position
+              bind line, add(found.line, 1)
+              bind column, 0
+      save fix
+        make span-edit
+          bind span, whole
+          bind text, ''
+
+    out.push
+      make lint-finding
+        bind rule, found.rule
+        bind code, manifest-code(found.rule)
+        bind severity, make warning
+        bind message, found.message
+        bind span, spot
+        bind fix, make some, fix
+
+  back out
+
+# L050 and L051: the manifest's old spellings, each with the fix
+# that rewrites it (a whole line removed, or a word replaced)
+task manifest-findings
+  take text, like text
+  take file, like text
+  like list, like lint-finding
+
+  case names-no-deck(text, file)
+    back make list
+
+  back manifest-findings-for-deck(text, file)
+
+# what the build's resolver answers for a load from a file,
+# nothing when it finds none or refuses
+task resolved-load, mark private
+  take resolve, like project-resolver
+  take path, like text
+  take file, like text
+  like maybe, like source
+
+  flex found, like maybe, like source
+    make none
+
+  fork
+    mark unsafe
+    save found, resolve-in-project(resolve, path, file, make none)
+
+  halt take
+    take error
+    save found, make none
+
+  back found
+
+task ambiguous-loads-from-groups, mark private
+  take groups, like list, like node
+  take file, like text
+  take resolve, like project-resolver
+  like list, like lint-finding
+
+  flex out, like list, like lint-finding
+    make list
+
+  walk groups
+    take group
+
+    case is-equal(head-of(group), 'load')
+      firm parts, nodes-of(group)
+
+      case is-above(parts.length, 1)
+        firm target, get(parts, 1)
+        firm path, head-of(target)
+        firm named, nodes-of(target)
+
+        case and(is-present(path), is-above(named.length, 0))
+          sift span-at(get(named, 0))
+            case some
+              take value
+
+              # the first `base` under the load, which
+              # picks the package root when it names a
+              # word (a bare `base` names none, and the
+              # load is read as having no base)
+              flex has-base, false
+              flex seen-base, false
+              flex at, 2
+
+              walk case, and(is-below(at, parts.length), not(seen-base))
+                firm under, get(parts, at)
+
+                case is-equal(head-of(under), 'base')
+                  save seen-base, true
+                  firm words, nodes-of(under)
+
+                  case is-above(words.length, 1)
+                    save has-base, is-unequal(head-of(get(words, 1)), '')
+
+                save at, add(at, 1)
+
+              case is-package-load(path, has-base)
+                sift resolved-load(resolve, path, file)
+                  case some
+                    take one
+
+                    case is-present(one.shadowed)
+                      out.push
+                        unfixed-warning('ambiguous-load', 'L052', ambiguous-message(path, one.file, one.shadowed), value.start, units(path))
+
+                  case none
+                    turn next
+
+            case none
+              turn next
+
+  back out
+
+# L052: a package path that names a file in the package's code
+# root AND one in its package root. The code root wins; this
+# names both, so a shadowed folder is never silent. `base <dir>`
+# under the load silences it
+task ambiguous-loads
+  take text, like text
+  take file, like text
+  take resolve, like project-resolver
+  like list, like lint-finding
+
+  back ambiguous-loads-from-groups(top-groups(text, file), file, resolve)
+
+# L056 no-escaped-multiline-text: flag single-line `'...'`
+# literals that encode multi-line text with escaped `\n`
+# sequences instead of using an indented `text` or `role <lang>`
+# block. Pure separator literals like `'\n\n'` are ignored.
+form quote-frame, mark shared
+  link quoted, like boolean
+  link start, like position
+  link newlines, like number
+  link length, like number
+  link content, like number
+
+task scan-escaped-chunk, mark private
+  take chunk, like text
+  take frame, like quote-frame
+  like void
+
+  firm size, rune-count(chunk)
+
+  save frame.length, add(frame.length, size)
+  flex escaped, false
+  flex at, 0
+
+  walk case, is-below(at, size)
+    firm point, rune-code-at(chunk, at)
+
+    fork
+      case escaped
+        fork
+          case is-equal(point, 110)
+            save frame.newlines, add(frame.newlines, 1)
+          miss
+            save frame.content, add(frame.content, 1)
+
+        save escaped, false
+      miss
+        fork
+          case is-equal(point, 92)
+            save escaped, true
+          miss
+            case and(is-unequal(point, 32), is-unequal(point, 9))
+              save frame.content, add(frame.content, 1)
+
+    save at, add(at, 1)
+
+task escaped-multiline-findings-from-tokens, mark private
+  take text, like text
+  take tokens, like list, like token
+  like list, like lint-finding
+
+  flex out, like list, like lint-finding
+    make list
+
+  case not(contains(text, '\\n'))
+    back out
+
+  flex stack, like list, like quote-frame
+    make list
+
+  walk tokens
+    take tok
+
+    sift tok.kind
+      case open-angle
+        stack.push
+          make quote-frame
+            bind quoted, is-equal(tok.text, '\'')
+            bind start, tok.span.start
+            bind newlines, 0
+            bind length, 0
+            bind content, 0
+
+      case text-chunk
+        case is-above(stack.length, 0)
+          firm top, get(stack, subtract(stack.length, 1))
+
+          case top.quoted
+            scan-escaped-chunk(tok.text, top)
+
+      case close-angle
+        case is-above(stack.length, 0)
+          firm top, get(stack, subtract(stack.length, 1))
+
+          stack.pop()
+
+          case top.quoted
+            firm multi, and(is-minimum(top.newlines, 2), is-above(top.content, 0))
+            firm long-line
+              and(is-minimum(top.newlines, 1), is-above(top.length, 200))
+
+            case or(multi, long-line)
+              out.push
+                unfixed-warning('no-escaped-multiline-text', 'L056', 'single-line text literal contains escaped newlines, use an indented `text` block or `role <lang>` block instead', top.start, 1)
+
+      miss turn next
+
+  back out
+
+task escaped-multiline-findings
+  take text, like text
+  take file, like text
+  like list, like lint-finding
+
+  case not(contains(text, '\\n'))
+    back make list
+
+  firm lexed
+    tokenize
+      make token-source
+        bind file, file
+        bind text, text
+
+  back escaped-multiline-findings-from-tokens(text, lexed.tokens.list)
+
+# ---- the run ----
+# a lint finding as the compiler's diagnostic, so it renders
+# identically: the stable rule code (`L003`) printed as written,
+# the rule name the heading, and the hint only on a finding
+# `--fix` resolves
+task diagnostic-of, mark private
+  take found, like lint-finding
+  take file, like text
+  like diagnostic
+
+  flex markers, like list, like marker
+    make list
+
+  markers.push make marker, bind span, found.span
+
+  sift found.fix
+    case none
+      back
+        make diagnostic
+          bind code, code-number(found.code)
+          bind rule, make some, found.code
+          bind name, found.rule
+          bind message, found.message
+          bind file, file
+          bind span, found.span
+          bind markers, markers
+          bind severity, found.severity
+
+    miss
+      back
+        make diagnostic
+          bind code, code-number(found.code)
+          bind rule, make some, found.code
+          bind name, found.rule
+          bind message, found.message
+          bind file, file
+          bind span, found.span
+          bind markers, markers
+          bind hint, 'fixable: run `term lint --fix`'
+          bind severity, found.severity
+
+# whether a finding carries a fix `--fix` applies
+task has-fix, mark private
+  take found, like lint-finding
+  like boolean
+
+  sift found.fix
+    case none
+      back false
+    miss back true
+
+form analyzed-findings
+  link findings, like list, like lint-finding
+  link parse-diagnostics, like number
+
+# every finding of one text from a single parse + tokenize pass:
+# the compiler rules, then the filesystem checks reusing `analysis.term`
+# and `analysis.tokens`
+task analyze-findings-of, mark private
+  take text, like text
+  take relative, like text
+  take absolute, like text
+  take readers, like readers
+  take resolve, like project-resolver
+  like analyzed-findings
+
+  flex out, like list, like lint-finding
+    make list
+  firm analysis
+    analyze
+      make token-source
+        bind file, relative
+        bind text, text
+      role-given(readers.role)
+      readers.lean
+      no-catalog()
+
+  walk apply-lint(analysis.held, no-config())
+    take one
+    out.push(one)
+
+  firm parse-diagnostics, analysis-parse-diagnostic-count(analysis)
+  flex groups, like list, like node
+    make list
+
+  case is-equal(parse-diagnostics, 0)
+    save groups, top-groups-from-tree(analysis.tree)
+
+  case has-deck-in-groups(groups)
+    walk manifest-findings-for-deck(text, absolute)
+      take one
+      out.push(one)
+
+    walk inert-manifest-fields-from-groups(groups)
+      take one
+      out.push(one)
+
+  walk ambiguous-loads-from-groups(groups, absolute, resolve)
+    take one
+    out.push(one)
+
+  walk escaped-multiline-findings-from-tokens(text, analysis.tokens)
+    take one
+    out.push(one)
+
+  back
+    make analyzed-findings
+      bind findings, out
+      bind parse-diagnostics, parse-diagnostics
+
+# every finding of one text: the rules', then the filesystem's
+task findings-of
+  take text, like text
+  take relative, like text
+  take absolute, like text
+  take readers, like readers
+  take resolve, like project-resolver
+  like list, like lint-finding
+
+  back analyze-findings-of(text, relative, absolute, readers, resolve).findings
+
+task call-lint
+  take input, like lint-ask
+  like void
+
+  firm root, input.root
+  firm paths, input.paths
+  firm files, collect-tree-files(paths, root)
+  firm fixing, input.fix
+  flex facts, make list
+
+  case fixing
+    facts.push('--fix')
+
+  flex opening, make list
+
+  opening.push(count(files.length, 'files', 'file'))
+  open-typed-run
+    make run-opening
+      bind verb, 'lint'
+      bind root, root
+      bind subject, show-path(root)
+      bind has-subject, true
+      bind counts, opening
+      bind facts, facts
+
+  case is-equal(files.length, 0)
+    flex said, make list
+
+    case is-above(paths.length, 0)
+      said.push('Looked in {paths.join(', ')}.')
+
+    report-typed
+      make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(subject, 'There is no .term file to lint'), bind message, said)
+    close-lint('Nothing to lint', no-tallies(), '')
+
+    back
+
+  # the role and `mark lean` each file's role rule gives it, as
+  # the build reads them: without these a lean file is milled as
+  # longhand and linted as a program the build never compiles
+  firm reader, make-role-reader(root)
+
+  flex total-findings, 0
+  flex total-errors, 0
+  flex total-fixed, 0
+  flex hinted, false
+
+  # every finding of every file, drawn together at the end so
+  # they sort by path, line and column (section 12)
+  flex found, make list
+
+  # the build's own resolver, so an ambiguity is reported
+  # exactly where the build would resolve one
+  firm resolve, make-project-resolver(root)
+
+  walk files
+    take file
+    firm text, read-file(file)
+    firm relative, relative-path(root, file)
+    firm absolute, resolve-path(root, file)
+    firm reading
+      make readers
+        bind role, role-of(reader, absolute)
+        bind lean, lean-of(reader, absolute)
+    firm analyzed, analyze-findings-of(text, relative, absolute, reading, resolve)
+    firm findings, analyzed.findings
+
+    case is-above(findings.length, 0)
+      flex reported, findings
+      flex shown, text
+
+      case fixing
+        flex fixed-text, text
+        firm applied, apply-fixes-counted(text, findings)
+
+        case is-above(applied.count, 0)
+          firm candidate-text, applied.text
+
+          case is-unequal(candidate-text, text)
+            firm before-parse-errors, analyzed.parse-diagnostics
+            firm before-parse-ok, is-equal(before-parse-errors, 0)
+
+            firm after-parsed
+              parse
+                make token-source
+                  bind file, relative
+                  bind text, candidate-text
+
+            firm parse-safe
+              or
+                after-parsed.ok
+                and
+                  not(before-parse-ok)
+                  is-maximum(after-parsed.diagnostics.length, before-parse-errors)
+
+            firm comments-safe, preserves-comments(relative, text, candidate-text)
+
+            case and(parse-safe, comments-safe)
+              save fixed-text, candidate-text
+
+              write-file(file, fixed-text)
+
+              save total-fixed, add(total-fixed, applied.count)
+
+              # re-lint to report what the fixes did not
+              # resolve
+              save reported
+                findings-of(fixed-text, relative, absolute, reading, resolve)
+              save shown, fixed-text
+
+      walk reported
+        take one
+
+        case is-equal(one.severity, make error)
+          save total-errors, add(total-errors, 1)
+
+        save total-findings, add(total-findings, 1)
+        firm diagnostic, diagnostic-of(one, relative)
+
+        # the hint diagnostic-of gives a finding --fix
+        # resolves
+        case has-fix(one)
+          save hinted, true
+
+        found.push
+          make problem-entry
+            bind diagnostic, diagnostic
+            bind text, shown
+
+  report-problems(found, root)
+
+  case is-above(total-fixed, 0)
+    flex fixed-counts, make list
+
+    fixed-counts.push(count(total-fixed, 'fixes', 'fix'))
+
+    firm fixed-item
+      make-typed-item
+        make item-input
+          bind glyph, 'changed'
+          bind kind, 'change'
+          bind verb, 'fix'
+          bind subject, 'findings fixed in place'
+    save fixed-item.tallies, fixed-counts
+
+    report-typed(fixed-item)
+
+  firm warnings, subtract(total-findings, total-errors)
+  flex counts, make list
+
+  case is-above(total-errors, 0)
+    counts.push(count(total-errors, 'errors', 'error'))
+
+  case is-above(warnings, 0)
+    counts.push(count(warnings, 'warnings', 'warning'))
+
+  # the closing glyph is the worst finding's: an error fails the
+  # run (exit 1), warnings alone do not (1 under --strict)
+  fork
+    case and(hinted, not(fixing))
+      close-lint(lint-verdict(total-findings), counts, 'term lint --fix')
+    miss
+      close-lint(lint-verdict(total-findings), counts, '')

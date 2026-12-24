@@ -1,4 +1,4 @@
-// Whether another process is there (@term/base process/probe, item 1780): kill(2) with signal 0 of the C library over
+// Whether another process is there (@fate/base process/probe, item 1780): kill(2) with signal 0 of the C library over
 // the JDK's Foreign Function & Memory API, its errno captured by the linker (Linker.Option.captureCallState), since
 // ProcessHandle reads a process that has ended but is not reaped as gone where kill(2) does not. A refusal with EPERM
 // (1 on macOS and Linux) is a process this one may not signal, which is there. Fully qualified (no top-level imports)

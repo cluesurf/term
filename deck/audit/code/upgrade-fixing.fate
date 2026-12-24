@@ -1,0 +1,266 @@
+# Dependency fixes, computed and applied: a set of dependency
+# findings turned into version upgrades, and the manifest
+# (`deck.term`) rewritten to pin the safe versions. Opening a
+# pull request is NOT done here: the repository's own PR tool
+# takes the rewritten manifest (create-only, never merge), so
+# the scanner computes and writes the patch and a person or a
+# separate bot reviews and merges it.
+#
+# Ported from deck/audit/code/fix.ts. An upgrade is scan-shapes.term's
+# scan-upgrade, where it was a host record: a later finding of the same
+# package clears its advisory too and raises the target when its fix is
+# higher, compared as the original compared texts (by code point, which
+# is JavaScript's order for the ASCII a version is spelled in). Each
+# manifest line is matched by the original's pattern through
+# @fate/base/regex, the name and the version escaped by escape-pattern,
+# and the text split and joined by @fate/base/text (where each was a
+# bind). apply-upgrades takes its root, upgrades and write flag
+# positionally, and reads and writes the manifest through
+# @fate/base/file/blocking and path (1762, where node:fs/promises and
+# node:path were docked); it stays async, as its callers wait on it.
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find split
+
+load @fate/base/text/util
+  find join, name join-text
+
+load @fate/base/regex
+  find find-match
+  find matches
+  find escape-pattern
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find write-path
+
+load @fate/base/hash
+  find hash
+
+load @fate/audit/exception
+  find audit-file-failure
+
+load ./scan/shapes
+  find scan-finding
+  find scan-upgrade
+  find text-at
+
+load ./version-range
+  find compare-version
+
+# what applying the upgrades answers: the upgrades that changed
+# a line, and the manifest's new text
+form upgrade-applying
+  link applied, like list, like scan-upgrade
+  link manifest-text, like text
+
+# a dependency line's parts, ` link @scope/name, mark <range>`
+# or the old `code <range>`: the lead, the name, the comma, the
+# space before the range and the rest; empty when the line is no
+# dependency line
+task fixing-line-parts, mark private
+  take line, like text
+  like list, like text
+
+  flex parts, like list, like text
+    make list
+
+  # saved before the sift: a sift on a call's answer tests the
+  # type's own tag
+  firm found-match
+    find-match '^(\\s*link\\s+)(\\S+?)(\\s*,\\s*)(?:mark|code)(\\s*)(?:\'[^\']*\'|<[^>]*>)(.*)$'
+      line
+
+  sift found-match
+    case some
+      take found
+
+      walk found.groups
+        take part
+        parts.push(part)
+    case none
+      back parts
+
+  back parts
+
+# the dependency line pinned to a caret range of the target, in
+# the current spelling
+task fixing-rewritten, mark private
+  take parts, like list, like text
+  take target, like text
+  like text
+
+  firm lead, parts.0
+  firm name, parts.1
+  firm comma, parts.2
+  firm space, parts.3
+  firm rest, parts.4
+
+  back '{lead}{name}{comma}mark{space}\'^{target}\'{rest}'
+
+# did the upgrade change a line: is the manifest's dependency
+# line now pinned to its target?
+task fixing-was-applied, mark private
+  take name, like text
+  take to, like text
+  take updated, like text
+  like boolean
+
+  firm lead, 'link\\s+'
+  firm between, '\\s*,\\s*mark\\s*\'\\^'
+
+  back matches('{lead}{escape-pattern(name)}{between}{escape-pattern(to)}\'', updated)
+
+# one upgrade per package (the highest fix needed), with the
+# advisories it clears, in the order first seen: the original's
+# `{ name, from, to, clears: [advisory.id] }`
+task plan-upgrades
+  take findings, like list, like scan-finding
+  like list, like scan-upgrade
+
+  flex by-name
+    like hash
+      like text
+      like scan-upgrade
+    make hash
+  flex order, like list, like text
+    make list
+
+  walk findings
+    take finding
+
+    case is-absent(finding.fix-version)
+      turn next
+
+    firm name, finding.node.name
+    firm cleared, text-at(finding.advisory.written, 'id')
+
+    fork
+      case by-name.has(name)
+        firm existing, by-name.get(name)
+
+        existing.clears.push(cleared)
+
+        firm fix, finding.fix-version
+
+        case is-above(compare-version(fix, existing.to), 0)
+          save existing.to, fix
+
+        by-name.set(name, existing)
+      miss
+        flex clears, like list, like text
+          make list
+
+        clears.push(cleared)
+        by-name.set name
+          make scan-upgrade
+            bind name, name
+            bind from, finding.node.version
+            bind to, finding.fix-version
+            bind clears, clears
+        order.push(name)
+
+  flex out, like list, like scan-upgrade
+    make list
+
+  walk order
+    take name
+    out.push(by-name.get(name))
+
+  back out
+
+# the manifest's `link <name>, mark <range>` lines of upgraded
+# dependencies rewritten to a caret range of the fixed version,
+# in the current spelling (`mark` where the old one said
+# `code`); every other line byte for byte
+task apply-upgrades-to-manifest
+  take manifest-text, like text
+  take upgrades, like list, like scan-upgrade
+  like text
+
+  flex by-name
+    like hash
+      like text
+      like scan-upgrade
+    make hash
+
+  walk upgrades
+    take upgrade
+    by-name.set(upgrade.name, upgrade)
+
+  flex out, like list, like text
+    make list
+
+  walk split(manifest-text, '\n')
+    take line
+    firm parts, fixing-line-parts(line)
+    case is-equal(parts.length, 0)
+      out.push(line)
+      turn next
+
+    firm name, parts.1
+
+    case not(by-name.has(name))
+      out.push(line)
+      turn next
+
+    firm upgrade, by-name.get(name)
+
+    out.push(fixing-rewritten(parts, upgrade.to))
+
+  back join-text(out, '\n')
+
+# the manifest read, the upgrades applied, and written back when
+# `write` holds and the text changed; answers the upgrades that
+# changed a line and the new text
+task apply-upgrades, mark async
+  take root, like text
+  take upgrades, like list, like scan-upgrade
+  take write, like boolean
+  like upgrade-applying
+
+  flex file, path-join(root, 'deck.term')
+  firm tree-file, path-join(root, 'deck.tree')
+
+  case
+    and
+      not(path-exists(file))
+      path-exists(tree-file)
+
+    save file, tree-file
+
+  firm original, read-file(file)
+  firm updated, apply-upgrades-to-manifest(original, upgrades)
+  flex applied, like list, like scan-upgrade
+    make list
+
+  walk upgrades
+    take upgrade
+
+    case fixing-was-applied(upgrade.name, upgrade.to, updated)
+      applied.push(upgrade)
+
+  case and(write, not(is-equal(updated, original)))
+    # writeFile raised where write-path answers false
+    case not(write-path(file, updated))
+      halt audit-file-failure
+        bind path, file
+
+  back
+    make upgrade-applying
+      bind applied, applied
+      bind manifest-text, updated
+
+# Effectful upgrade apply without a positional dry-run boolean
+task apply-manifest-file-upgrades, mark async
+  take directory, like text
+  take upgrades, like list, like scan-upgrade
+  like upgrade-applying
+
+  back apply-upgrades(directory, upgrades, true)

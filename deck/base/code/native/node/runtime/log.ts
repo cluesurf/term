@@ -1,5 +1,5 @@
 // Node.js logging runtime: stderr-first stream output and AsyncLocalStorage context slots.
-// Reached only through the public @term/base/log API.
+// Reached only through the public @fate/base/log API.
 import { AsyncLocalStorage as LogAsyncLocalStorage } from 'node:async_hooks'
 
 type TermLogNodeGlobals = {

@@ -1,0 +1,1627 @@
+# pnpm term:bench: every program under mark/, built from Term
+# and by hand on each installed target, checked for the expected
+# output, then timed in shuffled rounds. The number reported is
+# the ratio of the medians, Term over the hand version, with a
+# 95% bootstrap interval over the rounds. Reports by default,
+# and writes mark/<program>/results/<machine>.json only on
+# --commit. The programs were under bench/ until 2026-10-05,
+# when that folder took the name mark/ and the suite package
+# that held it moved to deck/mark. Ported from task/bench.ts
+# (item term-self-host-001-0719), run by `term run` through the
+# alias.
+#
+#   pnpm term:bench                          every program, every target
+#   pnpm term:bench --only fannkuch-redux    one program
+#   pnpm term:bench --target rust --size 11 --runs 9
+#
+# Release builds on both sides, with the same flags: rustc
+# opt-level 3 with one codegen unit and panic=unwind (as every
+# Term rust build, item 1979: the job runtime carries a raise
+# out of a job by unwinding), swiftc -O -wmo with exclusivity
+# unchecked (cask's release build), esbuild to node20 (minified)
+# on the pinned node, kotlinc to a jar targeting JVM 21 with no
+# null assertions, on the pinned JVM. A process is timed from
+# spawn to exit, so startup is in both columns alike.
+#
+# `term benchmark compare` (deck/benchmark) times the suite's
+# own programs under their bench.tree contracts; this times the
+# older programs under mark/, whose bench.tree is not a
+# contract, and the kernels with --kernels.
+#
+# THE ROOT is TERM_ROOT when it is set, else the nearest folder
+# at or above the working directory that holds term/root.ts
+# under task/ (the rule every Term tool reads its root by), as
+# task/distro.tree reads it. The times and the shuffle are the
+# host's floating point, in binds, as the original measured
+# them.
+load @fate/base/console
+  find log
+
+load @fate/base/environment
+  find variable
+  find directory
+
+load @fate/base/process
+  find exit
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find trim
+  find starts-with
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse-result
+
+load @fate/compiler/compile/node
+  find statement
+  find twin
+
+load @fate/compiler/compile/loading
+  find source, name module-source
+  find load-how, name module-load-how
+  find walked-module
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @fate/compiler/package/paths
+  find join-two
+  find dirname-of
+
+load @fate/compiler/package/paths-disk
+  find make-code-roots
+  find code-root-on-disk
+  find stdlib-base-from
+  find stdlib-resolver-from
+  find apply-package-resolver
+  find path-exists
+  find is-dir-on-disk
+  find real-of
+  find read-file-on-disk
+  find read-whole
+
+load @fate/compiler/compile/native-env
+  find native-env-of
+
+load @fate/compiler/compile/runtime-prelude
+  find native-prelude
+  find native-candidates
+  find named-candidates
+
+load @fate/compiler/compile/program/entry
+  find caller-hands
+  find compile-result
+  find compile-text
+  find emit-typescript
+  find text-request
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+  find swift-map-text
+  find swift-list-text
+
+load @fate/compiler/compile/kotlin/program
+  find emit-kotlin
+  find hoist-kotlin-imports
+
+load @fate/compiler/compile/host/data
+  find read-data-text
+
+load @fate/compiler/compile/host/data-json
+  find host-json-value
+
+bind node-fs, name 'node:fs'
+
+bind node-path, name 'node:path'
+
+# ---- the shapes ----
+# one program as its bench.tree states it. `dir` is the
+# program's directory, `hand` the stem of its hand-written
+# versions (`idiom` here, `same` in deck/benchmark/case/kernels)
+form bench-spec
+  link dir, like text
+  link program, like text
+  link entry, like text
+  link check, like float
+  link expect, like text
+  link size, like float
+  link runs, like float
+  link hand, like text
+
+# a side built for a target: the command that runs it at a size
+# is `command` then the size. `failure` is why the build failed,
+# empty when it did not
+form bench-built
+  link command, like list, like text
+  link failure, like text
+
+# ---- the host values Term has no word for ----
+bind bench-resolved-from
+  take base, like text
+  take given, like text
+  like text
+
+  case node
+    role typescript
+      require("node:path").resolve({base}, {given})
+
+bind bench-throw-diagnostics
+  take file, like text
+  take diagnostics, like dynamic
+  like void
+
+  case node
+    role typescript
+      (() => {
+        throw new Error(`${{file}}: ${{diagnostics}.map((d_) => d_.message).join(" | ")}`)
+      })()
+
+task bench-read-spec
+  take file, like text
+  like dynamic
+
+  firm body, node-fs.read-file-sync(file, 'utf8')
+  firm read-answer
+    read-data-text
+      make token-source
+        bind file, file
+        bind text, body
+      false
+
+  fork test
+    hook test, not(read-answer.ok)
+    hold
+      bench-throw-diagnostics(file, read-answer.diagnostics)
+
+  back host-json-value(read-answer.file.root, false)
+
+bind bench-is-kernel
+  take value, like dynamic
+  like boolean
+
+  case node
+    role typescript
+      Boolean({value}.input)
+
+bind bench-kernel-check
+  take value, like dynamic
+  like float
+
+  case node
+    role typescript
+      Number({value}.input.sizes.check)
+
+bind bench-kernel-timed
+  take value, like dynamic
+  like float
+
+  case node
+    role typescript
+      Number({value}.input.sizes.timed)
+
+bind bench-field-text
+  take value, like dynamic
+  take key, like text
+  like text
+
+  case node
+    role typescript
+      String({value}[{key}])
+
+bind bench-field-number
+  take value, like dynamic
+  take key, like text
+  like float
+
+  case node
+    role typescript
+      Number({value}[{key}])
+
+# `value.runs ?? 5`, a number
+bind bench-field-runs
+  take value, like dynamic
+  like float
+
+  case node
+    role typescript
+      Number({value}.runs ?? 5)
+
+bind bench-number
+  take text, like text
+  like float
+
+  case node
+    role typescript
+      Number({text})
+
+# whitespace runs made one space, the ends trimmed
+bind bench-normal
+  take text, like text
+  like text
+
+  case node
+    role typescript
+      {text}.trim().split(/\s+/).join(" ")
+
+bind bench-camel
+  take name, like text
+  like text
+
+  case node
+    role typescript
+      {name}.replace(/-([a-z])/g, (_m, c_) => c_.toUpperCase())
+
+bind bench-snake
+  take name, like text
+  like text
+
+  case node
+    role typescript
+      {name}.replace(/-/g, "_")
+
+# the size as a template prints it
+bind bench-number-text
+  take n, like float
+  like text
+
+  case node
+    role typescript
+      String({n})
+
+# the program compiled for one env with its entry the one root,
+# through pure .tree compiler ports
+task bench-stdlib-relative, mark private
+  take stdlib-dir, like text
+  take path, like text
+  take from, like text
+  like maybe, like module-source
+
+  flex root, real-of(stdlib-dir)
+
+  fork test
+    hook test, not(starts-with(from, '{root}/'))
+    hold back make none
+
+  firm resolved, join-two(dirname-of(from), path)
+  flex candidates, make list
+
+  candidates.push('{resolved}.term')
+  candidates.push('{resolved}.tree')
+  candidates.push(join-two(resolved, 'base.term'))
+  candidates.push(join-two(resolved, 'base.tree'))
+  candidates.push(join-two(resolved, 'note.term'))
+  candidates.push(join-two(resolved, 'note.tree'))
+
+  walk candidates
+    take site, name candidate
+    flex hit, make none
+    fork
+      mark unsafe
+      fork test
+        hook test
+          and
+            path-exists(candidate)
+            not(is-dir-on-disk(candidate))
+        hold
+          firm real, real-of(candidate)
+
+          fork test
+            hook test, starts-with(real, '{root}/')
+            hold
+              flex found
+                make module-source
+                  bind file, real
+                  bind text, read-whole(candidate)
+              save hit, make some, found
+
+    halt take
+      take problem
+      save hit, make none
+
+    sift hit
+      case some
+        back hit
+      case none
+        firm nothing, 0
+
+  back make none
+
+task bench-stdlib-resolver, mark private
+  take term, like text
+  take env-name, like text
+  like task
+    take path, like text
+    take from, like text
+    take how, like maybe, like module-load-how
+    like maybe, like module-source
+
+  firm roots, make-code-roots()
+  firm code-root-of
+    task
+      take dir, like text
+      like text
+
+      back code-root-on-disk(roots, dir)
+  firm url, 'file://{term}/suite.term'
+  firm stdlib-dir, stdlib-base-from(url)
+  firm pkg, stdlib-resolver-from(url, code-root-of)
+  flex env, native-env-of(env-name)
+
+  back
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+
+      sift pkg
+        case some
+          take stdlib
+          flex base, make none
+
+          sift how
+            case some
+              take asked
+
+              fork test
+                hook test, is-unequal(asked.base, '')
+                hold
+                  firm asked-base, asked.base
+                  save base, make some, asked-base
+
+            case none
+              firm nothing, 0
+
+          flex candidates, make list
+
+          sift env
+            case some
+              take known
+              save candidates, native-candidates(known, path)
+            case none
+              flex alone, make list
+              alone.push(env-name)
+
+              save candidates, named-candidates(alone, path)
+
+          walk candidates
+            take site, name candidate
+
+            fork test
+              hook test
+                or
+                  starts-with(candidate, './')
+                  starts-with(candidate, '../')
+              hold
+                sift stdlib-dir
+                  case some
+                    take dir
+                    flex rel-hit, make none
+
+                    fork
+                      mark unsafe
+                      save rel-hit, bench-stdlib-relative(dir, candidate, from)
+
+                    halt take
+                      take problem
+                      save rel-hit, make none
+
+                    sift rel-hit
+                      case some
+                        back rel-hit
+                      case none
+                        firm nothing, 0
+
+                  case none
+                    firm nothing, 0
+
+            flex loaded-hit, make none
+
+            fork
+              mark unsafe
+              save loaded-hit, apply-package-resolver(stdlib, candidate, read base)
+
+            halt take
+              take problem
+              save loaded-hit, make none
+
+            sift loaded-hit
+              case some
+                take loaded
+
+                sift loaded.shadowed
+                  case some
+                    take other
+                    firm shadowing
+                      make module-source
+                        bind file, loaded.file
+                        bind text, loaded.text
+                        bind shadowed, other
+
+                    back make some, shadowing
+
+                  case none
+                    firm plain
+                      make module-source
+                        bind file, loaded.file
+                        bind text, loaded.text
+
+                    back make some, plain
+
+              case none
+                firm nothing, 0
+
+          back make none
+
+        case none
+          back make none
+
+task bench-compile, mark private
+  take term, like text
+  take file, like text
+  take env, like text
+  take entry, like text
+  like compile-result
+
+  firm body, node-fs.read-file-sync(file, 'utf8')
+  firm request, text-request(file, body)
+
+  save request.env, env
+  flex entries, make list
+
+  entries.push(entry)
+
+  save request.entry-points, entries
+  firm resolve, bench-stdlib-resolver(read(term), env)
+  firm memo, fresh-parse-memo(2048)
+  firm parse-fn
+    task
+      take unit, like token-source
+      like parse-result
+
+      back
+        parse-remembered memo
+          make module-source
+            bind file, unit.file
+            bind text, unit.text
+  firm adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+
+      back twins
+  firm clean
+    task
+      take path, like text
+      like boolean
+
+      back true
+  firm on-load
+    task
+      take path, like text
+      take graph, like dynamic
+      like boolean
+
+      back true
+  flex walked
+    like hash
+      like text
+      like walked-module
+    make hash
+  firm hands
+    make caller-hands
+      bind has-resolve, true
+      bind resolve, resolve
+      bind parse, parse-fn
+      bind walked, walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust
+      bind clean, clean
+      bind on-load, on-load
+  save request.hands, make some, hands
+
+  back compile-text(request)
+
+task bench-emit-refused, mark private
+  take reason, like text
+  like boolean
+
+  halt '{reason}'
+
+task bench-prelude, mark private
+  take term, like text
+  take program, like list, like statement
+  take env, like text
+  like text
+
+  firm url, 'file://{term}/suite.term'
+  firm stdlib-fn
+    task
+      like maybe, like text
+
+      back stdlib-base-from(url)
+  firm no-used, make none
+
+  sift native-env-of(env)
+    case some
+      take target
+
+      sift
+        native-prelude program
+          target
+          read-file-on-disk
+          no-used
+          stdlib-fn
+          swift-map-text
+          swift-list-text
+
+        case built
+          take text
+          back read text
+        case refused
+          take reason
+
+          halt '{reason}'
+
+    case none
+      halt 'no native env of this name: {env}'
+
+# a failed compile as the original's catch printed it: String of
+# the Error its messages make
+bind bench-compile-failure
+  take built, like dynamic
+  like text
+
+  case node
+    role typescript
+      String(new Error({built}.diagnostics.map((d_) => d_.message).join(" | ")))
+
+# a failure as the original's catch printed it: the child's
+# stderr, else the error, its first 300 characters
+bind bench-failure-text
+  take error, like dynamic
+  like text
+
+  case node
+    role typescript
+      String({error}.stderr ?? {error})
+
+# esbuild's bundle of `entry` into `outfile`, as the original
+# built both sides: the failure's text, empty when none
+bind bench-esbuild
+  take entry, like text
+  take outfile, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        try {
+          require("esbuild").buildSync({ entryPoints: [{entry}], outfile: {outfile}, bundle: true, minify: true, sourcemap: "external", platform: "node", target: "node20", format: "esm", logLevel: "error" });
+          return ""
+        } catch (error_) { return String(error_.stderr ?? error_) }
+      })()
+
+# a build command, run as execFileSync runs it with its output
+# captured: the failure's text, empty when none
+bind bench-exec
+  take command, like text
+  take arguments, like list, like text
+  like text
+
+  case node
+    role typescript
+      (() => {
+        try {
+          require("node:child_process").execFileSync({command}, {arguments}, { stdio: ["ignore", "pipe", "pipe"] });
+          return ""
+        } catch (error_) { return String(error_.stderr ?? error_) }
+      })()
+
+bind bench-slice
+  take text, like text
+  take size, like number
+  like text
+
+  case node
+    role typescript
+      {text}.slice(0, {size})
+
+bind bench-raises-rust
+  take source, like text
+  take entry, like text
+  like boolean
+
+  case node
+    role typescript
+      new RegExp(`fn ${{entry}}\\([^)]*\\) -> std::result::Result<`).test({source})
+
+bind bench-throws-swift
+  take source, like text
+  take entry, like text
+  like boolean
+
+  case node
+    role typescript
+      new RegExp(`func ${{entry}}\\([^)]*\\)[^{]*throws`).test({source})
+
+bind bench-is-installed
+  take tool, like text
+  like boolean
+
+  case node
+    role typescript
+      require("node:child_process").spawnSync("which", [{tool}]).status === 0
+
+# what a command prints, normalized: execFileSync, which raises
+# on a failure, as the original's output() did
+bind bench-output
+  take command, like list, like text
+  like text
+
+  case node
+    role typescript
+      require("node:child_process").execFileSync({command}[0], {command}.slice(1), { maxBuffer: 268435456 }).toString().trim().split(/\s+/).join(" ")
+
+# a run's milliseconds from spawn to exit; a run that fails
+# raises naming the command
+bind bench-time
+  take command, like list, like text
+  like float
+
+  case node
+    role typescript
+      (() => {
+        const start_ = performance.now();
+        const ran_ = require("node:child_process").spawnSync({command}[0], {command}.slice(1), { stdio: "ignore" });
+        if (ran_.status !== 0) { throw new Error(`${{command}.join(" ")} exited ${ran_.status}`) } return performance.now() - start_
+      })()
+
+bind bench-heads-first
+  like boolean
+
+  case node
+    text 'Math.random() < 0.5'
+
+bind bench-median
+  take xs, like list, like float
+  like float
+
+  case node
+    role typescript
+      ((s_) => {
+        const m_ = Math.floor(s_.length / 2);
+        return s_.length % 2 ? s_[m_] : (s_[m_ - 1] + s_[m_]) / 2
+      })([...{xs}].sort((a_, b_) => a_ - b_))
+
+# a 95% interval on median(term) / median(idiom), resampling the
+# rounds with replacement: [low, high]
+bind bench-interval
+  take term, like list, like float
+  take idiom, like list, like float
+  like list, like float
+
+  case node
+    role typescript
+      ((term_, idiom_) => {
+        const median_ = (xs_) => {
+          const s_ = [...xs_].sort((a_, b_) => a_ - b_);
+          const m_ = Math.floor(s_.length / 2);
+          return s_.length % 2 ? s_[m_] : (s_[m_ - 1] + s_[m_]) / 2
+        };
+        let seed_ = 12345;
+        const random_ = () => {
+          seed_ = (seed_ * 1103515245 + 12345) % 2147483648;
+          return seed_ / 2147483648
+        };
+        const ratios_ = [];
+        for (let b_ = 0; b_ < 2000; b_++) {
+          const pick_ = term_.map(() => Math.floor(random_() * term_.length));
+          ratios_.push(median_(pick_.map((i_) => term_[i_])) / median_(pick_.map((i_) => idiom_[i_])))
+        }
+        ratios_.sort((a_, b_) => a_ - b_);
+        return [ratios_[Math.floor(ratios_.length * 0.025)], ratios_[Math.floor(ratios_.length * 0.975)]]
+      })({term}, {idiom})
+
+bind bench-fixed
+  take n, like float
+  take digits, like number
+  like text
+
+  case node
+    role typescript
+      {n}.toFixed({digits})
+
+bind bench-divide
+  take a, like float
+  take b, like float
+  like float
+
+  case node
+    role typescript
+      {a} / {b}
+
+bind bench-pad-end
+  take text, like text
+  take width, like number
+  like text
+
+  case node
+    role typescript
+      {text}.padEnd({width})
+
+bind bench-pad-start
+  take text, like text
+  take width, like number
+  like text
+
+  case node
+    role typescript
+      {text}.padStart({width})
+
+bind bench-quoted
+  take text, like text
+  like text
+
+  case node
+    role typescript
+      JSON.stringify({text})
+
+bind bench-machine
+  like text
+
+  case node
+    role typescript
+      `${require("node:os").platform()}-${(require("node:os").cpus()[0]?.model ?? "cpu").replace(/[^A-Za-z0-9]+/g, "-").toLowerCase()}`
+
+bind bench-new-results
+  like dynamic
+
+  case node
+    role typescript
+      ({})
+
+bind bench-result-term
+  take results, like dynamic
+  take target, like text
+  take term, like list, like float
+  like void
+
+  case node
+    role typescript
+      void ({results}[{target}] = { term: {term} })
+
+bind bench-result-pair
+  take results, like dynamic
+  take target, like text
+  take term, like list, like float
+  take idiom, like list, like float
+  take ratio, like float
+  take bounds, like list, like float
+  like void
+
+  case node
+    role typescript
+      void ({results}[{target}] = { term: {term}, idiom: {idiom}, ratio: {ratio}, interval: {bounds} })
+
+# the results file: the program, its size and rounds, the
+# machine, the date, and every target's times
+bind bench-results-text
+  take program, like text
+  take size, like float
+  take runs, like float
+  take machine, like text
+  take results, like dynamic
+  like text
+
+  case node
+    role typescript
+      JSON.stringify({ program: {program}, size: {size}, runs: {runs}, machine: {machine}, host: require("node:os").hostname(), date: new Date().toISOString().slice(0, 10), results: {results} }, null, 2) + "\n"
+
+bind bench-recursive
+  like dynamic
+
+  case node
+    role typescript
+      ({ recursive: true })
+
+# ---- the root ----
+task term-root
+  like text
+
+  firm named, trim(variable('TERM_ROOT'))
+
+  fork test
+    hook test, is-unequal(named, '')
+    hold back bench-resolved-from(directory(), named)
+
+  firm start, directory()
+
+  flex at, start
+  flex found, ''
+  flex looking, true
+
+  walk case, looking
+    firm has-compiler-deck
+      node-fs.exists-sync(node-path.join(at, 'deck', 'compiler', 'deck.term'))
+
+    fork
+      case has-compiler-deck
+        save found, at
+        save looking, false
+      miss
+        firm up, node-path.dirname(at)
+
+        fork
+          case is-equal(up, at)
+            save looking, false
+          miss
+            save at, up
+
+  fork test
+    hook test, is-equal(found, '')
+    hold back start
+
+  back found
+
+# ---- the flags and the targets ----
+task target-names
+  like list, like text
+
+  flex names, make list
+
+  names.push('typescript')
+  names.push('rust')
+  names.push('swift')
+  names.push('kotlin')
+
+  back names
+
+task tools-of
+  take target, like text
+  like list, like text
+
+  flex tools, make list
+
+  fork test
+    hook test, is-equal(target, 'typescript')
+    hold
+      tools.push('node')
+      back tools
+
+  fork test
+    hook test, is-equal(target, 'rust')
+    hold
+      tools.push('rustc')
+      back tools
+
+  fork test
+    hook test, is-equal(target, 'swift')
+    hold
+      tools.push('swiftc')
+      back tools
+
+  tools.push('kotlinc')
+  tools.push('java')
+
+  back tools
+
+task rust-flags
+  like list, like text
+
+  flex flags, make list
+
+  flags.push('-A')
+  flags.push('warnings')
+  flags.push('-C')
+  flags.push('opt-level=3')
+  flags.push('-C')
+  flags.push('codegen-units=1')
+  flags.push('-C')
+  flags.push('panic=unwind')
+
+  back flags
+
+# the release build cask ships (cask.ts), on both sides
+task swift-flags
+  like list, like text
+
+  flex flags, make list
+
+  flags.push('-O')
+  flags.push('-wmo')
+  flags.push('-enforce-exclusivity=unchecked')
+
+  back flags
+
+# a release Kotlin build, on both sides: bytecode for the JVM it
+# runs on (kotlinc's default target is 1.8), and none of the
+# null assertions the Android release build also leaves out
+# (cask.ts)
+task kotlin-flags
+  like list, like text
+
+  flex flags, make list
+
+  flags.push('-nowarn')
+  flags.push('-jvm-target')
+  flags.push('21')
+  flags.push('-Xno-param-assertions')
+  flags.push('-Xno-call-assertions')
+  flags.push('-Xno-receiver-assertions')
+
+  back flags
+
+# `words` with `more` after them
+task joined-words
+  take words, like list, like text
+  take more, like list, like text
+  like list, like text
+
+  flex all, make list
+  walk words
+    take site, name one
+    all.push(one)
+
+  walk more
+    take site, name one
+    all.push(one)
+
+  back all
+
+# the command with the size after it
+task with-size
+  take command, like list, like text
+  take n, like float
+  like list, like text
+
+  flex more, make list
+  more.push(bench-number-text(n))
+
+  back joined-words(command, more)
+
+task built-ok
+  take command, like list, like text
+  like bench-built
+
+  back
+    make bench-built
+      bind command, command
+      bind failure, ''
+
+task built-failed
+  take failure, like text
+  like bench-built
+
+  back
+    make bench-built
+      bind command, make list
+      bind failure, failure
+
+# ---- one program ----
+task spec-of
+  take dir, like text
+  take size, like text
+  take runs, like text
+  like bench-spec
+
+  flex file, node-path.join(dir, 'bench.term')
+
+  fork test
+    hook test, not(node-fs.exists-sync(file))
+    hold
+      save file, node-path.join(dir, 'bench.tree')
+
+  firm value, bench-read-spec(file)
+  firm program, node-path.basename(dir)
+
+  # a kernel of the suite (deck/benchmark/case/kernels): its entry is
+  # `run`, its sizes and expected output are the contract's own,
+  # and its hand versions are `same.*`
+  fork test
+    hook test, bench-is-kernel(value)
+    hold
+      flex timed, bench-kernel-timed(value)
+
+      fork test
+        hook test, is-unequal(read(size), '')
+        hold
+          save timed, bench-number(read size)
+
+      flex rounds, bench-number('5')
+
+      fork test
+        hook test, is-unequal(runs, '')
+        hold
+          save rounds, bench-number(runs)
+
+      back
+        make bench-spec
+          bind dir, dir
+          bind program, program
+          bind entry, 'run'
+          bind check, bench-kernel-check(value)
+          bind expect
+            bench-normal
+              node-fs.read-file-sync(node-path.join(dir, 'expect/check.txt'), 'utf8')
+          bind size, timed
+          bind runs, rounds
+          bind hand, 'same'
+
+  flex timed, bench-field-number(value, 'size')
+
+  fork test
+    hook test, is-unequal(read(size), '')
+    hold
+      save timed, bench-number(read size)
+
+  flex rounds, bench-field-runs(value)
+
+  fork test
+    hook test, is-unequal(runs, '')
+    hold
+      save rounds, bench-number(runs)
+
+  back
+    make bench-spec
+      bind dir, dir
+      bind program, bench-field-text(value, 'program')
+      bind entry, bench-field-text(value, 'entry')
+      bind check, bench-field-number(value, 'check')
+      bind expect, bench-normal(bench-field-text(value, 'expect'))
+      bind size, timed
+      bind runs, rounds
+      bind hand, 'idiom'
+
+# the Term program for one target, built into an executable.
+# Built as the program it is, with its entry the one root, as
+# the hand versions are: a task nothing reaches is dropped,
+# where a library build kept it public and a caller it cannot
+# see weakened every fact it feeds
+task build-term
+  take spec, like bench-spec
+  take target, like text
+  take out, like text
+  take term, like text
+  like bench-built
+
+  flex file, node-path.join(spec.dir, 'term.term')
+
+  fork test
+    hook test, not(node-fs.exists-sync(file))
+    hold
+      save file, node-path.join(spec.dir, 'term.tree')
+
+  flex env, target
+
+  fork test
+    hook test, is-equal(target, 'typescript')
+    hold
+      save env, 'node'
+
+  firm built, bench-compile(read(term), file, env, spec.entry)
+
+  fork test
+    hook test, not(built.ok)
+    hold back built-failed(bench-compile-failure(built))
+
+  firm prelude, bench-prelude(read(term), built.program, env)
+  firm camel, bench-camel(spec.entry)
+  firm snake, bench-snake(spec.entry)
+  flex run, make list
+
+  fork test
+    hook test, is-equal(target, 'typescript')
+    hold
+      firm source, node-path.join(out, 'term.ts')
+      firm product, node-path.join(out, 'term.mjs')
+      firm ts-text, emit-typescript(built)
+
+      node-fs.write-file-sync source
+        '{prelude}\n{ts-text}\nconsole.log({camel}(Number(process.argv[2])))\n'
+
+      flex failure, bench-esbuild(source, product)
+
+      fork test
+        hook test, is-unequal(failure, '')
+        hold back built-failed(failure)
+
+      run.push('node')
+      run.push(product)
+
+      back built-ok(run)
+
+  fork test
+    hook test, is-equal(target, 'rust')
+    hold
+      # an entry that may raise answers a Result: a raise stops
+      # the program, as it does on every other backend
+      flex no-wake, make list
+      firm rust, emit-rust(built.program, no-wake, false, bench-emit-refused)
+      flex answer, '{snake}(n)'
+
+      fork test
+        hook test, bench-raises-rust(rust, snake)
+        hold
+          save answer
+            'match {snake}(n) \{ Ok(v) => v, Err(e) => panic!("\{\}", e.note) \}'
+
+      firm source, node-path.join(out, 'term.rs')
+      firm product, node-path.join(out, 'term-rs')
+
+      node-fs.write-file-sync source
+        '{prelude}\n{rust}\nfn main() \{ let n: i64 = std::env::args().nth(1).unwrap().parse().unwrap(); println!("\{\}", {answer}); \}\n'
+
+      flex words, make list
+
+      words.push(source)
+      words.push('-o')
+      words.push(product)
+
+      flex failure, bench-exec('rustc', joined-words(rust-flags(), words))
+
+      fork test
+        hook test, is-unequal(failure, '')
+        hold back built-failed(failure)
+
+      run.push(product)
+      back built-ok(run)
+
+  fork test
+    hook test, is-equal(target, 'swift')
+    hold
+      # an entry that may raise throws: `try!` stops the program
+      # on a raise, as every other backend does
+      flex no-wake, make list
+      firm swift, emit-swift(built.program, no-wake, false)
+      flex attempt, ''
+
+      fork test
+        hook test, bench-throws-swift(swift, camel)
+        hold
+          save attempt, 'try! '
+
+      firm source, node-path.join(out, 'term.swift')
+      firm product, node-path.join(out, 'term-swift')
+
+      node-fs.write-file-sync source
+        '{prelude}\n{swift}\nprint({attempt}{camel}(Int(CommandLine.arguments[1])!))\n'
+
+      flex words, make list
+
+      words.push('-o')
+      words.push(product)
+      words.push(source)
+
+      flex failure, bench-exec('swiftc', joined-words(swift-flags(), words))
+
+      fork test
+        hook test, is-unequal(failure, '')
+        hold back built-failed(failure)
+
+      run.push(product)
+      back built-ok(run)
+
+  firm source, node-path.join(out, 'term.kt')
+  firm product, node-path.join(out, 'term.jar')
+  flex no-wake, make list
+  firm kotlin, emit-kotlin(built.program, no-wake, false, bench-emit-refused)
+
+  node-fs.write-file-sync source
+    hoist-kotlin-imports('{prelude}\n{kotlin}\nfun main(args: Array<String>) \{ println({camel}(args[0].toLong())) \}\n')
+
+  flex first, make list
+  first.push(source)
+
+  flex last, make list
+
+  last.push('-include-runtime')
+  last.push('-d')
+  last.push(product)
+
+  flex failure
+    bench-exec('kotlinc', joined-words(joined-words(first, kotlin-flags()), last))
+
+  fork test
+    hook test, is-unequal(failure, '')
+    hold back built-failed(failure)
+
+  run.push('java')
+  run.push('-jar')
+  run.push(product)
+
+  back built-ok(run)
+
+# the extension of a target's hand version
+task extension-of
+  take target, like text
+  like text
+
+  fork test
+    hook test, is-equal(target, 'typescript')
+    hold back 'ts'
+  fork test
+    hook test, is-equal(target, 'rust')
+    hold back 'rs'
+  fork test
+    hook test, is-equal(target, 'swift')
+    hold back 'swift'
+
+  back 'kt'
+
+# the hand-written version for one target. No file is a built
+# side with no command and no failure
+task build-idiom
+  take spec, like bench-spec
+  take target, like text
+  take out, like text
+  like bench-built
+
+  flex file, node-path.join(spec.dir, '{spec.hand}.{extension-of(target)}')
+  flex run, make list
+
+  fork test
+    hook test, not(node-fs.exists-sync(file))
+    hold back built-ok(run)
+
+  fork test
+    hook test, is-equal(target, 'typescript')
+    hold
+      firm product, node-path.join(out, 'idiom.mjs')
+      flex failure, bench-esbuild(file, product)
+
+      fork test
+        hook test, is-unequal(failure, '')
+        hold back built-failed(failure)
+
+      run.push('node')
+      run.push(product)
+
+      back built-ok(run)
+
+  fork test
+    hook test, is-equal(target, 'rust')
+    hold
+      firm product, node-path.join(out, 'idiom-rs')
+      flex words, make list
+
+      words.push(file)
+      words.push('-o')
+      words.push(product)
+
+      flex failure, bench-exec('rustc', joined-words(rust-flags(), words))
+
+      fork test
+        hook test, is-unequal(failure, '')
+        hold back built-failed(failure)
+
+      run.push(product)
+      back built-ok(run)
+
+  fork test
+    hook test, is-equal(target, 'swift')
+    hold
+      firm product, node-path.join(out, 'idiom-swift')
+      flex words, make list
+
+      words.push('-o')
+      words.push(product)
+      words.push(file)
+
+      flex failure, bench-exec('swiftc', joined-words(swift-flags(), words))
+
+      fork test
+        hook test, is-unequal(failure, '')
+        hold back built-failed(failure)
+
+      run.push(product)
+      back built-ok(run)
+
+  firm product, node-path.join(out, 'idiom.jar')
+  flex first, make list
+
+  first.push(file)
+
+  flex last, make list
+
+  last.push('-include-runtime')
+  last.push('-d')
+  last.push(product)
+
+  flex failure
+    bench-exec('kotlinc', joined-words(joined-words(first, kotlin-flags()), last))
+
+  fork test
+    hook test, is-unequal(failure, '')
+    hold back built-failed(failure)
+
+  run.push('java')
+  run.push('-jar')
+  run.push(product)
+
+  back built-ok(run)
+
+# ---- the run ----
+task bench-run
+  take only, like text
+  take target, like text
+  take size, like text
+  take runs, like text
+  take kernels, like boolean
+  take commit, like boolean
+  like void
+
+  firm term, term-root()
+  firm bench, node-path.join(read(term), 'mark')
+  firm work, node-path.join(read(term), 'tmp', 'bench')
+
+  # `--kernels` reads the suite's kernels
+  # (deck/benchmark/case/kernels) instead of mark/, the two
+  # overlapping in three programs
+  flex root, bench
+
+  fork test
+    hook test, kernels
+    hold
+      save root, node-path.join(read(term), 'deck', 'benchmark', 'case', 'kernels')
+
+  flex programs, make list
+
+  walk node-fs.readdir-sync(root)
+    take site, name name
+
+    fork test
+      hook test
+        and
+          or(node-fs.exists-sync(node-path.join(root, read(name), 'bench.term')), node-fs.exists-sync(node-path.join(root, read(name), 'bench.tree')))
+          or(is-equal(only, ''), is-equal(read(name), only))
+      hold
+        programs.push(read name)
+
+  flex targets, make list
+
+  walk target-names()
+    take site, name one
+
+    fork test
+      hook test, or(is-equal(target, ''), is-equal(one, target))
+      hold
+        targets.push(one)
+
+  firm machine, bench-machine()
+  flex failed, 0
+
+  walk programs
+    take site, name program
+    firm spec, spec-of(node-path.join(root, program), read(size), runs)
+    firm results, bench-new-results()
+    firm shown-size, bench-number-text(spec.size)
+    firm shown-runs, bench-number-text(spec.runs)
+
+    log('\n{program}, n = {shown-size}, {shown-runs} rounds, {machine}')
+
+    walk targets
+      take site, name one
+      firm shown-target, bench-pad-end(one, 11)
+      firm tools, tools-of(one)
+      flex missing, false
+
+      walk tools
+        take site, name tool
+
+        fork test
+          hook test, not(bench-is-installed(tool))
+          hold
+            save missing, true
+
+      fork test
+        hook test, missing
+        hold
+          firm tool-names, join-texts(tools, ', ')
+
+          log('  {shown-target} skipped: {tool-names} not installed')
+          turn next
+
+      flex out, node-path.join(work, program, one)
+
+      node-fs.mkdir-sync(out, bench-recursive())
+
+      firm term-side, build-term(spec, one, out, read term)
+      flex failure, term-side.failure
+      flex idiom-side, built-ok(make list)
+
+      fork test
+        hook test, is-equal(failure, '')
+        hold
+          save idiom-side, build-idiom(spec, one, out)
+          save failure, idiom-side.failure
+
+      fork test
+        hook test, is-unequal(failure, '')
+        hold
+          save failed, add(failed, 1)
+          firm shown-failure, bench-slice(failure, 300)
+
+          log('  {shown-target} BUILD FAILED  {shown-failure}')
+          turn next
+
+      firm has-idiom, is-above(idiom-side.command.length, 0)
+
+      # the answer first: a fast wrong program never gets a time
+      flex wrong, false
+      flex got, bench-output(with-size(term-side.command, spec.check))
+
+      fork test
+        hook test, is-unequal(got, spec.expect)
+        hold
+          save wrong, true
+          firm shown-got, bench-quoted(got)
+          firm shown-want, bench-quoted(spec.expect)
+
+          log '  {shown-target} WRONG ANSWER from term: {shown-got}, want {shown-want}'
+
+      fork test
+        hook test, has-idiom
+        hold
+          save got, bench-output(with-size(idiom-side.command, spec.check))
+
+          fork test
+            hook test, is-unequal(got, spec.expect)
+            hold
+              save wrong, true
+              firm shown-got, bench-quoted(got)
+              firm shown-want, bench-quoted(spec.expect)
+
+              log '  {shown-target} WRONG ANSWER from idiom: {shown-got}, want {shown-want}'
+
+      fork test
+        hook test, wrong
+        hold
+          save failed, add(failed, 1)
+          turn next
+
+      firm term-run, with-size(term-side.command, spec.size)
+      firm idiom-run, with-size(idiom-side.command, spec.size)
+
+      # one untimed warm run of each, then the rounds in a
+      # shuffled order per round
+      bench-time(term-run)
+
+      fork test
+        hook test, has-idiom
+        hold
+          bench-time(idiom-run)
+
+      flex term-times, make list
+      flex idiom-times, make list
+      flex round, 0
+
+      walk test
+        hook test, is-below(round, spec.runs)
+        hook step
+          fork test
+            hook test, has-idiom
+            hold
+              fork test
+                hook test, bench-heads-first()
+                hold
+                  term-times.push(bench-time(term-run))
+                  idiom-times.push(bench-time(idiom-run))
+                miss
+                  idiom-times.push(bench-time(idiom-run))
+                  term-times.push(bench-time(term-run))
+            miss
+              term-times.push(bench-time(term-run))
+          save round, add(round, 1)
+
+      firm t, bench-median(term-times)
+      firm shown-t, bench-pad-start(bench-fixed(t, 0), 7)
+
+      fork test
+        hook test, not(has-idiom)
+        hold
+          log('  {shown-target} term {shown-t} ms   (no hand version)')
+          bench-result-term(results, one, term-times)
+
+          turn next
+
+      firm h, bench-median(idiom-times)
+      firm bounds, bench-interval(term-times, idiom-times)
+      firm ratio, bench-divide(t, h)
+      firm shown-h, bench-pad-start(bench-fixed(h, 0), 7)
+      firm shown-ratio, bench-fixed(ratio, 2)
+      firm shown-low, bench-fixed(bounds.0, 2)
+      firm shown-high, bench-fixed(bounds.1, 2)
+
+      log '  {shown-target} term {shown-t} ms   idiom {shown-h} ms   ratio {shown-ratio}  ({shown-low} to {shown-high})'
+      bench-result-pair(results, one, term-times, idiom-times, ratio, bounds)
+
+    fork test
+      hook test, commit
+      hold
+        firm dir, node-path.join(bench, program, 'results')
+
+        node-fs.mkdir-sync(dir, bench-recursive())
+        node-fs.write-file-sync node-path.join(dir, '{machine}.json')
+          bench-results-text(spec.program, spec.size, spec.runs, machine, results)
+        log '  wrote {call node-path.join, 'mark', read(program), 'results', '{machine}.json'}'
+
+  fork test
+    hook test, is-above(failed, 0)
+    hold
+      exit(1)
+
+task join-texts
+  take parts, like list, like text
+  take between, like text
+  like text
+
+  flex out, ''
+  flex first, true
+
+  walk parts
+    take site, name part
+
+    fork test
+      hook test, first
+      hold
+        save out, part
+        save first, false
+      miss
+        save out, '{out}{between}{part}'
+
+  back out
+
+# ---------------------------------------------------------------- the console
+# Time every program under mark/ from Term against its hand
+# versions, per installed target
+hook time
+  # run only this program
+  take only
+    like text
+    bind ''
+
+  # typescript, rust, swift or kotlin
+  take target
+    like text
+    bind ''
+
+  # the timed size, else the program's own
+  take size
+    like text
+    bind ''
+
+  # the timed rounds, else the program's own (5 when it names
+  # none)
+  take runs
+    like text
+    bind ''
+
+  # the suite's kernels (deck/benchmark/case/kernels) instead of
+  # mark/
+  take kernels
+    like boolean
+    bind code false
+
+  # write mark/<program>/results/<machine>.json
+  take commit
+    like boolean
+    bind code false
+
+  task bench-run

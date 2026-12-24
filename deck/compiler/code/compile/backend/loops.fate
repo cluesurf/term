@@ -1,0 +1,1743 @@
+# What the emitters ask of a task's loops and blocks: the `let`s
+# that declare a name again in one statement list (a second
+# counted walk over `i`), a list a counted loop generates
+# (`xs = []`, `i = 0`, `while (i < n) { push(xs, e); i = i + 1
+# }`), and the lists a backend may hold as a fixed-length primitive array.
+#
+# Ported from compile/backend.ts (self-hosting, 2026-10-06),
+# which stays as the face and turns the answers into the `Set`s
+# and `Map`s its callers hold. Each walk here is BLOCK-AWARE: an
+# answer depends on a statement's place in its statement list (a
+# generator is three statements in a row), so a statement list
+# is walked by its own loop, with the position, and every other
+# child through compile/node-children.tree. The original found a
+# generator's push again by node identity
+# (`generatorPushes.has(node)`, `generators.has(made)`); here
+# the walk that meets the generator's `let` marks it, and the
+# generator's loop is walked with its push left uncounted.
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find expression-type
+
+load @fate/compiler/compile/node/children
+  find node-handle
+  find node-children
+  find block-handles
+  find skip-carried
+
+load ./shapes
+  find collection-call
+
+load ./names
+  find names-in
+
+load ./lending
+  find owned-locals
+  find never-moved
+
+load @fate/compiler/compile/type-text
+  find type-equal
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find text-flags
+
+load @fate/compiler/compile/node/query
+  find variable-name-of
+  find expression-handle-of
+  find statement-handle-of
+
+load @fate/compiler/compile/emit-helpers
+  find type-and-span, name base-type-and-span
+
+# ---- small helpers ----
+# and never a stub's carried shape or body: another unit's code,
+# which no emitter writes here (decision 103)
+task type-and-span, mark private
+  like list, like text
+
+  back skip-carried(base-type-and-span())
+
+task index-flags, mark private
+  like hash
+    like number
+    like boolean
+
+  back make hash
+
+task index-table, mark private
+  like hash
+    like text
+    like hash
+      like number
+      like boolean
+
+  back make hash
+
+task name-table, mark private
+  like hash
+    like text
+    like hash
+      like text
+      like boolean
+
+  back make hash
+
+task text-statements, mark private
+  like hash
+    like text
+    like statement
+
+  back make hash
+
+task text-maybe-types, mark private
+  like hash
+    like text
+    like maybe, like type
+
+  back make hash
+
+task kind-of, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case array
+          back 'array'
+        miss back 'other'
+
+    case none
+      back ''
+
+# the statement at a position of a list, none past its end
+task statement-at, mark private
+  take body, like list, like statement
+  take at, like number
+  like maybe, like statement
+
+  case and(is-minimum(at, 0), is-below(at, body.length))
+    firm found, get(body, at)
+    back make some, found
+
+  back make none
+
+# two types alike, as the original's `JSON.stringify` compared
+# them, none alike only with none
+task same-maybe-type, mark private
+  take a, like maybe, like type
+  take b, like maybe, like type
+  like boolean
+
+  sift a
+    case some
+      take left
+
+      sift b
+        case some
+          take right
+          back type-equal(left, right)
+        case none
+          back false
+
+    case none
+      sift b
+        case some
+          back false
+        case none
+          back true
+
+# ---- the statement lists a node holds ----
+# the statement lists directly under a node: a branch's and an
+# arm's bodies, a loop's, a guard's and its handler's, a task's,
+# a closure's. Every other statement the node holds is in one of
+# these. A stub's carried shape and body are another unit's
+# code, never walked here (decision 103)
+task statement-lists, mark private
+  take handle, like node-handle
+  like list, like list, like statement
+
+  flex out, make list
+
+  sift handle
+    case statement-handle
+      take node
+
+      sift node
+        case if
+          take branches, name if-branches
+          take otherwise, name if-otherwise
+
+          walk if-branches
+            take branch
+            out.push(branch.body)
+
+          sift if-otherwise
+            case some
+              take other
+              out.push(other)
+            case none
+              firm nothing, 0
+
+        case while
+          take cond, name while-cond
+          take body, name while-body
+          out.push(while-body)
+
+        case match
+          take subject, name match-subject
+          take cases, name match-cases
+          take otherwise, name match-otherwise
+
+          walk match-cases
+            take arm
+            out.push(arm.body)
+
+          sift match-otherwise
+            case some
+              take other
+              out.push(other)
+            case none
+              firm nothing, 0
+
+        case for-each
+          take item, name each-item
+          take index, name each-index
+          take iterable, name each-iterable
+          take body, name each-body
+          out.push(each-body)
+
+        case guard
+          take body, name guard-body
+          take catches, name guard-catches
+          take finally, name guard-finally
+          out.push(guard-body)
+
+          walk guard-catches
+            take clause
+            out.push(clause.body)
+
+          sift guard-finally
+            case some
+              take final-body
+              out.push(final-body)
+            case none
+              firm nothing, 0
+
+        case function
+          take name, name fn-name
+          take params, name fn-params
+          take body, name fn-body
+          out.push(fn-body)
+        miss firm nothing, 0
+
+    case expression-handle
+      take node
+
+      sift node
+        case closure
+          take params, name closure-params
+          take body, name closure-body
+          out.push(closure-body)
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  back out
+
+# the children that are not statements: a statement is reached
+# through its list
+task other-children, mark private
+  take handle, like node-handle
+  like list, like node-handle
+
+  flex out, make list
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    sift child
+      case statement-handle
+        firm nothing, 0
+      miss out.push(child)
+
+  back out
+
+# ---- the `let`s declared again in one statement list ----
+form redeclare-state, mark shared
+  link assigned
+    like hash
+      like text
+      like boolean
+  link lists, like list, like list, like statement
+
+task redeclare-visit, mark private
+  take handle, like node-handle
+  take st, like redeclare-state
+
+  sift handle
+    case statement-handle
+      take node
+
+      sift node
+        case assign
+          take target, name assign-target
+
+          sift assign-target
+            case variable
+              take name, name target-name
+              save st.assigned.{target-name}, true
+            miss firm nothing, 0
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk other-children(handle)
+    take child
+    redeclare-visit(child, st)
+
+  walk statement-lists(handle)
+    take body
+    redeclare-block(body, st)
+
+task redeclare-block, mark private
+  take body, like list, like statement
+  take st, like redeclare-state
+
+  flex has-let, false
+
+  walk body
+    take one
+
+    sift one
+      case let
+        save has-let, true
+      miss firm nothing, 0
+
+  case has-let
+    st.lists.push(body)
+
+  walk body
+    take one
+    redeclare-visit(statement-handle-of(one), st)
+
+# The `let`s that declare again a name an earlier `let` in the
+# same statement list declared, at the same type, where the task
+# also assigns that name. TypeScript, Swift and Kotlin write
+# each as an assignment to the first
+task redeclared-lets
+  take fn, like statement
+  like list, like statement
+
+  flex out, make list
+
+  sift fn
+    case function
+      take name, name fn-name
+      take params, name fn-params
+      take body, name fn-body
+      firm st
+        make redeclare-state
+          bind assigned, text-flags()
+          bind lists, make list
+
+      redeclare-block(fn-body, st)
+
+      walk st.lists
+        take body
+        firm seen, text-maybe-types()
+
+        walk body
+          take one
+
+          sift one
+            case let
+              take name, name let-name
+              take init, name let-init
+              take mutable, name let-mutable
+              take span, name let-span
+              take type, name let-type
+
+              case is-absent(foreign)
+                flex declared, let-type
+
+                sift let-type
+                  case none
+                    save declared, expression-type(let-init)
+                  case some
+                    firm nothing, 0
+
+                fork
+                  case seen.has(let-name)
+                    case
+                      and
+                        same-maybe-type(seen.get(let-name), declared)
+                        st.assigned.has(let-name)
+
+                      out.push(one)
+                  miss
+                    save seen.{let-name}, declared
+
+            miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  back out
+
+# ---- a list a counted loop generates ----
+form list-generator
+  link list, like text
+  link counter, like text
+  link base, like number
+  link bound, like expression
+  link item, like expression
+  link type, like type
+  link push, like expression
+
+form generator-state, mark shared
+  link lets, like number
+  link refused, like boolean
+
+# the task as a whole: the counter declared once, no guard, the
+# list never assigned whole, and no closure writing the counter
+# or the bound
+task generator-visit, mark private
+  take handle, like node-handle
+  take in-closure, like boolean
+  take list, like text
+  take counter, like text
+  take bound-name, like text
+  take st, like generator-state
+
+  flex inside, in-closure
+
+  sift handle
+    case statement-handle
+      take node
+
+      sift node
+        case let
+          take name, name let-name
+
+          case is-equal(let-name, counter)
+            save st.lets, add(st.lets, 1)
+        case guard
+          save st.refused, true
+
+        case assign
+          take target, name assign-target
+          firm target-name, variable-name-of(assign-target)
+
+          case
+            and
+              is-present(target-name)
+              is-equal(target-name, list)
+
+            save st.refused, true
+
+          case and(in-closure, is-present(target-name))
+            case
+              or
+                is-equal(target-name, counter)
+                and is-present(bound-name), is-equal(target-name, bound-name)
+
+              save st.refused, true
+
+        miss firm nothing, 0
+
+    case expression-handle
+      take node
+
+      sift node
+        case closure
+          save inside, true
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    generator-visit(child, inside, list, counter, bound-name, st)
+
+# the item a push puts onto the list: `list_push(xs, e)` or
+# `xs.push(e)`
+task pushed-item, mark private
+  take call, like expression
+  take list, like text
+  like maybe, like expression
+
+  sift call
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      sift call-callee
+        case variable
+          take name, name callee-name
+
+          case
+            and
+              is-equal(callee-name, 'list_push')
+              is-above(call-args.length, 1)
+              is-equal(variable-name-of(get(call-args, 0)), list)
+
+            firm item, get(call-args, 1)
+            back make some, item
+
+        case member
+          sift collection-call(call-callee)
+            case some
+              take op
+
+              case
+                and
+                  is-equal(op.kind, 'array')
+                  is-equal(op.op, 'push')
+                  is-equal(variable-name-of(op.target), list)
+                  is-equal(call-args.length, 1)
+
+                firm item, get(call-args, 0)
+                back make some, item
+
+            case none
+              firm nothing, 0
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  back make none
+
+# the counter's step: `i = i + 1`
+task counts-up, mark private
+  take step, like statement
+  take counter, like text
+  like boolean
+
+  sift step
+    case assign
+      take target, name step-target
+      take op, name step-op
+      take value, name step-value
+
+      sift step-op
+        case set
+          firm nothing, 0
+        miss back false
+
+      case is-unequal(variable-name-of(step-target), counter)
+        back false
+
+      sift step-value
+        case binary
+          take op, name value-op
+          take left, name value-left
+          take right, name value-right
+
+          sift value-op
+            case plus
+              firm nothing, 0
+            miss back false
+
+          case is-unequal(variable-name-of(value-left), counter)
+            back false
+
+          sift value-right
+            case integer
+              take value, name right-value
+              back is-equal(right-value, 1)
+            miss back false
+
+        miss back false
+
+    miss back false
+
+# an empty list: `make list` or `[]`
+task empty-list, mark private
+  take init, like expression
+  like boolean
+
+  sift init
+    case array
+      back is-equal(items.length, 0)
+    case record
+      back
+        and
+          is-equal(name, 'list')
+          is-equal(fields.length, 0)
+    miss back false
+
+# A list GENERATED by a counted loop at `at` in `body`, which a
+# backend may make in one sized construction. Only where nothing
+# can tell (compile/backend.ts says each rule)
+task list-generator-at
+  take body, like list, like statement
+  take at, like number
+  take fn, like statement
+  like maybe, like list-generator
+
+  firm made-at, statement-at(body, at)
+  firm start-at, statement-at(body, add(at, 1))
+  firm loop-at, statement-at(body, add(at, 2))
+
+  sift made-at
+    case some
+      take made
+
+      sift start-at
+        case some
+          take start
+
+          sift loop-at
+            case some
+              take loop
+              back generator-of(body, at, fn, made, start, loop)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case none
+      back make none
+
+task generator-of, mark private
+  take body, like list, like statement
+  take at, like number
+  take fn, like statement
+  take made, like statement
+  take start, like statement
+  take loop, like statement
+  like maybe, like list-generator
+
+  sift made
+    case let
+      take name, name list
+      take init, name made-init
+      take mutable, name made-mutable
+      take span, name made-span
+      take type, name made-type
+
+      case is-unequal(kind-of(made-type), 'array')
+        back make none
+      case not(empty-list(made-init))
+        back make none
+
+      sift start
+        case let
+          take name, name counter
+          take init, name start-init
+
+          sift start-init
+            case integer
+              take value, name base
+
+              case is-equal(counter, list)
+                back make none
+
+              sift loop
+                case while
+                  take cond
+                  take body, name loop-body
+
+                  sift cond
+                    case binary
+                      take op, name cond-op
+                      take left, name cond-left
+                      take right, name bound
+
+                      sift cond-op
+                        case below
+                          firm nothing, 0
+                        miss back make none
+
+                      case is-unequal(variable-name-of(cond-left), counter)
+                        back make none
+
+                      flex bound-name, ''
+
+                      sift bound
+                        case integer
+                          firm nothing, 0
+
+                        case variable
+                          take name, name bound-variable
+
+                          case
+                            or
+                              is-equal(bound-variable, counter)
+                              is-equal(bound-variable, list)
+
+                            back make none
+
+                          save bound-name, bound-variable
+
+                        miss back make none
+
+                      case is-unequal(loop-body.length, 2)
+                        back make none
+
+                      firm push-statement, get(loop-body, 0)
+                      firm step, get(loop-body, 1)
+
+                      sift push-statement
+                        case expression
+                          take expr, name push-call
+
+                          sift pushed-item(push-call, list)
+                            case some
+                              take item
+
+                              case not(counts-up(step, counter))
+                                back make none
+                              case has-text(names-in(handles-of-expression(item)), list)
+                                back make none
+
+                              flex rest, make list
+                              flex k, add(at, 3)
+
+                              walk case, is-below(k, body.length)
+                                rest.push(get(body, k))
+
+                                save k, add(k, 1)
+
+                              case has-text(names-in(block-handles(rest)), counter)
+                                back make none
+
+                              firm st
+                                make generator-state
+                                  bind lets, 0
+                                  bind refused, false
+
+                              sift fn
+                                case function
+                                  take name, name fn-name
+                                  take params, name fn-params
+                                  take body, name fn-body
+
+                                  walk block-handles(fn-body)
+                                    take handle
+                                    generator-visit handle
+                                      false
+                                      list
+                                      counter
+                                      bound-name
+                                      st
+
+                                miss firm nothing, 0
+
+                              case or(is-unequal(st.lets, 1), st.refused)
+                                back make none
+
+                              sift made-type
+                                case some
+                                  take list-type
+                                  firm found
+                                    make list-generator
+                                      bind list, list
+                                      bind counter, counter
+                                      bind base, base
+                                      bind bound, bound
+                                      bind item, item
+                                      bind type, list-type
+                                      bind push, push-call
+
+                                  back make some, found
+
+                                case none
+                                  back make none
+
+                            case none
+                              back make none
+
+                        miss back make none
+
+                    miss back make none
+
+                miss back make none
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+task handles-of-expression, mark private
+  take node, like expression
+  like list, like node-handle
+
+  flex out, make list
+  out.push(expression-handle-of(node))
+
+  back out
+
+form generated-list
+  link made, like statement
+  link generator, like list-generator
+
+form generators-state, mark shared
+  link found, like list, like generated-list
+
+task generators-visit, mark private
+  take handle, like node-handle
+  take fn, like statement
+  take st, like generators-state
+
+  walk other-children(handle)
+    take child
+    generators-visit(child, fn, st)
+
+  walk statement-lists(handle)
+    take body
+    generators-block(body, fn, st)
+
+task generators-block, mark private
+  take body, like list, like statement
+  take fn, like statement
+  take st, like generators-state
+
+  flex at, 0
+
+  walk body
+    take one
+
+    sift list-generator-at(body, at, fn)
+      case some
+        take generator
+        firm found
+          make generated-list
+            bind made, one
+            bind generator, generator
+
+        st.found.push(found)
+
+      case none
+        firm nothing, 0
+
+    save at, add(at, 1)
+
+  walk body
+    take one
+    generators-visit(statement-handle-of(one), fn, st)
+
+# every generated list in a task, by the `let` that makes it
+task list-generators
+  take fn, like statement
+  like list, like generated-list
+
+  firm st, make generators-state, bind found, make list
+
+  sift fn
+    case function
+      take name, name fn-name
+      take params, name fn-params
+      take body, name fn-body
+      generators-block(fn-body, fn, st)
+    miss firm nothing, 0
+
+  back st.found
+
+# ---- the lists a backend may hold as a fixed-length array ----
+form fixed-scan, mark shared
+  link lets
+    like hash
+      like text
+      like statement
+  # whether the last `let` of each name is a generator's
+  link generated-lets
+    like hash
+      like text
+      like boolean
+  link pushed
+    like hash
+      like text
+      like boolean
+  link returned
+    like hash
+      like text
+      like boolean
+
+task push-name, mark private
+  take node, like expression
+  like text
+
+  sift node
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      sift call-callee
+        case variable
+          take name, name callee-name
+
+          case
+            and
+              is-equal(callee-name, 'list_push')
+              is-above(call-args.length, 0)
+
+            back variable-name-of(get(call-args, 0))
+
+        case member
+          # the collection operation `list_push` inlines to,
+          # `xs.push(v)`
+          sift collection-call(call-callee)
+            case some
+              take op
+
+              case
+                and
+                  is-equal(op.kind, 'array')
+                  is-equal(op.op, 'push')
+
+                back variable-name-of(op.target)
+
+            case none
+              firm nothing, 0
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  back ''
+
+# `skip-call`: this handle is a generator's push, which puts
+# nothing onto a full list. `generator-let`: this handle is a
+# generator's `let`
+task fixed-visit, mark private
+  take handle, like node-handle
+  take skip-call, like boolean
+  take generator-let, like boolean
+  take fn, like statement
+  take generated, like boolean
+  take st, like fixed-scan
+
+  sift handle
+    case statement-handle
+      take node
+
+      sift node
+        case let
+          take name, name let-name
+          save st.lets.{let-name}, node
+          save st.generated-lets.{let-name}, generator-let
+
+        case return
+          take value, name return-value
+
+          sift return-value
+            case some
+              take value-node
+
+              sift value-node
+                case variable
+                  take name, name returned-name
+                  save st.returned.{returned-name}, true
+                miss firm nothing, 0
+
+            case none
+              firm nothing, 0
+
+        miss firm nothing, 0
+
+    case expression-handle
+      take node
+
+      case not(skip-call)
+        firm pushed-name, push-name(node)
+
+        case is-present(pushed-name)
+          save st.pushed.{pushed-name}, true
+
+    miss firm nothing, 0
+
+  walk other-children(handle)
+    take child
+    fixed-visit(child, false, false, fn, generated, st)
+
+  walk statement-lists(handle)
+    take body
+    fixed-block(body, fn, generated, st)
+
+# a generator's loop, its push left uncounted: the condition and
+# the rest as usual, the push's own parts too
+task fixed-loop, mark private
+  take loop, like statement
+  take fn, like statement
+  take generated, like boolean
+  take st, like fixed-scan
+
+  firm handle, statement-handle-of(loop)
+
+  walk other-children(handle)
+    take child
+    fixed-visit(child, false, false, fn, generated, st)
+
+  sift loop
+    case while
+      take cond, name loop-cond
+      take body, name loop-body
+      flex at, 0
+
+      walk loop-body
+        take one
+
+        fork
+          case is-equal(at, 0)
+            sift one
+              case expression
+                take expr, name push-call
+                fixed-visit expression-handle-of(push-call)
+                  true
+                  false
+                  fn
+                  generated
+                  st
+
+              miss
+                fixed-visit statement-handle-of(one), false, false, fn, generated, st
+          miss
+            fixed-visit(statement-handle-of(one), false, false, fn, generated, st)
+
+        save at, add(at, 1)
+
+    miss firm nothing, 0
+
+task fixed-block, mark private
+  take body, like list, like statement
+  take fn, like statement
+  take generated, like boolean
+  take st, like fixed-scan
+
+  # the positions of the generators' `let`s and loops in this
+  # list
+  firm lets-at, index-flags()
+  firm loops-at, index-flags()
+
+  case generated
+    flex at, 0
+
+    walk body
+      take one
+
+      sift list-generator-at(body, at, fn)
+        case some
+          save lets-at.{at}, true
+          firm loop-at, add(at, 2)
+          save loops-at.{loop-at}, true
+        case none
+          firm nothing, 0
+
+      save at, add(at, 1)
+
+  flex at, 0
+
+  walk body
+    take one
+
+    fork
+      case loops-at.has(at)
+        fixed-loop(one, fn, generated, st)
+      miss
+        fixed-visit statement-handle-of(one), false, lets-at.has(at), fn, generated, st
+
+    save at, add(at, 1)
+
+form fixed-site
+  link caller, like text
+  link callee, like text
+  link at, like number
+  link arg, like expression
+
+form fixed-lists
+  link locals
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  link params
+    like hash
+      like text
+      like hash
+        like number
+        like boolean
+
+task sites-visit, mark private
+  take handle, like node-handle
+  take in-closure, like boolean
+  take caller, like text
+  take lend
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  take sites, like list, like fixed-site
+
+  flex inside, in-closure
+
+  sift handle
+    case expression-handle
+      take node
+
+      sift node
+        case closure
+          save inside, true
+
+        case call
+          take callee, name call-callee
+          take args, name call-args
+          firm callee-name, variable-name-of(call-callee)
+
+          case
+            and
+              is-present(callee-name)
+              lend.has(callee-name)
+
+            firm lent, lend.get(callee-name)
+            flex at, 0
+
+            walk call-args
+              take arg
+
+              case lent.has(at)
+                # an argument inside a closure is never a
+                # caller's fixed list: mark it as nothing
+                # the caller holds
+                flex site-caller, caller
+
+                case inside
+                  save site-caller, ''
+
+                firm site
+                  make fixed-site
+                    bind caller, site-caller
+                    bind callee, callee-name
+                    bind at, at
+                    bind arg, arg
+
+                sites.push(site)
+
+              save at, add(at, 1)
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+    sites-visit(child, inside, caller, lend, sites)
+
+task holds-index, mark private
+  take params
+    like hash
+      like text
+      like hash
+        like number
+        like boolean
+  take name, like text
+  take at, like number
+  like boolean
+
+  case params.has(name)
+    firm at-table, params.get(name)
+    back at-table.has(at)
+
+  back false
+
+task holds-name, mark private
+  take locals
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  take caller, like text
+  take name, like text
+  like boolean
+
+  case locals.has(caller)
+    firm names, locals.get(caller)
+    back names.has(name)
+
+  back false
+
+form indexed-site
+  link caller, like text
+  link callee, like text
+  link position, like number
+  link is-fresh-call, like boolean
+  link argument-name, like text
+  link caller-parameter-index, like number
+
+form target-slot
+  link callee, like text
+  link position, like number
+
+task position-site-table, mark private
+  like hash
+    like number
+    like list, like indexed-site
+
+  back make hash
+
+task target-site-table, mark private
+  like hash
+    like text
+    like hash
+      like number
+      like list, like indexed-site
+
+  back make hash
+
+task parameter-index-map, mark private
+  like hash
+    like text
+    like number
+
+  back make hash
+
+task caller-parameter-table, mark private
+  like hash
+    like text
+    like hash
+      like text
+      like number
+
+  back make hash
+
+# Precompute parameter-name -> position maps once per function
+# so call-site indexing never rescans parameter lists inside
+# fixpoint rounds.
+task build-caller-parameter-tables, mark private
+  take functions, like list, like statement
+  like hash
+    like text
+    like hash
+      like text
+      like number
+
+  firm tables, caller-parameter-table()
+
+  walk functions
+    take one
+
+    sift one
+      case function
+        take name, name function-name
+        take params, name function-parameters
+        firm map, parameter-index-map()
+        flex index, 0
+
+        walk function-parameters
+          take parameter
+
+          case not(map.has(parameter.name))
+            save map.{parameter.name}, index
+
+          save index, add(index, 1)
+
+        save tables.{function-name}, map
+
+      miss firm nothing, 0
+
+  back tables
+
+# Precompute immutable call-site facts (fresh-call flag,
+# argument variable name, and caller parameter index) once
+# before fixpoint iteration.
+task index-fixed-site, mark private
+  take site, like fixed-site
+  take fresh
+    like hash
+      like text
+      like boolean
+  take caller-parameters
+    like hash
+      like text
+      like hash
+        like text
+        like number
+  like indexed-site
+
+  flex is-fresh-call, false
+  flex argument-name, ''
+  flex caller-parameter-index, -1
+
+  sift site.arg
+    case call
+      take callee, name call-callee
+      firm callee-name, variable-name-of(call-callee)
+      save is-fresh-call
+        and
+          is-present(callee-name)
+          fresh.has(callee-name)
+
+    case variable
+      take name, name variable-name
+      save argument-name, variable-name
+
+      case
+        and
+          is-present(site.caller)
+          caller-parameters.has(site.caller)
+
+        firm map, caller-parameters.get(site.caller)
+
+        case map.has(variable-name)
+          save caller-parameter-index, map.get(variable-name)
+
+    miss firm nothing, 0
+
+  back
+    make indexed-site
+      bind caller, site.caller
+      bind callee, site.callee
+      bind position, site.at
+      bind is-fresh-call, is-fresh-call
+      bind argument-name, argument-name
+      bind caller-parameter-index, caller-parameter-index
+
+# Append an indexed site to its (callee, position) bucket
+# preserving encounter order without allocating scratch hashes
+# or lists on bucket hits.
+task append-site-bucket, mark private
+  take table
+    like hash
+      like text
+      like hash
+        like number
+        like list, like indexed-site
+  take entry, like indexed-site
+
+  fork
+    case table.has(entry.callee)
+      firm positions, table.get(entry.callee)
+
+      fork
+        case positions.has(entry.position)
+          firm bucket, positions.get(entry.position)
+
+          bucket.push(entry)
+
+          save positions.{entry.position}, bucket
+        miss
+          flex bucket, like list, like indexed-site
+            make list
+
+          bucket.push(entry)
+
+          save positions.{entry.position}, bucket
+
+      save table.{entry.callee}, positions
+    miss
+      flex bucket, like list, like indexed-site
+        make list
+
+      bucket.push(entry)
+
+      firm positions, position-site-table()
+      save positions.{entry.position}, bucket
+      save table.{entry.callee}, positions
+
+task queue-invalidated-slot, mark private
+  take queue, like list, like target-slot
+  take seen
+    like hash
+      like text
+      like boolean
+  take callee, like text
+  take position, like number
+
+  firm key, '{callee}:{position}'
+
+  case not(seen.has(key))
+    save seen.{key}, true
+
+    queue.push
+      make target-slot
+        bind callee, callee
+        bind position, position
+
+task fixed-indexed-argument, mark private
+  take site, like indexed-site
+  take locals
+    like hash
+      like text
+      like hash
+        like text
+        like boolean
+  take params
+    like hash
+      like text
+      like hash
+        like number
+        like boolean
+  like boolean
+
+  case site.is-fresh-call
+    back true
+  case
+    or
+      is-absent(site.argument-name)
+      is-absent(site.caller)
+
+    back false
+  case holds-name(locals, site.caller, site.argument-name)
+    back true
+
+  back
+    and
+      is-minimum(site.caller-parameter-index, 0)
+      holds-index(params, site.caller, site.caller-parameter-index)
+
+# F1, the fixed-length slice: the lists a backend may hold as a
+# plain primitive ARRAY (Kotlin's `LongArray`), which cannot
+# grow. Locals and lent parameters, solved together
+# (compile/backend.ts says each rule)
+task fixed-lists-of
+  take program, like list, like statement
+  take lend
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  take fresh
+    like hash
+      like text
+      like boolean
+  take element
+    like task
+      take given, like type
+      like boolean
+  # whether a list a counted loop generates counts as made full
+  take generated, like boolean
+  like fixed-lists
+
+  flex fns, make list
+  firm by-name, text-statements()
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        fns.push(one)
+
+        save by-name.{fn-name}, one
+      miss firm nothing, 0
+
+  firm locals, name-table()
+  firm params, index-table()
+
+  # the candidate locals, per task
+  walk fns
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take body, name fn-body
+
+        case not(async)
+          firm owned, owned-locals(one, fresh, lend, text-flags(), never-moved)
+          firm st
+            make fixed-scan
+              bind lets, text-statements()
+              bind generated-lets, text-flags()
+              bind pushed, text-flags()
+              bind returned, text-flags()
+
+          fixed-block(fn-body, one, generated, st)
+
+          firm fixed, text-flags()
+
+          walk owned.keys()
+            take name
+
+            case fixed-local(name, st, fresh, element)
+              save fixed.{name}, true
+
+          case is-above(fixed.size, 0)
+            save locals.{fn-name}, fixed
+
+      miss firm nothing, 0
+
+  # the candidate parameters
+  walk lend.keys()
+    take name
+
+    case by-name.has(name)
+      firm fn, by-name.get(name)
+      flex at, index-flags()
+      firm lent, lend.get(name)
+
+      walk lent.keys()
+        take i
+
+        sift param-type-at(fn, i)
+          case some
+            take param-type
+
+            sift param-type
+              case array
+                take element-type
+
+                case element(element-type)
+                  save at.{i}, true
+              miss firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+      case is-above(at.size, 0)
+        save params.{name}, at
+
+  # every lending call: who calls, what, at which position, with
+  # what
+  flex sites, make list
+
+  walk fns
+    take one
+
+    sift one
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take body, name fn-body
+
+        walk block-handles(fn-body)
+          take handle
+          sites-visit(handle, false, fn-name, lend, sites)
+
+      miss firm nothing, 0
+
+  # Precompute caller parameter maps and build ordered buckets
+  # once per (callee, position) without allocating scratch
+  # maps/lists on hits.
+  firm caller-parameters, build-caller-parameter-tables(fns)
+  firm sites-by-target, target-site-table()
+  firm variable-sites-by-target, target-site-table()
+
+  walk sites
+    take candidate
+    firm entry, index-fixed-site(candidate, fresh, caller-parameters)
+
+    append-site-bucket(sites-by-target, entry)
+
+    case
+      and
+        is-present(entry.argument-name)
+        is-present(entry.caller)
+
+      append-site-bucket(variable-sites-by-target, entry)
+
+  # Seed reverse invalidations for lending targets that were
+  # never fixed-parameter candidates so caller locals and
+  # forwarded parameters are dropped on round 1.
+  flex invalidated, like list, like target-slot
+    make list
+  firm invalidated-seen, text-flags()
+
+  walk variable-sites-by-target.keys()
+    take callee-name
+    firm positions, variable-sites-by-target.get(callee-name)
+
+    walk positions.keys()
+      take position
+
+      case not(holds-index(params, callee-name, position))
+        queue-invalidated-slot(invalidated, invalidated-seen, callee-name, position)
+
+  # drop until stable
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+
+    walk params.keys()
+      take name
+      flex at, params.get(name)
+
+      walk at.keys()
+        take i
+        flex every, true
+        case sites-by-target.has(name)
+          firm positions, sites-by-target.get(name)
+
+          case positions.has(i)
+            walk positions.get(i)
+              take site
+
+              case not(fixed-indexed-argument(site, locals, params))
+                save every, false
+
+                halt
+
+        case not(every)
+          at.delete(i)
+
+          save changed, true
+
+          queue-invalidated-slot(invalidated, invalidated-seen, name, i)
+
+      fork
+        case is-equal(at.size, 0)
+          params.delete(name)
+        miss
+          save params.{name}, at
+
+    flex cursor, 0
+
+    walk case, is-below(cursor, invalidated.length)
+      firm slot, get(invalidated, cursor)
+      save cursor, add(cursor, 1)
+
+      case variable-sites-by-target.has(slot.callee)
+        firm positions, variable-sites-by-target.get(slot.callee)
+
+        case positions.has(slot.position)
+          walk positions.get(slot.position)
+            take site
+
+            case holds-name(locals, site.caller, site.argument-name)
+              firm names, locals.get(site.caller)
+
+              names.delete(site.argument-name)
+
+              save locals.{site.caller}, names
+              save changed, true
+
+            # a fixed PARAMETER passed on the same way
+            case
+              and
+                is-minimum(site.caller-parameter-index, 0)
+                holds-index(params, site.caller, site.caller-parameter-index)
+
+              firm caller-at, params.get(site.caller)
+
+              caller-at.delete(site.caller-parameter-index)
+
+              fork
+                case is-equal(caller-at.size, 0)
+                  params.delete(site.caller)
+                miss
+                  save params.{site.caller}, caller-at
+
+              save changed, true
+
+              queue-invalidated-slot invalidated
+                invalidated-seen
+                site.caller
+                site.caller-parameter-index
+
+    save invalidated, make list
+
+  back
+    make fixed-lists
+      bind locals, locals
+      bind params, params
+
+# a local is fixed when its element passes, it is made full (a
+# fresh task's answer, or a generator), nothing pushes onto it,
+# and it is never handed back
+task fixed-local, mark private
+  take name, like text
+  take st, like fixed-scan
+  take fresh
+    like hash
+      like text
+      like boolean
+  take element
+    like task
+      take given, like type
+      like boolean
+  like boolean
+
+  case or(st.pushed.has(name), st.returned.has(name))
+    back false
+  case not(st.lets.has(name))
+    back false
+
+  firm made, st.lets.get(name)
+
+  sift made
+    case let
+      take name, name let-name
+      take init, name let-init
+      take mutable, name let-mutable
+      take span, name let-span
+      take type, name let-type
+      flex full, st.generated-lets.get(name)
+
+      sift let-init
+        case call
+          take callee, name init-callee
+
+          sift init-callee
+            case variable
+              take name, name init-name
+
+              case fresh.has(init-name)
+                save full, true
+            miss firm nothing, 0
+
+        miss firm nothing, 0
+
+      case not(full)
+        back false
+
+      sift let-type
+        case some
+          take known
+
+          sift known
+            case array
+              take element-type
+              back element(element-type)
+            miss back false
+
+        case none
+          back false
+
+    miss back false
+
+task param-type-at, mark private
+  take fn, like statement
+  take at, like number
+  like maybe, like type
+
+  sift fn
+    case function
+      take name, name fn-name
+      take params, name fn-params
+
+      case is-below(at, fn-params.length)
+        firm param, get(fn-params, at)
+
+        sift param.type
+          case some
+            take known
+            back make some, known
+          case none
+            back make none
+
+    miss firm nothing, 0
+
+  back make none

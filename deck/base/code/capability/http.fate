@@ -1,0 +1,1212 @@
+# Object-capability HTTP client handle (`http-client`) with
+# fail-closed origin allowlisting, SSRF defense against
+# private/loopback/link-local/metadata IP ranges, post-DNS IP
+# checking, response byte caps, and per-hop redirect
+# re-validation.
+mark unstable
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find starts-with
+  find ends-with
+  find contains
+  find substring
+  find split
+  find index-of
+  find rune-count
+  find rune-code-at
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+
+load @fate/base/url
+  find url
+  find url-valid
+  find make-url
+  find href, name url-href
+  find origin, name url-origin
+
+load @fate/base/network/dns
+  find resolve, name dns-resolve
+
+load @fate/base/network/http
+  find http-exchange
+  find open-exchange
+  find read-exchange
+  find cancel-exchange
+
+load @fate/base/exception
+  find timeout
+  find outage
+  find excess
+  find refusal
+  find absence
+  find exclusion
+
+# ---- capability and outcome forms ----
+# Scoped HTTP capability pinned to an explicit origin allowlist
+# with SSRF, redirect, timeout, and response-size limits.
+form http-client
+  link allowed-origins, like list, like text
+  link allow-private-ips, like boolean
+  link max-redirects, like number
+  link timeout-ms, like number
+  link max-response-bytes, like number
+
+# Outcome of validating a candidate URL against an
+# `http-client`.
+form http-check-result
+  link ok, like boolean
+  link url, like text
+  link origin, like text
+  link code, like text
+  link error, like text
+
+# Outcome of executing a scoped `http-fetch-text` request.
+form http-fetch-result
+  link ok, like boolean
+  link status, like number
+  link body, like text
+  link final-url, like text
+  link redirects, like number
+  link code, like text
+  link error, like text
+
+# ---- constructor ----
+# Create a scoped `http-client` capability with fail-closed
+# defaults: private IPs blocked, up to 5 redirects (each
+# re-validated), 10s timeout, 1 MiB body cap.
+task make-http-client
+  take allowed-origins, like list, like text
+  take allow-private-ips, like boolean
+    fall false
+  take max-redirects, like number
+    fall 5
+  take timeout-ms, like number
+    fall 10000
+  take max-response-bytes, like number
+    fall 1048576
+  like http-client
+
+  back
+    make http-client
+      bind allowed-origins, allowed-origins
+      bind allow-private-ips, allow-private-ips
+      bind max-redirects, max-redirects
+      bind timeout-ms, timeout-ms
+      bind max-response-bytes, max-response-bytes
+
+# ---- private IP and SSRF helpers ----
+task check-error, mark private
+  take code, like text
+  take message, like text
+  like http-check-result
+
+  back
+    make http-check-result
+      bind ok, false
+      bind url, ''
+      bind origin, ''
+      bind code, code
+      bind error, message
+
+task fetch-error, mark private
+  take code, like text
+  take message, like text
+  take redirects, like number
+  like http-fetch-result
+
+  back
+    make http-fetch-result
+      bind ok, false
+      bind status, 0
+      bind body, ''
+      bind final-url, ''
+      bind redirects, redirects
+      bind code, code
+      bind error, message
+
+task has-control-char, mark private
+  take value, like text
+  like boolean
+
+  firm runes, to-runes(value)
+
+  walk runes
+    take code-point, like number
+
+    case
+      or
+        is-below(code-point, 32)
+        is-equal(code-point, 127)
+
+      back true
+
+  back false
+
+task remainder-int, mark private
+  take a, like number
+  take b, like number
+  like number
+
+  back subtract(a, multiply(divide(a, b), b))
+
+# Parse a strict non-negative decimal integer in `[0, max-val]`,
+# or -1 on invalid input.
+task parse-decimal-bounded, mark private
+  take part, like text
+  take max-val, like number
+  like number
+
+  firm count, rune-count(part)
+
+  case is-equal(count, 0)
+    back -1
+
+  flex total, 0
+  flex i, 0
+
+  walk case, is-below(i, count)
+    firm cp, rune-code-at(part, i)
+
+    case or(is-below(cp, 48), is-above(cp, 57))
+      back -1
+
+    save total, add(multiply(total, 10), subtract(cp, 48))
+
+    case is-above(total, max-val)
+      back -1
+
+    save i, add(i, 1)
+
+  back total
+
+# Parse a strict hexadecimal integer (1..4 hex digits), or -1 on
+# invalid input.
+task parse-hex-16, mark private
+  take part, like text
+  like number
+
+  firm count, rune-count(part)
+
+  case or(is-equal(count, 0), is-above(count, 4))
+    back -1
+
+  flex total, 0
+  flex i, 0
+
+  walk case, is-below(i, count)
+    firm cp, rune-code-at(part, i)
+    flex digit, -1
+
+    case and(is-minimum(cp, 48), is-maximum(cp, 57))
+      save digit, subtract(cp, 48)
+
+    case and(is-minimum(cp, 97), is-maximum(cp, 102))
+      save digit, subtract(cp, 87)
+
+    case and(is-minimum(cp, 65), is-maximum(cp, 70))
+      save digit, subtract(cp, 55)
+
+    case is-below(digit, 0)
+      back -1
+
+    save total, add(multiply(total, 16), digit)
+    save i, add(i, 1)
+
+  back total
+
+# Parse dotted IPv4 `a.b.c.d` into 4 octets `[a, b, c, d]`, or
+# empty list if not dotted IPv4.
+task parse-dotted-ipv4, mark private
+  take host, like text
+  like list, like number
+
+  flex empty, make list
+  firm parts, split(host, '.')
+
+  case is-unequal(parts.length, 4)
+    back empty
+
+  flex octets, make list
+
+  walk parts
+    take part, like text
+    firm v, parse-decimal-bounded(part, 255)
+    case is-below(v, 0)
+      back empty
+
+    octets.push v
+
+  back octets
+
+# Parse IPv4 shorthand / integer tricks (decimal `2130706433`,
+# hex `0x7f000001`, octal `0177.0.0.1`) into 4 octets
+# `[a, b, c, d]`, or empty list if not a numeric IPv4
+# representation.
+task parse-ipv4-part-radix, mark private
+  take part, like text
+  like number
+
+  firm count, rune-count(part)
+
+  case is-equal(count, 0)
+    back -1
+
+  flex radix, 10
+  flex start, 0
+
+  case
+    and
+      is-minimum(count, 2)
+      is-equal(rune-code-at(part, 0), 48)
+
+    firm second, rune-code-at(part, 1)
+
+    fork
+      case or(is-equal(second, 120), is-equal(second, 88))
+        save radix, 16
+        save start, 2
+
+        case is-equal(count, 2)
+          back -1
+      miss
+        save radix, 8
+        save start, 1
+
+  flex total, 0
+  flex i, start
+
+  walk case, is-below(i, count)
+    firm cp, rune-code-at(part, i)
+    flex digit, -1
+
+    case and(is-minimum(cp, 48), is-maximum(cp, 57))
+      save digit, subtract(cp, 48)
+
+    case and(is-minimum(cp, 97), is-maximum(cp, 102))
+      save digit, subtract(cp, 87)
+
+    case and(is-minimum(cp, 65), is-maximum(cp, 70))
+      save digit, subtract(cp, 55)
+
+    case or(is-below(digit, 0), is-minimum(digit, radix))
+      back -1
+
+    save total, add(multiply(total, radix), digit)
+
+    case is-above(total, 4294967295)
+      back -1
+
+    save i, add(i, 1)
+
+  back total
+
+task parse-any-ipv4, mark private
+  take host, like text
+  like list, like number
+
+  firm dotted, parse-dotted-ipv4(host)
+
+  case is-equal(dotted.length, 4)
+    back dotted
+
+  flex empty, make list
+  firm parts, split(host, '.')
+
+  case
+    or
+      is-equal(parts.length, 0)
+      is-above(parts.length, 4)
+
+    back empty
+
+  flex nums, make list
+
+  walk parts
+    take part, like text
+    firm v, parse-ipv4-part-radix(part)
+    case is-below(v, 0)
+      back empty
+
+    nums.push v
+
+  firm len, nums.length
+
+  case is-equal(len, 0)
+    back empty
+
+  firm last, get(nums, subtract(len, 1))
+  firm prefix-len, subtract(len, 1)
+  flex i, 0
+
+  walk case, is-below(i, prefix-len)
+    fall subtract prefix-len, i
+    case is-above(get(nums, i), 255)
+      back empty
+
+    save i, add(i, 1)
+
+  flex addr, last
+
+  case is-equal(len, 2)
+    case is-above(last, 16777215)
+      back empty
+
+    save addr, add(multiply(get(nums, 0), 16777216), last)
+
+  case is-equal(len, 3)
+    case is-above(last, 65535)
+      back empty
+
+    save addr
+      add(add(multiply(get(nums, 0), 16777216), multiply(get(nums, 1), 65536)), last)
+
+  case is-equal(len, 4)
+    case is-above(last, 255)
+      back empty
+
+    save addr
+      add add(multiply(get(nums, 0), 16777216), multiply(get(nums, 1), 65536))
+        add(multiply(get(nums, 2), 256), last)
+
+  flex out, make list
+
+  out.push divide(addr, 16777216)
+  out.push remainder-int(divide(addr, 65536), 256)
+  out.push remainder-int(divide(addr, 256), 256)
+  out.push remainder-int(addr, 256)
+
+  back out
+
+# Return true if IPv4 octets `(a, b, c, d)` fall in any
+# loopback, private, link-local, cloud-metadata, CGNAT,
+# unspecified, multicast, or reserved range.
+task is-private-ipv4-octets, mark private
+  take a, like number
+  take b, like number
+  take c, like number
+  take d, like number
+  like boolean
+
+  # 0.0.0.0/8 (unspecified / "this network")
+  case is-equal(a, 0)
+    back true
+
+  # 10.0.0.0/8 (RFC1918 private)
+  case is-equal(a, 10)
+    back true
+
+  # 100.64.0.0/10 (RFC6598 CGNAT / shared address space)
+  case
+    and
+      is-equal(a, 100)
+      is-minimum(b, 64)
+      is-maximum(b, 127)
+
+    back true
+
+  # 127.0.0.0/8 (loopback)
+  case is-equal(a, 127)
+    back true
+
+  # 169.254.0.0/16 (link-local & AWS/GCP/Azure metadata
+  # 169.254.169.254)
+  case and(is-equal(a, 169), is-equal(b, 254))
+    back true
+
+  # 172.16.0.0/12 (RFC1918 private)
+  case
+    and
+      is-equal(a, 172)
+      is-minimum(b, 16)
+      is-maximum(b, 31)
+
+    back true
+
+  # 192.0.0.0/24 (IETF protocol assignments)
+  case
+    and
+      is-equal(a, 192)
+      is-equal(b, 0)
+      is-equal(c, 0)
+
+    back true
+
+  # 192.168.0.0/16 (RFC1918 private)
+  case and(is-equal(a, 192), is-equal(b, 168))
+    back true
+
+  # 198.18.0.0/15 (benchmarking)
+  case
+    and
+      is-equal(a, 198)
+      or(is-equal(b, 18), is-equal(b, 19))
+
+    back true
+
+  # 224.0.0.0/4 multicast and 240.0.0.0/4 reserved (including
+  # 255.255.255.255)
+  case is-minimum(a, 224)
+    back true
+
+  back false
+
+# Parse an IPv6 address (without brackets or zone id) into 8
+# 16-bit groups, or empty list on failure.
+task parse-ipv6-groups, mark private
+  take raw, like text
+  like list, like number
+
+  flex empty, make list
+  flex text-in, raw
+  firm pct, index-of(text-in, '%')
+
+  case is-minimum(pct, 0)
+    save text-in, substring(text-in, 0, pct)
+
+  firm double-colon, index-of(text-in, '::')
+
+  flex left-parts, make list
+  flex right-parts, make list
+  firm has-compress, is-minimum(double-colon, 0)
+
+  fork
+    case has-compress
+      firm left-str, substring(text-in, 0, double-colon)
+      firm right-str, substring(text-in, add(double-colon, 2), rune-count(text-in))
+
+      # Only one `::` is valid in IPv6.
+      case contains(right-str, '::')
+        back empty
+
+      case is-present(left-str)
+        save left-parts, split(left-str, ':')
+
+      case is-present(right-str)
+        save right-parts, split(right-str, ':')
+    miss
+      save left-parts, split(text-in, ':')
+
+  flex left-nums, make list
+  flex right-nums, make list
+
+  # Convert parts, allowing a trailing dotted IPv4 in the final
+  # part.
+  firm parse-side
+    task
+      take parts, like list, like text
+      take allow-ipv4, like boolean
+      like list, like number
+
+      flex out, make list
+      firm total-parts, parts.length
+      flex idx, 0
+
+      walk case
+        fall subtract total-parts, idx
+        and
+          is-below(idx, total-parts)
+          is-below(idx, parts.length)
+
+        firm p, get(parts, idx)
+        firm is-last, is-equal(add(idx, 1), total-parts)
+
+        fork
+          case
+            and
+              allow-ipv4
+              is-last
+              contains(p, '.')
+
+            firm v4, parse-dotted-ipv4(p)
+
+            case is-unequal(v4.length, 4)
+              back make list
+
+            out.push add(multiply(get(v4, 0), 256), get(v4, 1))
+            out.push add(multiply(get(v4, 2), 256), get(v4, 3))
+          miss
+            firm h, parse-hex-16(p)
+
+            case is-below(h, 0)
+              back make list
+
+            out.push h
+
+        save idx, add(idx, 1)
+
+      back out
+
+  case is-above(left-parts.length, 0)
+    save left-nums, parse-side(left-parts, not(has-compress))
+
+    case is-equal(left-nums.length, 0)
+      back empty
+
+  case is-above(right-parts.length, 0)
+    save right-nums, parse-side(right-parts, true)
+
+    case is-equal(right-nums.length, 0)
+      back empty
+
+  firm total-present, add(left-nums.length, right-nums.length)
+
+  fork
+    case has-compress
+      case is-minimum(total-present, 8)
+        back empty
+    miss
+      case is-unequal(total-present, 8)
+        back empty
+
+  flex groups, make list
+  walk left-nums
+    take n, like number
+    groups.push n
+
+  firm zeros, subtract(8, total-present)
+  flex z, 0
+
+  walk case, is-below(z, zeros)
+    fall subtract zeros, z
+    groups.push 0
+
+    save z, add(z, 1)
+
+  walk right-nums
+    take n, like number
+    groups.push n
+
+  back groups
+
+task is-private-ipv6, mark private
+  take raw, like text
+  like boolean
+
+  firm groups, parse-ipv6-groups(raw)
+
+  # Unparseable IPv6 literal fails closed.
+  case is-unequal(groups.length, 8)
+    back true
+
+  firm g0, get(groups, 0)
+  firm g1, get(groups, 1)
+  firm g2, get(groups, 2)
+  firm g3, get(groups, 3)
+  firm g4, get(groups, 4)
+  firm g5, get(groups, 5)
+  firm g6, get(groups, 6)
+  firm g7, get(groups, 7)
+  firm first-six-zero
+    and
+      is-equal(g0, 0)
+      is-equal(g1, 0)
+      is-equal(g2, 0)
+      is-equal(g3, 0)
+      is-equal(g4, 0)
+      is-equal(g5, 0)
+
+  # :: (unspecified) and ::1 (loopback)
+  case
+    and
+      first-six-zero
+      is-equal(g6, 0)
+      or(is-equal(g7, 0), is-equal(g7, 1))
+
+    back true
+
+  # fc00::/7 (unique local IPv6: 0xfc00..0xfdff = 64512..65023)
+  case
+    and
+      is-minimum(g0, 64512)
+      is-maximum(g0, 65023)
+
+    back true
+
+  # fe80::/10 (link-local: 0xfe80..0xfebf = 65152..65215)
+  case
+    and
+      is-minimum(g0, 65152)
+      is-maximum(g0, 65215)
+
+    back true
+
+  # fec0::/10 (deprecated site-local: 65216..65279) and ff00::/8
+  # (multicast: >= 65280)
+  case is-minimum(g0, 65216)
+    back true
+
+  # ::ffff:0:0/96 (IPv4-mapped IPv6, e.g. ::ffff:127.0.0.1 or
+  # ::ffff:169.254.169.254)
+  firm first-five-zero
+    and
+      is-equal(g0, 0)
+      is-equal(g1, 0)
+      is-equal(g2, 0)
+      is-equal(g3, 0)
+      is-equal(g4, 0)
+
+  case and(first-five-zero, is-equal(g5, 65535))
+    back
+      is-private-ipv4-octets divide(g6, 256)
+        remainder-int(g6, 256)
+        divide(g7, 256)
+        remainder-int(g7, 256)
+
+  # ::/96 (IPv4-compatible IPv6)
+  case first-six-zero
+    back
+      is-private-ipv4-octets divide(g6, 256)
+        remainder-int(g6, 256)
+        divide(g7, 256)
+        remainder-int(g7, 256)
+
+  # 64:ff9b::/96 (NAT64 well-known prefix: g0 = 0x0064 = 100, g1
+  # = 0xff9b = 65435)
+  case
+    and
+      is-equal(g0, 100)
+      is-equal(g1, 65435)
+      is-equal(g2, 0)
+      is-equal(g3, 0)
+      is-equal(g4, 0)
+      is-equal(g5, 0)
+
+    back
+      is-private-ipv4-octets divide(g6, 256)
+        remainder-int(g6, 256)
+        divide(g7, 256)
+        remainder-int(g7, 256)
+
+  # 2002::/16 (6to4 embedding IPv4 in g1..g2: 0x2002 = 8194)
+  case is-equal(g0, 8194)
+    back
+      is-private-ipv4-octets divide(g1, 256)
+        remainder-int(g1, 256)
+        divide(g2, 256)
+        remainder-int(g2, 256)
+
+  back false
+
+# True when `host` is localhost, a cloud metadata hostname, or
+# any private/loopback/ link-local/metadata/reserved IPv4 or
+# IPv6 literal (including decimal/hex/octal IPv4 tricks).
+task is-private-or-reserved-host
+  take raw-host, like text
+  like boolean
+
+  flex host, to-lower-case(trim(raw-host))
+
+  case is-absent(host)
+    back true
+
+  # Strip trailing DNS root dot(s) so `localhost.` cannot bypass
+  # the check.
+  flex dot-steps, rune-count(host)
+
+  walk case
+    fall dot-steps
+    and
+      is-above(dot-steps, 0)
+      is-above(rune-count(host), 1)
+      ends-with(host, '.')
+
+    save host, substring(host, 0, subtract(rune-count(host), 1))
+    save dot-steps, subtract(dot-steps, 1)
+
+  # Bracketed or bare IPv6 literal.
+  case
+    and
+      starts-with(host, '[')
+      ends-with(host, ']')
+
+    firm inner, substring(host, 1, subtract(rune-count(host), 1))
+    back is-private-ipv6(inner)
+
+  case contains(host, ':')
+    back is-private-ipv6(host)
+
+  # Known local and cloud-metadata hostnames.
+  case
+    or
+      is-equal(host, 'localhost')
+      ends-with(host, '.localhost')
+      is-equal(host, 'localhost.localdomain')
+      is-equal(host, 'ip6-localhost')
+      is-equal(host, 'ip6-loopback')
+      is-equal(host, 'metadata.google.internal')
+      is-equal(host, 'metadata')
+
+    back true
+
+  # Dotted or integer/hex/octal IPv4.
+  firm v4, parse-any-ipv4(host)
+
+  case is-equal(v4.length, 4)
+    back is-private-ipv4-octets(get(v4, 0), get(v4, 1), get(v4, 2), get(v4, 3))
+
+  back false
+
+task is-ip-literal, mark private
+  take raw-host, like text
+  like boolean
+
+  flex host, to-lower-case(trim(raw-host))
+
+  case
+    or
+      contains(host, ':')
+      and starts-with(host, '['), ends-with(host, ']')
+
+    back true
+
+  firm v4, parse-any-ipv4(host)
+  back is-equal(v4.length, 4)
+
+# Detect `@` in the authority segment of a raw URL (catches
+# empty credentials like `https://@host`).
+task raw-authority-has-at, mark private
+  take raw-url, like text
+  like boolean
+
+  firm sep, index-of(raw-url, '://')
+
+  case is-below(sep, 0)
+    back false
+
+  firm after, substring(raw-url, add(sep, 3), rune-count(raw-url))
+  firm slash, index-of(after, '/')
+  firm qmark, index-of(after, '?')
+  firm hash-pos, index-of(after, '#')
+  flex end, rune-count(after)
+
+  case and(is-minimum(slash, 0), is-below(slash, end))
+    save end, slash
+
+  case and(is-minimum(qmark, 0), is-below(qmark, end))
+    save end, qmark
+
+  case
+    and
+      is-minimum(hash-pos, 0)
+      is-below(hash-pos, end)
+
+    save end, hash-pos
+
+  firm authority, substring(after, 0, end)
+  back contains(authority, '@')
+
+task canonical-origin-of, mark private
+  take entry, like text
+  like text
+
+  firm cleaned, trim(entry)
+
+  case is-absent(cleaned)
+    back ''
+
+  case url-valid(cleaned)
+    firm parsed, make-url(cleaned)
+    firm orig, url-origin(parsed)
+
+    case is-unequal(orig, 'null')
+      back orig
+
+  back ''
+
+task origin-is-allowed, mark private
+  take allowed-origins, like list, like text
+  take target-origin, like text
+  like boolean
+
+  walk allowed-origins
+    take entry, like text
+    firm norm, canonical-origin-of(entry)
+    case
+      and
+        is-present(norm)
+        is-equal(norm, target-origin)
+
+      back true
+
+  back false
+
+task is-redirect-code, mark private
+  take status, like number
+  like boolean
+
+  back
+    or
+      is-equal(status, 301)
+      is-equal(status, 302)
+      is-equal(status, 303)
+      is-equal(status, 307)
+      is-equal(status, 308)
+
+# ---- public URL validation and fetch ----
+# Fail-closed URL and SSRF validator. Checks syntax, scheme
+# (`https:` or explicitly allowlisted `http:`), absence of
+# credentials, private/loopback/metadata IP blocking, and exact
+# origin membership in `client/allowed-origins`.
+task validate-http-url
+  take client, like http-client
+  take raw-url, like text
+  like http-check-result
+
+  case
+    or
+      is-equal(trim(raw-url), '')
+      has-control-char(raw-url)
+
+    back
+      check-error 'sandbox/http-invalid-url'
+        'URL is empty or contains control characters'
+  case not(url-valid(raw-url))
+    back check-error('sandbox/http-invalid-url', 'invalid URL syntax')
+
+  firm parsed, make-url(raw-url)
+
+  case
+    and
+      is-unequal(parsed.scheme, 'https')
+      is-unequal(parsed.scheme, 'http')
+
+    back check-error('sandbox/http-scheme', 'URL scheme is not allowed')
+  case
+    or
+      not(parsed.has-host)
+      is-absent(parsed.host)
+
+    back check-error('sandbox/http-invalid-url', 'URL has no host')
+  case
+    or
+      is-present(parsed.username)
+      is-present(parsed.password)
+      raw-authority-has-at(raw-url)
+
+    back check-error('sandbox/http-credentials', 'credentials in URL are not allowed')
+  case
+    and
+      not(client.allow-private-ips)
+      is-private-or-reserved-host(parsed.host)
+
+    back
+      check-error 'sandbox/http-private-ip'
+        'request to private, loopback, or metadata address is blocked'
+
+  firm target-origin, url-origin(parsed)
+
+  case
+    or
+      is-equal(target-origin, 'null')
+      not(origin-is-allowed(client.allowed-origins, target-origin))
+
+    case is-equal(parsed.scheme, 'http')
+      back
+        check-error 'sandbox/http-scheme'
+          'plain http origin must be explicitly listed in allowed-origins'
+
+    back check-error('sandbox/http-origin', 'URL origin is not in allowed-origins')
+
+  back
+    make http-check-result
+      bind ok, true
+      bind url, url-href(parsed)
+      bind origin, target-origin
+      bind code, 'ok'
+      bind error, ''
+
+# Resolve a redirect `location` relative to `current-url` and
+# re-validate it against `client`.
+task validate-redirect-hop
+  take client, like http-client
+  take current-url, like text
+  take location, like text
+  like http-check-result
+
+  case
+    or
+      is-equal(trim(location), '')
+      has-control-char(location)
+
+    back
+      check-error 'sandbox/http-redirect-invalid'
+        'redirect location is missing or invalid'
+  case not(url-valid(location, current-url))
+    back
+      check-error 'sandbox/http-redirect-invalid'
+        'redirect location could not be resolved'
+
+  firm resolved, make-url(location, current-url)
+  back validate-http-url(client, url-href(resolved))
+
+# Post-DNS check: resolve `host` and verify no returned IP falls
+# in a private/metadata range.
+task check-dns-target
+  mark async
+  mark private
+  take client, like http-client
+  take target-url, like text
+  like http-check-result
+
+  case client.allow-private-ips
+    back
+      make http-check-result
+        bind ok, true
+        bind url, target-url
+        bind origin, ''
+        bind code, 'ok'
+        bind error, ''
+
+  firm parsed, make-url(target-url)
+
+  case is-ip-literal(parsed.host)
+    case is-private-or-reserved-host(parsed.host)
+      back
+        check-error 'sandbox/http-private-ip'
+          'request to private, loopback, or metadata address is blocked'
+
+    back
+      make http-check-result
+        bind ok, true
+        bind url, target-url
+        bind origin, ''
+        bind code, 'ok'
+        bind error, ''
+
+  fork
+    mark unsafe
+    firm addrs, dns-resolve(parsed.host)
+    walk addrs
+      take ip, like text
+
+      case is-private-or-reserved-host(ip)
+        back
+          check-error 'sandbox/http-private-ip'
+            'hostname resolved to blocked private or metadata IP'
+    back
+      make http-check-result
+        bind ok, true
+        bind url, target-url
+        bind origin, ''
+        bind code, 'ok'
+        bind error, ''
+
+  halt take
+    take problem
+    back check-error('sandbox/http-dns-error', 'hostname could not be resolved')
+
+# Fetch a text response using `client`. Validates the initial
+# URL, verifies resolved DNS addresses are non-private (when
+# `allow-private-ips` is false), disables automatic redirects,
+# and manually follows redirects up to `client/max-redirects`
+# while re-validating every hop.
+task http-fetch-text, mark async
+  take client, like http-client
+  take raw-url, like text
+  like http-fetch-result
+
+  firm initial, validate-http-url(client, raw-url)
+
+  case not(initial.ok)
+    back fetch-error(initial.code, initial.error, 0)
+
+  flex current-url, initial.url
+  flex hops, 0
+  flex max-hops, client.max-redirects
+
+  case is-below(max-hops, 0)
+    save max-hops, 0
+
+  flex timeout-ms, client.timeout-ms
+
+  case is-below(timeout-ms, 1)
+    save timeout-ms, 10000
+
+  flex byte-limit, client.max-response-bytes
+
+  case is-below(byte-limit, 1)
+    save byte-limit, 1048576
+
+  flex empty-headers
+    like hash
+      like text
+      like text
+    make hash
+  firm empty-body, bytes-from-text('')
+  firm max-attempts, add(max-hops, 1)
+  flex attempt, 0
+
+  walk case, is-below(attempt, max-attempts)
+    fall subtract max-attempts, attempt
+    save attempt, add(attempt, 1)
+    firm dns-ok, check-dns-target(client, current-url)
+
+    case not(dns-ok.ok)
+      back fetch-error(dns-ok.code, dns-ok.error, hops)
+
+    fork
+      mark unsafe
+      firm ex
+        call open-exchange
+          bind method, 'GET'
+          bind url, current-url
+          bind body, empty-body
+          bind header, empty-headers
+          bind timeout, timeout-ms
+          bind redirect, 'manual'
+          wait true
+      fork
+        case is-redirect-code(ex.status)
+          cancel-exchange ex
+
+          case is-minimum(hops, max-hops)
+            back
+              fetch-error 'sandbox/http-redirects'
+                'maximum redirects exceeded'
+                hops
+          case not(ex.headers.has('location'))
+            back
+              fetch-error 'sandbox/http-redirect-invalid'
+                'redirect response missing location header'
+                hops
+
+          firm next-loc, ex.headers.get('location')
+          firm next-check, validate-redirect-hop(client, current-url, next-loc)
+
+          case not(next-check.ok)
+            back fetch-error(next-check.code, next-check.error, hops)
+
+          save current-url, next-check.url
+          save hops, add(hops, 1)
+        miss
+          firm body-bytes
+            call read-exchange
+              bind exchange, ex
+              bind limit, byte-limit
+              wait true
+
+          back
+            make http-fetch-result
+              bind ok, true
+              bind status, ex.status
+              bind body, bytes-to-text(body-bytes)
+              bind final-url, current-url
+              bind redirects, hops
+              bind code, 'ok'
+              bind error, ''
+
+    halt take
+      take problem
+
+      sift problem
+        case excess
+          back
+            fetch-error 'sandbox/http-response-too-large'
+              'response body exceeds max-response-bytes'
+              hops
+        case timeout
+          back fetch-error('sandbox/http-timeout', 'HTTP request timed out', hops)
+        case outage
+          back fetch-error('sandbox/http-network-error', 'HTTP request failed', hops)
+        case refusal
+          back fetch-error('sandbox/http-refused', 'HTTP request was refused', hops)
+        case absence
+          back
+            fetch-error 'sandbox/http-network-error'
+              'HTTP response stream closed'
+              hops
+        case exclusion
+          back
+            fetch-error 'sandbox/http-invalid-url'
+              'invalid HTTP request parameters'
+              hops
+        miss
+          back fetch-error('sandbox/http-network-error', 'HTTP request failed', hops)
+
+  back fetch-error('sandbox/http-redirects', 'maximum redirects exceeded', hops)
+
+# ---- Formally proved HTTP capability attenuation & redirect bounds ----
+
+# Attenuate an HTTP capability budget (redirects, timeout, or response
+# byte cap): given `parent-cap >= 0`, proves `0 <= result <= parent-cap`
+# so child HTTP capabilities can never escalate parent bounds.
+task verified-attenuated-http-limit
+  take parent-limit, like number
+  take requested-limit, like number
+
+  have is-minimum(parent-limit, 0)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), parent-limit)
+
+  case is-below(requested-limit, 0)
+    back 0
+  case is-above(requested-limit, parent-limit)
+    back parent-limit
+
+  back requested-limit
+
+# Verified redirect hop counter increment: when `hops < max-hops`,
+# `hops + 1 <= max-hops` and remaining hops strictly decrease.
+task verified-redirect-hop-advance
+  take hops, like number
+  take max-hops, like number
+
+  have is-minimum(hops, 0)
+  have is-below(hops, max-hops)
+
+  like number
+
+  must is-minimum(read(back), 1)
+  must is-maximum(read(back), max-hops)
+  must is-below(subtract(max-hops, read(back)), subtract(max-hops, hops))
+
+  back add(hops, 1)
+
+rule http-capability-attenuation-monotonic
+  seat parent-cap, like integer
+  seat child-cap, like integer
+  seat grandchild-cap, like integer
+  have c-le-p, is-maximum(child-cap, parent-cap)
+  have g-le-c, is-maximum(grandchild-cap, child-cap)
+  show hold, is-maximum(grandchild-cap, parent-cap)
+  calm hold
+
+rule http-private-ip-flag-non-escalating
+  seat parent-allows, like integer
+  seat child-allows, like integer
+  have parent-denied, is-maximum(parent-allows, 0)
+  have child-at-most-parent, is-maximum(child-allows, parent-allows)
+  have child-non-neg, is-minimum(child-allows, 0)
+  show hold, and(is-minimum(child-allows, 0), is-maximum(child-allows, 0))
+  calm hold
+
+rule http-redirect-attempts-exceed-hops-by-one
+  seat max-hops, like integer
+  have non-neg, is-minimum(max-hops, 0)
+  show hold, and(is-minimum(add(max-hops, 1), 1), is-above(add(max-hops, 1), max-hops))
+  calm hold
+
+rule http-response-bytes-within-cap
+  seat received, like integer
+  seat limit, like integer
+  have non-neg, is-minimum(received, 0)
+  have within, is-maximum(received, limit)
+  show hold, is-minimum(subtract(limit, received), 0)
+  calm hold

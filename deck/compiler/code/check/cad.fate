@@ -1,0 +1,2834 @@
+# Multivariate real-arithmetic decision by cylindrical algebraic
+# decomposition (CAD): the lift of the univariate Sturm base
+# case (sturm.tree) to two variables. It decides BIVARIATE
+# non-negativity: `p(x, y) >= 0 for all real x, y`.
+#
+# The construction is the CAD pipeline for one polynomial in the
+# variables x < y:
+#
+# 1. PROJECT onto the base line (the x-axis). The truth of "p(x0, .) >= 0 for all y"
+# changes only where the real y-root structure of the fibre
+# polynomial p(x0, y) changes: where a leading coefficient
+# vanishes (a degree drop) or where two real roots collide (the
+# y-discriminant vanishes). So the projection set is the
+# y-coefficient polynomials a_j(x) together with the
+# y-DISCRIMINANT disc_y(p)(x) = res_y(p, dp/dy). Their real
+# roots are the
+#      critical x-values.
+# 2. DECOMPOSE the base line into the sign-invariant cells of the projection
+# polynomial, via the one-dimensional CAD
+#      (`cell-samples-big`): one rational sample x* strictly inside each cell.
+# 3. LIFT: on each base cell the fibre's y-root structure is constant, so the truth
+# of "p(x, .) >= 0 for all y" is constant across the cell and is
+# decided at the single rational sample x* by the univariate
+# decision on p(x*, y).
+#
+# `p >= 0` everywhere holds iff every base-cell fibre is
+# non-negative. This is sound and COMPLETE: the cells partition
+# the line by exactly the structure changes, and the rational
+# samples are dense in the cells, so by continuity the algebraic
+# cell boundaries are covered too. It proves non-negativity with
+# NO sum-of-squares certificate, including the MOTZKIN
+# polynomial `x^4 y^2 + x^2 y^4 - 3 x^2 y^2 + 1`, the classic
+# non-negative form that is provably not a sum of squares. All
+# arithmetic is exact (big-integer rationals). Browser-safe.
+#
+# Ported from check/cad.ts (self-hosting, 2026-10-05). A
+# coefficient is the stdlib `big-integer` (`{ dock }` on
+# TypeScript), so a bivariate is a list of rows of them,
+# `coeff[i][j]` the coefficient of `x^i y^j`; a ragged row reads
+# zero past its end, as before. The interpolation's rationals
+# are this file's own (`cad-ratio`), sturm's being private.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/integer/big
+  find big-integer
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-divide
+  find big-negate
+  find big-compare
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+  find round
+
+load ./sturm
+  find exact-ratio
+  find sample-work
+  find sample-work-of
+  find default-work
+  find out-of-work
+  find cell-samples-within
+  find rational-non-negative-everywhere
+  find sturm-cell-certificate-of
+  find big-non-negative-certificate
+  find sturm-sign-to-tcb
+  find sturm-cell-to-tcb
+
+load ./cert-tcb
+  find ring-factor
+  find ring-term
+  find cad-rational-binding
+  find cad-fiber-witness
+  find cad-sample-replay
+  find verify-cad-sample-exact
+  find verify-sturm-sign-exact
+
+load @fate/compiler/term/hash
+  find hash-key
+
+load ./verdict-refusal
+  find refusal-kind
+  find proof-verdict
+  find make-proved-verdict
+  find make-refuted-verdict
+  find make-undecided-verdict
+
+load ./certificate
+  find mono-factor
+  find ring-monomial
+  find sturm-sign-certificate
+  find sturm-cell-certificate
+  find cad-bezout-witness
+  find cad-div-witness
+  find cad-uni-cover-item
+  find cad-uni-cover-witness
+  find cad-factor-power
+  find cad-bivariate-fiber
+  find cad-certificate
+  find verify-cad-certificate
+
+# ----- big integers -----
+task cad-big
+  take value, like number
+  like big-integer
+  mark private
+
+  back big-from-number(value)
+
+task cad-sign
+  take value, like big-integer
+  like number
+  mark private
+
+  back big-compare(value, cad-big(0))
+
+task cad-is-zero
+  take value, like big-integer
+  like boolean
+  mark private
+
+  back is-equal(cad-sign(value), 0)
+
+task cad-absolute
+  take value, like big-integer
+  like big-integer
+  mark private
+
+  case is-below(cad-sign(value), 0)
+    back value.negate()
+
+  back value
+
+# `base ^ exponent`, for an exponent that is not negative
+task cad-power
+  take base, like big-integer
+  take exponent, like number
+  like big-integer
+  mark private
+
+  flex out, cad-big(1)
+  flex at, 0
+
+  walk case, is-below(at, exponent)
+    save out, big-multiply(out, base)
+    save at, add(at, 1)
+
+  back out
+
+task cad-gcd
+  take first, like big-integer
+  take second, like big-integer
+  like big-integer
+  mark private
+
+  flex a, cad-absolute(first)
+  flex b, cad-absolute(second)
+
+  walk case, not(cad-is-zero(b))
+    flex rest, a.remainder(b)
+    save a, b
+    save b, rest
+
+  back a
+
+# ----- integer polynomials in x (the coefficient ring of the y-polynomial), index =
+# power -----
+task trim-int
+  take p, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex size, p.length
+
+  walk case
+    and
+      is-above(size, 0)
+      cad-is-zero(get(p, subtract(size, 1)))
+
+    save size, subtract(size, 1)
+
+  back p.slice(0, size)
+
+task int-at
+  take p, like list, like big-integer
+  take at, like number
+  like big-integer
+  mark private
+
+  case and(is-minimum(at, 0), is-below(at, p.length))
+    back get(p, at)
+
+  back cad-big(0)
+
+task zeros
+  take size, like number
+  like list, like big-integer
+  mark private
+
+  flex out, make list
+  flex at, 0
+
+  walk case, is-below(at, size)
+    out.push(cad-big(0))
+
+    save at, add(at, 1)
+
+  back out
+
+task multiply-int
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  case or(is-equal(a.length, 0), is-equal(b.length, 0))
+    back make list
+
+  flex out, zeros(subtract(add(a.length, b.length), 1))
+  flex i, 0
+
+  walk case, is-below(i, a.length)
+    flex j, 0
+
+    walk case, is-below(j, b.length)
+      flex k, add(i, j)
+      save out.{k}, big-add(get(out, k), big-multiply(get(a, i), get(b, j)))
+      save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  back trim-int(out)
+
+task subtract-int
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex size, a.length
+
+  case is-above(b.length, size)
+    save size, b.length
+
+  flex out, make list
+  flex i, 0
+
+  walk case, is-below(i, size)
+    out.push(big-subtract(int-at(a, i), int-at(b, i)))
+
+    save i, add(i, 1)
+
+  back trim-int(out)
+
+task scale-int
+  take a, like list, like big-integer
+  take s, like big-integer
+  like list, like big-integer
+  mark private
+
+  case cad-is-zero(s)
+    back make list
+
+  flex out, make list
+  walk a
+    take c
+    out.push(big-multiply(c, s))
+
+  back trim-int(out)
+
+task content-int
+  take a, like list, like big-integer
+  like big-integer
+  mark private
+
+  flex g, cad-big(0)
+
+  walk a
+    take c
+
+    case not(cad-is-zero(c))
+      save g, cad-gcd(g, c)
+
+  case cad-is-zero(g)
+    back cad-big(1)
+
+  back g
+
+# primitive part of a univariate polynomial in Z[x], with
+# positive leading coefficient
+task primitive-int
+  take a, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex t, trim-int(a)
+
+  case is-equal(t.length, 0)
+    back t
+
+  flex g, content-int(t)
+  flex neg, is-below(cad-sign(get(t, subtract(t.length, 1))), 0)
+  flex out, make list
+
+  walk t
+    take c
+    flex q, c.divide(g)
+    case neg
+      save q, q.negate()
+
+    out.push(q)
+
+  back out
+
+# exact polynomial division in Z[x]; none if the remainder is
+# non-zero or a step is not exact
+task exact-divide-int
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+  like maybe, like list, like big-integer
+  mark private
+
+  flex aa, trim-int(a)
+  flex bb, trim-int(b)
+
+  case is-equal(bb.length, 0)
+    back make none
+
+  case is-equal(aa.length, 0)
+    flex empty, make list
+    back make some, empty
+
+  case is-below(aa.length, bb.length)
+    back make none
+
+  flex db, subtract(bb.length, 1)
+  flex lead-b, get(bb, db)
+  flex q, zeros(add(subtract(aa.length, bb.length), 1))
+  flex r, aa.slice(0, aa.length)
+
+  walk case, is-minimum(r.length, bb.length)
+    flex dr, subtract(r.length, 1)
+    flex d, subtract(dr, db)
+    flex lead-r, get(r, dr)
+
+    case not(cad-is-zero(lead-r.remainder(lead-b)))
+      back make none
+
+    flex qd, lead-r.divide(lead-b)
+    save q.{d}, qd
+    flex i, 0
+
+    walk case, is-maximum(i, db)
+      flex k, add(d, i)
+      save r.{k}, big-subtract(get(r, k), big-multiply(qd, get(bb, i)))
+      save i, add(i, 1)
+
+    save r, trim-int(r)
+
+  case is-above(r.length, 0)
+    back make none
+
+  flex out, trim-int(q)
+  back make some, out
+
+# primitive pseudo-remainder in Z[x]
+task pseudo-rem-int
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex r, trim-int(a)
+  flex bb, trim-int(b)
+
+  case is-equal(bb.length, 0)
+    back make list
+
+  flex db, subtract(bb.length, 1)
+  flex lead-b, get(bb, db)
+
+  walk case, is-minimum(r.length, bb.length)
+    flex dr, subtract(r.length, 1)
+    flex d, subtract(dr, db)
+    flex lead-r, get(r, dr)
+    flex g, cad-gcd(lead-r, lead-b)
+    flex mr, lead-b.divide(g)
+    flex mb, lead-r.divide(g)
+    flex next, zeros(r.length)
+    flex i, 0
+
+    walk case, is-below(i, r.length)
+      save next.{i}, big-multiply(mr, get(r, i))
+      save i, add(i, 1)
+
+    save i, 0
+
+    walk case, is-maximum(i, db)
+      flex k, add(d, i)
+      save next.{k}, big-subtract(get(next, k), big-multiply(mb, get(bb, i)))
+      save i, add(i, 1)
+
+    save r, trim-int(next)
+
+  back r
+
+# exact GCD in Z[x] (including integer content), with positive
+# leading coefficient
+task gcd-int
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex ta, trim-int(a)
+  flex tb, trim-int(b)
+
+  case is-equal(ta.length, 0)
+    back scale-int(primitive-int(tb), content-int(tb))
+  case is-equal(tb.length, 0)
+    back scale-int(primitive-int(ta), content-int(ta))
+
+  flex cg, cad-gcd(content-int(ta), content-int(tb))
+  flex pa, primitive-int(ta)
+  flex pb, primitive-int(tb)
+
+  walk case, is-above(pb.length, 0)
+    case is-equal(pb.length, 1)
+      flex one, make list
+      one.push(cg)
+
+      back one
+
+    flex r, pseudo-rem-int(pa, pb)
+
+    case is-above(r.length, 0)
+      save r, primitive-int(r)
+
+    save pa, pb
+    save pb, r
+
+  back scale-int(pa, cg)
+
+# square-free part of a univariate polynomial in Z[x] (same
+# distinct real roots, lower degree)
+task square-free-int
+  take a, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex pa, primitive-int(a)
+
+  case is-maximum(pa.length, 2)
+    back pa
+
+  flex da, derivative-y(pa)
+  flex g, gcd-int(pa, da)
+
+  case is-maximum(g.length, 1)
+    back pa
+
+  sift exact-divide-int(pa, g)
+    case some
+      take reduced
+      back primitive-int(reduced)
+    case none
+      back pa
+
+# ----- square-free reduction in Z[x][y] (column list: cols[j] = a_j(x)) -----
+task trim-cols
+  take cols, like list, like list, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex size, cols.length
+
+  walk case
+    and
+      is-above(size, 0)
+      is-equal(get(cols, subtract(size, 1)).length, 0)
+
+    save size, subtract(size, 1)
+
+  back cols.slice(0, size)
+
+task to-y-cols
+  take p, like list, like list, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex dy, y-degree(p)
+  flex out, make list
+  flex j, 0
+
+  walk case, is-maximum(j, dy)
+    out.push(y-coefficient(p, j))
+
+    save j, add(j, 1)
+
+  back trim-cols(out)
+
+task from-y-cols
+  take cols, like list, like list, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex trimmed, trim-cols(cols)
+
+  case is-equal(trimmed.length, 0)
+    back make list
+
+  flex mx, 0
+
+  walk trimmed
+    take col
+
+    case is-above(col.length, mx)
+      save mx, col.length
+
+  flex out, make list
+  flex i, 0
+
+  walk case, is-below(i, mx)
+    flex row, make list
+    flex j, 0
+
+    walk case, is-below(j, trimmed.length)
+      row.push(int-at(get(trimmed, j), i))
+
+      save j, add(j, 1)
+
+    out.push(row)
+
+    save i, add(i, 1)
+
+  back out
+
+task content-y
+  take cols, like list, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex g, make list
+
+  walk cols
+    take col
+
+    case is-above(col.length, 0)
+      fork
+        case is-equal(g.length, 0)
+          save g, scale-int(primitive-int(col), content-int(col))
+        miss
+          save g, gcd-int(g, col)
+
+  case is-equal(g.length, 0)
+    flex one, make list
+    one.push(cad-big(1))
+
+    back one
+
+  back g
+
+task primitive-y
+  take cols, like list, like list, like big-integer
+  like maybe, like list, like list, like big-integer
+  mark private
+
+  flex t, trim-cols(cols)
+
+  case is-equal(t.length, 0)
+    back make some, t
+
+  flex c, content-y(t)
+  flex divided, make list
+
+  walk t
+    take col
+
+    fork
+      case is-equal(col.length, 0)
+        divided.push(make list)
+      miss
+        sift exact-divide-int(col, c)
+          case some
+            take q
+            divided.push(q)
+          case none
+            back make none
+
+  flex top, get(divided, subtract(divided.length, 1))
+  flex neg, is-below(cad-sign(get(top, subtract(top.length, 1))), 0)
+
+  case not(neg)
+    back make some, divided
+
+  flex out, make list
+  walk divided
+    take col
+    out.push(scale-int(col, cad-big(-1)))
+
+  back make some, out
+
+task derivative-cols
+  take cols, like list, like list, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex out, make list
+  flex j, 1
+
+  walk case, is-below(j, cols.length)
+    out.push(scale-int(get(cols, j), cad-big(j)))
+
+    save j, add(j, 1)
+
+  back trim-cols(out)
+
+task pseudo-rem-cols
+  take a, like list, like list, like big-integer
+  take b, like list, like list, like big-integer
+  like maybe, like list, like list, like big-integer
+  mark private
+
+  flex r, trim-cols(a)
+  flex bb, trim-cols(b)
+
+  case is-equal(bb.length, 0)
+    back make none
+
+  flex db, subtract(bb.length, 1)
+  flex lead-b, get(bb, db)
+
+  walk case, is-minimum(r.length, bb.length)
+    flex dr, subtract(r.length, 1)
+    flex d, subtract(dr, db)
+    flex lead-r, get(r, dr)
+    flex g, gcd-int(lead-r, lead-b)
+    flex mr, make list
+
+    sift exact-divide-int(lead-b, g)
+      case some
+        take found
+        save mr, found
+      case none
+        back make none
+
+    flex mb, make list
+
+    sift exact-divide-int(lead-r, g)
+      case some
+        take found
+        save mb, found
+      case none
+        back make none
+
+    flex next, make list
+    flex j, 0
+
+    walk case, is-below(j, r.length)
+      flex term, multiply-int(mr, get(r, j))
+
+      case is-minimum(j, d)
+        save term, subtract-int(term, multiply-int(mb, get(bb, subtract(j, d))))
+
+      next.push(term)
+
+      save j, add(j, 1)
+
+    save r, trim-cols(next)
+
+  back make some, r
+
+task gcd-cols
+  take a, like list, like list, like big-integer
+  take b, like list, like list, like big-integer
+  like maybe, like list, like list, like big-integer
+  mark private
+
+  flex pa, make list
+
+  sift primitive-y(a)
+    case some
+      take found
+      save pa, found
+    case none
+      back make none
+
+  flex pb, make list
+
+  sift primitive-y(b)
+    case some
+      take found
+      save pb, found
+    case none
+      back make none
+
+  case is-equal(pa.length, 0)
+    back make some, pb
+  case is-equal(pb.length, 0)
+    back make some, pa
+
+  walk case, is-above(pb.length, 0)
+    case is-equal(pb.length, 1)
+      flex one-x, make list
+      one-x.push(cad-big(1))
+
+      flex one-y, make list
+      one-y.push(one-x)
+
+      back make some, one-y
+
+    flex r, make list
+
+    sift pseudo-rem-cols(pa, pb)
+      case some
+        take found
+        save r, found
+      case none
+        back make none
+
+    case is-above(r.length, 0)
+      sift primitive-y(r)
+        case some
+          take found
+          save r, found
+        case none
+          back make none
+
+    save pa, pb
+    save pb, r
+
+  back make some, pa
+
+task exact-divide-cols
+  take a, like list, like list, like big-integer
+  take b, like list, like list, like big-integer
+  like maybe, like list, like list, like big-integer
+  mark private
+
+  flex r, trim-cols(a)
+  flex bb, trim-cols(b)
+
+  case
+    or
+      is-equal(bb.length, 0)
+      is-below(r.length, bb.length)
+
+    back make none
+
+  flex db, subtract(bb.length, 1)
+  flex lead-b, get(bb, db)
+  flex q-size, add(subtract(r.length, bb.length), 1)
+  flex q, make list
+  flex init, 0
+
+  walk case, is-below(init, q-size)
+    q.push(make list)
+
+    save init, add(init, 1)
+
+  walk case, is-minimum(r.length, bb.length)
+    flex dr, subtract(r.length, 1)
+    flex d, subtract(dr, db)
+    flex lead-r, get(r, dr)
+    flex qd, make list
+
+    sift exact-divide-int(lead-r, lead-b)
+      case some
+        take found
+        save qd, found
+      case none
+        back make none
+
+    save q.{d}, qd
+    flex j, 0
+
+    walk case, is-maximum(j, db)
+      flex k, add(d, j)
+      save r.{k}, subtract-int(get(r, k), multiply-int(qd, get(bb, j)))
+      save j, add(j, 1)
+
+    save r, trim-cols(r)
+
+  case is-above(r.length, 0)
+    back make none
+
+  flex out, trim-cols(q)
+  back make some, out
+
+# primitive square-free part of p(x, y) in y over Q(x)[y],
+# preserving all distinct y-roots
+task square-free-y
+  take p, like list, like list, like big-integer
+  like maybe, like list, like list, like big-integer
+  mark private
+
+  flex cols, to-y-cols(p)
+
+  case is-maximum(cols.length, 1)
+    back make some, p
+
+  flex prim, make list
+
+  sift primitive-y(cols)
+    case some
+      take found
+      save prim, found
+    case none
+      back make none
+
+  case is-maximum(prim.length, 2)
+    flex built, from-y-cols(prim)
+    back make some, built
+
+  flex dprim, derivative-cols(prim)
+  flex g, make list
+
+  sift gcd-cols(prim, dprim)
+    case some
+      take found
+      save g, found
+    case none
+      back make none
+
+  case is-maximum(g.length, 1)
+    flex built, from-y-cols(prim)
+    back make some, built
+
+  sift exact-divide-cols(prim, g)
+    case some
+      take reduced
+      flex built, from-y-cols(reduced)
+
+      back make some, built
+    case none
+      back make none
+
+# ----- the bivariate as a y-polynomial whose coefficients are x-polynomials -----
+# `p[i][j]`, zero past a ragged row's end
+task entry
+  take p, like list, like list, like big-integer
+  take i, like number
+  take j, like number
+  like big-integer
+  mark private
+
+  case is-minimum(i, p.length)
+    back cad-big(0)
+
+  back int-at(get(p, i), j)
+
+# the y-degree of `p` (the largest j with a non-zero x^i y^j
+# term)
+task y-degree
+  take p, like list, like list, like big-integer
+  like number
+  mark private
+
+  flex degree, 0
+
+  walk p
+    take row
+    flex j, 0
+
+    walk case, is-below(j, row.length)
+      case
+        and
+          not(cad-is-zero(get(row, j)))
+          is-above(j, degree)
+
+        save degree, j
+
+      save j, add(j, 1)
+
+  back degree
+
+# the x-polynomial coefficient of y^j (i.e. a_j(x) where p =
+# sum_j a_j(x) y^j)
+task y-coefficient
+  take p, like list, like list, like big-integer
+  take j, like number
+  like list, like big-integer
+  mark private
+
+  flex out, make list
+  flex i, 0
+
+  walk case, is-below(i, p.length)
+    out.push(entry(p, i, j))
+
+    save i, add(i, 1)
+
+  back trim-int(out)
+
+# the fibre polynomial p(k, y): substitute the integer x = k,
+# giving a univariate polynomial in y (index = power of y)
+task fibre-at-integer
+  take p, like list, like list, like big-integer
+  take k, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex dy, y-degree(p)
+  flex out, make list
+  flex j, 0
+
+  walk case, is-maximum(j, dy)
+    # Horner in x over the coefficient column for y^j
+    flex acc, cad-big(0)
+    flex i, subtract(p.length, 1)
+
+    walk case, is-minimum(i, 0)
+      save acc, big-add(big-multiply(acc, k), entry(p, i, j))
+      save i, subtract(i, 1)
+
+    out.push(acc)
+
+    save j, add(j, 1)
+
+  back trim-int(out)
+
+# the fibre polynomial p(n/d, y) at a RATIONAL x = n/d, returned
+# as exact rational coefficients per power of y. Multiplying
+# through by d^(x-degree) clears denominators while preserving
+# every y-sign, but keeping it rational is simplest and the
+# univariate decision consumes rationals directly.
+task fibre-at-rational
+  take p, like list, like list, like big-integer
+  take n, like big-integer
+  take d, like big-integer
+  like list, like exact-ratio
+  mark private
+
+  flex dy, y-degree(p)
+  flex dx, subtract(p.length, 1)
+  flex out, make list
+  flex j, 0
+
+  walk case, is-maximum(j, dy)
+    # a_j(n/d) = (sum_i c[i][j] n^i d^(dx-i)) / d^dx
+    flex numerator, cad-big(0)
+    flex i, 0
+
+    walk case, is-maximum(i, dx)
+      flex c, entry(p, i, j)
+
+      case not(cad-is-zero(c))
+        save numerator
+          big-add numerator
+            big-multiply(big-multiply(c, cad-power(n, i)), cad-power(d, subtract(dx, i)))
+
+      save i, add(i, 1)
+
+    flex one
+      make exact-ratio
+        bind n, numerator
+        bind d, cad-power(d, dx)
+
+    out.push(one)
+
+    save j, add(j, 1)
+
+  back out
+
+# ----- exact integer resultant (Sylvester matrix, fraction-free Bareiss
+# determinant) ----- the determinant of an integer matrix by the
+# Bareiss algorithm: fraction-free Gaussian elimination, every
+# intermediate is an exact integer (a minor of the original), so
+# no rounding. Returns 0 for a singular matrix.
+task bareiss-determinant
+  take matrix, like list, like list, like big-integer
+  like big-integer
+  mark private
+
+  flex n, matrix.length
+
+  case is-equal(n, 0)
+    back cad-big(1)
+
+  flex m, make list
+  walk matrix
+    take row
+    m.push(row.slice(0, row.length))
+
+  flex previous, cad-big(1)
+  flex sign, cad-big(1)
+  flex k, 0
+
+  walk case, is-below(k, subtract(n, 1))
+    case cad-is-zero(get(get(m, k), k))
+      # find a row below with a non-zero pivot and swap
+      # (flips the sign)
+      flex swap, -1
+      flex i, add(k, 1)
+
+      walk case, is-below(i, n)
+        case not(cad-is-zero(get(get(m, i), k)))
+          save swap, i
+
+          halt
+
+        save i, add(i, 1)
+
+      case is-equal(swap, -1)
+        back cad-big(0)
+
+      flex held, get(m, k)
+      save m.{k}, get(m, swap)
+      save m.{swap}, held
+      save sign, sign.negate()
+
+    flex pivot-row, get(m, k)
+    flex pivot, get(pivot-row, k)
+    flex i, add(k, 1)
+
+    walk case, is-below(i, n)
+      flex row, get(m, i)
+      flex j, add(k, 1)
+
+      walk case, is-below(j, n)
+        flex cross
+          big-subtract big-multiply(get(row, j), pivot)
+            big-multiply(get(row, k), get(pivot-row, j))
+        save row.{j}, cross.divide(previous)
+        save j, add(j, 1)
+
+      save row.{k}, cad-big(0)
+      save m.{i}, row
+      save i, add(i, 1)
+
+    save previous, pivot
+    save k, add(k, 1)
+
+  flex last, subtract(n, 1)
+  back big-multiply(sign, get(get(m, last), last))
+
+# the resultant of two univariate integer polynomials (index =
+# power), via the Sylvester matrix determinant. Zero iff the two
+# share a common root. `resultant(f, f')` vanishes exactly when
+# `f` has a repeated root, so it is the discriminant up to a
+# leading-coefficient factor, which is all the projection needs
+# (its real roots).
+task resultant
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+  like big-integer
+  mark private
+
+  flex f, trim-int(a)
+  flex g, trim-int(b)
+
+  case or(is-equal(f.length, 0), is-equal(g.length, 0))
+    back cad-big(0)
+
+  # the degrees of f and g
+  flex m, subtract(f.length, 1)
+  flex n, subtract(g.length, 1)
+
+  # two non-zero constants share no root
+  case and(is-equal(m, 0), is-equal(n, 0))
+    back cad-big(1)
+
+  flex size, add(m, n)
+  flex matrix, make list
+
+  # n rows of f's coefficients (highest power first), each
+  # shifted right by one
+  flex r, 0
+
+  walk case, is-below(r, n)
+    matrix.push(shifted-row(f, size, r))
+
+    save r, add(r, 1)
+
+  # m rows of g's coefficients (highest power first), each
+  # shifted right by one
+  save r, 0
+
+  walk case, is-below(r, m)
+    matrix.push(shifted-row(g, size, r))
+
+    save r, add(r, 1)
+
+  back bareiss-determinant(matrix)
+
+# one Sylvester row: the polynomial's coefficients, highest
+# power first, starting at column `shift`
+task shifted-row
+  take p, like list, like big-integer
+  take size, like number
+  take shift, like number
+  like list, like big-integer
+  mark private
+
+  flex row, zeros(size)
+  flex degree, subtract(p.length, 1)
+  flex i, 0
+
+  walk case, is-maximum(i, degree)
+    flex at, add(shift, i)
+    save row.{at}, get(p, subtract(degree, i))
+    save i, add(i, 1)
+
+  back row
+
+# the derivative with respect to y of a fibre polynomial (index
+# = power of y)
+task derivative-y
+  take fibre, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex out, make list
+  flex j, 1
+
+  walk case, is-below(j, fibre.length)
+    out.push(big-multiply(cad-big(j), get(fibre, j)))
+
+    save j, add(j, 1)
+
+  back trim-int(out)
+
+# ----- the y-discriminant as an x-polynomial, by evaluation and interpolation -----
+# an exact rational of the interpolation, in lowest terms with a
+# positive denominator
+form cad-ratio
+  link n, like big-integer
+  link d, like big-integer
+
+task make-ratio
+  take numerator, like big-integer
+  take denominator, like big-integer
+  like cad-ratio
+  mark private
+
+  flex n, numerator
+  flex d, denominator
+
+  case is-below(cad-sign(d), 0)
+    save n, n.negate()
+    save d, d.negate()
+
+  flex g, cad-gcd(n, d)
+
+  case cad-is-zero(g)
+    save g, cad-big(1)
+
+  back
+    make cad-ratio
+      bind n, n.divide(g)
+      bind d, d.divide(g)
+
+task ratio-add
+  take a, like cad-ratio
+  take b, like cad-ratio
+  like cad-ratio
+  mark private
+
+  back
+    make-ratio big-add(big-multiply(a.n, b.d), big-multiply(b.n, a.d))
+      big-multiply(a.d, b.d)
+
+task ratio-multiply
+  take a, like cad-ratio
+  take b, like cad-ratio
+  like cad-ratio
+  mark private
+
+  back make-ratio(big-multiply(a.n, b.n), big-multiply(a.d, b.d))
+
+task ratio-zero
+  like cad-ratio
+  mark private
+
+  back make-ratio(cad-big(0), cad-big(1))
+
+# a sample of the discriminant: an integer x and the resultant
+# there
+form sample-point
+  link x, like big-integer
+  link y, like big-integer
+
+# Lagrange interpolation of the integer polynomial through the
+# points `(x_i, y_i)`: the unique polynomial of degree < count
+# that hits every sample. Returned with integer coefficients
+# scaled to clear denominators (its real roots, all the
+# projection needs, are unchanged by a non-zero scale).
+task interpolate
+  take points, like list, like sample-point
+  like list, like big-integer
+  mark private
+
+  # the polynomial as exact rationals: result = sum_i y_i *
+  # prod_{j != i} (x - x_j) / (x_i - x_j)
+  flex acc, make list
+  flex i, 0
+
+  walk case, is-below(i, points.length)
+    flex xi, get(points, i).x
+    flex yi, get(points, i).y
+
+    # the polynomial 1
+    flex basis, make list
+
+    basis.push(make-ratio(cad-big(1), cad-big(1)))
+
+    flex denominator, cad-big(1)
+    flex j, 0
+
+    walk case, is-below(j, points.length)
+      case is-unequal(j, i)
+        flex xj, get(points, j).x
+
+        # multiply basis by (x - xj)
+        flex next, make list
+        flex k, 0
+
+        walk case, is-maximum(k, basis.length)
+          next.push(ratio-zero())
+
+          save k, add(k, 1)
+
+        save k, 0
+
+        walk case, is-below(k, basis.length)
+          save next.{k}
+            ratio-add get(next, k)
+              ratio-multiply(get(basis, k), make-ratio(xj.negate(), cad-big(1)))
+          flex up, add(k, 1)
+          save next.{up}, ratio-add(get(next, up), get(basis, k))
+          save k, add(k, 1)
+
+        save basis, next
+        save denominator, big-multiply(denominator, big-subtract(xi, xj))
+
+      save j, add(j, 1)
+
+    # add the basis, scaled by y_i / denominator
+    flex scale, make-ratio(yi, denominator)
+    flex k, 0
+
+    walk case, is-below(k, basis.length)
+      flex term, ratio-multiply(get(basis, k), scale)
+
+      fork
+        case is-below(k, acc.length)
+          save acc.{k}, ratio-add(get(acc, k), term)
+        miss
+          acc.push(ratio-add(ratio-zero(), term))
+
+      save k, add(k, 1)
+
+    save i, add(i, 1)
+
+  # clear denominators: multiply by the lcm of all denominators
+  flex lcm, cad-big(1)
+
+  walk acc
+    take c
+
+    case not(cad-is-zero(c.n))
+      save lcm, big-multiply(lcm.divide(cad-gcd(lcm, c.d)), c.d)
+
+  flex out, make list
+
+  walk acc
+    take c
+    flex scaled, big-multiply(c.n, lcm)
+
+    out.push(scaled.divide(c.d))
+
+  back trim-int(out)
+
+# the y-discriminant of `p` as an x-polynomial: res_y(p, dp/dy)
+# sampled at enough integer x where the y-degree is full, then
+# interpolated. Its real roots are the x where the fibre's real
+# y-roots collide.
+task discriminant-x
+  take p, like list, like list, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex dy, y-degree(p)
+
+  # a fibre of y-degree < 2 has no discriminant structure (no
+  # two roots to collide)
+  case is-below(dy, 2)
+    back make list
+
+  flex dx, subtract(p.length, 1)
+
+  # a_dy(x); the y-degree is full exactly where this is non-zero
+  flex lead-y, y-coefficient(p, dy)
+
+  # an upper bound on the x-degree of the resultant
+  flex bound, add(multiply(subtract(multiply(2, dy), 1), dx), 2)
+  flex points, make list
+  flex step, 0
+
+  walk case, is-maximum(points.length, bound)
+    flex k, cad-big(step)
+    save step, add(step, 1)
+
+    # skip the finitely many x where the y-degree drops
+    # (leadY(k) == 0); there the resultant value would not lie
+    # on the generic resultant polynomial, and those x are
+    # already caught by the leadY factor of the projection.
+    flex lead, cad-big(0)
+    flex i, subtract(lead-y.length, 1)
+
+    walk case, is-minimum(i, 0)
+      save lead, big-add(big-multiply(lead, k), get(lead-y, i))
+      save i, subtract(i, 1)
+
+    case cad-is-zero(lead)
+      turn next
+
+    flex fibre, fibre-at-integer(p, k)
+    flex point
+      make sample-point
+        bind x, k
+        bind y, resultant(fibre, derivative-y(fibre))
+
+    points.push(point)
+
+    # safety: enough generic points were sampled (at most dx
+    # roots of lead-y can be skipped)
+    case is-above(subtract(step, 1), add(bound, add(dx, 8)))
+      halt
+
+  back interpolate(points)
+
+# the PROJECTION polynomial on the x-axis: the product of the
+# y-discriminant of the square-free part of `p` and every
+# (non-zero) y-coefficient polynomial a_j(x). Square-free
+# reduction removes repeated y-factors (such as y^2 * Q(x, y))
+# that would otherwise make disc_y(p) vanish identically and
+# drop critical x-values. Fails closed (none) if a discriminant
+# still vanishes identically after square-free reduction.
+task projection-x
+  take p, like list, like list, like big-integer
+  like maybe, like list, like big-integer
+  mark private
+
+  flex projection, make list
+  projection.push(cad-big(1))
+
+  flex dy, y-degree(p)
+  flex j, 0
+
+  walk case, is-maximum(j, dy)
+    flex aj, y-coefficient(p, j)
+
+    case is-above(aj.length, 0)
+      save projection, multiply-int(projection, aj)
+
+    save j, add(j, 1)
+
+  flex sq, make list
+
+  sift square-free-y(p)
+    case some
+      take reduced
+      save sq, reduced
+    case none
+      back make none
+
+  flex sq-dy, y-degree(sq)
+  flex sj, 0
+
+  walk case, is-maximum(sj, sq-dy)
+    flex bj, y-coefficient(sq, sj)
+
+    case is-above(bj.length, 0)
+      save projection, multiply-int(projection, bj)
+
+    save sj, add(sj, 1)
+
+  case is-minimum(sq-dy, 2)
+    flex disc, discriminant-x(sq)
+
+    case is-equal(disc.length, 0)
+      back make none
+
+    save projection, multiply-int(projection, disc)
+
+  flex clean, square-free-int(projection)
+  back make some, clean
+
+task whole-ratio
+  take value, like big-integer
+  like exact-ratio
+  mark private
+
+  back
+    make exact-ratio
+      bind n, value
+      bind d, cad-big(1)
+
+# ===== ZERO-TRUST BIVARIATE CAD CERTIFICATE BUILDER (VERIFIED BY `certificate.term`) =====
+task bivar-to-monomials
+  take cols, like list, like list, like big-integer
+  like list, like ring-monomial
+  mark private
+
+  flex out, make list
+  flex j, 0
+
+  walk case, is-below(j, cols.length)
+    flex col, get(cols, j)
+    flex i, 0
+
+    walk case, is-below(i, col.length)
+      flex c, get(col, i)
+
+      case not(cad-is-zero(c))
+        flex factors, make list
+
+        case is-above(i, 0)
+          flex fx
+            make mono-factor
+              bind name, 'x'
+              bind power, i
+
+          factors.push(fx)
+
+        case is-above(j, 0)
+          flex fy
+            make mono-factor
+              bind name, 'y'
+              bind power, j
+
+          factors.push(fy)
+
+        flex m
+          make ring-monomial
+            bind factors, factors
+            bind coeff, c
+
+        out.push(m)
+
+      save i, add(i, 1)
+
+    save j, add(j, 1)
+
+  back out
+
+task cols-scale-x
+  take cols, like list, like list, like big-integer
+  take factor, like list, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex out, make list
+  walk cols
+    take col
+    out.push(multiply-int(col, factor))
+
+  back trim-cols(out)
+
+task cols-sub-shifted
+  take a, like list, like list, like big-integer
+  take b, like list, like list, like big-integer
+  take shift, like number
+  take factor, like list, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex n, a.length
+  flex b-end, add(b.length, shift)
+
+  case is-above(b-end, n)
+    save n, b-end
+
+  flex out, make list
+  flex j, 0
+
+  walk case, is-below(j, n)
+    flex ca, make list
+
+    case is-below(j, a.length)
+      save ca, get(a, j)
+
+    case
+      and
+        is-minimum(j, shift)
+        is-below(subtract(j, shift), b.length)
+
+      save ca, subtract-int(ca, multiply-int(factor, get(b, subtract(j, shift))))
+
+    out.push(ca)
+
+    save j, add(j, 1)
+
+  back trim-cols(out)
+
+task cols-mul
+  take a, like list, like list, like big-integer
+  take b, like list, like list, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex ta, trim-cols(a)
+  flex tb, trim-cols(b)
+
+  case
+    or
+      is-equal(ta.length, 0)
+      is-equal(tb.length, 0)
+
+    back make list
+
+  flex size, subtract(add(ta.length, tb.length), 1)
+  flex out, make list
+  flex k, 0
+
+  walk case, is-below(k, size)
+    out.push(make list)
+
+    save k, add(k, 1)
+
+  flex i, 0
+
+  walk case, is-below(i, ta.length)
+    flex j, 0
+
+    walk case, is-below(j, tb.length)
+      flex idx, add(i, j)
+      flex prod, multiply-int(get(ta, i), get(tb, j))
+      flex prev, get(out, idx)
+      save out.{idx}, subtract-int(prev, scale-int(prod, cad-big(-1)))
+      save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  back trim-cols(out)
+
+task cols-int-content
+  take cols, like list, like list, like big-integer
+  like big-integer
+  mark private
+
+  flex g, cad-big(0)
+
+  walk cols
+    take col
+
+    walk col
+      take c
+      save g, cad-gcd(g, c)
+
+  case cad-is-zero(g)
+    back cad-big(1)
+
+  back g
+
+task cols-div-int
+  take cols, like list, like list, like big-integer
+  take d, like big-integer
+  like list, like list, like big-integer
+  mark private
+
+  flex out, make list
+
+  walk cols
+    take col
+    flex nc, make list
+    walk col
+      take c
+      nc.push(big-divide(c, d))
+
+    out.push(trim-int(nc))
+
+  back trim-cols(out)
+
+# Extended pseudo-Euclidean algorithm in Z[x][y]: finds exact
+# A(x, y), B(x, y), R(x) with `A * f + B * g == R(x)` and
+# `R(x) != 0` independent of `y`.
+form bezout-cols-out
+  link a, like list, like list, like big-integer
+  link b, like list, like list, like big-integer
+  link r, like list, like big-integer
+
+task bezout-cols
+  take f, like list, like list, like big-integer
+  take g, like list, like list, like big-integer
+  like maybe, like bezout-cols-out
+  mark private
+
+  flex one-x, make list
+  one-x.push(cad-big(1))
+
+  flex one-y, make list
+  one-y.push(one-x)
+
+  flex zero-y, make list
+  flex r0, trim-cols(f)
+  flex u0, one-y
+  flex v0, zero-y
+  flex r1, trim-cols(g)
+  flex u1, zero-y
+  flex v1, one-y
+
+  case
+    or
+      is-equal(r0.length, 0)
+      is-equal(r1.length, 0)
+
+    back make none
+
+  flex guard, 0
+
+  walk case
+    and
+      is-above(r1.length, 1)
+      is-below(guard, 200)
+
+    save guard, add(guard, 1)
+    flex rem, r0
+    flex uc, u0
+    flex vc, v0
+    flex db, subtract(r1.length, 1)
+    flex lead-b, get(r1, db)
+
+    walk case, is-minimum(rem.length, r1.length)
+      flex dr, subtract(rem.length, 1)
+      flex shift, subtract(dr, db)
+      flex lead-r, get(rem, dr)
+      flex cg, gcd-int(lead-r, lead-b)
+      flex mr, make list
+
+      sift exact-divide-int(lead-b, cg)
+        case some
+          take found
+          save mr, found
+        case none
+          back make none
+
+      flex mb, make list
+
+      sift exact-divide-int(lead-r, cg)
+        case some
+          take found
+          save mb, found
+        case none
+          back make none
+
+      save rem, cols-sub-shifted(cols-scale-x(rem, mr), r1, shift, mb)
+      save uc, cols-sub-shifted(cols-scale-x(uc, mr), u1, shift, mb)
+      save vc, cols-sub-shifted(cols-scale-x(vc, mr), v1, shift, mb)
+
+    case is-equal(rem.length, 0)
+      back make none
+
+    # divide out common positive integer content across (rem,
+    # uc, vc) to keep identity exact and compact
+    flex ic
+      cad-gcd cols-int-content(rem)
+        cad-gcd(cols-int-content(uc), cols-int-content(vc))
+
+    case is-above(big-compare(ic, cad-big(1)), 0)
+      save rem, cols-div-int(rem, ic)
+      save uc, cols-div-int(uc, ic)
+      save vc, cols-div-int(vc, ic)
+
+    save r0, r1
+    save u0, u1
+    save v0, v1
+    save r1, rem
+    save u1, uc
+    save v1, vc
+
+  case is-unequal(r1.length, 1)
+    back make none
+
+  flex res-x, trim-int(get(r1, 0))
+
+  case is-equal(res-x.length, 0)
+    back make none
+
+  flex out
+    make bezout-cols-out
+      bind a, u1
+      bind b, v1
+      bind r, res-x
+
+  back make some, out
+
+# Yun-style square-free decomposition in y: decomposes primitive
+# `prim(x, y)` into pairwise-coprime primitive square-free
+# `(factor, multiplicity)` pairs.
+form cols-factor-pair
+  link cols, like list, like list, like big-integer
+  link power, like number
+
+task square-free-decompose-cols
+  take prim, like list, like list, like big-integer
+  like maybe, like list, like cols-factor-pair
+  mark private
+
+  flex out, make list
+
+  case is-maximum(prim.length, 1)
+    back make some, out
+
+  case is-equal(prim.length, 2)
+    flex one-f
+      make cols-factor-pair
+        bind cols, prim
+        bind power, 1
+
+    out.push(one-f)
+    back make some, out
+
+  flex dp, derivative-cols(prim)
+  flex g, make list
+
+  sift gcd-cols(prim, dp)
+    case some
+      take found
+      save g, found
+    case none
+      back make none
+
+  case is-maximum(g.length, 1)
+    flex one-f
+      make cols-factor-pair
+        bind cols, prim
+        bind power, 1
+
+    out.push(one-f)
+    back make some, out
+
+  flex rad, make list
+
+  sift exact-divide-cols(prim, g)
+    case some
+      take found
+
+      sift primitive-y(found)
+        case some
+          take pfound
+          save rad, pfound
+        case none
+          back make none
+
+    case none
+      back make none
+
+  flex mult, 1
+
+  walk case, is-above(rad.length, 1)
+    flex next-rad, make list
+
+    sift gcd-cols(g, rad)
+      case some
+        take found
+        save next-rad, found
+      case none
+        back make none
+
+    flex pure, make list
+
+    sift exact-divide-cols(rad, next-rad)
+      case some
+        take found
+
+        sift primitive-y(found)
+          case some
+            take pfound
+            save pure, pfound
+          case none
+            back make none
+
+      case none
+        back make none
+
+    case is-above(pure.length, 1)
+      flex entry
+        make cols-factor-pair
+          bind cols, pure
+          bind power, mult
+
+      out.push(entry)
+
+    sift exact-divide-cols(g, next-rad)
+      case some
+        take next-g
+
+        sift primitive-y(next-g)
+          case some
+            take png
+            save g, png
+          case none
+            back make none
+
+      case none
+        back make none
+
+    save rad, next-rad
+    save mult, add(mult, 1)
+
+  back make some, out
+
+# Exact univariate cover witness: proves
+# `scale * target == prod (g_i)^{e_i}` where each `g_i` divides
+# square-free `proj` (`s_i * proj == g_i * q_i`).
+task build-uni-cover
+  take target, like list, like big-integer
+  take proj, like list, like big-integer
+  like maybe, like cad-uni-cover-witness
+  mark private
+
+  flex t, trim-int(target)
+  flex pr, trim-int(proj)
+
+  case
+    or
+      is-equal(t.length, 0)
+      is-equal(pr.length, 0)
+
+    back make none
+
+  case is-equal(t.length, 1)
+    flex empty-items, make list
+    flex wit
+      make cad-uni-cover-witness
+        bind scale, cad-big(1)
+        bind items, empty-items
+
+    back make some, wit
+
+  flex rem, t
+  flex items, make list
+  flex prod, make list
+
+  prod.push(cad-big(1))
+
+  flex guard, 0
+
+  walk case
+    and
+      is-above(rem.length, 1)
+      is-below(guard, 128)
+
+    save guard, add(guard, 1)
+    flex g, gcd-int(rem, pr)
+
+    case is-maximum(g.length, 1)
+      back make none
+
+    # verify g divides pr cleanly (over Q[x], clear scale)
+    flex q-pr, make list
+    flex scale-pr, cad-big(1)
+
+    sift exact-divide-int(pr, g)
+      case some
+        take found
+        save q-pr, found
+
+      case none
+        # scale pr by lead(g)^{deg(pr)-deg(g)+1} so
+        # pseudo-division is exact
+        flex lead-g, get(g, subtract(g.length, 1))
+        flex mult-s
+          cad-power(cad-absolute(lead-g), add(subtract(pr.length, g.length), 1))
+
+        sift exact-divide-int(scale-int(pr, mult-s), g)
+          case some
+            take found
+            save q-pr, found
+            save scale-pr, mult-s
+          case none
+            back make none
+
+    flex power, 0
+
+    walk case, is-minimum(rem.length, g.length)
+      sift exact-divide-int(rem, g)
+        case some
+          take next-rem
+          save rem, next-rem
+          save power, add(power, 1)
+
+        case none
+          flex lead-g, get(g, subtract(g.length, 1))
+          flex mult-s
+            cad-power(cad-absolute(lead-g), add(subtract(rem.length, g.length), 1))
+
+          sift exact-divide-int(scale-int(rem, mult-s), g)
+            case some
+              take next-rem
+              save rem, next-rem
+              save power, add(power, 1)
+            case none
+              halt
+
+    case is-equal(power, 0)
+      back make none
+
+    flex dw
+      make cad-div-witness
+        bind scale, scale-pr
+        bind divisor, g
+        bind quotient, q-pr
+    flex item
+      make cad-uni-cover-item
+        bind div-witness, dw
+        bind power, power
+
+    items.push(item)
+
+    flex e, 0
+
+    walk case, is-below(e, power)
+      save prod, multiply-int(prod, g)
+      save e, add(e, 1)
+
+  case is-unequal(rem.length, 1)
+    back make none
+
+  # prod and t have identical degree and are proportional: find
+  # exact scale with scale * t == prod (if t has extra integer
+  # content that does not divide prod, scale the first divisor's
+  # quotient? No: remember prod = prod g_i^{e_i} is primitive,
+  # while t = c_t * prim(t) => scale = lead(prod) / lead(t)
+  # might be fractional if c_t > 1! Fix: divide target's content
+  # out? Wait: verify-cad-uni-cover checks scale * target ==
+  # prod! So if prod is primitive and target = c_t * prim(t),
+  # then prod * c_t == target * c_p! Multiplying the LAST item's
+  # divisor? NO, divisor divides proj so scaling divisor by c_t
+  # still divides c_t * proj! Even simpler: scale the first
+  # item's divisor by c_t and its dw/scale by c_t so dw/scale *
+  # proj == (c_t*g) * q_pr! Wait: if power > 1, scaling divisor
+  # by c_t scales prod by c_t^{power}! Then scale = c_t^{power -
+  # 1} * lead(prod) / lead(prim(t)) is ALWAYS an EXACT INTEGER!)
+  flex lead-t, get(t, subtract(t.length, 1))
+  flex lead-p, get(prod, subtract(prod.length, 1))
+  flex gg, cad-gcd(lead-t, lead-p)
+  flex need-on-prod, big-divide(cad-absolute(lead-t), gg)
+  flex scale-val, big-divide(lead-p, gg)
+
+  case is-below(cad-sign(lead-t), 0)
+    save scale-val, big-negate(scale-val)
+
+  case is-above(big-compare(need-on-prod, cad-big(1)), 0)
+    flex first-item, get(items, 0)
+    flex fdw, first-item.div-witness
+    flex new-dw
+      make cad-div-witness
+        bind scale, big-multiply(fdw.scale, need-on-prod)
+        bind divisor, scale-int(fdw.divisor, need-on-prod)
+        bind quotient, fdw.quotient
+    flex new-first
+      make cad-uni-cover-item
+        bind div-witness, new-dw
+        bind power, first-item.power
+    save items.0, new-first
+
+    # multiplying first divisor by need-on-prod multiplies
+    # prod by need-on-prod^{first-item/power}
+    flex extra, cad-power(need-on-prod, subtract(first-item.power, 1))
+    save scale-val, big-multiply(scale-val, extra)
+
+  flex wit
+    make cad-uni-cover-witness
+      bind scale, scale-val
+      bind items, items
+
+  back make some, wit
+
+# exact integer fibre polynomial F_s(y) = den^{dx} * p(num/den,
+# y) matching `certificate.term`
+task fibre-big-at-rational
+  take p, like list, like list, like big-integer
+  take n, like big-integer
+  take d, like big-integer
+  like list, like big-integer
+  mark private
+
+  flex dy, y-degree(p)
+  flex dx, subtract(p.length, 1)
+
+  case is-below(dx, 0)
+    back make list
+
+  flex out, make list
+  flex j, 0
+
+  walk case, is-maximum(j, dy)
+    flex acc, cad-big(0)
+    flex i, 0
+
+    walk case, is-maximum(i, dx)
+      flex c, entry(p, i, j)
+
+      case not(cad-is-zero(c))
+        save acc
+          big-add acc
+            big-multiply(big-multiply(c, cad-power(n, i)), cad-power(d, subtract(dx, i)))
+
+      save i, add(i, 1)
+
+    out.push(acc)
+
+    save j, add(j, 1)
+
+  back trim-int(out)
+
+# Build a complete, independent, zero-trust 2D CAD certificate
+# for `p(x, y) >= 0` within an explicit deterministic
+# `sample-work` budget.
+task bivariate-certificate-within
+  take p, like list, like list, like big-integer
+  take work, like sample-work
+  like maybe, like cad-certificate
+
+  flex cols, to-y-cols(p)
+  flex poly-monos, bivar-to-monomials(cols)
+  flex empty-cover
+    make cad-uni-cover-witness
+      bind scale, cad-big(1)
+      bind items, make list
+  flex one-x, make list
+
+  one-x.push(cad-big(1))
+
+  flex dy, y-degree(p)
+  flex dx, subtract(p.length, 1)
+
+  # degenerate zero, constant, or univariate polynomials
+  case
+    or
+      is-equal(cols.length, 0)
+      or(is-maximum(dx, 0), is-maximum(dy, 0))
+
+    flex dummy-cells, make list
+
+    sift sturm-cell-certificate-of(one-x, work)
+      case none
+        back make none
+
+      case some
+        take triv-cells
+
+        case is-equal(cols.length, 0)
+          flex zcert
+            make cad-certificate
+              bind x-name, 'x'
+              bind y-name, 'y'
+              bind poly, poly-monos
+              bind univariate-sign, make none
+              bind factor-scale, cad-big(1)
+              bind content, one-x
+              bind factors, make list
+              bind content-cover, empty-cover
+              bind lead-covers, make list
+              bind disc-bezouts, make list
+              bind disc-covers, make list
+              bind pair-bezouts, make list
+              bind pair-covers, make list
+              bind base-cells, triv-cells
+              bind fibers, make list
+
+          back make some, zcert
+
+        flex uni, y-coefficient(p, 0)
+
+        case is-maximum(dx, 0)
+          save uni, fibre-at-integer(p, cad-big(0))
+
+        sift big-non-negative-certificate(uni, work)
+          case none
+            back make none
+
+          case some
+            take usc
+            flex ucert
+              make cad-certificate
+                bind x-name, 'x'
+                bind y-name, 'y'
+                bind poly, poly-monos
+                bind univariate-sign, make some, usc
+                bind factor-scale, cad-big(1)
+                bind content, one-x
+                bind factors, make list
+                bind content-cover, empty-cover
+                bind lead-covers, make list
+                bind disc-bezouts, make list
+                bind disc-covers, make list
+                bind pair-bezouts, make list
+                bind pair-covers, make list
+                bind base-cells, triv-cells
+                bind fibers, make list
+
+            back make some, ucert
+
+  # general 2D polynomial: factor into content(x) * prod f_j(x,
+  # y)^{e_j}
+  flex cont, content-y(cols)
+  flex prim, make list
+
+  sift primitive-y(cols)
+    case some
+      take found
+      save prim, found
+    case none
+      back make none
+
+  flex fpairs, make list
+
+  sift square-free-decompose-cols(prim)
+    case some
+      take found
+      save fpairs, found
+    case none
+      back make none
+
+  case is-equal(fpairs.length, 0)
+    back make none
+
+  # verify exact proportionality between `cols` and
+  # `cont * prod f_j^{e_j}` to compute exact `factor-scale > 0`
+  flex prod-cols, make list
+  prod-cols.push(cont)
+
+  walk fpairs
+    take fp
+    flex e, 0
+
+    walk case, is-below(e, fp.power)
+      save prod-cols, cols-mul(prod-cols, fp.cols)
+      save e, add(e, 1)
+
+  case is-unequal(prod-cols.length, cols.length)
+    back make none
+
+  flex top-orig, get(cols, subtract(cols.length, 1))
+  flex top-prod, get(prod-cols, subtract(prod-cols.length, 1))
+
+  case
+    or
+      is-equal(top-orig.length, 0)
+      is-unequal(top-orig.length, top-prod.length)
+
+    back make none
+
+  flex lt-orig, get(top-orig, subtract(top-orig.length, 1))
+  flex lt-prod, get(top-prod, subtract(top-prod.length, 1))
+  flex gg, cad-gcd(lt-orig, lt-prod)
+  flex scale-orig, big-divide(cad-absolute(lt-prod), gg)
+  flex scale-cont, big-divide(cad-absolute(lt-orig), gg)
+
+  # align signs so scale-orig > 0 and scale-orig * p == (signed
+  # scale-cont * cont) * prod f_j^{e_j}
+  flex same-sign, is-equal(cad-sign(lt-orig), cad-sign(lt-prod))
+
+  case not(same-sign)
+    save scale-cont, big-negate(scale-cont)
+
+  save cont, scale-int(cont, scale-cont)
+
+  # compute discriminant Bézout witnesses and pairwise Bézout
+  # witnesses
+  flex proj-prod, cont
+  flex lead-list, make list
+  flex disc-bezouts, make list
+  flex disc-res-list, make list
+  flex pair-bezouts, make list
+  flex pair-res-list, make list
+  flex m, fpairs.length
+  flex j, 0
+
+  walk case, is-below(j, m)
+    flex fj, get(fpairs, j).cols
+    flex lead-j, get(fj, subtract(fj.length, 1))
+
+    lead-list.push(lead-j)
+
+    save proj-prod, multiply-int(proj-prod, lead-j)
+    flex dfj, derivative-cols(fj)
+
+    sift bezout-cols(fj, dfj)
+      case none
+        back make none
+
+      case some
+        take bres
+        flex rx-cols, make list
+
+        rx-cols.push(bres.r)
+
+        flex bw
+          make cad-bezout-witness
+            bind cofactor-a, bivar-to-monomials(bres.a)
+            bind cofactor-b, bivar-to-monomials(bres.b)
+            bind resultant, bivar-to-monomials(rx-cols)
+
+        disc-bezouts.push(bw)
+        disc-res-list.push(bres.r)
+
+        save proj-prod, multiply-int(proj-prod, bres.r)
+
+    save j, add(j, 1)
+
+  flex i, 0
+
+  walk case, is-below(i, m)
+    flex k, add(i, 1)
+
+    walk case, is-below(k, m)
+      flex fi, get(fpairs, i).cols
+      flex fk, get(fpairs, k).cols
+
+      sift bezout-cols(fi, fk)
+        case none
+          back make none
+
+        case some
+          take bres
+          flex rx-cols, make list
+
+          rx-cols.push(bres.r)
+
+          flex bw
+            make cad-bezout-witness
+              bind cofactor-a, bivar-to-monomials(bres.a)
+              bind cofactor-b, bivar-to-monomials(bres.b)
+              bind resultant, bivar-to-monomials(rx-cols)
+
+          pair-bezouts.push(bw)
+          pair-res-list.push(bres.r)
+
+          save proj-prod, multiply-int(proj-prod, bres.r)
+
+      save k, add(k, 1)
+
+    save i, add(i, 1)
+
+  flex proj, square-free-int(proj-prod)
+
+  case is-equal(proj.length, 0)
+    back make none
+
+  sift build-uni-cover(cont, proj)
+    case none
+      back make none
+
+    case some
+      take content-cover
+      flex lead-covers, make list
+
+      walk lead-list
+        take lv
+
+        sift build-uni-cover(lv, proj)
+          case none
+            back make none
+          case some
+            take lc
+            lead-covers.push(lc)
+
+      flex disc-covers, make list
+
+      walk disc-res-list
+        take dr
+
+        sift build-uni-cover(dr, proj)
+          case none
+            back make none
+          case some
+            take dc
+            disc-covers.push(dc)
+
+      flex pair-covers, make list
+
+      walk pair-res-list
+        take pr-item
+
+        sift build-uni-cover(pr-item, proj)
+          case none
+            back make none
+          case some
+            take pc
+            pair-covers.push(pc)
+
+      sift sturm-cell-certificate-of(proj, work)
+        case none
+          back make none
+
+        case some
+          take base-cells
+          flex fibers, make list
+          flex si, 0
+
+          walk case, is-below(si, base-cells.sample-nums.length)
+            flex sn, get(base-cells.sample-nums, si)
+            flex sd, get(base-cells.sample-dens, si)
+            flex fpoly, fibre-big-at-rational(p, sn, sd)
+
+            sift big-non-negative-certificate(fpoly, work)
+              case none
+                back make none
+
+              case some
+                take scert
+                flex fib
+                  make cad-bivariate-fiber
+                    bind sample-num, sn
+                    bind sample-den, sd
+                    bind sign-cert, scert
+
+                fibers.push(fib)
+
+            save si, add(si, 1)
+
+          flex factor-list, make list
+
+          walk fpairs
+            take fp
+            flex cfp
+              make cad-factor-power
+                bind poly, bivar-to-monomials(fp.cols)
+                bind power, fp.power
+
+            factor-list.push(cfp)
+
+          flex cert
+            make cad-certificate
+              bind x-name, 'x'
+              bind y-name, 'y'
+              bind poly, poly-monos
+              bind univariate-sign, make none
+              bind factor-scale, scale-orig
+              bind content, cont
+              bind factors, factor-list
+              bind content-cover, content-cover
+              bind lead-covers, lead-covers
+              bind disc-bezouts, disc-bezouts
+              bind disc-covers, disc-covers
+              bind pair-bezouts, pair-bezouts
+              bind pair-covers, pair-covers
+              bind base-cells, base-cells
+              bind fibers, fibers
+
+          back make some, cert
+
+# Build a complete, independent, zero-trust 2D CAD certificate
+# for `p(x, y) >= 0`.
+task bivariate-certificate
+  take p, like list, like list, like big-integer
+  like maybe, like cad-certificate
+
+  back bivariate-certificate-within(p, default-work())
+
+# is `p(x, y) >= 0` for ALL real x and y? Certified via
+# `certificate.term`'s independent bivariate CAD certificate
+# verifier.
+task bivariate-non-negative
+  take p, like list, like list, like big-integer
+  like boolean
+
+  sift bivariate-certificate(p)
+    case none
+      back false
+    case some
+      take cert
+      back verify-cad-certificate(cert)
+
+# ===== STRUCTURAL BOUNDS AND 3-VALUED PROOF VERDICTS =====
+# Explicit structural caps enforced BEFORE running bivariate CAD
+# projection.
+form cad-bounds
+  link maximum-variables, like number
+  link maximum-degree, like number
+  link maximum-steps, like number
+
+# Default structural bounds for exact bivariate CAD: at most 2
+# variables, total degree at most 8, and a deterministic work
+# budget of 200,000 units.
+task default-cad-bounds
+  like cad-bounds
+
+  back
+    make cad-bounds
+      bind maximum-variables, 2
+      bind maximum-degree, 8
+      bind maximum-steps, 200000
+
+# Maximum total degree `i + j` across all non-zero terms
+# `p[i][j] x^i y^j`.
+task bivariate-total-degree
+  take polynomial, like list, like list, like big-integer
+  like number
+
+  flex highest, 0
+  flex row-index, 0
+  flex row-count, polynomial.length
+
+  walk case, is-below(row-index, row-count)
+    flex row, get(polynomial, row-index)
+    flex column-index, 0
+    flex column-count, row.length
+
+    walk case, is-below(column-index, column-count)
+      case not(cad-is-zero(get(row, column-index)))
+        flex degree, add(row-index, column-index)
+
+        case is-above(degree, highest)
+          save highest, degree
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back highest
+
+# Count of active variables in `{x, y}` appearing with positive
+# degree.
+task bivariate-active-variable-count
+  take polynomial, like list, like list, like big-integer
+  like number
+
+  flex has-x, false
+  flex has-y, false
+  flex row-index, 0
+  flex row-count, polynomial.length
+
+  walk case, is-below(row-index, row-count)
+    flex row, get(polynomial, row-index)
+    flex column-index, 0
+    flex column-count, row.length
+
+    walk case, is-below(column-index, column-count)
+      case not(cad-is-zero(get(row, column-index)))
+        case is-above(row-index, 0)
+          save has-x, true
+
+        case is-above(column-index, 0)
+          save has-y, true
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  flex count, 0
+
+  case has-x
+    save count, add(count, 1)
+
+  case has-y
+    save count, add(count, 1)
+
+  back count
+
+task format-bivariate-rational
+  take numerator, like big-integer
+  take denominator, like big-integer
+  like text
+  mark private
+
+  case is-equal(big-compare(denominator, cad-big(1)), 0)
+    back numerator.text()
+
+  back '{numerator.text()}/{denominator.text()}'
+
+task evaluate-bivariate-rational
+  take polynomial, like list, like list, like big-integer
+  take x-point, like exact-ratio
+  take y-point, like exact-ratio
+  like cad-ratio
+  mark private
+
+  flex total, ratio-zero()
+  flex row-index, 0
+  flex row-count, polynomial.length
+
+  walk case, is-below(row-index, row-count)
+    flex row, get(polynomial, row-index)
+    flex x-power
+      make-ratio(cad-power(x-point.n, row-index), cad-power(x-point.d, row-index))
+    flex column-index, 0
+    flex column-count, row.length
+
+    walk case, is-below(column-index, column-count)
+      flex coefficient, get(row, column-index)
+
+      case not(cad-is-zero(coefficient))
+        flex y-power
+          make-ratio cad-power(y-point.n, column-index)
+            cad-power(y-point.d, column-index)
+        flex term
+          ratio-multiply make-ratio(coefficient, cad-big(1))
+            ratio-multiply(x-power, y-power)
+        save total, ratio-add(total, term)
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back total
+
+task format-bivariate-witness
+  take x-point, like exact-ratio
+  take y-point, like exact-ratio
+  take value, like cad-ratio
+  like text
+  mark private
+
+  flex x-text, format-bivariate-rational(x-point.n, x-point.d)
+  flex y-text, format-bivariate-rational(y-point.n, y-point.d)
+  flex value-text, format-bivariate-rational(value.n, value.d)
+
+  back 'x = {x-text}, y = {y-text} (p = {value-text})'
+
+task bivariate-certificate-digest
+  take polynomial, like list, like list, like big-integer
+  take fiber-count, like number
+  like text
+  mark private
+
+  flex pieces, make list
+
+  pieces.push('cad-bivariate:{fiber-count}')
+
+  flex row-index, 0
+  flex row-count, polynomial.length
+
+  walk case, is-below(row-index, row-count)
+    flex row, get(polynomial, row-index)
+    flex column-index, 0
+    flex column-count, row.length
+
+    walk case, is-below(column-index, column-count)
+      flex coefficient, get(row, column-index)
+
+      case not(cad-is-zero(coefficient))
+        pieces.push('{row-index},{column-index}={coefficient.text()}')
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back hash-key(join(pieces, '|'))
+
+task cad-spent-steps
+  take work, like sample-work
+  take limit, like number
+  like number
+  mark private
+
+  flex rounded, to-number(round(work.spent))
+
+  case is-below(rounded, limit)
+    back limit
+
+  back rounded
+
+task find-bivariate-counterexample
+  take polynomial, like list, like list, like big-integer
+  take work, like sample-work
+  like maybe, like text
+  mark private
+
+  flex zero-coordinate, whole-ratio(cad-big(0))
+  flex origin-value
+    evaluate-bivariate-rational(polynomial, zero-coordinate, zero-coordinate)
+
+  case is-below(cad-sign(origin-value.n), 0)
+    flex witness
+      format-bivariate-witness(zero-coordinate, zero-coordinate, origin-value)
+
+    back make some, witness
+
+  flex dy, y-degree(polynomial)
+  flex dx, subtract(polynomial.length, 1)
+
+  case is-maximum(dy, 0)
+    flex univariate-x, y-coefficient(polynomial, 0)
+
+    walk cell-samples-within(univariate-x, work)
+      take x-sample
+      flex evaluated
+        evaluate-bivariate-rational(polynomial, x-sample, zero-coordinate)
+
+      case is-below(cad-sign(evaluated.n), 0)
+        flex witness, format-bivariate-witness(x-sample, zero-coordinate, evaluated)
+        back make some, witness
+
+    back make none
+
+  case is-maximum(dx, 0)
+    flex univariate-y, fibre-at-integer(polynomial, cad-big(0))
+
+    walk cell-samples-within(univariate-y, work)
+      take y-sample
+      flex evaluated
+        evaluate-bivariate-rational(polynomial, zero-coordinate, y-sample)
+
+      case is-below(cad-sign(evaluated.n), 0)
+        flex witness, format-bivariate-witness(zero-coordinate, y-sample, evaluated)
+        back make some, witness
+
+    back make none
+
+  sift projection-x(polynomial)
+    case some
+      take projected
+      flex x-samples, cell-samples-within(projected, work)
+
+      walk x-samples
+        take x-sample
+
+        case out-of-work(work)
+          back make none
+
+        flex fiber, fibre-big-at-rational(polynomial, x-sample.n, x-sample.d)
+        flex y-samples, cell-samples-within(fiber, work)
+
+        walk y-samples
+          take y-sample
+          flex evaluated, evaluate-bivariate-rational(polynomial, x-sample, y-sample)
+          case is-below(cad-sign(evaluated.n), 0)
+            flex witness, format-bivariate-witness(x-sample, y-sample, evaluated)
+            back make some, witness
+
+    case none
+      save work, work
+
+  flex candidates, make list
+
+  candidates.push(0)
+  candidates.push(1)
+  candidates.push(-1)
+  candidates.push(2)
+  candidates.push(-2)
+
+  walk candidates
+    take first
+
+    walk candidates
+      take second
+      flex x-sample, whole-ratio(cad-big(first))
+      flex y-sample, whole-ratio(cad-big(second))
+      flex evaluated, evaluate-bivariate-rational(polynomial, x-sample, y-sample)
+
+      case is-below(cad-sign(evaluated.n), 0)
+        flex witness, format-bivariate-witness(x-sample, y-sample, evaluated)
+        back make some, witness
+
+  back make none
+
+# Decide `polynomial(x, y) >= 0` everywhere with explicit
+# structural bounds and a 3-valued verdict (`proved`, `refuted`,
+# or `undecided`).
+task cad-verdict-with-bounds
+  take polynomial, like list, like list, like big-integer
+  take bounds, like cad-bounds
+  like proof-verdict
+
+  flex active-variables, bivariate-active-variable-count(polynomial)
+
+  case is-above(active-variables, bounds.maximum-variables)
+    back
+      make-undecided-verdict
+        make refusal-kind.variable-count
+          bind actual, active-variables
+          bind limit, bounds.maximum-variables
+
+  flex total-degree, bivariate-total-degree(polynomial)
+
+  case is-above(total-degree, bounds.maximum-degree)
+    back
+      make-undecided-verdict
+        make refusal-kind.degree-bound
+          bind actual, total-degree
+          bind limit, bounds.maximum-degree
+  case is-maximum(bounds.maximum-steps, 0)
+    back
+      make-undecided-verdict
+        make refusal-kind.step-budget
+          bind steps, 0
+          bind limit, bounds.maximum-steps
+
+  flex work, sample-work-of(to-decimal(bounds.maximum-steps))
+  flex certified, bivariate-certificate-within(polynomial, work)
+
+  sift certified
+    case some
+      take certificate
+
+      case out-of-work(work)
+        back
+          make-undecided-verdict
+            make refusal-kind.step-budget
+              bind steps, cad-spent-steps(work, bounds.maximum-steps)
+              bind limit, bounds.maximum-steps
+
+      case
+        and
+          verify-cad-certificate(certificate)
+          verify-bivariate-cad-via-tcb(certificate)
+
+        flex digest
+          bivariate-certificate-digest(polynomial, certificate.fibers.length)
+
+        back
+          make-proved-verdict
+            bind summary
+              'Verified bivariate polynomial of total degree {total-degree} non-negative everywhere by exact CAD certificate.'
+            bind engine, 'cad-bivariate'
+            bind certificate-digest, digest
+
+    case none
+      save work, work
+
+  case out-of-work(work)
+    back
+      make-undecided-verdict
+        make refusal-kind.step-budget
+          bind steps, cad-spent-steps(work, bounds.maximum-steps)
+          bind limit, bounds.maximum-steps
+
+  sift find-bivariate-counterexample(polynomial, work)
+    case some
+      take witness
+      back
+        make-refuted-verdict
+          bind witness, witness
+          bind engine, 'cad-bivariate'
+
+    case none
+      save work, work
+
+  case out-of-work(work)
+    back
+      make-undecided-verdict
+        make refusal-kind.step-budget
+          bind steps, cad-spent-steps(work, bounds.maximum-steps)
+          bind limit, bounds.maximum-steps
+
+  back
+    make-undecided-verdict
+      make refusal-kind.growth-class
+        bind actual, 'degenerate-projection'
+        bind limit, 'square-free-bivariate-cad'
+
+# Decide `polynomial(x, y) >= 0` everywhere under
+# `default-cad-bounds()`.
+task cad-verdict
+  take polynomial, like list, like list, like big-integer
+  like proof-verdict
+
+  back cad-verdict-with-bounds(polynomial, default-cad-bounds())
+
+task cad-monomials-to-tcb-terms
+  take monomials, like list, like ring-monomial
+  like list, like ring-term
+  mark private
+
+  flex terms, make list
+
+  walk monomials
+    take item
+    flex factors, make list
+
+    walk item.factors
+      take factor
+      factors.push
+        make ring-factor
+          bind variable, factor.name
+          bind power, factor.power
+
+    terms.push
+      make ring-term
+        bind coefficient, item.coeff
+        bind factors, factors
+
+  back terms
+
+# Convert a bivariate `cad-certificate` into an isolated
+# tiny-TCB `cad-sample-replay`.
+task cad-certificate-to-tcb-sample
+  take certificate, like cad-certificate
+  like cad-sample-replay
+
+  flex fibers, make list
+
+  walk certificate.fibers
+    take fiber
+    flex bindings, make list
+
+    bindings.push
+      make cad-rational-binding
+        bind variable, certificate.x-name
+        bind numerator, fiber.sample-num
+        bind denominator, fiber.sample-den
+    fibers.push
+      make cad-fiber-witness
+        bind bindings, bindings
+        bind fiber-variable, certificate.y-name
+        bind fiber-sign, sturm-sign-to-tcb(fiber.sign-cert)
+
+  firm base-decomposition
+    make some, bind value, sturm-cell-to-tcb(certificate.base-cells)
+
+  back
+    make cad-sample-replay
+      bind polynomial, cad-monomials-to-tcb-terms(certificate.poly)
+      bind strict, false
+      bind bezout-witnesses, make list
+      bind base-decomposition, base-decomposition
+      bind fibers, fibers
+
+task verify-bivariate-cad-via-tcb
+  take certificate, like cad-certificate
+  like boolean
+  mark private
+
+  sift certificate.univariate-sign
+    case some
+      take sign-certificate
+      back verify-sturm-sign-exact(sturm-sign-to-tcb(sign-certificate))
+    case none
+      back verify-cad-sample-exact(cad-certificate-to-tcb-sample(certificate))

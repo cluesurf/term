@@ -1,0 +1,223 @@
+# End-to-end tests for `term fix`, `term status`, whole-workspace deck
+# discovery, SHA-256 health caching, and `--agent` JSON reporting.
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists
+  find read, name read-file-text
+  find write-path
+
+load @fate/base/file/directory
+  find make, name make-directory
+
+load @fate/base/json
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find get-field
+  find is-array
+  find is-object
+  find parse
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join
+
+load @fate/base/text
+  find contains
+
+load @fate/base/uuid
+  find version4
+
+load @fate/command/work/tool/fix-command
+  find execute-fix
+  find fix-ask
+
+load @fate/command/work/tool/status-command
+  find discover-workspace-decks
+  find execute-status
+  find status-ask
+
+task read-command-fixture, mark private
+  take file-name, like text
+  like text
+
+  firm primary, join('test/command/fixture', file-name)
+
+  case exists(primary)
+    back read-file-text(primary)
+
+  back read-file-text(join('command/fixture', file-name))
+
+task make-temp-workspace
+  take prefix, like text
+  like text
+
+  firm temporary-root, known-directory('temp')
+  firm workspace-root, join(temporary-root, '{prefix}-{version4()}')
+
+  make-directory(workspace-root)
+  make-directory(join(workspace-root, 'deck'))
+  make-directory(join(workspace-root, 'deck/alpha'))
+  make-directory(join(workspace-root, 'deck/alpha/code'))
+  make-directory(join(workspace-root, 'deck/platform'))
+  make-directory(join(workspace-root, 'deck/platform/code'))
+
+  write-path(join(workspace-root, 'deck.term'), read-command-fixture('workspace-deck.term'))
+  write-path(join(workspace-root, 'deck/alpha/deck.term'), read-command-fixture('alpha-deck.term'))
+  write-path(join(workspace-root, 'deck/platform/deck.term'), read-command-fixture('platform-deck.term'))
+  write-path(join(workspace-root, 'deck/alpha/code/clean.term'), read-command-fixture('clean-alpha.term'))
+  write-path(join(workspace-root, 'deck/platform/code/legacy.term'), read-command-fixture('legacy-platform.term'))
+
+  back workspace-root
+
+test 'fix-command dry-run reports repairs without modifying files on disk'
+  firm workspace-root, make-temp-workspace('term-fix-dry')
+  firm target-file, join(workspace-root, 'deck/platform/code/legacy.term')
+  firm original-content, read-file-text(target-file)
+
+  firm outcome
+    execute-fix
+      make fix-ask
+        bind root, workspace-root
+        bind path, make none
+        bind dry-run, true
+        bind include-all, false
+        bind agent, false
+
+  want outcome.ok
+  want outcome.dry-run
+  want is-equal(outcome.files-scanned, 2)
+  want is-equal(outcome.files-repaired, 1)
+  want is-above(outcome.total-repairs, 0)
+  want contains(outcome.output, 'v fix Dry run: would repair 1 file')
+  want is-equal(read-file-text(target-file), original-content)
+
+test 'fix-command repairs bad nesting and legacy syntax atomically and becomes idempotent'
+  firm workspace-root, make-temp-workspace('term-fix-apply')
+  firm target-file, join(workspace-root, 'deck/platform/code/legacy.term')
+
+  firm first-outcome
+    execute-fix
+      make fix-ask
+        bind root, workspace-root
+        bind path, make none
+        bind dry-run, false
+        bind include-all, false
+        bind agent, false
+
+  want first-outcome.ok
+  want not(first-outcome.dry-run)
+  want is-equal(first-outcome.files-scanned, 2)
+  want is-equal(first-outcome.files-repaired, 1)
+  want is-above(first-outcome.total-repairs, 0)
+  want contains(first-outcome.output, 'v fix Repaired 1 file')
+
+  firm repaired-content, read-file-text(target-file)
+
+  want not(contains(repaired-content, 'fork test'))
+  want not(contains(repaired-content, 'take label, like text, fall'))
+  want contains(repaired-content, 'fall \'hello\'')
+  want contains(repaired-content, 'case is-equal(label, \'\')')
+
+  firm second-outcome
+    execute-fix
+      make fix-ask
+        bind root, workspace-root
+        bind path, make none
+        bind dry-run, false
+        bind include-all, false
+        bind agent, true
+
+  want second-outcome.ok
+  want is-equal(second-outcome.files-repaired, 0)
+
+  firm parsed-json, parse(second-outcome.output)
+
+  want is-object(parsed-json)
+  want is-equal(as-text(get-field(parsed-json, 'command')), 'fix')
+  want as-boolean(get-field(parsed-json, 'ok'))
+  want is-equal(as-number(get-field(parsed-json, 'files_repaired')), 0)
+
+test 'status-command discovers every workspace deck including deck/platform and hits SHA-256 cache on second run'
+  firm workspace-root, make-temp-workspace('term-status-cache')
+  firm discovered, discover-workspace-decks(workspace-root, make none)
+
+  want is-equal(discovered.length, 3)
+
+  flex found-alpha, false
+  flex found-platform, false
+
+  walk discovered
+    take entry
+
+    case is-equal(entry.name, '@test/alpha')
+      save found-alpha, true
+
+    case is-equal(entry.name, '@test/platform')
+      save found-platform, true
+
+  want found-alpha
+  want found-platform
+
+  # Repair the legacy file first so the workspace checks cleanly and
+  # exercises both clean check and cached second pass.
+  execute-fix
+    make fix-ask
+      bind root, workspace-root
+      bind path, make none
+      bind dry-run, false
+      bind include-all, false
+      bind agent, false
+
+  firm first-status
+    execute-status
+      make status-ask
+        bind root, workspace-root
+        bind path, make none
+        bind include-all, false
+        bind agent, false
+
+  want is-equal(first-status.files, 2)
+  want is-equal(first-status.cached-files, 0)
+  want is-equal(first-status.decks.length, 3)
+  want contains(first-status.output, '@test/platform')
+  want contains(first-status.output, '@test/alpha')
+
+  firm alpha-content, read-file-text(join(workspace-root, 'deck/alpha/code/clean.term'))
+  firm alpha-hash, digest-sha256-text(alpha-content)
+  firm expected-cache-file
+    join(workspace-root, '.base/@fate/code/cache/health/{alpha-hash}.json')
+
+  want exists(expected-cache-file)
+
+  firm second-status
+    execute-status
+      make status-ask
+        bind root, workspace-root
+        bind path, make none
+        bind include-all, false
+        bind agent, true
+
+  want is-equal(second-status.files, 2)
+  want is-equal(second-status.cached-files, 2)
+
+  firm parsed-status, parse(second-status.output)
+
+  want is-object(parsed-status)
+  want is-equal(as-text(get-field(parsed-status, 'command')), 'status')
+  want is-equal(as-number(get-field(parsed-status, 'files')), 2)
+  want is-equal(as-number(get-field(parsed-status, 'cached_files')), 2)
+  want is-array(get-field(parsed-status, 'decks'))
+  want is-equal(array-size(get-field(parsed-status, 'decks')), 3)

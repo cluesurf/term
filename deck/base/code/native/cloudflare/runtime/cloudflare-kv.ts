@@ -1,5 +1,5 @@
 // Cloudflare Workers KV Namespace runtime shim (`KVNamespace`).
-// Reached only through `@term/base/native/cloudflare/kv`.
+// Reached only through `@fate/base/native/cloudflare/kv`.
 const cloudflareKv = {
   getText: async (dock: unknown, key: string): Promise<unknown> => {
     const namespace = dock as {

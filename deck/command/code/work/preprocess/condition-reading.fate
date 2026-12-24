@@ -1,0 +1,958 @@
+# A `want`'s condition read by the compiler's own parser, so a
+# failing `want` can say what it compared.
+#
+# A CONDITION THAT IS ONE COMPARISON OF TWO VALUES
+# (`is-equal double(0), 1`, any of the comparisons) gives the
+# comparison and each value's own source text. The pieces are
+# cut at the comparison's top-level commas (inline) or are its
+# two lines (stacked), and each is read again by the parser as
+# `save x, <piece>` and must give back exactly the node the
+# comparison holds. Where the comma rule nests a value
+# differently from the cut, or a value spans lines, the check
+# fails and the `want` keeps the plain marker, so the rewrite
+# can never change what is compared.
+#
+# A CONDITION THAT IS AN `and` OF PARTS gives each part's own
+# rows, in order, so a failing `want` is checked part by part
+# and names the part that did not hold. Written inline
+# (`and(x, y)` or `and x, y`) or stacked (`and` or `call and`,
+# each part on the lines one level under it).
+#
+# Ported from deck/command/code/test-preprocess.ts: comparison,
+# conjuncts, topLevelPieces, inlineArguments, saveOf, readsAs and
+# shapeOf. The parse is read as the typed `tolerant-parse`
+# parser/tree.term declares, its nodes by their cases, and the
+# tokens as parser/token.term's `token-result`, so the file reads
+# the same on every backend (where each read was a node-only bind
+# of the original's own expression). A token's column counts
+# UTF-16 units (token.term), so a cut at a column counts a code
+# point past U+FFFF as two, as the original's `slice` did. An
+# indent is JavaScript's `trimStart` whitespace, which
+# @fate/package's registry naming writes out (`is-host-space`),
+# U+FEFF included.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find trim
+  find substring
+  find starts-with
+  find ends-with
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/parser/tree
+  find parse-tolerant
+  find render-head
+  find node
+  find tolerant-parse
+
+load @fate/compiler/parser/token
+  find tokenize
+  find token-source
+  find token
+  find token-kind
+
+load @fate/package/registry/naming
+  find is-host-space
+
+# a line of a condition, with the source line (counted from
+# zero) it was written on
+form source-row
+  link text, like text
+  link from, like number
+
+# what the parser and the tokenizer are handed
+form parse-ask
+  link file, like text
+  link text, like text
+
+# a condition read: its first word, the word it calls, the
+# values under it, its rows at their own indent and the source
+# they join to. `found` is false when it is no one group
+form condition-cut
+  link found, like boolean
+  link first, like text
+  link word, like text
+  link values, like list, like node
+  link flat, like list, like source-row
+  link source, like text
+
+# a comparison of two values: its head (`is-equal` or
+# `call is-equal`) and each value's rows
+form compared-values
+  link found, like boolean
+  link head, like text
+  link left, like list, like source-row
+  link right, like list, like source-row
+
+# the parts of an `and`, each its rows
+form and-parts
+  link found, like boolean
+  link parts, like list, like list, like source-row
+
+# ---- the text, counted as the original counted it ----
+# how many spaces (any space `trimStart` takes) a line is
+# indented by. Every such space is one UTF-16 unit
+task indent-units, mark private
+  take line, like text
+  like number
+
+  flex count, 0
+
+  walk to-runes(line)
+    take code, like number
+
+    case not(is-host-space(code))
+      back count
+
+    save count, add(count, 1)
+
+  back count
+
+# the UTF-16 units a code point takes: two past U+FFFF
+task unit-width, mark private
+  take code, like number
+  like number
+
+  case is-above(code, 65535)
+    back 2
+
+  back 1
+
+# the text's length in UTF-16 units: `text.length`
+task unit-length, mark private
+  take text, like text
+  like number
+
+  flex total, 0
+
+  walk to-runes(text)
+    take code, like number
+    save total, add(total, unit-width(code))
+
+  back total
+
+# the text from UTF-16 unit `start` up to `stop`:
+# `text.slice(start, stop)`, the empty text when `stop` is not
+# past `start`. Each cut falls between code points (a token's
+# column or an indent of spaces)
+task units-between, mark private
+  take text, like text
+  take start, like number
+  take stop, like number
+  like text
+
+  firm runes, to-runes(text)
+
+  flex count, runes.length
+  flex from, count
+  flex to, count
+  flex units, 0
+  flex at, 0
+
+  walk case, is-below(at, count)
+    case
+      and
+        is-equal(from, count)
+        is-minimum(units, start)
+
+      save from, at
+
+    case
+      and
+        is-equal(to, count)
+        is-minimum(units, stop)
+
+      save to, at
+
+    save units, add(units, unit-width(get(runes, at)))
+    save at, add(at, 1)
+
+  case not(is-below(from, to))
+    back ''
+
+  back substring(text, from, to)
+
+# the text from UTF-16 unit `start` to its end:
+# `text.slice(start)`
+task units-from, mark private
+  take text, like text
+  take start, like number
+  like text
+
+  back units-between(text, start, unit-length(text))
+
+# a line end to a regular expression's `.`: line feed, carriage
+# return, U+2028 and U+2029
+task is-line-end, mark private
+  take code, like number
+  like boolean
+
+  case or(is-equal(code, 10), is-equal(code, 13))
+    back true
+
+  back or(is-equal(code, 8232), is-equal(code, 8233))
+
+# a code point `\w` or `-` takes: an ASCII letter, a digit, `_`
+# or `-`
+task is-word-code, mark private
+  take code, like number
+  like boolean
+
+  case and(is-minimum(code, 97), is-maximum(code, 122))
+    back true
+  case and(is-minimum(code, 65), is-maximum(code, 90))
+    back true
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back true
+
+  back or(is-equal(code, 95), is-equal(code, 45))
+
+# the text between the open parenthesis at code point `open` and
+# the `)` that ends the text, none when the text does not end in
+# one or holds a line end past `open`: `(.*)\)$` read from
+# `open`
+task inside-from, mark private
+  take source, like text
+  take open, like number
+  like maybe, like text
+
+  firm runes, to-runes(source)
+  flex count, runes.length
+
+  case
+    or
+      is-below(count, add(open, 2))
+      not(ends-with(source, ')'))
+
+    back make none
+
+  flex at, add(open, 1)
+
+  walk case, is-below(at, subtract(count, 1))
+    case is-line-end(get(runes, at))
+      back make none
+
+    save at, add(at, 1)
+
+  firm inside, substring(source, add(open, 1), subtract(count, 1))
+  back make some, inside
+
+# `is-equal(a, b)`: the text inside a call's own parentheses,
+# none when it is not one: `/^[\w-]+\((.*)\)$/`
+task inside-call, mark private
+  take source, like text
+  like maybe, like text
+
+  firm runes, to-runes(source)
+
+  flex count, runes.length
+  flex at, 0
+
+  walk case
+    and
+      is-below(at, count)
+      is-word-code(get(runes, at))
+
+    save at, add(at, 1)
+
+  case or(is-equal(at, 0), not(is-below(at, count)))
+    back make none
+  case not(is-equal(get(runes, at), 40))
+    back make none
+
+  back inside-from(source, at)
+
+# `and(a, b)`: the text inside its parentheses, none when it is
+# not one: `/^and\((.*)\)$/`
+task inside-and, mark private
+  take source, like text
+  like maybe, like text
+
+  case not(starts-with(source, 'and('))
+    back make none
+
+  back inside-from(source, 3)
+
+# ---- the parse, read by its cases ----
+# a node's kind, as the parser tags it
+task kind-of, mark private
+  take one, like node
+  like text
+
+  sift one
+    case group
+      back 'group'
+    case name
+      back 'name'
+    case text
+      back 'text'
+    case interpolation
+      back 'interpolation'
+    case chunk
+      back 'chunk'
+    case integer
+      back 'integer'
+    case decimal
+      back 'decimal'
+    miss back 'radix'
+
+# a group's nodes, the empty list for any other node
+task nodes-of, mark private
+  take one, like node
+  like list, like node
+
+  sift one
+    case group
+      back nodes
+    miss firm nothing, 0
+
+  back make list
+
+# the nodes at the top of a parse
+task top-nodes, mark private
+  take parsed, like tolerant-parse
+  like list, like node
+
+  sift parsed.tree
+    case root
+      back nodes
+
+# the nodes from `start` on: `nodes.slice(start)`
+task nodes-from, mark private
+  take nodes, like list, like node
+  take start, like number
+  like list, like node
+
+  flex rest, make list
+  flex at, start
+
+  walk case, is-below(at, nodes.length)
+    rest.push get(nodes, at)
+
+    save at, add(at, 1)
+
+  back rest
+
+# the first group among a parse tree's nodes, none for none:
+# `groupsOf(nodes)[0]` of parser/narrow.ts, written here when took
+# its dock away
+task first-group, mark private
+  take nodes, like list, like node
+  like maybe, like node
+
+  walk nodes
+    take one, like node
+
+    case is-equal(kind-of(one), 'group')
+      back make some, one
+
+  back make none
+
+# whether the node at `at` is one of the kind given, false past
+# the end
+task is-kind-at, mark private
+  take nodes, like list, like node
+  take at, like number
+  take kind, like text
+  like boolean
+
+  case not(is-below(at, nodes.length))
+    back false
+
+  back is-equal(kind-of(get(nodes, at)), kind)
+
+# ---- reading ----
+# the comparisons whose two values a failing `want` reports
+task is-comparison-word
+  take word, like text
+  like boolean
+
+  walk comparison-words()
+    take one, like text
+
+    case is-equal(one, word)
+      back true
+
+  back false
+
+task comparison-words
+  like list, like text
+
+  flex words, make list
+
+  words.push('is-equal')
+  words.push('is-same')
+  words.push('is-unequal')
+  words.push('is-different')
+  words.push('is-above')
+  words.push('is-below')
+  words.push('is-minimum')
+  words.push('is-maximum')
+
+  back words
+
+task no-condition
+  like condition-cut
+
+  back
+    make condition-cut
+      bind found, false
+      bind first, ''
+      bind word, ''
+      bind values, make list
+      bind flat, make list
+      bind source, ''
+
+# A condition's rows read as one group: the rows at their own
+# indent, so the condition is a top-level group, then its first
+# word, and under `call` the word it calls. The original's
+# undefined word is the empty text here: neither is a comparison
+# nor `and`.
+task read-condition
+  take rows, like list, like source-row
+  like condition-cut
+
+  case is-equal(rows.length, 0)
+    back no-condition()
+
+  flex base, indent-units(rows.0.text)
+
+  walk rows
+    take row, like source-row
+    firm indent, indent-units(row.text)
+    case is-below(indent, base)
+      save base, indent
+
+  flex flat, make list
+  flex texts, make list
+
+  walk rows
+    take row, like source-row
+    firm text, units-from(row.text, base)
+
+    flat.push
+      make source-row
+        bind text, text
+        bind from, row.from
+    texts.push(text)
+
+  firm source, join(texts, '\n')
+  firm parsed
+    parse-tolerant
+      make token-source
+        bind file, 'want.term'
+        bind text, source
+
+  case is-above(parsed.diagnostics.length, 0)
+    back no-condition()
+
+  firm top, top-nodes(parsed)
+
+  case not(is-equal(top.length, 1))
+    back no-condition()
+
+  sift first-group(top)
+    case some
+      take group
+      back group-condition(group, flat, source)
+    case none
+      back no-condition()
+
+# the cut of the one group a condition is
+task group-condition, mark private
+  take group, like node
+  take flat, like list, like source-row
+  take source, like text
+  like condition-cut
+
+  firm nodes, nodes-of(group)
+  flex first, ''
+
+  case is-kind-at(nodes, 0, 'name')
+    save first, render-head(get(nodes, 0))
+
+  flex word, first
+  flex skip, 1
+
+  case is-equal(first, 'call')
+    save skip, 2
+    save word, ''
+
+    case is-kind-at(nodes, 1, 'group')
+      firm inside, nodes-of(get(nodes, 1))
+
+      case is-equal(inside.length, 1)
+        case is-kind-at(inside, 0, 'name')
+          save word, render-head(get(inside, 0))
+
+  back
+    make condition-cut
+      bind found, true
+      bind first, first
+      bind word, word
+      bind values, nodes-from(nodes, skip)
+      bind flat, flat
+      bind source, source
+
+# The pieces of a condition after its word: cut at the top-level
+# commas of its one line (inside its own parentheses when
+# `wrapped` is some, else after the word), or one per line one
+# level in, a deeper line joining the piece before it. `found`
+# is false when a stacked line sits shallower.
+task condition-pieces
+  take cut, like condition-cut
+  take wrapped, like maybe, like text
+  like and-parts
+
+  flex pieces, make list
+
+  case is-equal(cut.flat.length, 1)
+    firm one, cut.flat.0
+    flex texts, make list
+
+    sift wrapped
+      case some
+        take inner
+        save texts, top-level-pieces(inner)
+      case none
+        save texts, inline-arguments(cut.source)
+
+    walk texts
+      take text, like text
+      flex piece, make list
+
+      piece.push
+        make source-row
+          bind text, text
+          bind from, one.from
+      pieces.push(piece)
+
+    back
+      make and-parts
+        bind found, true
+        bind parts, pieces
+
+  flex at, 1
+
+  walk case, is-below(at, cut.flat.length)
+    firm row, cut.flat.{at}
+    firm indent, indent-units(row.text)
+    firm moved
+      make source-row
+        bind text, units-from(row.text, 2)
+        bind from, row.from
+
+    fork
+      case is-equal(indent, 2)
+        flex piece, make list
+
+        piece.push(moved)
+        pieces.push(piece)
+      miss
+        fork
+          case
+            and
+              is-above(indent, 2)
+              is-above(pieces.length, 0)
+
+            firm last, pieces.{subtract(pieces.length, 1)}
+
+            last.push(moved)
+          miss
+            back
+              make and-parts
+                bind found, false
+                bind parts, make list
+
+    save at, add(at, 1)
+
+  back
+    make and-parts
+      bind found, true
+      bind parts, pieces
+
+# does every piece read back as the value at its place
+task pieces-read-as
+  take pieces, like list, like list, like source-row
+  take stacked, like boolean
+  take values, like list, like node
+  like boolean
+
+  flex at, 0
+
+  walk pieces
+    take piece, like list, like source-row
+
+    case not(is-below(at, values.length))
+      back false
+    case not(reads-as(piece, stacked, get(values, at)))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+# A condition that is ONE comparison of two values: the
+# comparison and each value's own source text, or not found
+task comparison
+  take rows, like list, like source-row
+  like compared-values
+
+  firm none
+    make compared-values
+      bind found, false
+      bind head, ''
+      bind left, make list
+      bind right, make list
+  firm cut, read-condition(rows)
+
+  case not(cut.found)
+    back none
+  case not(is-comparison-word(cut.word))
+    back none
+  case not(is-equal(cut.values.length, 2))
+    back none
+
+  firm wrapped, inside-call(cut.source)
+  firm read, condition-pieces(cut, wrapped)
+
+  case not(read.found)
+    back none
+
+  firm pieces, read.parts
+
+  case not(is-equal(pieces.length, 2))
+    back none
+  case not(pieces-read-as(pieces, is-above(cut.flat.length, 1), cut.values))
+    back none
+
+  flex head, cut.word
+
+  case is-equal(cut.first, 'call')
+    save head, 'call {cut.word}'
+
+  back
+    make compared-values
+      bind found, true
+      bind head, head
+      bind left, pieces.0
+      bind right, pieces.1
+
+# A condition that is an `and` of two parts or more: each part's
+# own rows, in order, or not found
+task conjuncts
+  take rows, like list, like source-row
+  like and-parts
+
+  firm none
+    make and-parts
+      bind found, false
+      bind parts, make list
+  firm cut, read-condition(rows)
+
+  case not(cut.found)
+    back none
+  case not(is-equal(cut.word, 'and'))
+    back none
+
+  flex count, cut.values.length
+
+  case is-below(count, 2)
+    back none
+
+  firm wrapped, inside-and(cut.source)
+  firm read, condition-pieces(cut, wrapped)
+
+  case not(read.found)
+    back none
+
+  firm pieces, read.parts
+
+  case not(is-equal(pieces.length, count))
+    back none
+  case not(pieces-read-as(pieces, is-above(cut.flat.length, 1), cut.values))
+    back none
+
+  back
+    make and-parts
+      bind found, true
+      bind parts, pieces
+
+# a token that opens or closes a depth: a parenthesis, a text or
+# a brace
+task is-opening-token
+  take kind, like token-kind
+  like boolean
+
+  sift kind
+    case open-paren
+      back true
+    case open-angle
+      back true
+    case open-brace
+      back true
+    miss back false
+
+task is-closing-token
+  take kind, like token-kind
+  like boolean
+
+  sift kind
+    case close-paren
+      back true
+    case close-angle
+      back true
+    case close-brace
+      back true
+    miss back false
+
+task is-comma-token, mark private
+  take kind, like token-kind
+  like boolean
+
+  sift kind
+    case comma
+      back true
+    miss back false
+
+task is-space-token, mark private
+  take kind, like token-kind
+  like boolean
+
+  sift kind
+    case space
+      back true
+    miss back false
+
+# the text between each begin and its end, trimmed, the empty
+# ones left out: from `start` to the first cut, from each cut
+# past its comma to the next, and from the last to the end
+task pieces-between
+  take text, like text
+  take start, like number
+  take cuts, like list, like number
+  like list, like text
+
+  flex pieces, make list
+  flex begin, start
+
+  walk cuts
+    take cut, like number
+    firm piece, trim(units-between(text, begin, cut))
+    case not(is-absent(piece))
+      pieces.push(piece)
+
+    save begin, add(cut, 1)
+
+  firm piece, trim(units-from(text, begin))
+
+  case not(is-absent(piece))
+    pieces.push(piece)
+
+  back pieces
+
+# a text cut at its top-level commas: outside parentheses, text
+# and braces
+task top-level-pieces
+  take text, like text
+  like list, like text
+
+  firm read
+    tokenize
+      make token-source
+        bind file, 'want.term'
+        bind text, text
+
+  case is-above(read.diagnostics.length, 0)
+    back make list
+
+  flex cuts, make list
+  flex depth, 0
+
+  walk read.tokens.list
+    take one, like token
+    firm kind, one.kind
+    fork
+      case is-opening-token(kind)
+        save depth, add(depth, 1)
+      miss
+        fork
+          case is-closing-token(kind)
+            save depth, subtract(depth, 1)
+          miss
+            case and(is-comma-token(kind), is-equal(depth, 0))
+              cuts.push(one.span.start.column)
+
+  back pieces-between(text, 0, cuts)
+
+# the text after the first word of a one-line call, cut at its
+# top-level commas: outside parentheses, text and braces. Each
+# piece is the line between two cuts, as written, so an escape
+# inside a text survives
+task inline-arguments
+  take line, like text
+  like list, like text
+
+  firm read
+    tokenize
+      make token-source
+        bind file, 'want.term'
+        bind text, line
+
+  case is-above(read.diagnostics.length, 0)
+    back make list
+
+  flex cuts, make list
+  flex start, 0
+  flex past, false
+  flex depth, 0
+
+  walk read.tokens.list
+    take one, like token
+    firm kind, one.kind
+    fork
+      case not(past)
+        # the comparison's own word and the space after it
+        save past, is-space-token(kind)
+
+        case past
+          save start, one.span.end.column
+      miss
+        fork
+          case is-opening-token(kind)
+            save depth, add(depth, 1)
+          miss
+            case is-closing-token(kind)
+              save depth, subtract(depth, 1)
+
+        case and(is-comma-token(kind), is-equal(depth, 0))
+          cuts.push(one.span.start.column)
+
+  case not(past)
+    back make list
+
+  back pieces-between(line, start, cuts)
+
+# `save <name>` of a value: on its line when it was written
+# inline, else the value's own lines under it, each the text the
+# person wrote at another indent, so a diagnostic on one is
+# placed back on its line and column. The `save` line itself is
+# placed on the `want`
+#
+# Stacked when the value has more than one row, or its row is
+# not the `want`'s own line
+task save-of
+  take name, like text
+  take value, like list, like source-row
+  take want, like number
+  like list, like source-row
+
+  firm stacked
+    or
+      is-above(value.length, 1)
+      not(is-equal(value.0.from, want))
+
+  case stacked
+    back stacked-save-rows(name, value, want)
+
+  flex rows, make list
+
+  rows.push
+    make source-row
+      bind text, '  firm {name}, {value.0.text}'
+      bind from, want
+
+  back rows
+
+# the stacked `firm`: its line placed on the `want`, each value
+# row on its own
+task stacked-save-rows
+  take name, like text
+  take value, like list, like source-row
+  take want, like number
+  like list, like source-row
+
+  flex rows, make list
+
+  rows.push
+    make source-row
+      bind text, '  firm {name}'
+      bind from, want
+
+  walk value
+    take row, like source-row
+    rows.push
+      make source-row
+        bind text, '    {row.text}'
+        bind from, row.from
+
+  back rows
+
+# does `firm x` of a piece hold, beside `x`, exactly the node
+# `want`
+task reads-as
+  take piece, like list, like source-row
+  take stacked, like boolean
+  take want, like node
+  like boolean
+
+  flex written, make list
+
+  fork
+    case stacked
+      written.push('firm x')
+
+      walk piece
+        take row, like source-row
+        written.push('  {row.text}')
+    miss
+      written.push('firm x, {piece.0.text}')
+
+  firm parsed
+    parse-tolerant
+      make token-source
+        bind file, 'want.term'
+        bind text, join(written, '\n')
+
+  case is-above(parsed.diagnostics.length, 0)
+    back false
+
+  sift first-group(top-nodes(parsed))
+    case some
+      take group
+      firm saved, nodes-from(nodes-of(group), 2)
+
+      case not(is-equal(saved.length, 1))
+        back false
+
+      back is-equal(shape-of(get(saved, 0)), shape-of(want))
+
+    case none
+      back false
+
+# a node's structure, for comparing two parses: kinds and words,
+# spans and comments aside
+task shape-of
+  take one, like node
+  like text
+
+  sift one
+    case group
+      flex shapes, make list
+      walk nodes
+        take child, like node
+        shapes.push(shape-of(child))
+
+      back '({join(shapes, ' ')})'
+
+    miss firm nothing, 0
+
+  back '{kind-of(one)}:{render-head(one)}'

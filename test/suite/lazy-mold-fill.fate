@@ -1,0 +1,281 @@
+# Regression suite for Wave 5A lazy mold bind pins and `fill '...'` uninterpolated templates:
+#
+# - `mold` `bind <pin>, <expr>` puts the mold's own `link` fields in scope
+# - Compile-time verification catches unknown `{field}` references in `mold` pins
+# - Constant pins remain compile-time constants while link-referencing pins emit lazy getters
+#   across TypeScript/JS, Rust, Swift, and Kotlin
+# - `fill '...'` preserves literal `{segment}` text verbatim without escaping and does not break
+#   `fill <data>, like <form>`
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/check/extend
+  find extend-forms
+  find extend-result
+  find deck-name
+
+load @fate/compiler/compile/typescript/program
+  find emit-type-script
+  find new-raise-memo
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+
+load @fate/compiler/compile/kotlin/program
+  find emit-kotlin
+
+# ---- helpers ----
+task mill-fixture
+  take file-path, like text
+  take source-text, like text
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  case not(parsed.ok)
+    halt 'parse failed for {file-path}'
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, file-path, no-role, true)
+
+  case not(built.ok)
+    case is-above(built.diagnostics.length, 0)
+      halt 'mill failed for {file-path}: {get(built.diagnostics, 0).message}'
+    halt 'mill failed for {file-path}'
+
+  back built.program
+
+task extend-fixture
+  take file-path, like text
+  take source-text, like text
+  like extend-result
+
+  firm program, mill-fixture(file-path, source-text)
+  firm deck-list, like list, like deck-name
+    make list
+
+  back extend-forms(program, file-path, deck-list)
+
+task never-fail
+  take reason, like text
+  like boolean
+
+  back false
+
+task compile-ts-fixture
+  take file-path, like text
+  take source-text, like text
+  like text
+
+  firm extended, extend-fixture(file-path, source-text)
+  case is-above(extended.diagnostics.length, 0)
+    halt 'extend failed for {file-path}: {get(extended.diagnostics, 0).message}'
+
+  firm no-context, like maybe, like list, like statement
+    make none
+
+  back
+    emit-type-script extended.program
+      no-context
+      make list
+      false
+      make list
+      true
+      'node'
+      false
+      true
+      make list
+      make list
+      new-raise-memo()
+      never-fail
+
+task compile-rust-fixture
+  take file-path, like text
+  take source-text, like text
+  like text
+
+  firm extended, extend-fixture(file-path, source-text)
+  case is-above(extended.diagnostics.length, 0)
+    halt 'extend failed for {file-path}: {get(extended.diagnostics, 0).message}'
+
+  back emit-rust(extended.program, make list, false, never-fail)
+
+task compile-swift-fixture
+  take file-path, like text
+  take source-text, like text
+  like text
+
+  firm extended, extend-fixture(file-path, source-text)
+  case is-above(extended.diagnostics.length, 0)
+    halt 'extend failed for {file-path}: {get(extended.diagnostics, 0).message}'
+
+  back emit-swift(extended.program, make list, false)
+
+task compile-kotlin-fixture
+  take file-path, like text
+  take source-text, like text
+  like text
+
+  firm extended, extend-fixture(file-path, source-text)
+  case is-above(extended.diagnostics.length, 0)
+    halt 'extend failed for {file-path}: {get(extended.diagnostics, 0).message}'
+
+  back emit-kotlin(extended.program, make list, false, never-fail)
+
+# ---- 1. Lazy mold bind pins across TS, Rust, Swift, and Kotlin ----
+task lazy-mold-source
+  like text
+
+  back
+    text
+      form base-report
+        link mark, like number
+        link note, like text
+
+      mold invalid-query, like base-report
+        link query, like text
+        link line, like number
+        bind mark, 400
+        bind note, 'Invalid query "\{query\}" at line \{line\}'
+
+      task build-report
+        like invalid-query
+        back
+          make invalid-query
+            bind query, 'SELECT *'
+            bind line, 12
+
+test '01 mold bind pins split constant pins from lazy getters across all 4 backends'
+  firm extended, extend-fixture('lazy-mold.term', lazy-mold-source())
+  want is-equal(extended.diagnostics.length, 0)
+
+  flex found-const-pin, false
+  flex found-lazy-pin, false
+
+  walk extended.program
+    take item
+    sift item
+      case record-type
+        take name, name form-name
+        take pins, name form-pins
+        take lazy-pins, name form-lazy-pins
+
+        case is-equal(form-name, 'invalid-query')
+          walk form-pins
+            take pin
+            case is-equal(pin.name, 'mark')
+              save found-const-pin, true
+          walk form-lazy-pins
+            take lazy-pin
+            case is-equal(lazy-pin.name, 'note')
+              save found-lazy-pin, true
+      miss flex idle, 0
+
+  want found-const-pin
+  want found-lazy-pin
+
+  firm ts-code, compile-ts-fixture('lazy-mold.term', lazy-mold-source())
+  firm rust-code, compile-rust-fixture('lazy-mold.term', lazy-mold-source())
+  firm swift-code, compile-swift-fixture('lazy-mold.term', lazy-mold-source())
+  firm kotlin-code, compile-kotlin-fixture('lazy-mold.term', lazy-mold-source())
+
+  want contains(ts-code, 'mark: 400')
+  want contains(ts-code, 'get note() \{ return `Invalid query "$\{this.query\}" at line $\{this.line\}` \}')
+
+  want contains(rust-code, 'pub fn note(&self) -> String')
+  want contains(rust-code, 'let slf = self;')
+
+  want contains(swift-code, 'var note: String \{')
+  want contains(swift-code, 'let slf = self;')
+  want contains(swift-code, 'InvalidQuery(mark: 400, query: "SELECT *", line: 12)')
+
+  want contains(kotlin-code, 'val note: String')
+  want contains(kotlin-code, 'get() =')
+  want contains(kotlin-code, 'val self = this')
+
+# ---- 2. Compile-time error for unknown field in mold pin ----
+test '02 unknown field interpolation in mold bind pin reports a compile-time diagnostic'
+  firm bad-source
+    text
+      form base-report
+        link note, like text
+
+      mold bad-query, like base-report
+        link query, like text
+        bind note, 'Invalid query "\{missing-field\}"'
+
+  firm extended, extend-fixture('bad-mold-pin.term', bad-source)
+  want is-above(extended.diagnostics.length, 0)
+  want contains(extended.diagnostics.get(0).message, 'missing-field')
+
+# ---- 3. fill uninterpolated template literals ----
+task fill-literal-source
+  like text
+
+  back
+    text
+      form route-spec
+        link path, like text
+
+      mold ruleset-route, like route-spec
+        bind path, fill '/\{account-or-zone\}/\{id\}/rulesets'
+
+      task get-template
+        like text
+        firm pattern, fill '/\{account-or-zone\}/\{id\}/rulesets'
+        back pattern
+
+test '03 fill uninterpolated template preserves literal braces and stays a constant mold pin'
+  firm extended, extend-fixture('fill-literal.term', fill-literal-source())
+  want is-equal(extended.diagnostics.length, 0)
+
+  flex route-lazy-count, -1
+  flex route-const-count, 0
+
+  walk extended.program
+    take item
+    sift item
+      case record-type
+        take name, name form-name
+        take pins, name form-pins
+        take lazy-pins, name form-lazy-pins
+
+        case is-equal(form-name, 'ruleset-route')
+          save route-lazy-count, form-lazy-pins.length
+          save route-const-count, form-pins.length
+      miss flex idle, 0
+
+  want is-equal(route-lazy-count, 0)
+  want is-equal(route-const-count, 1)
+
+  firm ts-code, compile-ts-fixture('fill-literal.term', fill-literal-source())
+  want contains(ts-code, '"/\{account-or-zone\}/\{id\}/rulesets"')

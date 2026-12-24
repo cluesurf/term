@@ -1,0 +1,948 @@
+# End-to-End Native Compiler Differential & Live Apple Silicon
+# Execution Test Suite for `@fate/machine`.
+#
+# Compiles real multi-function Term AST programs (`list<statement>`)
+# through the ENTIRE pure-Term pipeline (`lower-program` ->
+# `optimize-tir-module` -> `select-tir-module-to-lir` ->
+# `legalize-function` -> `lower-abi-prologue-epilogue` ->
+# Tier 0 LSRA / Tier 1 Coalescing -> `emit-aarch64` / `emit-x86-64`
+# -> `emit/macho` with SHA-256 `LC_CODE_SIGNATURE`, `emit/elf`,
+# `emit/pe` -> `dock-audit`) with ZERO `rustc`, ZERO `clang`,
+# ZERO `ld`, and ZERO `codesign`.
+#
+# Executes emitted Apple Silicon ARM64 Mach-O binaries LIVE on
+# macOS and differentially verifies every exit code against the
+# reference TIR interpreter (`eval-tir-module`), `/usr/bin/codesign
+# --verify --strict`, and `@fate/audit/dock-audit`.
+
+load @fate/audit/dock-audit
+  find audit-native-binary
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/file
+  find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find number-type
+  find statement
+  find statement-branch
+  find type
+
+load @fate/machine/tir/form
+  find tir-find-function
+  find tir-function-count-allocas
+  find tir-function-has-call
+  find tir-module
+
+load @fate/machine/tir/lower
+  find lower-program
+
+load @fate/machine/tir/pass
+  find optimize-tir-module-with-report
+
+load @fate/machine/tir/eval
+  find eval-tir-module
+  find tir-eval-result
+  find tir-runtime-value
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+load @fate/machine/emit/elf
+  find verify-elf-wx-invariants
+
+load @fate/machine/emit/pe
+  find verify-pe-headers
+
+load @fate/machine
+  find compile-statements-to-machine
+  find default-machine-compile-options
+  find machine-compile-options
+  find machine-compile-result
+
+# ---- AST builder helpers ----
+
+task make-span-1, mark private
+  like span
+
+  firm pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'e2e-native.term'
+      bind start, pos
+      bind end, pos
+
+task int-expr, mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, make-span-1()
+
+task var-expr, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, make-span-1()
+
+task bin-expr, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, make-span-1()
+
+task plus-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.plus
+  back bin-expr(op, left, right)
+
+task minus-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.minus
+  back bin-expr(op, left, right)
+
+task times-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.times
+  back bin-expr(op, left, right)
+
+task rem-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.remainder
+  back bin-expr(op, left, right)
+
+task eq-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.equal
+  back bin-expr(op, left, right)
+
+task ne-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.unequal
+  back bin-expr(op, left, right)
+
+task lt-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.below
+  back bin-expr(op, left, right)
+
+task le-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.at-most
+  back bin-expr(op, left, right)
+
+task gt-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  firm op, make binary-op.above
+  back bin-expr(op, left, right)
+
+task call-expr, mark private
+  take callee-name, like text
+  take args, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, var-expr(callee-name)
+      bind args, args
+      bind span, make-span-1()
+
+task field-get-expr, mark private
+  take target, like expression
+  take field-name, like text
+  like expression
+
+  firm no-idx, like maybe, like expression
+    make none
+
+  back
+    make expression.member
+      bind target, target
+      bind name, field-name
+      bind index, no-idx
+      bind span, make-span-1()
+
+task let-stmt, mark private
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind span, make-span-1()
+
+task assign-var-stmt, mark private
+  take name, like text
+  take op, like assign-op
+  take value, like expression
+  like statement
+
+  back
+    make statement.assign
+      bind target, var-expr(name)
+      bind op, op
+      bind value, value
+      bind span, make-span-1()
+
+task return-stmt, mark private
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, make-span-1()
+
+task if-else-stmt, mark private
+  take cond, like expression
+  take then-body, like list, like statement
+  take else-body, like list, like statement
+  like statement
+
+  flex branches, make list
+  branches.push
+    make statement-branch
+      bind cond, cond
+      bind body, then-body
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, make some, else-body
+      bind span, make-span-1()
+
+task param-i64, mark private
+  take name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, number-type()
+
+task fn-stmt, mark private
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  like statement
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+# ---- TIR oracle & live Apple Silicon execution helpers ----
+
+task eval-int-of, mark private
+  take result, like tir-eval-result
+  like number
+
+  sift result.value
+    case val-int
+      take value
+      back value
+    miss back -999999
+
+task eval-program-main
+  mark private
+  mark roam
+  take stmts, like list, like statement
+  like number
+
+  firm raw-mod, lower-program('oracle', stmts)
+  flex no-args, like list, like tir-runtime-value
+    make list
+  firm res, eval-tir-module(raw-mod, 'main', no-args)
+
+  case not(res.ok)
+    back -888888
+
+  back eval-int-of(res)
+
+form live-run-report, mark hide
+  link exit-code, like number
+  link signal, like number
+  link codesign-code, like number
+
+task write-and-run-arm64
+  mark private
+  mark unsafe
+  take tag, like text
+  take binary, like bytes
+  like live-run-report
+
+  firm folder, temp-folder('term-machine-e2e-')
+  firm binary-path, '{folder}/{tag}'
+
+  write-bytes(binary-path, binary, wait true)
+  write-permission(binary-path, 493, wait true)
+
+  flex verify-args, like list, like text
+    make list
+  verify-args.push('--verify')
+  verify-args.push('--strict')
+  verify-args.push(binary-path)
+
+  firm codesign-check, run-wait('/usr/bin/codesign', verify-args)
+
+  flex run-args, like list, like text
+    make list
+  firm exec-result, run-wait(binary-path, run-args)
+
+  back
+    make live-run-report
+      bind exit-code, exec-result.code
+      bind signal, exec-result.signal
+      bind codesign-code, codesign-check.code
+
+# ---- shared multi-function AST programs ----
+
+# Helper: `gcd(a, b)` via Euclidean remainder loop + `main()`
+# calling `gcd(1071, 462)` and `gcd(42, 63)` while keeping the
+# first return value live across the second call.
+task build-gcd-program, mark private
+  like list, like statement
+
+  firm set-op, make assign-op.set
+  flex gcd-params, make list
+  gcd-params.push(param-i64('a'))
+  gcd-params.push(param-i64('b'))
+
+  flex gcd-loop, make list
+  gcd-loop.push(let-stmt('r', rem-expr(var-expr('x'), var-expr('y')), false))
+  gcd-loop.push(assign-var-stmt('x', set-op, var-expr('y')))
+  gcd-loop.push(assign-var-stmt('y', set-op, var-expr('r')))
+
+  flex gcd-body, make list
+  gcd-body.push(let-stmt('x', var-expr('a'), true))
+  gcd-body.push(let-stmt('y', var-expr('b'), true))
+  gcd-body.push
+    make statement.while
+      bind cond, ne-expr(var-expr('y'), int-expr(0))
+      bind body, gcd-loop
+      bind span, make-span-1()
+  gcd-body.push(return-stmt(var-expr('x')))
+
+  flex args-1, make list
+  args-1.push(int-expr(1071))
+  args-1.push(int-expr(462))
+
+  flex args-2, make list
+  args-2.push(int-expr(42))
+  args-2.push(int-expr(63))
+
+  flex main-params, make list
+  flex main-body, make list
+  main-body.push(let-stmt('first', call-expr('gcd', args-1), false))
+  main-body.push(let-stmt('second', call-expr('gcd', args-2), false))
+  main-body.push
+    return-stmt(minus-expr(plus-expr(var-expr('first'), var-expr('second')), int-expr(21)))
+
+  flex stmts, make list
+  stmts.push(fn-stmt('gcd', gcd-params, gcd-body))
+  stmts.push(fn-stmt('main', main-params, main-body))
+
+  back stmts
+
+# ---- 1. Return constant & arithmetic: (10 + 32) * 2 - 42 == 42 ----
+
+test '1. compiles arithmetic (10 + 32) * 2 - 42 == 42 to Apple Silicon Mach-O and executes live'
+  flex params, make list
+  flex body, make list
+  body.push
+    return-stmt
+      minus-expr
+        times-expr(plus-expr(int-expr(10), int-expr(32)), int-expr(2))
+        int-expr(42)
+
+  flex prog, make list
+  prog.push(fn-stmt('main', params, body))
+
+  firm oracle, eval-program-main(prog)
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(prog, opts)
+  firm live, write-and-run-arm64('arith-42', compiled.binary)
+
+  want, compiled.ok
+  want, compiled.audit-passed
+  want, is-equal(compiled.diagnostics.length, 0)
+  want, verify-macho-code-signature(compiled.binary)
+  want, is-equal(oracle, 42)
+  want, is-equal(live.codesign-code, 0)
+  want, is-equal(live.signal, 0)
+  want, is-equal(live.exit-code, oracle)
+
+# ---- 2. Iterative loop & accumulator: sum(1..10) == 55 ----
+
+test '2. compiles iterative sum(1..10) == 55 loop to Apple Silicon Mach-O and executes live'
+  firm add-op, make assign-op.add
+  flex loop-body, make list
+  loop-body.push(assign-var-stmt('total', add-op, var-expr('i')))
+  loop-body.push(assign-var-stmt('i', add-op, int-expr(1)))
+
+  flex params, make list
+  flex body, make list
+  body.push(let-stmt('total', int-expr(0), true))
+  body.push(let-stmt('i', int-expr(1), true))
+  body.push
+    make statement.while
+      bind cond, le-expr(var-expr('i'), int-expr(10))
+      bind body, loop-body
+      bind span, make-span-1()
+  body.push(return-stmt(var-expr('total')))
+
+  flex prog, make list
+  prog.push(fn-stmt('main', params, body))
+
+  firm oracle, eval-program-main(prog)
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(prog, opts)
+  firm live, write-and-run-arm64('sum-55', compiled.binary)
+
+  want, compiled.ok
+  want, compiled.audit-passed
+  want, is-equal(oracle, 55)
+  want, is-equal(live.codesign-code, 0)
+  want, is-equal(live.signal, 0)
+  want, is-equal(live.exit-code, oracle)
+
+# ---- 3. Iterative Fibonacci: fib(12) == 144 ----
+
+test '3. compiles iterative fib(12) == 144 to Apple Silicon Mach-O and executes live'
+  firm add-op, make assign-op.add
+  firm set-op, make assign-op.set
+  flex loop-body, make list
+  loop-body.push(let-stmt('next', plus-expr(var-expr('a'), var-expr('b')), false))
+  loop-body.push(assign-var-stmt('a', set-op, var-expr('b')))
+  loop-body.push(assign-var-stmt('b', set-op, var-expr('next')))
+  loop-body.push(assign-var-stmt('i', add-op, int-expr(1)))
+
+  flex params, make list
+  flex body, make list
+  body.push(let-stmt('a', int-expr(0), true))
+  body.push(let-stmt('b', int-expr(1), true))
+  body.push(let-stmt('i', int-expr(0), true))
+  body.push
+    make statement.while
+      bind cond, lt-expr(var-expr('i'), int-expr(12))
+      bind body, loop-body
+      bind span, make-span-1()
+  body.push(return-stmt(var-expr('a')))
+
+  flex prog, make list
+  prog.push(fn-stmt('main', params, body))
+
+  firm oracle, eval-program-main(prog)
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(prog, opts)
+  firm live, write-and-run-arm64('fib-144', compiled.binary)
+
+  want, compiled.ok
+  want, compiled.audit-passed
+  want, is-equal(oracle, 144)
+  want, is-equal(live.codesign-code, 0)
+  want, is-equal(live.signal, 0)
+  want, is-equal(live.exit-code, oracle)
+
+# ---- 4. Tail-recursive accumulator with TCO: sum_tail(15, 0) == 120 ----
+
+test '4. eliminates tail recursion via TCO in sum_tail(15, 0) == 120 and executes live on Apple Silicon'
+  flex st-params, make list
+  st-params.push(param-i64('n'))
+  st-params.push(param-i64('acc'))
+
+  flex st-then, make list
+  st-then.push(return-stmt(var-expr('acc')))
+
+  flex st-rec-args, make list
+  st-rec-args.push(minus-expr(var-expr('n'), int-expr(1)))
+  st-rec-args.push(plus-expr(var-expr('acc'), var-expr('n')))
+
+  flex st-else, make list
+  st-else.push(return-stmt(call-expr('sum_tail', st-rec-args)))
+
+  flex st-body, make list
+  st-body.push(if-else-stmt(le-expr(var-expr('n'), int-expr(0)), st-then, st-else))
+
+  flex main-params, make list
+  flex call-args, make list
+  call-args.push(int-expr(15))
+  call-args.push(int-expr(0))
+
+  flex main-body, make list
+  main-body.push(return-stmt(call-expr('sum_tail', call-args)))
+
+  flex prog, make list
+  prog.push(fn-stmt('sum_tail', st-params, st-body))
+  prog.push(fn-stmt('main', main-params, main-body))
+
+  # Verify TCO turns recursion into a block-parameter loop.
+  firm raw-mod, lower-program('tco-check', prog)
+  firm opt-res, optimize-tir-module-with-report(raw-mod)
+  flex tco-removed-call, false
+
+  sift tir-find-function(opt-res.module, 'sum_tail')
+    case some
+      take value, name opt-fn
+      save tco-removed-call, not(tir-function-has-call(opt-fn))
+    case none
+      save tco-removed-call, false
+
+  firm oracle, eval-program-main(prog)
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(prog, opts)
+  firm live, write-and-run-arm64('tco-120', compiled.binary)
+
+  want, is-minimum(opt-res.report.tail-calls-eliminated, 1)
+  want, tco-removed-call
+  want, compiled.ok
+  want, compiled.audit-passed
+  want, is-equal(oracle, 120)
+  want, is-equal(live.codesign-code, 0)
+  want, is-equal(live.signal, 0)
+  want, is-equal(live.exit-code, oracle)
+
+# ---- 5. Multi-function call chain & register pressure: gcd(1071, 462) == 21 ----
+
+test '5. compiles multi-function gcd(1071, 462) == 21 with live values across bl calls and executes live'
+  firm prog, build-gcd-program()
+  firm oracle, eval-program-main(prog)
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(prog, opts)
+  firm live, write-and-run-arm64('gcd-21', compiled.binary)
+
+  want, compiled.ok
+  want, compiled.audit-passed
+  want, is-equal(oracle, 21)
+  want, is-equal(live.codesign-code, 0)
+  want, is-equal(live.signal, 0)
+  want, is-equal(live.exit-code, oracle)
+  want, text-contains(compiled.assembly, 'bl __term_fn_gcd')
+
+# ---- 6. Bitwise / Collatz step count: collatz(27) == 111 ----
+
+test '6. compiles bitwise Collatz(27) == 111 (bit-and, shift-right, mul, add, branches) and executes live'
+  firm add-op, make assign-op.add
+  firm set-op, make assign-op.set
+
+  flex col-params, make list
+  col-params.push(param-i64('start'))
+
+  flex and-args, make list
+  and-args.push(var-expr('cur'))
+  and-args.push(int-expr(1))
+
+  flex shr-args, make list
+  shr-args.push(var-expr('cur'))
+  shr-args.push(int-expr(1))
+
+  flex even-branch, make list
+  even-branch.push(assign-var-stmt('cur', set-op, call-expr('shift-right', shr-args)))
+
+  flex odd-branch, make list
+  odd-branch.push
+    assign-var-stmt
+      bind name, 'cur'
+      bind op, set-op
+      bind value, plus-expr(times-expr(var-expr('cur'), int-expr(3)), int-expr(1))
+
+  flex loop-body, make list
+  loop-body.push
+    if-else-stmt(eq-expr(call-expr('bitwise-and', and-args), int-expr(0)), even-branch, odd-branch)
+  loop-body.push(assign-var-stmt('steps', add-op, int-expr(1)))
+
+  flex col-body, make list
+  col-body.push(let-stmt('cur', var-expr('start'), true))
+  col-body.push(let-stmt('steps', int-expr(0), true))
+  col-body.push
+    make statement.while
+      bind cond, gt-expr(var-expr('cur'), int-expr(1))
+      bind body, loop-body
+      bind span, make-span-1()
+  col-body.push(return-stmt(var-expr('steps')))
+
+  flex main-params, make list
+  flex col-args, make list
+  col-args.push(int-expr(27))
+
+  flex main-body, make list
+  main-body.push(return-stmt(call-expr('collatz', col-args)))
+
+  flex prog, make list
+  prog.push(fn-stmt('collatz', col-params, col-body))
+  prog.push(fn-stmt('main', main-params, main-body))
+
+  firm oracle, eval-program-main(prog)
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(prog, opts)
+  firm live, write-and-run-arm64('collatz-111', compiled.binary)
+
+  want, compiled.ok
+  want, compiled.audit-passed
+  want, is-equal(oracle, 111)
+  want, is-equal(live.codesign-code, 0)
+  want, is-equal(live.signal, 0)
+  want, is-equal(live.exit-code, oracle)
+
+# ---- 7. Stack struct + SROA promotion ----
+
+test '7. promotes stack struct fields via SROA and executes live on Apple Silicon matching TIR oracle'
+  flex fields, make list
+  fields.push
+    make form-field
+      bind name, 'x'
+      bind type, number-type()
+  fields.push
+    make form-field
+      bind name, 'y'
+      bind type, number-type()
+  fields.push
+    make form-field
+      bind name, 'z'
+      bind type, number-type()
+
+  flex no-tparams, like list, like text
+    make list
+  flex no-variants, like list, like form-variant
+    make list
+  firm triple-decl
+    make statement.record-type
+      bind name, 'triple'
+      bind params, no-tparams
+      bind fields, fields
+      bind variants, no-variants
+      bind span, make-span-1()
+
+  flex sum-params, make list
+  sum-params.push(param-i64('a'))
+  sum-params.push(param-i64('b'))
+  sum-params.push(param-i64('c'))
+
+  flex field-vals, make list
+  field-vals.push
+    make field-value
+      bind name, 'x'
+      bind value, var-expr('a')
+  field-vals.push
+    make field-value
+      bind name, 'y'
+      bind value, var-expr('b')
+  field-vals.push
+    make field-value
+      bind name, 'z'
+      bind value, var-expr('c')
+
+  firm triple-expr
+    make expression.record
+      bind name, 'triple'
+      bind fields, field-vals
+      bind span, make-span-1()
+
+  flex sum-body, make list
+  sum-body.push(let-stmt('t', triple-expr, false))
+  sum-body.push
+    return-stmt
+      plus-expr
+        plus-expr(field-get-expr(var-expr('t'), 'x'), field-get-expr(var-expr('t'), 'y'))
+        field-get-expr(var-expr('t'), 'z')
+
+  flex main-params, make list
+  flex call-args, make list
+  call-args.push(int-expr(17))
+  call-args.push(int-expr(29))
+  call-args.push(int-expr(31))
+
+  flex main-body, make list
+  main-body.push(return-stmt(call-expr('sum_triple', call-args)))
+
+  flex prog, make list
+  prog.push(triple-decl)
+  prog.push(fn-stmt('sum_triple', sum-params, sum-body))
+  prog.push(fn-stmt('main', main-params, main-body))
+
+  firm raw-mod, lower-program('sroa-check', prog)
+  firm opt-res, optimize-tir-module-with-report(raw-mod)
+  flex opt-allocas, 99
+
+  sift tir-find-function(opt-res.module, 'sum_triple')
+    case some
+      take value, name opt-fn
+      save opt-allocas, tir-function-count-allocas(opt-fn)
+    case none
+      save opt-allocas, 99
+
+  firm oracle, eval-program-main(prog)
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(prog, opts)
+  firm live, write-and-run-arm64('sroa-77', compiled.binary)
+
+  want, is-minimum(opt-res.report.sroa-promoted-structs, 1)
+  want, is-equal(opt-allocas, 0)
+  want, compiled.ok
+  want, compiled.audit-passed
+  want, is-equal(oracle, 77)
+  want, is-equal(live.codesign-code, 0)
+  want, is-equal(live.signal, 0)
+  want, is-equal(live.exit-code, oracle)
+
+# ---- 8. Tier 0 LSRA vs Tier 1 Coalescing parity + hot-patch slots + codesign + dock-audit ----
+
+test '8. Tier 0 LSRA, Tier 1 Coalescing, and hot-patch slots produce identical live ARM64 exit codes passing codesign and dock-audit'
+  firm prog, build-gcd-program()
+  firm oracle, eval-program-main(prog)
+
+  firm opts-t0
+    make machine-compile-options
+      bind target-name, 'aarch64-darwin'
+      bind tier, 0
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+  firm opts-t1
+    make machine-compile-options
+      bind target-name, 'aarch64-darwin'
+      bind tier, 1
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+  firm opts-slots
+    make machine-compile-options
+      bind target-name, 'aarch64-darwin'
+      bind tier, 1
+      bind entry-name, 'main'
+      bind emit-asm, false
+      bind hot-patch-slots, true
+      bind tiny-elf, false
+
+  firm res-t0, compile-statements-to-machine(prog, opts-t0)
+  firm res-t1, compile-statements-to-machine(prog, opts-t1)
+  firm res-slots, compile-statements-to-machine(prog, opts-slots)
+
+  firm live-t0, write-and-run-arm64('parity-t0', res-t0.binary)
+  firm live-t1, write-and-run-arm64('parity-t1', res-t1.binary)
+  firm live-slots, write-and-run-arm64('parity-slots', res-slots.binary)
+
+  flex allowed, like list, like text
+    make list
+  allowed.push('main')
+
+  firm audit-t0, audit-native-binary(res-t0.binary, allowed)
+  firm audit-t1, audit-native-binary(res-t1.binary, allowed)
+  firm audit-slots, audit-native-binary(res-slots.binary, allowed)
+
+  want, res-t0.ok
+  want, res-t1.ok
+  want, res-slots.ok
+  want, audit-t0.passed
+  want, is-equal(audit-t0.findings.length, 0)
+  want, audit-t1.passed
+  want, is-equal(audit-t1.findings.length, 0)
+  want, audit-slots.passed
+  want, is-equal(audit-slots.findings.length, 0)
+  want, is-equal(live-t0.codesign-code, 0)
+  want, is-equal(live-t1.codesign-code, 0)
+  want, is-equal(live-slots.codesign-code, 0)
+  want, is-equal(live-t0.signal, 0)
+  want, is-equal(live-t1.signal, 0)
+  want, is-equal(live-slots.signal, 0)
+  want, is-equal(live-t0.exit-code, oracle)
+  want, is-equal(live-t1.exit-code, oracle)
+  want, is-equal(live-slots.exit-code, oracle)
+
+# ---- 9. Cross-target emission: Linux x86-64 ELF64 (<8KB), Linux AArch64 ELF64, macOS x86-64 Mach-O, Windows PE32+, & .s assembly ----
+
+test '9. cross-compiles identical Term AST to Linux x86-64/AArch64 ELF64, macOS x86-64 Mach-O, Windows PE32+, and readable .s assembly'
+  firm prog, build-gcd-program()
+
+  firm linux-x64-opts
+    make machine-compile-options
+      bind target-name, 'x86-64-linux'
+      bind tier, 1
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+  firm linux-x64-tiny-opts
+    make machine-compile-options
+      bind target-name, 'x86-64-linux'
+      bind tier, 1
+      bind entry-name, 'main'
+      bind emit-asm, false
+      bind hot-patch-slots, false
+      bind tiny-elf, true
+  firm linux-arm64-opts
+    make machine-compile-options
+      bind target-name, 'aarch64-linux'
+      bind tier, 1
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+  firm macos-x64-opts
+    make machine-compile-options
+      bind target-name, 'x86-64-darwin'
+      bind tier, 0
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+  firm win-x64-opts
+    make machine-compile-options
+      bind target-name, 'x86-64-windows'
+      bind tier, 1
+      bind entry-name, 'main'
+      bind emit-asm, true
+      bind hot-patch-slots, false
+      bind tiny-elf, false
+
+  firm elf-x64, compile-statements-to-machine(prog, linux-x64-opts)
+  firm elf-x64-tiny, compile-statements-to-machine(prog, linux-x64-tiny-opts)
+  firm elf-arm64, compile-statements-to-machine(prog, linux-arm64-opts)
+  firm macho-x64, compile-statements-to-machine(prog, macos-x64-opts)
+  firm pe-x64, compile-statements-to-machine(prog, win-x64-opts)
+
+  # Independent external container & dock-audit verification.
+  flex elf-allowed, like list, like text
+    make list
+  elf-allowed.push('_start')
+
+  flex pe-allowed, like list, like text
+    make list
+
+  firm audit-elf-x64, audit-native-binary(elf-x64.binary, elf-allowed)
+  firm audit-elf-arm64, audit-native-binary(elf-arm64.binary, elf-allowed)
+  firm audit-pe-x64, audit-native-binary(pe-x64.binary, pe-allowed)
+
+  # Linux x86-64 ELF64 (strict W^X, <8 KB, dock-audit clean, readable Intel .s)
+  want, elf-x64.ok
+  want, elf-x64.audit-passed
+  want, verify-elf-wx-invariants(elf-x64.binary)
+  want, audit-elf-x64.passed
+  want, is-equal(audit-elf-x64.findings.length, 0)
+  want, is-below(elf-x64.binary-size, 8192)
+  want, text-contains(elf-x64.assembly, '_start:')
+  want, text-contains(elf-x64.assembly, 'call __term_fn_gcd')
+  want, text-contains(elf-x64.assembly, 'syscall')
+  want, text-contains(elf-x64.assembly, 'ret')
+
+  # Tiny Linux x86-64 static PIE ELF64 (<1 KB)
+  want, elf-x64-tiny.ok
+  want, verify-elf-wx-invariants(elf-x64-tiny.binary)
+  want, is-below(elf-x64-tiny.binary-size, 1024)
+
+  # Linux AArch64 ELF64 (strict W^X, <8 KB, dock-audit clean, readable GAS .s)
+  want, elf-arm64.ok
+  want, elf-arm64.audit-passed
+  want, verify-elf-wx-invariants(elf-arm64.binary)
+  want, audit-elf-arm64.passed
+  want, is-equal(audit-elf-arm64.findings.length, 0)
+  want, is-below(elf-arm64.binary-size, 8192)
+  want, text-contains(elf-arm64.assembly, '_start:')
+  want, text-contains(elf-arm64.assembly, 'bl __term_fn_gcd')
+  want, text-contains(elf-arm64.assembly, 'svc #0')
+  want, text-contains(elf-arm64.assembly, 'ret')
+
+  # macOS x86-64 Mach-O (signed + dock-audit clean)
+  want, macho-x64.ok
+  want, macho-x64.audit-passed
+  want, verify-macho-code-signature(macho-x64.binary)
+
+  # Windows x86-64 PE32+ (headers valid + dock-audit clean)
+  want, pe-x64.ok
+  want, pe-x64.audit-passed
+  want, verify-pe-headers(pe-x64.binary)
+  want, audit-pe-x64.passed
+  want, is-equal(audit-pe-x64.findings.length, 0)
+  want, is-equal(audit-pe-x64.format, 'pe')
+  want, text-contains(pe-x64.assembly, 'mainCRTStartup:')
+  want, text-contains(pe-x64.assembly, 'call __term_fn_gcd')

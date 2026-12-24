@@ -1,0 +1,423 @@
+# `mark shared` on the native backends: a form that says it is
+# one object is seen and written through every binding of it
+
+# Ported from shared-native.ts by statement (item
+# term-self-host-001-0659), one test per `ok` in its order
+# (native-dom-0001). A program binds one tally twice, bumps it
+# through each binding and through a task parameter, and must
+# read 2. Swift's forms are structs and Rust's are values, so
+# without `mark shared` the same program reads 0 there, which is
+# the negative control: it proves the test can tell a reference
+# from a copy. Kotlin's forms are classes already and read 2
+# either way. Rust lowers a shared form to an `Rc<RefCell<..>>`
+# handle (optimize-0042).
+#
+# As the original, the program goes through the front end alone
+# (`front-end`: parse, mill, resolve, infer), never the driver,
+# whose check/lost-writes.tree refuses the value program ("this
+# writes `t`'s own copy"), and the emitter the suite is about
+# writes it (decision 106). The original's extend, overload and
+# async passes change nothing in this program, and its simplify
+# kept `run` and `bump`, which the front end keeps too. Each
+# emitted program gets the original's main, is built by its
+# toolchain through `run-tool` and run. A build that fails is
+# the failing `reads` test here, where the original printed a
+# `builds` FAIL in its place: the count is the same. A missing
+# toolchain skips each test of its backend, where the original
+# printed one skip line for the backend. SN_ONLY=rust,
+# typescript, swift or kotlin runs one.
+load ../support/compiling
+  find compile-choice
+  find front-end
+  find front-end-outcome
+
+load ../support/running
+  find run-tool
+
+load ../support/walking
+  find nodes-of
+  find field-of
+  find kind-of
+
+load ../support/temp
+  find temp-folder
+
+load @fate/base/process/tool
+  find find-tool
+
+load @fate/base/process/run
+  find run
+
+load @fate/base/environment
+  find variable
+
+load @fate/base/file
+  find write, name write-file
+
+load @fate/base/text
+  find contains, name text-contains
+  find trim
+  find substring
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+
+load @fate/compiler/compile/kotlin/program
+  find emit-kotlin
+  find hoist-kotlin-imports
+
+load @fate/compiler/compile/typescript/program
+  find emit-type-script
+  find new-raise-memo
+
+dock load
+  load 'node:path', name shared-path
+
+task emit-fail
+  take reason, like text
+  like boolean
+
+  halt '{reason}'
+
+firm dir, temp-folder('term-shared-native-')
+
+# one tally, two bindings, bumped once through each: one object
+# reads 2, two copies leave the original at 0
+task tally-program
+  take shared, like boolean
+  like text
+
+  flex marked, ''
+
+  case shared
+    save marked, '  mark shared\n'
+
+  back
+    role fate
+      form tally
+      {marked}  link count, like number
+
+      task bump
+        take t, like tally
+        save t.count
+          call add
+            read t.count
+            code 1
+
+      task run
+        like number
+        flex a
+          make tally
+            bind count, code 0
+        flex b, read a
+        call bump
+          read b
+        call bump
+          read a
+        send back, read a.count
+
+# the checked program of the front end, raising the check's
+# errors as the original's front end did
+task front-program
+  take shared, like boolean
+  like dynamic
+
+  firm out
+    front-end tally-program(shared), make compile-choice, bind file, 'main.tree'
+
+  case not(out.ok)
+    firm joined, out.messages.join(' | ')
+
+    halt 'check: {joined}'
+
+  back out.program
+
+# the program's `tally` form after the front end, void when
+# there is none
+task tally-form
+  take shared, like boolean
+  like dynamic
+
+  walk nodes-of(front-program(shared), 'record-type')
+    take node, like dynamic
+
+    case is-equal(field-of(node, 'name'), 'tally')
+      back node
+
+  back void
+
+# whether SN_ONLY leaves this backend in
+task wanted
+  take one, like text
+  like boolean
+
+  firm only, variable('SN_ONLY')
+  back or(is-equal(only, ''), is-equal(only, one))
+
+# why a backend's tests skip, <> when they run: SN_ONLY leaves
+# it out, or a tool it needs is missing
+task left-out
+  take backend, like text
+  like text
+
+  case not(wanted(backend))
+    back 'SN_ONLY leaves {backend} out'
+  case
+    and
+      is-equal(backend, 'rust')
+      is-equal(find-tool('rustc'), '')
+
+    back 'rustc not installed'
+  case
+    and
+      is-equal(backend, 'swift')
+      is-equal(find-tool('swiftc'), '')
+
+    back 'swiftc not installed'
+  case
+    and
+      is-equal(backend, 'kotlin')
+      or(is-equal(find-tool('kotlinc'), ''), is-equal(find-tool('java'), ''))
+
+    back 'kotlinc/java not installed'
+
+  back ''
+
+# the emitted source of the program on a backend, as the
+# original's emitter wrote it
+task source-on
+  take backend, like text
+  take shared, like boolean
+  like text
+
+  firm program, front-program(shared)
+  flex no-wake, make list
+
+  fork test, is-equal(backend, 'rust')
+    hold back emit-rust(program, no-wake, false, emit-fail)
+  fork test, is-equal(backend, 'swift')
+    hold back emit-swift(program, no-wake, false)
+  fork test, is-equal(backend, 'kotlin')
+    hold back emit-kotlin(program, no-wake, false, emit-fail)
+
+  firm no-context, make none
+
+  flex no-variants, make list
+  flex no-exceptions, make list
+  flex no-runtime, make list
+
+  back
+    emit-type-script program
+      no-context
+      no-variants
+      false
+      no-exceptions
+      false
+      'node'
+      false
+      false
+      no-wake
+      no-runtime
+      new-raise-memo()
+      emit-fail
+
+# what a built program printed, trimmed, or its exit and output
+# when it failed
+task output-of
+  take command, like text
+  take rest, like list, like text
+  like text
+
+  firm result, run(command, rest)
+
+  case is-unequal(result.code, 0)
+    back 'exit {result.code}: {substring('{result.output}{result.error}', 0, 200)}'
+
+  back trim(result.output)
+
+# the program built with the original's main and run on a
+# backend: what it printed, or why it did not build
+task ran-on
+  take backend, like text
+  take shared, like boolean
+  like text
+
+  flex label, 'value'
+
+  case shared
+    save label, 'shared'
+
+  firm stem, shared-path.join(dir, '{backend}-{label}')
+  firm source, source-on(backend, shared)
+
+  case is-equal(backend, 'rust')
+    write-file '{stem}.rs', '{source}\nfn main() \{ println!("\{\}", run()); \}\n'
+
+    firm failed
+      run-tool
+        make list
+          'rustc'
+          '-A'
+          'warnings'
+          '-o'
+          stem
+          '{stem}.rs'
+
+    case is-unequal(failed, '')
+      back 'build: {failed}'
+
+    back output-of(stem, make list)
+
+  fork test, is-equal(backend, 'swift')
+    hold
+      write-file('{stem}.swift', '{source}\nprint(run())\n')
+
+      firm failed, run-tool make list, 'swiftc', '-o', stem, '{stem}.swift'
+
+      case is-unequal(failed, '')
+        back 'build: {failed}'
+
+      back output-of(stem, make list)
+
+  case is-equal(backend, 'kotlin')
+    firm hoisted, hoist-kotlin-imports('{source}\nfun main() \{ println(run()) \}\n')
+
+    write-file('{stem}.kt', hoisted)
+
+    firm failed
+      run-tool
+        make list
+          'kotlinc'
+          '{stem}.kt'
+          '-include-runtime'
+          '-d'
+          '{stem}.jar'
+
+    case is-unequal(failed, '')
+      back 'build: {failed}'
+
+    back
+      output-of 'java', make list, '-jar', '{stem}.jar'
+
+  write-file('{stem}.ts', '{source}\nconsole.log(run())\n')
+
+  back
+    output-of 'npx', make list, 'tsx', '{stem}.ts'
+
+# the mill must carry the mark onto the form, and only when it
+# is written
+test 'mill: `mark shared` sets shared on the form'
+  firm marked, tally-form(true)
+
+  want is-equal(kind-of(marked), 'object')
+  want is-equal(field-of(marked, 'shared'), true)
+
+test 'mill: a form without it is not shared'
+  firm plain, tally-form(false)
+
+  want is-equal(kind-of(plain), 'object')
+
+  firm shared, field-of(plain, 'shared')
+
+  want
+    or
+      is-equal(kind-of(shared), 'undefined')
+      is-equal(shared, false)
+
+# Rust: a shared form is an `Rc<RefCell<..>>` handle, so both
+# bindings and the parameter reach one object and read 2.
+# Without it a form is a value, every binding a copy, and the
+# original reads 0: the negative control
+test 'rust (shared): the form is a TermShared handle'
+  flex why, left-out('rust')
+
+  case is-unequal(why, '')
+    skip why
+
+  want text-contains(source-on('rust', true), 'TermShared<Tally>')
+
+test 'rust (shared): reads 2'
+  flex why, left-out('rust')
+
+  case is-unequal(why, '')
+    skip why
+
+  want is-equal(ran-on('rust', true), '2')
+
+test 'rust (value): the form is a plain struct'
+  flex why, left-out('rust')
+
+  case is-unequal(why, '')
+    skip why
+
+  flex rust, source-on('rust', false)
+
+  want text-contains(rust, 'Tally')
+  want not(text-contains(rust, 'TermShared<Tally>'))
+
+test 'rust (value): reads 0'
+  flex why, left-out('rust')
+
+  case is-unequal(why, '')
+    skip why
+
+  want is-equal(ran-on('rust', false), '0')
+
+# TypeScript's forms are objects, so one is one object already:
+# the emitted module runs under tsx and reads 2
+test 'typescript (shared): reads 2'
+  flex why, left-out('typescript')
+
+  case is-unequal(why, '')
+    skip why
+
+  want is-equal(ran-on('typescript', true), '2')
+
+test 'swift (shared): the form is a final class'
+  flex why, left-out('swift')
+
+  case is-unequal(why, '')
+    skip why
+
+  want text-contains(source-on('swift', true), 'final class Tally')
+
+test 'swift (shared): reads 2'
+  flex why, left-out('swift')
+
+  case is-unequal(why, '')
+    skip why
+
+  want is-equal(ran-on('swift', true), '2')
+
+test 'swift (value): the form is a struct'
+  flex why, left-out('swift')
+
+  case is-unequal(why, '')
+    skip why
+
+  want text-contains(source-on('swift', false), 'struct Tally')
+
+test 'swift (value): reads 0'
+  flex why, left-out('swift')
+
+  case is-unequal(why, '')
+    skip why
+
+  want is-equal(ran-on('swift', false), '0')
+
+test 'kotlin (shared): reads 2'
+  flex why, left-out('kotlin')
+
+  case is-unequal(why, '')
+    skip why
+
+  want is-equal(ran-on('kotlin', true), '2')

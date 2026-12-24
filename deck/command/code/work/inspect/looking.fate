@@ -1,0 +1,719 @@
+# `term look <module>`: what a module exposes (forms and tasks
+# with signatures), following its load and bear graph. The
+# target is a package path (`@cluesurf/bind/code/browser/dom`)
+# or a `.term` file. A data file lists its keys instead, a path
+# per row. Output: a table (default), `--json`, or `--csv`.
+#
+# THE ANSWER IS DATA. The table, the JSON and the CSV go to
+# stdout through printData, so a pipe gets them clean; the run
+# around them (what was read, the counts, a failure) is items on
+# stderr.
+#
+# Ported from call/code/look.ts. The type printer (compile/type-text), data
+# reader (compile/host-data), module loader (compile/loading), mill
+# (compile/minting), roll deck naming (compile/rolling), compiler entry
+# (project-compiling), role readers, project resolver, deck finder and module
+# inspector (inspection) are all loaded directly from their Term ports. A
+# file is found and read through @fate/base (path resolve-path, file/blocking
+# read), the data file's JSON is written by @fate/base/json/indent, the
+# columns are padded in UTF-16 units, and the run prints through
+# printer.term's typed tasks.
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find root-node
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/compile/host/data
+  find read-data-text
+  find expand-data
+  find data-keys
+  find is-data-file
+
+load @fate/compiler/compile/host/data-json
+  find host-json-value
+
+load @fate/compiler/compile/loading
+  find source, name module-source
+  find import-scan
+  find walked-module
+  find scan-parsed
+  find collect-modules
+
+load @fate/compiler/compile/minting
+  find mill
+
+load @fate/compiler/compile/rolling
+  find deck-from-path
+
+load @fate/compiler/inspection
+  find symbol
+  find inspect-sources
+  find to-json
+  find to-csv
+  find to-table
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+
+# the role and lean readers, the resolver and the deck finder: the
+# build lane's ports, where role-of.ts, make.ts and deck-of.ts
+# were docked
+load @fate/command/work/build/role-reading
+  find make-role-reader
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+  find resolve-in-project
+
+load @fate/command/work/build/deck-finding
+  find make-deck-finder
+  find find-deck
+
+load @fate/command/work/build/tree/finding
+  find find-tree-files
+
+# the module's compile, through the compiler's Term entry, where
+# compile/compile.ts was docked
+load @fate/command/work/build/project/compiling
+  find compile-in-project
+  find project-hands
+
+load @fate/command/work/output/printer
+  find count
+  find field
+  find print-data
+  find show-path
+  find run-opening
+  find open-typed-run
+  find item-input
+  find make-typed-item
+  find report-typed
+  find run-closing
+  find close-typed-run
+  find no-tallies
+
+load @fate/command/work/output/printer-input
+  find problem-entry
+  find report-problems
+
+load @fate/command/work/item/event
+  find tally
+  find item-field
+
+load @fate/compiler/fixing
+  find units-of
+
+load @fate/base/path
+  find resolve-path
+  find relative-path
+
+load @fate/base/list
+  find sort, name base-sort
+
+load @fate/base/ordering
+  find from-texts, name base-text-order
+
+load @fate/base/json
+  find make-array, name json-make-array
+  find push-item, name json-push-item
+  find from-text, name json-from-text
+
+load @fate/base/file/blocking
+  find read, name read-whole
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load @fate/base/text
+  find contains, name text-contains
+  find replace-all
+
+# ---- the text the answer is drawn with ----
+# a text's length in UTF-16 units, which is what a column is
+# padded by (JavaScript's `length`)
+task units, mark private
+  take value, like text
+  like number
+
+  back units-of(value).length
+
+# the text with spaces after it to `width` UTF-16 units
+# (JavaScript's `padEnd`), unchanged when it is that wide
+# already
+task pad-end, mark private
+  take value, like text
+  take width, like number
+  like text
+
+  flex parts, make list
+  parts.push(value)
+
+  flex at, units(value)
+
+  walk case, is-below(at, width)
+    parts.push(' ')
+
+    save at, add(at, 1)
+
+  back parts.join('')
+
+# a CSV cell: quoted, its quotes doubled, when it holds a quote,
+# a comma or a line break
+task cell, mark private
+  take value, like text
+  like text
+
+  case
+    or
+      text-contains(value, '"')
+      text-contains(value, ',')
+      text-contains(value, '\n')
+
+    firm doubled, replace-all(value, '"', '""')
+    back '"{doubled}"'
+
+  back value
+
+# ---- what is said: each item and the close through printer.term's typed tasks
+# ---- an item of the run: its glyph, kind and verb, its subject
+# and its fields
+task look-item, mark private
+  take glyph, like text
+  take kind, like text
+  take verb, like text
+  take subject, like text
+  take fields, like list, like item-field
+  like void
+
+  report-typed
+    make-typed-item(make item-input, bind(glyph, glyph), bind(kind, kind), bind(verb, verb), bind(subject, subject), bind fields, fields)
+
+# an item with counts after its subject, which item-input does
+# not carry: set on the made event
+task counted-look-item, mark private
+  take glyph, like text
+  take verb, like text
+  take subject, like text
+  take counts, like list, like tally
+  take fields, like list, like item-field
+  like void
+
+  firm one
+    make-typed-item
+      make item-input
+        bind glyph, glyph
+        bind verb, verb
+        bind subject, subject
+        bind fields, fields
+  save one.tallies, counts
+
+  report-typed(one)
+
+# the closing item: the verdict, the failure when there is one,
+# the counts, the facts and a `next` field when there is one
+task look-close, mark private
+  take verdict, like text
+  take failure, like text
+  take counts, like list, like tally
+  take facts, like list, like text
+  take next, like text
+  like void
+
+  close-typed-run
+    make run-closing
+      bind verdict, verdict
+      bind failure, failure
+      bind counts, counts
+      bind facts, facts
+      bind next, next
+
+# no fields, and no facts
+task no-fields, mark private
+  like list, like item-field
+
+  flex out, make list
+  back out
+
+task no-facts, mark private
+  like list, like text
+
+  flex out, make list
+  back out
+
+# what `call-look` takes
+form look-ask
+  link root, like text
+  link target, like text
+  link json, like boolean
+  link csv, like boolean
+  link kind, like text
+  link all, like boolean
+
+task one-field, mark private
+  take value, like item-field
+  like list, like item-field
+
+  flex out, like list, like item-field
+    make list
+
+  out.push(value)
+  back out
+
+task one-count, mark private
+  take value, like tally
+  like list, like tally
+
+  flex out, like list, like tally
+    make list
+
+  out.push(value)
+  back out
+
+# `name` or `names`
+task plural-s, mark private
+  take amount, like number
+  like text
+
+  case is-equal(amount, 1)
+    back ''
+
+  back 's'
+
+# a data file that does not read: each defect a Problem item
+# with its frame (section 12), and the run's close
+task refuse-look-data, mark private
+  take diagnostics, like list, like diagnostic
+  take entry, like token-source
+  take root, like text
+  like void
+
+  flex problems, make list
+
+  walk diagnostics
+    take diagnostic
+    problems.push
+      make problem-entry
+        bind diagnostic, diagnostic
+        bind text, entry.text
+
+  report-problems(problems, root)
+  look-close('The data file does not read', '', no-tallies(), no-facts(), '')
+
+# `term look` on a data file: every key as a path, its kind, and
+# its value (or how much a map or a list holds). `--json` prints
+# the value itself, keys in snake case, the way `term make`
+# would export it
+task look-data, mark private
+  take entry, like token-source
+  take input, like look-ask
+  take root, like text
+  like void
+
+  # the read, then its expansion: the first that fails ends the
+  # run on its diagnostics
+  firm read, read-data-text(entry)
+
+  case not(read.ok)
+    refuse-look-data(read.diagnostics, entry, root)
+    back
+
+  firm expanded, expand-data(read.file, entry.file)
+
+  case not(expanded.ok)
+    refuse-look-data(expanded.diagnostics, entry, root)
+    back
+
+  firm keys, data-keys(expanded.value)
+
+  fork
+    case input.json
+      print-data '{stringify-indented(host-json-value(expanded.value, false), 2)}\n'
+    miss
+      fork
+        case input.csv
+          flex lines, make list
+          lines.push('path,kind,value')
+
+          walk keys
+            take key
+            lines.push('{cell(key.path)},{cell(key.kind)},{cell(key.value)}')
+
+          print-data('{lines.join('\n')}\n')
+        miss
+          flex path-width, 4
+          flex kind-width, 4
+
+          walk keys
+            take key
+
+            case is-above(units(key.path), path-width)
+              save path-width, units(key.path)
+
+            case is-above(units(key.kind), kind-width)
+              save kind-width, units(key.kind)
+
+          flex lines, make list
+
+          lines.push '  {pad-end('path', path-width)}  {pad-end('kind', kind-width)}  value'
+
+          walk keys
+            take key
+            lines.push '  {pad-end(key.path, path-width)}  {pad-end(key.kind, kind-width)}  {key.value}'
+
+          print-data('{lines.join('\n')}\n')
+
+  flex facts, make list
+
+  facts.push('data')
+  look-close '{keys.length} key{plural-s(keys.length)} listed'
+    ''
+    no-tallies()
+    facts
+    ''
+
+# project `.term` modules relative to `root`, sorted by code
+# point
+task list-project-modules, mark private
+  take root, like text
+  like list, like text
+
+  firm found, find-tree-files(root, 'node', root)
+  flex out, like list, like text
+    make list
+
+  walk found
+    take file
+    firm rel, relative-path(root, file)
+    fork
+      case is-present(rel)
+        out.push(rel)
+      miss
+        out.push(file)
+
+  back base-sort(out, base-text-order)
+
+task call-look
+  take input, like look-ask
+  like void
+
+  firm root, input.root
+  firm target, input.target
+  flex facts, make list
+  firm named, is-present(target)
+  firm kind-asked, is-present(input.kind)
+
+  case named
+    facts.push(target)
+
+  case kind-asked
+    facts.push(input.kind)
+
+  open-typed-run
+    make run-opening
+      bind verb, 'inspect'
+      bind root, root
+      bind subject, show-path(root)
+      bind has-subject, true
+      bind counts, no-tallies()
+      bind facts, facts
+
+  case not(named)
+    firm available, list-project-modules(root)
+
+    case is-above(available.length, 0)
+      fork
+        case input.json
+          flex items, json-make-array()
+
+          walk available
+            take rel
+            save items, json-push-item(items, json-from-text(rel))
+
+          print-data('{stringify-indented(items, 2)}\n')
+        miss
+          fork
+            case input.csv
+              flex lines, make list
+              lines.push('module')
+
+              walk available
+                take rel
+                lines.push(cell(rel))
+
+              print-data('{lines.join('\n')}\n')
+            miss
+              flex lines, make list
+              walk available
+                take rel
+                lines.push('  {rel}')
+
+              print-data('{lines.join('\n')}\n')
+
+      look-close '{available.length} module{plural-s(available.length)} available'
+        ''
+        one-count(count(available.length, 'modules', 'module'))
+        no-facts()
+        'term inspect <module>'
+
+      back
+
+    look-item('failed', 'problem', '', 'Name a module to inspect', no-fields())
+    look-close 'Nothing to inspect'
+      'usage'
+      no-tallies()
+      no-facts()
+      'term inspect <module> [--json|--csv] [--kind form|task]'
+
+    back
+
+  firm resolver, make-project-resolver(root)
+
+  # a package path resolves through the project resolver;
+  # otherwise it is a file on disk. The first value is never
+  # read: each branch below sets the entry or ends the run
+  flex entry
+    make token-source
+      bind file, ''
+      bind text, ''
+
+  fork
+    case target.starts-with('@')
+      sift resolve-in-project(resolver, target, root, make none)
+        case some
+          take found
+          save entry
+            make token-source
+              bind file, found.file
+              bind text, found.text
+
+        case none
+          look-item 'failed'
+            'problem'
+            'resolve'
+            '{target} does not resolve'
+            one-field(field('why', 'the package may not be linked'))
+          look-close 'Nothing to inspect', '', no-tallies(), no-facts(), 'term link'
+
+          back
+    miss
+      firm file, resolve-path(root, target)
+      flex read, false
+
+      fork
+        mark unsafe
+        save entry
+          make token-source
+            bind file, file
+            bind text, read-whole(file)
+        save read, true
+
+      halt take
+        take error
+        save read, false
+
+      case not(read)
+        look-item 'failed'
+          'problem'
+          'read'
+          'There is no file {target}'
+          no-fields()
+        look-close('Nothing to inspect', '', no-tallies(), no-facts(), '')
+
+        back
+
+  # a data file has no forms or tasks: list its keys instead, a
+  # path per row
+  case is-data-file(entry)
+    look-data(entry, input, root)
+    back
+
+  # a task that writes no result type gets the one the checker
+  # infers, when the module compiles: the module is compiled first
+  # and its results handed to the inspector. One that does not
+  # compile is listed as written, which is what `look` printed for
+  # everything until 2026-10-04
+  firm reader, make-role-reader(root)
+  firm checked, compile-in-project(entry.file, entry.text, resolver, reader)
+  flex results
+    like hash
+      like text
+      like text
+    make hash
+
+  case checked.ok
+    walk checked.program
+      take one
+
+      sift one
+        case function
+          take name
+          take result
+
+          sift result
+            case some
+              take written
+              save results.{name}, show-type(written)
+            case none
+              firm nothing, 0
+
+        miss firm nothing, 0
+
+  firm hands, project-hands(resolver)
+  firm scan
+    task
+      take given, like module-source
+      like import-scan
+
+      back
+        scan-parsed
+          hands.parse(make token-source, bind(file, given.file), bind text, given.text)
+  flex walked
+    like hash
+      like text
+      like walked-module
+    make hash
+  firm collected
+    collect-modules
+      make module-source
+        bind file, entry.file
+        bind text, entry.text
+      hands.resolve
+      scan
+      walked
+      false
+  firm finder, make-deck-finder()
+  firm bears-of
+    task
+      take file, like text
+      like list, like text
+
+      case collected.scope.has(file)
+        back collected.scope.get(file).bears
+
+      back make list
+  firm mill-of
+    task
+      take tree, like root-node
+      take file, like text
+      like maybe, like list, like statement
+
+      firm no-role, like maybe, like text
+        make none
+      firm milled, mill(tree, file, no-role, false)
+
+      case milled.ok
+        back make some, milled.program
+
+      back make none
+  firm deck-of
+    task
+      take file, like text
+      like text
+
+      sift find-deck(finder, file)
+        case some
+          take found
+          back found.name
+        case none
+          back deck-from-path(file)
+  firm inspection
+    inspect-sources(entry.file, collected.sources, bears-of, mill-of, deck-of, results)
+
+  case not(checked.ok)
+    flex errors, 0
+
+    walk checked.diagnostics
+      take one
+
+      sift one.severity
+        case warning
+          save errors, errors
+        case error
+          save errors, add(errors, 1)
+        case info
+          save errors, add(errors, 1)
+
+    case is-above(errors, 0)
+      # listed from its source all the same, which is still
+      # the answer to "what does it offer", and said so
+      counted-look-item 'warning'
+        'check'
+        'The module does not compile, so its signatures are as written'
+        one-count(count(errors, 'errors', 'error'))
+        one-field(field('next', 'term check {target}'))
+
+  flex listed, inspection.offered
+  flex modules, inspection.offered-modules
+
+  case input.all
+    save listed, inspection.symbols
+    save modules, collected.sources.length
+
+  flex filtered, listed
+
+  case kind-asked
+    save filtered, make list
+
+    walk listed
+      take one
+
+      sift one
+        case form
+          case is-equal(input.kind, 'form')
+            filtered.push(one)
+        case task
+          case is-equal(input.kind, 'task')
+            filtered.push(one)
+
+  fork
+    case input.json
+      print-data('{to-json(filtered)}\n')
+    miss
+      fork
+        case input.csv
+          print-data('{to-csv(filtered)}\n')
+        miss
+          print-data('{to-table(filtered)}\n')
+
+  # the counts are of what was LISTED: they counted every task
+  # while `--kind form` listed forms
+  flex forms, 0
+  flex tasks, 0
+
+  walk filtered
+    take one
+
+    sift one
+      case form
+        save forms, add(forms, 1)
+      case task
+        save tasks, add(tasks, 1)
+
+  case is-above(collected.diagnostics.length, 0)
+    counted-look-item 'warning'
+      'resolve'
+      'Some imports did not resolve'
+      one-count(count(collected.diagnostics.length, 'unresolved', 'unresolved'))
+      no-fields()
+
+  flex counts, like list, like tally
+    make list
+
+  counts.push(count(modules, 'modules', 'module'))
+  counts.push(count(forms, 'forms', 'form'))
+  counts.push(count(tasks, 'tasks', 'task'))
+  look-close '{filtered.length} name{plural-s(filtered.length)} listed'
+    ''
+    counts
+    no-facts()
+    ''

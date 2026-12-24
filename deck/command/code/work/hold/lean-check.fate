@@ -1,0 +1,2689 @@
+# `term prove --lean`: the second checker over a project's claims
+# and `show` theorems, ported from call/code/hold-lean.ts. After
+# the gate every claim and `show` theorem of the project
+# (excluding postulated `mark base` axioms) is exported to ONE
+# Lean 4 file under the project's home
+# (`.base/@fate/code/lean/hold.lean`), Lean checks it, and the
+# `#print axioms` line of each claim is read back. Per claim:
+# checked, checked resting on axioms, refused by Lean, or declined
+# by the exporter with its reason. Any of the last three fails the
+# gate, and so does a machine with no Lean: the re-check is never
+# passed in silence.
+#
+# The files exported are the ones holding a claim and every file they load,
+# transitively: a relative load by its path, a package load through the
+# project's resolver. A load nothing resolves (a native one) is dropped and
+# named. The parser, the template expander, the mill's head reader, the load
+# reader, the Lean exporter and the Lean runner are the compiler's ports, loaded
+# directly, and the parse tree is read as the parser's Term forms. Files go
+# through @fate/base/file/blocking, file/create and path, the environment
+# through @fate/base/environment, and a package load through the build lane's
+# typed resolver.
+load @fate/base/list
+  find list
+  find join
+  find sort
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find split
+  find trim
+  find contains
+
+load @fate/base/path
+  find directory
+  find resolve-path
+  find relative-path
+
+load @fate/base/file/blocking
+  find read, name read-text
+  find write-path
+  find rename-path
+  find exists, name path-exists
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/process/current
+  find read, name read-current
+
+load @fate/base/json
+  find parse, name parse-json
+  find format, name json-text
+  find object-keys
+  find get-field
+  find field-text
+  find is-object
+  find is-array
+  find is-text
+  find is-null
+  find array-size
+  find array-item
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find as-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/compiler/term/hash
+  find hash-key
+
+load @fate/base/environment
+  find variable, name env-variable
+
+load @fate/base/exception
+  find refusal
+
+load @fate/command/work/output/printer
+  find count
+  find field
+  find raised-message
+  find item-input
+  find no-item-fields
+  find make-typed-item
+  find report-typed
+
+# the build's resolver and the project's home: the build and small
+# lanes' ports, where make.ts and home.ts were docked
+load @fate/command/work/build/project/resolving
+  find project-resolver
+  find make-project-resolver
+  find resolve-in-project
+
+load @fate/command/work/build/tree/finding
+  find resolve-tree-file
+
+load @fate/command/work/small/home-folder
+  find project-home
+
+load @fate/command/work/need/running-install
+  find find-install-root
+
+load @fate/command/work/item/event
+  find tally
+  find item-field
+
+load @fate/compiler/parser/tree
+  find parse
+  find node
+  find root-node
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/compile/templates
+  find expand-templates
+  find tree-template
+  find template-problem
+
+load @fate/compiler/compile/mill/running
+  find head-word
+
+load @fate/compiler/compile/mill/check
+  find mill-load-targets
+
+load @fate/compiler/check/judging
+  find new-state
+
+load @fate/compiler/check/lean/exporting
+  find lean-source
+  find lean-front
+  find lean-export
+  find lean-entry
+  find lean-refusal
+  find lean-front-of
+  find export-lean
+  find join-sources
+
+load @fate/compiler/check/lean/running
+  find say-install
+  find find-lean
+  find run-lean
+  find run-lean-with-options
+  find lean-version
+  find lean-claim, name lean-verdict
+
+load @fate/compiler/check/kernel/tamper
+  find audit-lean-source-with
+  find hash-lean-definitions
+  find verify-definition-hashes
+  find extract-theorem-signatures
+  find verify-theorem-signature
+  find make-verification-nonce
+  find slice-transcript-after-nonce
+  find parse-check-signatures
+  find tamper-finding
+
+load @fate/proof/anti-cheat
+  find anti-cheat-finding
+  find anti-cheat-report
+  find audit-proof-source-with-allowlist
+  find proof-language
+
+# Run `@fate/proof/anti-cheat` lexical comment/string-stripping
+# bypass checks over exported Lean 4 source (`sorry`, `admit`,
+# `axiom`, `native_decide`, `unsafe`, `partial`, `@[extern]`,
+# `@[implemented_by]`).
+task audit-exported-lean-anti-cheat, mark private
+  take lean-source-text, like text
+  take declared-axioms, like list, like text
+  like anti-cheat-report
+
+  flex allowed-tokens, like list, like text
+    make list
+
+  case is-above(declared-axioms.length, 0)
+    allowed-tokens.push('axiom')
+
+  back
+    audit-proof-source-with-allowlist
+      bind file, 'hold.lean'
+      bind source, lean-source-text
+      bind language, make lean4
+      bind allowed-tokens, allowed-tokens
+
+# ---- reading the exporter's typed answers and raises (item
+# ) ---- strip the internal prefix a front-end or kernel failure
+# puts in front of its note (matching check/lean-export.ts)
+task strip-export-prefix, mark private
+  take raw, like text
+  like text
+
+  case starts-with(raw, 'lean-front:')
+    back substring(raw, 11)
+  case starts-with(raw, 'kernel-type:')
+    back substring(raw, 12)
+  case starts-with(raw, 'kernel-fault:')
+    back substring(raw, 13)
+
+  back raw
+
+# the exporter's reason for a claim it refused, the empty text
+# for one it did not: the LAST it gave for that name
+task refused-reason, mark private
+  take exported, like lean-export
+  take name, like text
+  like text
+
+  flex found, ''
+
+  walk exported.refused
+    take one, like lean-refusal
+
+    case is-equal(one.name, name)
+      save found, one.reason
+
+  back found
+
+task was-refused, mark private
+  take exported, like lean-export
+  take name, like text
+  like boolean
+
+  walk exported.refused
+    take one, like lean-refusal
+
+    case is-equal(one.name, name)
+      back true
+
+  back false
+
+task was-exported, mark private
+  take exported, like lean-export
+  take name, like text
+  like boolean
+
+  walk exported.exported
+    take one, like lean-entry
+
+    case and(one.claim, is-equal(one.name, name))
+      back true
+
+  back false
+
+# ---- the parse tree, read as the parser's forms ----
+# the expansion's tables as compile/template.ts's
+# `expandTemplates(tree)` left them: no template or enumeration
+# from another module, and the problems it meets kept by nobody
+task no-templates, mark private
+  like hash
+    like text
+    like tree-template
+
+  back make hash
+
+task no-enumerations, mark private
+  like hash
+    like text
+    like list, like text
+
+  back make hash
+
+task no-problems, mark private
+  like list, like template-problem
+
+  back make list
+
+task root-nodes, mark private
+  take tree, like root-node
+  like list, like node
+
+  sift tree
+    case root
+      take nodes
+      back nodes
+
+# a group's children, none for any other node
+task kids-of-group, mark private
+  take one, like node
+  like list, like node
+
+  sift one
+    case group
+      take nodes
+      back nodes
+    miss firm nothing, 0
+
+  back make list
+
+task is-group-node, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case group
+      back true
+    miss firm nothing, 0
+
+  back false
+
+# a node's head word as compile/mill-run.ts's `headWord`
+# answered it, the empty text for none
+task claim-head, mark private
+  take one, like node
+  like text
+
+  sift head-word(one)
+    case some
+      take known
+      back known
+    case none
+      back ''
+
+# a `show` group among nodes
+task shows-in, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take child
+
+    case
+      and
+        is-group-node(child)
+        is-equal(claim-head(child), 'show')
+
+      back true
+
+  back false
+
+# a `base true` axiom group among nodes (postulated axiom, not a
+# theorem to prove)
+task has-base-axiom, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take child
+
+    case
+      and
+        is-group-node(child)
+        is-equal(claim-head(child), 'base')
+
+      firm bkids, kids-of-group(child)
+
+      case is-minimum(bkids.length, 2)
+        firm second, bkids.1
+
+        case is-equal(claim-head(second), 'true')
+          back true
+
+  back false
+
+# a `mark <word>` group among nodes
+task has-mark-word, mark private
+  take nodes, like list, like node
+  take target-word, like text
+  like boolean
+
+  walk nodes
+    take child
+
+    firm is-mark
+      and
+        is-group-node(child)
+        is-equal(claim-head(child), 'mark')
+
+    case is-mark
+      firm mkids, kids-of-group(child)
+
+      case is-minimum(mkids.length, 2)
+        firm second, mkids.get(1)
+
+        case is-equal(claim-head(second), target-word)
+          back true
+
+  back false
+
+# a `wait true` async marker among nodes
+task has-wait-true, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take child
+
+    firm is-wait
+      and
+        is-group-node(child)
+        is-equal(claim-head(child), 'wait')
+
+    case is-wait
+      firm wkids, kids-of-group(child)
+
+      case is-minimum(wkids.length, 2)
+        firm second, wkids.get(1)
+
+        case is-equal(claim-head(second), 'true')
+          back true
+
+  back false
+
+# whether a `task` CST carries at least one `land`, `hold land`,
+# or legacy `must` postcondition clause
+task has-postcondition-clause, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take child
+
+    case not(is-group-node(child))
+      turn next
+
+    firm head, claim-head(child)
+
+    case or(is-equal(head, 'land'), is-equal(head, 'must'))
+      back true
+
+    case is-equal(head, 'hold')
+      firm hkids, kids-of-group(child)
+
+      case is-minimum(hkids.length, 2)
+        case is-equal(claim-head(hkids.get(1)), 'land')
+          back true
+
+  back false
+
+# whether a `task` CST declares an explicit `like` return type
+task has-return-type-clause, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take child
+
+    firm is-like
+      and
+        is-group-node(child)
+        is-equal(claim-head(child), 'like')
+
+    case is-like
+      back true
+
+  back false
+
+# recursively verify that a task's CST body is pure (no mutable
+# `flex`/`save`, loops, halts, async ticks, or host docks)
+task cst-nodes-are-pure, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take child
+
+    case not(is-group-node(child))
+      turn next
+
+    firm head, claim-head(child)
+    firm impure
+      or
+        is-equal(head, 'flex')
+        is-equal(head, 'save')
+        is-equal(head, 'walk')
+        is-equal(head, 'halt')
+        is-equal(head, 'tick')
+        is-equal(head, 'wait')
+        is-equal(head, 'dock')
+        is-equal(head, 'role')
+
+    case impure
+      back false
+
+    case not(cst-nodes-are-pure(kids-of-group(child)))
+      back false
+
+  back true
+
+# recursively check whether a task's CST body contains at least
+# one `back` return statement
+task cst-nodes-have-back, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take child
+
+    case not(is-group-node(child))
+      turn next
+
+    firm head, claim-head(child)
+
+    case is-equal(head, 'back')
+      back true
+
+    firm non-body-header
+      or
+        is-equal(head, 'take')
+        is-equal(head, 'head')
+        is-equal(head, 'like')
+        is-equal(head, 'lead')
+        is-equal(head, 'land')
+        is-equal(head, 'have')
+        is-equal(head, 'must')
+        is-equal(head, 'fall')
+        is-equal(head, 'down')
+        is-equal(head, 'mark')
+        is-equal(head, 'need')
+        is-equal(head, 'note')
+
+    case non-body-header
+      turn next
+
+    case cst-nodes-have-back(kids-of-group(child))
+      back true
+
+  back false
+
+# contract claim name `<task>_contract` for a pure contracted
+# top-level `task` carrying `land`/`hold land`/`must`, or empty
+# text otherwise
+task contract-claim-of, mark private
+  take group, like node
+  like text
+
+  case not(is-group-node(group))
+    back ''
+
+  case is-unequal(claim-head(group), 'task')
+    back ''
+
+  firm kids, kids-of-group(group)
+
+  case is-below(kids.length, 2)
+    back ''
+
+  firm name-node, kids.get(1)
+
+  case not(is-group-node(name-node))
+    back ''
+
+  firm task-name, claim-head(name-node)
+
+  case is-absent(task-name)
+    back ''
+
+  firm name-kids, kids-of-group(name-node)
+  firm excluded-mark
+    or
+      has-mark-word(kids, 'async')
+      has-mark-word(name-kids, 'async')
+      has-mark-word(kids, 'roam')
+      has-mark-word(name-kids, 'roam')
+      has-mark-word(kids, 'unsafe')
+      has-mark-word(name-kids, 'unsafe')
+      has-wait-true(kids)
+      has-wait-true(name-kids)
+
+  case excluded-mark
+    back ''
+
+  case not(has-postcondition-clause(kids))
+    back ''
+
+  case not(has-return-type-clause(kids))
+    back ''
+
+  case not(cst-nodes-have-back(kids))
+    back ''
+
+  case not(cst-nodes-are-pure(kids))
+    back ''
+
+  back '{task-name}_contract'
+
+# the claim or `show` theorem a top-level node states: any
+# `rule` whose name is a group and is NOT a postulated
+# `base true` / `mark base` axiom, OR a pure contracted `task`
+# carrying `land`/`must` postconditions
+task claim-of, mark private
+  take group, like node
+  like text
+
+  case not(is-group-node(group))
+    back ''
+
+  firm top-head, claim-head(group)
+
+  case is-equal(top-head, 'task')
+    back contract-claim-of(group)
+
+  case is-unequal(top-head, 'rule')
+    back ''
+
+  firm kids, kids-of-group(group)
+
+  case is-below(kids.length, 2)
+    back ''
+
+  firm name-node, kids.get(1)
+
+  case not(is-group-node(name-node))
+    back ''
+
+  firm name-kids, kids-of-group(name-node)
+  firm is-postulated
+    or
+      has-base-axiom(kids)
+      has-base-axiom(name-kids)
+      has-mark-word(kids, 'base')
+      has-mark-word(name-kids, 'base')
+
+  case is-postulated
+    back ''
+
+  back claim-head(name-node)
+
+# a file's claims and `show` theorems: each top-level `rule`
+# (templates expanded, excluding postulated `base true` axioms)
+task claims-in, mark private
+  take tree, like root-node
+  like list, like text
+
+  firm expanded
+    expand-templates(tree, no-templates(), no-enumerations(), no-problems())
+  flex found, make list
+
+  walk root-nodes(expanded)
+    take group
+    firm word, claim-of(group)
+    case is-present(word)
+      found.push word
+
+  back found
+
+# where a load leads: a relative one by its path, a package one
+# through the resolver; the empty text for nowhere
+task load-target, mark private
+  take resolver, like project-resolver
+  take file, like text
+  take target, like text
+  like text
+
+  case starts-with(target, '.')
+    back resolve-tree-file(resolve-path(directory(file), target))
+  case is-absent(target)
+    back ''
+
+  sift resolve-in-project(resolver, target, file, make none)
+    case some
+      take found
+      back found.file
+    case none
+      back ''
+
+# the runner's limits, as check/lean-run.ts handed them: 1800 s
+# for a check, 60 s for `--version`
+firm check-limit, 1800000
+
+firm version-limit, 60000
+
+# no verdict yet: Lean did not run
+task no-verdicts, mark private
+  like list, like lean-verdict
+
+  back make list
+
+# Lean's verdict on a claim, nothing when it gave none
+task verdict-of, mark private
+  take verdicts, like list, like lean-verdict
+  take name, like text
+  like maybe, like lean-verdict
+
+  walk verdicts
+    take one
+
+    case is-equal(one.name, name)
+      back make some, one
+
+  back make none
+
+# why Lean refused a claim, the empty text for a claim it did
+# not refuse (check/lean-run.ts kept `error` on a refused one
+# only)
+task verdict-error, mark private
+  take verdict, like lean-verdict
+  like text
+
+  case is-equal(verdict.verdict, 'refused')
+    back verdict.error
+
+  back ''
+
+# ---- the shapes ----
+form lean-claim
+  link name, like text
+  # the file that states it, relative to the project
+  link file, like text
+  # checked, axioms, refused or declined
+  link verdict, like text
+  link axioms, like list, like text
+  # Lean's first error line for a refused claim, the exporter's
+  # reason for a declined one
+  link reason, like maybe, like text
+    need false
+
+form hold-lean
+  # no Lean at TERM_LEAN or on the PATH
+  link missing, like boolean
+  link claims, like list, like lean-claim
+  # loads left out of the joined program, `<file>: <target>`
+  link dropped, like list, like text
+  # what the exporter's own run of the kernel reported
+  link diagnostics, like list, like text
+  link ok, like boolean
+  # the Lean file written, absolute
+  link file, like maybe, like text
+    need false
+  # the Lean binary run, and its version
+  link lean, like maybe, like text
+    need false
+  link version, like maybe, like text
+    need false
+  # true when Lean verdicts were replayed from cache without
+  # re-running `lean`
+  link cached, like boolean
+    need false
+  # anti-tamper, definition-hash, or theorem-signature-lock
+  # findings (empty when clean)
+  link tamper-findings, like list, like text
+    need false
+
+form file-read
+  link file, like text
+  link claims, like list, like text
+  link loads, like list, like text
+
+form stated-claim
+  link name, like text
+  link file, like text
+
+# what visiting the files gathers: the files to join, every file
+# after what it loads, and the loads dropped. Filled by the
+# visit, so shared
+form join-order, mark shared
+  link order, like list, like text
+  link seen, like list, like text
+  link dropped, like list, like text
+  link read, like list, like file-read
+
+# ---- reading a file ----
+# discover all rule claims and pure contracted task obligations
+# declared in a Term source string without filesystem access
+task discover-lean-claims-in-source
+  take file-path, like text
+  take source-text, like text
+  like list, like text
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  case not(parsed.ok)
+    flex empty-claims, like list, like text
+      make list
+
+    back empty-claims
+
+  back claims-in(parsed.tree)
+
+# what one file says at its top level: its claims and what it
+# loads
+task read-file
+  take file, like text
+  like file-read
+
+  firm text, read-text(file)
+  flex none, make list
+  firm parsed
+    parse
+      make token-source
+        bind file, file
+        bind text, text
+
+  case not(parsed.ok)
+    back
+      make file-read
+        bind file, file
+        bind claims, none
+        bind loads, make list
+
+  back
+    make file-read
+      bind file, file
+      bind claims, claims-in(parsed.tree)
+      bind loads
+        mill-load-targets
+          make token-source
+            bind file, file
+            bind text, text
+
+task read-of, mark private
+  take order, like join-order
+  take file, like text
+  like file-read
+
+  walk order.read
+    take one
+
+    case is-equal(one.file, file)
+      back one
+
+  firm fresh, read-file(file)
+
+  order.read.push fresh
+  back fresh
+
+# the files to join: each stating file and what it loads, every
+# file after what it loads
+task visit, mark private
+  take order, like join-order
+  take root, like text
+  take resolver, like project-resolver
+  take file, like text
+  like void
+
+  walk order.seen
+    take one
+
+    case is-equal(one, file)
+      back
+
+  order.seen.push file
+
+  firm own, read-of(order, file)
+
+  walk own.loads
+    take target
+    flex found, load-target(resolver, file, target)
+    fork
+      case is-present(found)
+        visit(order, root, resolver, found)
+      miss
+        flex shown, target
+
+        case is-absent(target)
+          save shown, 'a native load'
+
+        order.dropped.push '{relative-path(root, file)}: {shown}'
+
+  order.order.push file
+
+# ---- Per-claim Lean 4 dependency slicing & SHA-256 caching ----
+
+form lean-claim-slice
+  link claim-name, like text
+  link lean-slice, like text
+  link dependency-names, like list, like text
+  link cache-key, like text
+
+form parsed-lean-block, mark hide
+  link names, like list, like text
+  link raw-text, like text
+  link references, like list, like text
+
+form parsed-lean-document, mark hide
+  link universes, like list, like text
+  link options, like list, like text
+  link blocks, like list, like parsed-lean-block
+
+task is-ascii-letter-text, mark private
+  take ch, like text
+  like boolean
+
+  back
+    and
+      is-equal(ch.length, 1)
+      contains('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz', ch)
+
+task is-ascii-digit-text, mark private
+  take ch, like text
+  like boolean
+
+  back
+    and
+      is-equal(ch.length, 1)
+      contains('0123456789', ch)
+
+task is-lean-ident-char, mark private
+  take ch, like text
+  like boolean
+
+  back
+    or
+      is-ascii-letter-text(ch)
+      is-ascii-digit-text(ch)
+      is-equal(ch, '_')
+      is-equal(ch, '\'')
+
+task strip-lean-line-comment, mark private
+  take line, like text
+  like text
+
+  firm chars, split(line, '')
+  firm total, chars.length
+  flex out, like list, like text
+    make list
+  flex in-string, false
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm ch, chars.get(index)
+
+    case in-string
+      out.push(ch)
+
+      firm has-escaped
+        and
+          is-equal(ch, '\\')
+          is-below(add(index, 1), total)
+
+      case has-escaped
+        out.push(chars.get(add(index, 1)))
+        save index, add(index, 2)
+        turn next
+
+      case is-equal(ch, '"')
+        save in-string, false
+
+      save index, add(index, 1)
+      turn next
+
+    case is-equal(ch, '"')
+      save in-string, true
+      out.push(ch)
+      save index, add(index, 1)
+      turn next
+
+    firm starts-comment
+      and
+        is-equal(ch, '-')
+        is-below(add(index, 1), total)
+        is-equal(chars.get(add(index, 1)), '-')
+
+    case starts-comment
+      halt
+
+    out.push(ch)
+    save index, add(index, 1)
+
+  back join(out, '')
+
+task extract-term-export-ident, mark private
+  take segment, like text
+  like text
+
+  firm chars, split(segment, '')
+  firm total, chars.length
+
+  case is-equal(total, 0)
+    back ''
+
+  case is-equal(chars.get(0), '«')
+    flex quoted, like list, like text
+      make list
+    flex index, 1
+
+    walk case, is-below(index, total)
+      firm ch, chars.get(index)
+
+      case is-equal(ch, '»')
+        back join(quoted, '')
+
+      quoted.push(ch)
+      save index, add(index, 1)
+
+    back ''
+
+  flex plain, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm ch, chars.get(index)
+
+    case not(is-lean-ident-char(ch))
+      halt
+
+    plain.push(ch)
+    save index, add(index, 1)
+
+  back join(plain, '')
+
+task collect-term-export-refs, mark private
+  take block-text, like text
+  like list, like text
+
+  flex refs, like list, like text
+    make list
+  flex seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk split(block-text, '\n')
+    take raw-line
+    firm code-line, strip-lean-line-comment(raw-line)
+    firm segments, split(code-line, 'TermExport.')
+    flex index, 1
+
+    walk case, is-below(index, segments.length)
+      firm ident, extract-term-export-ident(segments.get(index))
+      firm is-fresh
+        and
+          is-present(ident)
+          not(seen.has(ident))
+
+      case is-fresh
+        seen.set(ident, true)
+        refs.push(ident)
+
+      save index, add(index, 1)
+
+  back refs
+
+task declared-name-on-line, mark private
+  take trimmed-line, like text
+  like text
+
+  firm is-decl
+    or
+      starts-with(trimmed-line, 'def TermExport.')
+      starts-with(trimmed-line, 'theorem TermExport.')
+      starts-with(trimmed-line, 'inductive TermExport.')
+      starts-with(trimmed-line, 'structure TermExport.')
+      starts-with(trimmed-line, 'axiom TermExport.')
+
+  case not(is-decl)
+    back ''
+
+  firm segments, split(trimmed-line, 'TermExport.')
+
+  case is-below(segments.length, 2)
+    back ''
+
+  back extract-term-export-ident(segments.get(1))
+
+task parse-lean-document, mark private
+  take lean-source-text, like text
+  like parsed-lean-document
+
+  flex universes, like list, like text
+    make list
+  flex options, like list, like text
+    make list
+  flex blocks, like list, like parsed-lean-block
+    make list
+  flex in-section, false
+  flex in-mutual, false
+  flex current-names, like list, like text
+    make list
+  flex current-lines, like list, like text
+    make list
+
+  walk split(lean-source-text, '\n')
+    take raw-line
+    firm trimmed, trim(raw-line)
+
+    case not(in-section)
+      case starts-with(trimmed, 'universe ')
+        firm parts, split(trimmed, ' ')
+        flex uidx, 1
+
+        walk case, is-below(uidx, parts.length)
+          firm uname, trim(parts.get(uidx))
+
+          case is-present(uname)
+            universes.push(uname)
+
+          save uidx, add(uidx, 1)
+
+        turn next
+
+      case starts-with(trimmed, 'set_option ')
+        options.push(trimmed)
+        turn next
+
+      case is-equal(trimmed, 'noncomputable section')
+        save in-section, true
+        turn next
+
+      turn next
+
+    case in-mutual
+      current-lines.push(raw-line)
+
+      firm inner-name, declared-name-on-line(trimmed)
+
+      case is-present(inner-name)
+        current-names.push(inner-name)
+
+      case is-equal(trimmed, 'end')
+        firm raw-block, trim(join(current-lines, '\n'))
+
+        blocks.push
+          make parsed-lean-block
+            bind names, current-names
+            bind raw-text, raw-block
+            bind references, collect-term-export-refs(raw-block)
+
+        save in-mutual, false
+        save current-names, make list
+        save current-lines, make list
+
+      turn next
+
+    firm is-section-end
+      or
+        is-equal(trimmed, 'end')
+        starts-with(trimmed, '#print ')
+        starts-with(trimmed, '#check ')
+
+    case is-section-end
+      case is-above(current-names.length, 0)
+        firm raw-block, trim(join(current-lines, '\n'))
+
+        blocks.push
+          make parsed-lean-block
+            bind names, current-names
+            bind raw-text, raw-block
+            bind references, collect-term-export-refs(raw-block)
+
+        save current-names, make list
+        save current-lines, make list
+
+      case is-equal(trimmed, 'end')
+        save in-section, false
+
+      turn next
+
+    case is-equal(trimmed, 'mutual')
+      case is-above(current-names.length, 0)
+        firm raw-block, trim(join(current-lines, '\n'))
+
+        blocks.push
+          make parsed-lean-block
+            bind names, current-names
+            bind raw-text, raw-block
+            bind references, collect-term-export-refs(raw-block)
+
+        save current-names, make list
+        save current-lines, make list
+
+      save in-mutual, true
+      current-lines.push(raw-line)
+      turn next
+
+    firm decl-name, declared-name-on-line(trimmed)
+
+    case is-present(decl-name)
+      case is-above(current-names.length, 0)
+        firm raw-block, trim(join(current-lines, '\n'))
+
+        blocks.push
+          make parsed-lean-block
+            bind names, current-names
+            bind raw-text, raw-block
+            bind references, collect-term-export-refs(raw-block)
+
+        save current-names, make list
+        save current-lines, make list
+
+      current-names.push(decl-name)
+      current-lines.push(raw-line)
+      turn next
+
+    case is-above(current-names.length, 0)
+      current-lines.push(raw-line)
+
+  case is-above(current-names.length, 0)
+    firm raw-block, trim(join(current-lines, '\n'))
+
+    blocks.push
+      make parsed-lean-block
+        bind names, current-names
+        bind raw-text, raw-block
+        bind references, collect-term-export-refs(raw-block)
+
+  back
+    make parsed-lean-document
+      bind universes, universes
+      bind options, options
+      bind blocks, blocks
+
+# Return the stem prefix of a fresh numeric-suffixed Lean binder
+# (`<stem>_<digits>` where `<stem>` begins with an ASCII letter),
+# or empty text when `ident` is not a numbered fresh binder.
+task fresh-binder-stem, mark private
+  take ident, like text
+  like text
+
+  firm chars, split(ident, '')
+  firm total, chars.length
+
+  case is-below(total, 3)
+    back ''
+
+  case not(is-ascii-letter-text(chars.get(0)))
+    back ''
+
+  flex last-underscore, -1
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-equal(chars.get(index), '_')
+      save last-underscore, index
+
+    save index, add(index, 1)
+
+  firm invalid-split
+    or
+      is-below(last-underscore, 1)
+      is-minimum(add(last-underscore, 1), total)
+
+  case invalid-split
+    back ''
+
+  flex digit-index, add(last-underscore, 1)
+
+  walk case, is-below(digit-index, total)
+    case not(is-ascii-digit-text(chars.get(digit-index)))
+      back ''
+
+    save digit-index, add(digit-index, 1)
+
+  flex stem-chars, like list, like text
+    make list
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, last-underscore)
+    stem-chars.push(chars.get(copy-index))
+    save copy-index, add(copy-index, 1)
+
+  back join(stem-chars, '')
+
+task is-lean-block-header-line, mark private
+  take trimmed-line, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed-line, 'def ')
+      starts-with(trimmed-line, 'theorem ')
+      starts-with(trimmed-line, 'inductive ')
+      starts-with(trimmed-line, 'structure ')
+      starts-with(trimmed-line, 'axiom ')
+      is-equal(trimmed-line, 'mutual')
+
+# Alpha-normalize per-block fresh binder counter suffixes
+# (`x_5` -> `x#0`) so editing an unrelated claim earlier in the
+# file never perturbs an unchanged claim's SHA-256 cache key,
+# while preserving every constant, literal, operator, and binder
+# correspondence verbatim.
+task alpha-normalize-lean-slice, mark private
+  take lean-slice, like text
+  like text
+
+  flex normalized-lines, like list, like text
+    make list
+  flex binder-renames
+    like hash
+      like text
+      like text
+    make hash
+  flex stem-counts
+    like hash
+      like text
+      like number
+    make hash
+
+  walk split(lean-slice, '\n')
+    take raw-line
+    firm code-only, strip-lean-line-comment(raw-line)
+    firm trimmed, trim(code-only)
+
+    case is-absent(trimmed)
+      turn next
+
+    case is-lean-block-header-line(trimmed)
+      save binder-renames, make hash
+      save stem-counts, make hash
+
+    firm passthrough
+      or
+        starts-with(trimmed, 'universe ')
+        starts-with(trimmed, 'set_option ')
+        starts-with(trimmed, '#print ')
+        starts-with(trimmed, '#check ')
+        is-equal(trimmed, 'noncomputable section')
+        is-equal(trimmed, 'end')
+
+    case passthrough
+      normalized-lines.push(trimmed)
+      turn next
+
+    firm chars, split(trimmed, '')
+    firm total, chars.length
+    flex rebuilt, like list, like text
+      make list
+    flex index, 0
+    flex in-string, false
+    flex in-guillemet, false
+    flex prev-char, ''
+
+    walk case, is-below(index, total)
+      firm ch, chars.get(index)
+
+      case in-string
+        rebuilt.push(ch)
+
+        firm escaped-quote
+          and
+            is-equal(ch, '\\')
+            is-below(add(index, 1), total)
+
+        case escaped-quote
+          rebuilt.push(chars.get(add(index, 1)))
+          save prev-char, chars.get(add(index, 1))
+          save index, add(index, 2)
+          turn next
+
+        case is-equal(ch, '"')
+          save in-string, false
+
+        save prev-char, ch
+        save index, add(index, 1)
+        turn next
+
+      case in-guillemet
+        rebuilt.push(ch)
+
+        case is-equal(ch, '»')
+          save in-guillemet, false
+
+        save prev-char, ch
+        save index, add(index, 1)
+        turn next
+
+      case is-equal(ch, '"')
+        save in-string, true
+        rebuilt.push(ch)
+        save prev-char, ch
+        save index, add(index, 1)
+        turn next
+
+      case is-equal(ch, '«')
+        save in-guillemet, true
+        rebuilt.push(ch)
+        save prev-char, ch
+        save index, add(index, 1)
+        turn next
+
+      firm starts-ident
+        or
+          is-ascii-letter-text(ch)
+          is-equal(ch, '_')
+
+      case starts-ident
+        flex token-chars, like list, like text
+          make list
+
+        walk case, is-below(index, total)
+          firm tch, chars.get(index)
+
+          case not(is-lean-ident-char(tch))
+            halt
+
+          token-chars.push(tch)
+          save index, add(index, 1)
+
+        firm token, join(token-chars, '')
+
+        fork
+          case is-unequal(prev-char, '.')
+            firm stem, fresh-binder-stem(token)
+
+            fork
+              case is-present(stem)
+                case not(binder-renames.has(token))
+                  flex ord, 0
+
+                  case stem-counts.has(stem)
+                    save ord, stem-counts.get(stem)
+
+                  binder-renames.set(token, '{stem}#{ord}')
+                  stem-counts.set(stem, add(ord, 1))
+
+                rebuilt.push(binder-renames.get(token))
+              miss
+                rebuilt.push(token)
+          miss
+            rebuilt.push(token)
+
+        save prev-char, 'a'
+        turn next
+
+      rebuilt.push(ch)
+      save prev-char, ch
+      save index, add(index, 1)
+
+    normalized-lines.push(join(rebuilt, ''))
+
+  back join(normalized-lines, '\n')
+
+task build-lean-slice-for-claims, mark private
+  take doc, like parsed-lean-document
+  take target-claims, like list, like text
+  like text
+
+  flex name-to-block
+    like hash
+      like text
+      like number
+    make hash
+  flex block-index, 0
+
+  walk doc.blocks
+    take blk
+
+    walk blk.names
+      take decl-name
+      name-to-block.set(decl-name, block-index)
+
+    save block-index, add(block-index, 1)
+
+  flex selected
+    like hash
+      like number
+      like boolean
+    make hash
+  flex queued
+    like hash
+      like text
+      like boolean
+    make hash
+  flex worklist, like list, like text
+    make list
+
+  walk target-claims
+    take cname
+
+    case not(queued.has(cname))
+      queued.set(cname, true)
+      worklist.push(cname)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, worklist.length)
+    firm current-name, worklist.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case name-to-block.has(current-name)
+      firm bidx, name-to-block.get(current-name)
+
+      case not(selected.has(bidx))
+        selected.set(bidx, true)
+
+        firm blk, doc.blocks.get(bidx)
+
+        walk blk.references
+          take ref-name
+
+          case not(queued.has(ref-name))
+            queued.set(ref-name, true)
+            worklist.push(ref-name)
+
+  flex body-blocks, like list, like text
+    make list
+  flex scan-index, 0
+
+  walk doc.blocks
+    take blk
+
+    case selected.has(scan-index)
+      body-blocks.push(blk.raw-text)
+
+    save scan-index, add(scan-index, 1)
+
+  firm joined-bodies, join(body-blocks, '\n\n')
+  flex used-universes, like list, like text
+    make list
+
+  walk doc.universes
+    take uname
+
+    case contains(joined-bodies, uname)
+      used-universes.push(uname)
+
+  flex slice-parts, like list, like text
+    make list
+
+  case is-above(used-universes.length, 0)
+    slice-parts.push('universe {join(used-universes, ' ')}')
+    slice-parts.push('')
+
+  walk doc.options
+    take opt-line
+    slice-parts.push(opt-line)
+
+  case is-above(doc.options.length, 0)
+    slice-parts.push('')
+
+  slice-parts.push('noncomputable section')
+  slice-parts.push('')
+
+  walk body-blocks
+    take blk-text
+    slice-parts.push(blk-text)
+    slice-parts.push('')
+
+  slice-parts.push('end')
+  slice-parts.push('')
+
+  walk target-claims
+    take cname
+    slice-parts.push('#print axioms TermExport.«{cname}»')
+
+  slice-parts.push('')
+  back join(slice-parts, '\n')
+
+task dependency-names-for-claim, mark private
+  take doc, like parsed-lean-document
+  take claim-name, like text
+  like list, like text
+
+  flex name-to-block
+    like hash
+      like text
+      like number
+    make hash
+  flex block-index, 0
+
+  walk doc.blocks
+    take blk
+
+    walk blk.names
+      take decl-name
+      name-to-block.set(decl-name, block-index)
+
+    save block-index, add(block-index, 1)
+
+  flex selected
+    like hash
+      like number
+      like boolean
+    make hash
+  flex queued
+    like hash
+      like text
+      like boolean
+    make hash
+  flex worklist, like list, like text
+    make list
+
+  queued.set(claim-name, true)
+  worklist.push(claim-name)
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, worklist.length)
+    firm current-name, worklist.get(cursor)
+    save cursor, add(cursor, 1)
+
+    case name-to-block.has(current-name)
+      firm bidx, name-to-block.get(current-name)
+
+      case not(selected.has(bidx))
+        selected.set(bidx, true)
+
+        firm blk, doc.blocks.get(bidx)
+
+        walk blk.references
+          take ref-name
+
+          case not(queued.has(ref-name))
+            queued.set(ref-name, true)
+            worklist.push(ref-name)
+
+  flex deps, like list, like text
+    make list
+  flex scan-index, 0
+
+  walk doc.blocks
+    take blk
+
+    case selected.has(scan-index)
+      walk blk.names
+        take decl-name
+
+        case is-unequal(decl-name, claim-name)
+          deps.push(decl-name)
+
+    save scan-index, add(scan-index, 1)
+
+  back sort(deps, from-texts)
+
+# Compute a deterministic per-claim SHA-256 cache key over the
+# claim name, Lean version, and alpha-normalized claim + helper
+# Lean slice.
+task compute-lean-claim-cache-key
+  take claim-name, like text
+  take claim-lean-slice, like text
+  take lean-version-text, like text
+  like text
+
+  firm canonical-slice, alpha-normalize-lean-slice(claim-lean-slice)
+  firm payload, 'term-lean-claim-v4\n{lean-version-text}\n{claim-name}\n{canonical-slice}'
+
+  back digest-sha256-text(payload)
+
+# Extract a standalone Lean 4 slice (claim + transitive helper
+# definitions only) and compute its per-claim SHA-256 cache key.
+task extract-lean-claim-slice
+  take lean-source-text, like text
+  take claim-name, like text
+  take lean-version-text, like text
+  like lean-claim-slice
+
+  firm doc, parse-lean-document(lean-source-text)
+  flex single-target, like list, like text
+    make list
+
+  single-target.push(claim-name)
+
+  firm slice-text, build-lean-slice-for-claims(doc, single-target)
+  firm deps, dependency-names-for-claim(doc, claim-name)
+  firm key, compute-lean-claim-cache-key(claim-name, slice-text, lean-version-text)
+
+  back
+    make lean-claim-slice
+      bind claim-name, claim-name
+      bind lean-slice, slice-text
+      bind dependency-names, deps
+      bind cache-key, key
+
+task build-lean-multi-claim-slice, mark private
+  take lean-source-text, like text
+  take dirty-claims, like list, like text
+  like text
+
+  firm doc, parse-lean-document(lean-source-text)
+
+  back build-lean-slice-for-claims(doc, dirty-claims)
+
+task subset-definition-hashes, mark private
+  take full-hashes
+    like hash
+      like text
+      like text
+  take slice-source, like text
+  like hash
+    like text
+    like text
+
+  firm present, hash-lean-definitions(slice-source)
+  flex subset
+    like hash
+      like text
+      like text
+    make hash
+
+  walk present.keys()
+    take name
+
+    fork
+      case full-hashes.has(name)
+        subset.set(name, full-hashes.get(name))
+      miss
+        subset.set(name, present.get(name))
+
+  back subset
+
+task single-verdict-to-json, mark private
+  take v, like lean-verdict
+  like dynamic
+
+  flex obj, make-object()
+  save obj, set-field(obj, 'name', from-text(v.name))
+  save obj, set-field(obj, 'verdict', from-text(v.verdict))
+  save obj, set-field(obj, 'error', from-text(v.error))
+
+  flex ax, make-array()
+
+  walk v.axioms
+    take a
+    save ax, push-item(ax, from-text(a))
+
+  save obj, set-field(obj, 'axioms', ax)
+  back obj
+
+task single-verdict-from-json, mark private
+  take item, like dynamic
+  like maybe, like lean-verdict
+
+  case not(is-object(item))
+    back make none
+
+  firm name, field-text(item, 'name')
+  firm verdict, field-text(item, 'verdict')
+  firm err, field-text(item, 'error')
+
+  case or(is-absent(name), is-absent(verdict))
+    back make none
+
+  flex axioms, like list, like text
+    make list
+  firm ax-raw, get-field(item, 'axioms')
+
+  case is-array(ax-raw)
+    firm an, array-size(ax-raw)
+    flex ai, 0
+
+    walk case, is-below(ai, an)
+      firm aitem, array-item(ax-raw, ai)
+
+      case is-text(aitem)
+        axioms.push(as-text(aitem))
+
+      save ai, add(ai, 1)
+
+  firm rec
+    make lean-verdict
+      bind name, name
+      bind verdict, verdict
+      bind axioms, axioms
+      bind error, err
+
+  back make some, rec
+
+task lean-claim-cache-signature, mark private
+  take claim-name, like text
+  take scoped-key, like text
+  take verdict-json, like text
+  like text
+
+  back
+    digest-sha256-text
+      'term-lean-claim-cache-v4\n{claim-name}\n{scoped-key}\n{verdict-json}'
+
+task read-lean-claim-cache-map, mark private
+  take cache-file, like text
+  take expected-keys
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like lean-verdict
+
+  flex hits
+    like hash
+      like text
+      like lean-verdict
+    make hash
+
+  case not(path-exists(cache-file))
+    back hits
+
+  fork
+    mark unsafe
+    firm raw-text, read-text(cache-file)
+    firm parsed, parse-json(raw-text)
+
+    case not(is-object(parsed))
+      back hits
+
+    firm claims-obj, get-field(parsed, 'claims')
+
+    case not(is-object(claims-obj))
+      back hits
+
+    walk expected-keys.keys()
+      take claim-name
+      firm expected-key, expected-keys.get(claim-name)
+      firm entry, get-field(claims-obj, claim-name)
+
+      case not(is-object(entry))
+        turn next
+
+      firm stored-key, field-text(entry, 'key')
+      firm stored-digest, field-text(entry, 'digest')
+      firm verdict-raw, get-field(entry, 'verdict')
+      firm invalid-entry
+        or
+          is-unequal(stored-key, expected-key)
+          is-absent(stored-digest)
+          not(is-object(verdict-raw))
+
+      case invalid-entry
+        turn next
+
+      firm verdict-serialized, json-text(verdict-raw)
+      firm expected-digest
+        lean-claim-cache-signature(claim-name, expected-key, verdict-serialized)
+
+      case is-unequal(stored-digest, expected-digest)
+        turn next
+
+      sift single-verdict-from-json(verdict-raw)
+        case some
+          take decoded
+          firm matched-checked
+            and
+              is-equal(decoded.name, claim-name)
+              is-equal(decoded.verdict, 'checked')
+
+          case matched-checked
+            hits.set(claim-name, decoded)
+
+        case none
+          firm skipped-decode, 0
+
+  halt take
+    take problem
+    firm ignored, 0
+
+  back hits
+
+task write-lean-claim-cache-entries, mark private
+  take cache-file, like text
+  take keys-by-claim
+    like hash
+      like text
+      like text
+  take fresh-verdicts, like list, like lean-verdict
+  like void
+
+  fork
+    mark unsafe
+    flex claims-obj, make-object()
+
+    case path-exists(cache-file)
+      firm existing-text, read-text(cache-file)
+      firm existing, parse-json(existing-text)
+
+      case is-object(existing)
+        firm prior-claims, get-field(existing, 'claims')
+
+        case is-object(prior-claims)
+          walk object-keys(prior-claims)
+            take k
+            firm v, get-field(prior-claims, k)
+
+            case not(is-null(v))
+              save claims-obj, set-field(claims-obj, k, v)
+
+    walk fresh-verdicts
+      take verdict-item
+
+      firm should-store
+        and
+          is-equal(verdict-item.verdict, 'checked')
+          keys-by-claim.has(verdict-item.name)
+
+      case should-store
+        firm scoped-key, keys-by-claim.get(verdict-item.name)
+        firm verdict-val, single-verdict-to-json(verdict-item)
+        firm verdict-serialized, json-text(verdict-val)
+        firm sig
+          lean-claim-cache-signature(verdict-item.name, scoped-key, verdict-serialized)
+        flex signed-entry, make-object()
+
+        save signed-entry, set-field(signed-entry, 'key', from-text(scoped-key))
+        save signed-entry, set-field(signed-entry, 'digest', from-text(sig))
+        save signed-entry, set-field(signed-entry, 'verdict', verdict-val)
+        save claims-obj, set-field(claims-obj, verdict-item.name, signed-entry)
+
+    flex root-obj, make-object()
+
+    save root-obj, set-field(root-obj, 'schemaVersion', from-text('term-lean-cache-v4'))
+    save root-obj, set-field(root-obj, 'claims', claims-obj)
+
+    make-folder(directory(cache-file))
+
+    firm pid, read-current().id
+    firm tmp-file, '{cache-file}.{pid}.tmp'
+    firm serialized-root, json-text(root-obj)
+
+    case write-path(tmp-file, serialized-root)
+      rename-path(tmp-file, cache-file)
+
+  halt take
+    take problem
+    firm nothing, 0
+
+# ---- the check ----
+task hold-lean
+  take root, like text
+  take files, like list, like text
+  like hold-lean
+
+  back hold-lean-with(root, files, true)
+
+task hold-lean-with
+  take root, like text
+  take files, like list, like text
+  take use-cache, like boolean
+  like hold-lean
+
+  flex reads, make list
+  walk files
+    take file
+    reads.push read-file(file)
+
+  # the project's resolver for node: its candidates are the
+  # native env's (`@fate/base/native/{platform}/...` read for
+  # node), the chain compile/native.ts `withNativeEnv` tried
+  flex fallback-root, find-install-root()
+
+  case is-absent(fallback-root)
+    save fallback-root, root
+
+  firm resolver, make-project-resolver(root, 'node', fallback-root)
+  firm order
+    make join-order
+      bind order, make list
+      bind seen, make list
+      bind dropped, make list
+      bind read, reads
+
+  walk reads
+    take one
+
+    case is-above(one.claims.length, 0)
+      visit(order, root, resolver, one.file)
+
+  # the project's own claims: a package's are exported with it,
+  # and not reported as the project's
+  flex stated, make list
+
+  walk order.order
+    take file
+
+    case files.contains(file)
+      firm read, read-of(order, file)
+
+      walk read.claims
+        take name
+        stated.push
+          make stated-claim
+            bind name, name
+            bind file, relative-path(root, file)
+
+  firm lean, find-lean(env-variable('TERM_LEAN'), env-variable('PATH'))
+  firm missing, is-absent(lean)
+
+  flex no-claims, make list
+  flex no-diagnostics, make list
+
+  case is-equal(stated.length, 0)
+    back
+      make hold-lean
+        bind missing, missing
+        bind claims, no-claims
+        bind dropped, order.dropped
+        bind diagnostics, no-diagnostics
+        bind ok, not(missing)
+        bind cached, false
+
+  flex sources, like list, like lean-source
+    make list
+
+  walk order.order
+    take file
+    sources.push
+      make lean-source
+        bind file, relative-path(root, file)
+        bind text, read-text(file)
+
+  flex run, like maybe, like lean-export
+    make none
+  flex diagnostics, like list, like text
+    make list
+  flex stopped, ''
+
+  fork
+    mark unsafe
+    firm joined, join-sources(sources)
+    firm front, lean-front-of(joined, new-state())
+    firm made, export-lean(front)
+    save diagnostics, front.diagnostics
+    save run, make some, made
+
+  halt take
+    take problem
+    save stopped, 'the exporter stopped: {strip-export-prefix(raised-message(problem))}'
+
+  case is-present(stopped)
+    flex declined, make list
+
+    walk stated
+      take one
+      declined.push
+        make lean-claim
+          bind name, one.name
+          bind file, one.file
+          bind verdict, 'declined'
+          bind axioms, make list
+          bind reason, make some, stopped
+
+    back
+      make hold-lean
+        bind missing, missing
+        bind claims, declined
+        bind dropped, order.dropped
+        bind diagnostics, no-diagnostics
+        bind ok, false
+        bind cached, false
+
+  flex exported
+    make lean-export
+      bind lean, ''
+      bind exported, make list
+      bind refused, make list
+      bind axioms, make list
+      bind terms, make hash
+
+  sift run
+    case some
+      take made
+      save exported, made
+    case none
+      firm nothing, 0
+
+  firm expected-hashes, hash-lean-definitions(exported.lean)
+  firm expected-signatures, extract-theorem-signatures(exported.lean)
+  firm source-audit, audit-lean-source-with(exported.lean, exported.axioms)
+  firm anti-cheat-audit
+    audit-exported-lean-anti-cheat(exported.lean, exported.axioms)
+  flex tamper-messages, make list
+  walk source-audit.findings
+    take finding
+    tamper-messages.push '{finding.rule} (line {finding.line}): {finding.detail}'
+
+  walk anti-cheat-audit.findings
+    take cheat-finding
+    tamper-messages.push
+      'anti-cheat ({cheat-finding.line}:{cheat-finding.column}): {cheat-finding.detail}'
+
+  case not(and(source-audit.ok, anti-cheat-audit.passed))
+    flex first-tamper, 'anti-tamper audit failed'
+
+    case is-above(tamper-messages.length, 0)
+      save first-tamper, 'anti-tamper audit failed: {tamper-messages.0}'
+
+    flex tampered-claims, make list
+
+    walk stated
+      take one
+      tampered-claims.push
+        make lean-claim
+          bind name, one.name
+          bind file, one.file
+          bind verdict, 'refused'
+          bind axioms, make list
+          bind reason, make some, first-tamper
+
+    back
+      make hold-lean
+        bind missing, missing
+        bind claims, tampered-claims
+        bind dropped, order.dropped
+        bind diagnostics, diagnostics
+        bind ok, false
+        bind cached, false
+        bind tamper-findings, tamper-messages
+
+  flex parts, make list
+
+  parts.push('lean')
+  parts.push('hold.lean')
+
+  firm file, project-home(root, parts)
+
+  make-folder(directory(file))
+
+  case not(write-path(file, exported.lean))
+    halt refusal
+      bind thing, file
+      bind reason, 'the Lean file could not be written'
+
+  # Definition hash lock: verify written file on disk matches
+  # SHA-256 of every spec definition.
+  firm disk-hash-audit, verify-definition-hashes(read-text(file), expected-hashes)
+
+  walk disk-hash-audit.findings
+    take finding
+    tamper-messages.push '{finding.rule}: {finding.detail}'
+
+  case not(disk-hash-audit.ok)
+    flex hash-reason, 'definition hash lock failed'
+
+    case is-above(tamper-messages.length, 0)
+      save hash-reason, 'definition hash lock failed: {tamper-messages.0}'
+
+    flex refused-claims, make list
+
+    walk stated
+      take one
+      refused-claims.push
+        make lean-claim
+          bind name, one.name
+          bind file, one.file
+          bind verdict, 'refused'
+          bind axioms, make list
+          bind reason, make some, hash-reason
+
+    back
+      make hold-lean
+        bind missing, missing
+        bind claims, refused-claims
+        bind dropped, order.dropped
+        bind diagnostics, diagnostics
+        bind ok, false
+        bind file, make some, file
+        bind cached, false
+        bind tamper-findings, tamper-messages
+
+  flex cache-parts, make list
+
+  cache-parts.push('lean')
+  cache-parts.push('cache.json')
+
+  firm cache-file, project-home(root, cache-parts)
+  flex leaning, make list
+
+  walk stated
+    take one
+
+    case was-exported(exported, one.name)
+      leaning.push one.name
+
+  flex verdicts, no-verdicts()
+  flex version, ''
+  flex used-cache, false
+
+  case not(missing)
+    save version, lean-version(lean, version-limit)
+
+    case is-above(leaning.length, 0)
+      flex expected-keys
+        like hash
+          like text
+          like text
+        make hash
+
+      walk leaning
+        take claim-name
+        firm claim-slice
+          extract-lean-claim-slice(exported.lean, claim-name, version)
+        firm scoped-key, digest-sha256-text('{lean}\n{claim-slice.cache-key}')
+
+        expected-keys.set(claim-name, scoped-key)
+
+      flex cached-map
+        like hash
+          like text
+          like lean-verdict
+        make hash
+      firm can-read-cache, and(use-cache, is-present(version))
+
+      case can-read-cache
+        save cached-map, read-lean-claim-cache-map(cache-file, expected-keys)
+
+      flex dirty-claims, like list, like text
+        make list
+
+      walk leaning
+        take claim-name
+
+        case not(cached-map.has(claim-name))
+          dirty-claims.push(claim-name)
+
+      fork
+        case is-equal(dirty-claims.length, 0)
+          save used-cache, true
+
+          walk leaning
+            take claim-name
+            verdicts.push(cached-map.get(claim-name))
+
+        miss
+          flex run-file, file
+          flex run-source, exported.lean
+          flex run-expected-hashes, expected-hashes
+
+          case is-below(dirty-claims.length, leaning.length)
+            flex dirty-parts, like list, like text
+              make list
+
+            dirty-parts.push('lean')
+            dirty-parts.push('hold-dirty.lean')
+            save run-file, project-home(root, dirty-parts)
+            save run-source, build-lean-multi-claim-slice(exported.lean, dirty-claims)
+            save run-expected-hashes
+              subset-definition-hashes(expected-hashes, run-source)
+
+          firm checked-run
+            run-lean-with-options
+              bind lean, lean
+              bind file, run-file
+              bind source, run-source
+              bind claims, dirty-claims
+              bind limit, check-limit
+              bind allowed-axioms, exported.axioms
+              bind include-checks, true
+
+          # Re-verify definition hashes on disk AFTER
+          # `run-lean-with-options` emits/rewrites `run-file` so
+          # post-emission tampering or rewrite drift fails closed.
+          firm post-emit-disk-text, read-text(run-file)
+          firm post-emit-hash-audit
+            verify-definition-hashes(post-emit-disk-text, run-expected-hashes)
+
+          walk post-emit-hash-audit.findings
+            take finding
+            tamper-messages.push('post-emit {finding.rule}: {finding.detail}')
+
+          firm run-nonce, make-verification-nonce(run-source, dirty-claims, run-file)
+          flex checked-signatures
+            like hash
+              like text
+              like text
+            make hash
+          flex nonce-present, false
+
+          sift slice-transcript-after-nonce(checked-run.output, run-nonce)
+            case some
+              take post-nonce
+              save nonce-present, true
+              save checked-signatures, parse-check-signatures(post-nonce)
+            case none
+              save nonce-present, false
+
+          flex locked-verdicts, like list, like lean-verdict
+            make list
+          flex fresh-map
+            like hash
+              like text
+              like lean-verdict
+            make hash
+
+          walk checked-run.claims
+            take one-verdict
+
+            case is-equal(one-verdict.verdict, 'checked')
+              case not(post-emit-hash-audit.ok)
+                firm post-hash-err
+                  'definition hash lock failed after Lean file emission for {one-verdict.name}'
+                firm refused-hash
+                  make lean-verdict
+                    bind name, one-verdict.name
+                    bind verdict, 'refused'
+                    bind axioms, make list
+                    bind error, post-hash-err
+
+                locked-verdicts.push(refused-hash)
+                fresh-map.set(one-verdict.name, refused-hash)
+                turn next
+
+              firm missing-check
+                or
+                  not(nonce-present)
+                  not(checked-signatures.has(one-verdict.name))
+
+              case missing-check
+                firm missing-sig
+                  'theorem signature lock failed: missing #check output for {one-verdict.name}'
+
+                tamper-messages.push(missing-sig)
+
+                firm refused-sig
+                  make lean-verdict
+                    bind name, one-verdict.name
+                    bind verdict, 'refused'
+                    bind axioms, make list
+                    bind error, missing-sig
+
+                locked-verdicts.push(refused-sig)
+                fresh-map.set(one-verdict.name, refused-sig)
+                turn next
+
+              firm printed-type, checked-signatures.get(one-verdict.name)
+              flex sig-matched, false
+              flex expected-sig-text, '<missing>'
+
+              case expected-signatures.has(one-verdict.name)
+                save expected-sig-text, expected-signatures.get(one-verdict.name)
+                save sig-matched
+                  verify-theorem-signature(expected-sig-text, printed-type)
+
+              case not(sig-matched)
+                firm weak-sig
+                  'theorem signature lock failed: {one-verdict.name} signature mismatch (expected "{expected-sig-text}", got "{printed-type}")'
+
+                tamper-messages.push(weak-sig)
+
+                firm refused-weak
+                  make lean-verdict
+                    bind name, one-verdict.name
+                    bind verdict, 'refused'
+                    bind axioms, make list
+                    bind error, weak-sig
+
+                locked-verdicts.push(refused-weak)
+                fresh-map.set(one-verdict.name, refused-weak)
+                turn next
+
+            locked-verdicts.push(one-verdict)
+            fresh-map.set(one-verdict.name, one-verdict)
+
+          walk leaning
+            take claim-name
+
+            fork
+              case fresh-map.has(claim-name)
+                verdicts.push(fresh-map.get(claim-name))
+              case cached-map.has(claim-name)
+                verdicts.push(cached-map.get(claim-name))
+              miss
+                firm absent-verdict, 0
+
+          sift checked-run.status
+            case some
+              take exit-code
+              firm should-cache-run
+                and
+                  is-equal(exit-code, 0)
+                  is-equal(tamper-messages.length, 0)
+                  is-present(version)
+
+              case should-cache-run
+                write-lean-claim-cache-entries(cache-file, expected-keys, locked-verdicts)
+
+            case none
+              firm nothing, 0
+
+  flex claims, make list
+
+  walk stated
+    take one
+
+    sift verdict-of(verdicts, one.name)
+      case some
+        take verdict
+        firm checked
+          make lean-claim
+            bind name, one.name
+            bind file, one.file
+            bind verdict, verdict.verdict
+            bind axioms, verdict.axioms
+        firm said, verdict-error(verdict)
+
+        case is-present(said)
+          save checked.reason, make some, said
+
+        claims.push checked
+        turn next
+
+      case none
+        firm said, ''
+
+    case
+      or
+        was-refused(exported, one.name)
+        not(leaning.contains(one.name))
+
+      flex why, refused-reason(exported, one.name)
+
+      case not(was-refused(exported, one.name))
+        save why, 'the exporter did not write it'
+
+      claims.push
+        make lean-claim
+          bind name, one.name
+          bind file, one.file
+          bind verdict, 'declined'
+          bind axioms, make list
+          bind reason, make some, why
+
+      turn next
+
+    # exported, and Lean is missing: not checked, and the gate
+    # says so through `missing`
+    claims.push
+      make lean-claim
+        bind name, one.name
+        bind file, one.file
+        bind verdict, 'refused'
+        bind axioms, make list
+        bind reason, make some, 'Lean did not run'
+
+  flex ok, not(missing)
+
+  walk claims
+    take claim
+
+    case is-unequal(claim.verdict, 'checked')
+      save ok, false
+
+  firm answer
+    make hold-lean
+      bind missing, missing
+      bind claims, claims
+      bind dropped, order.dropped
+      bind diagnostics, diagnostics
+      bind ok, and(ok, is-equal(tamper-messages.length, 0))
+      bind file, make some, file
+      bind cached, used-cache
+      bind tamper-findings, tamper-messages
+
+  case not(missing)
+    save answer.lean, make some, lean
+    save answer.version, make some, version
+
+  back answer
+
+# ---- the items ----
+task reason-text, mark private
+  take claim, like lean-claim
+  like text
+
+  sift claim.reason
+    case some
+      take why
+      back why
+    case none
+      back ''
+
+task of-verdict, mark private
+  take result, like hold-lean
+  take verdict, like text
+  like number
+
+  flex tally, 0
+
+  walk result.claims
+    take claim
+
+    case is-equal(claim.verdict, verdict)
+      save tally, add(tally, 1)
+
+  back tally
+
+# one item per claim, then the total. A missing Lean is a ✗ with
+# the one line that installs it
+task report-lean
+  take result, like hold-lean
+  like void
+
+  case result.missing
+    flex lines, make list
+
+    lines.push 'Looked at TERM_LEAN, then the PATH.'
+
+    flex fields, make list
+
+    fields.push field('next', say-install())
+    report-typed
+      make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'lean'), bind(subject, 'Lean 4 is not installed, so no claim was re-checked'), bind(message, lines), bind fields, fields)
+
+  walk result.claims
+    take claim
+    firm verdict, claim.verdict
+    case is-equal(verdict, 'checked')
+      flex checked-subject, '{claim.name} checked'
+
+      case is-above(claim.axioms.length, 0)
+        save checked-subject, '{claim.name} checked ({claim.axioms.join(', ')})'
+
+      report-typed
+        make-typed-item
+          make item-input
+            bind glyph, 'done'
+            bind verb, 'lean'
+            bind subject, checked-subject
+            bind fields, no-item-fields()
+
+      turn next
+
+    case is-equal(verdict, 'axioms')
+      report-typed
+        make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'lean'), bind(subject, '{claim.name} checked, rests on {claim.axioms.join(', ')}'), bind fields, no-item-fields())
+
+      turn next
+
+    case is-equal(verdict, 'refused')
+      case not(result.missing)
+        report-typed
+          make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'lean'), bind(subject, '{claim.name} refused: {reason-text(claim)}'), bind fields, no-item-fields())
+
+      turn next
+
+    report-typed
+      make-typed-item(make item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'lean'), bind(subject, '{claim.name} declined: {reason-text(claim)}'), bind fields, no-item-fields())
+
+  case is-above(result.dropped.length, 0)
+    report-typed
+      make-typed-item(make item-input, bind(glyph, 'warning'), bind(verb, 'lean'), bind(subject, 'Loads left out of the joined program: the exporter reads no module binding yet'), bind(message, result.dropped), bind fields, no-item-fields())
+
+  flex glyph, 'failed'
+
+  case result.ok
+    save glyph, 'done'
+
+  flex subject, 'No claim was re-checked in Lean'
+
+  case not(result.missing)
+    flex shown, ''
+
+    sift result.version
+      case some
+        take version
+
+        case is-present(version)
+          save shown, ' {version}'
+      case none
+        save shown, shown
+
+    save subject
+      '{of-verdict(result, 'checked')} of {result.claims.length} claims checked by Lean{shown}'
+
+  flex counts, make list
+
+  counts.push count(of-verdict(result, 'refused'), 'refused')
+  counts.push count(of-verdict(result, 'axioms'), 'on an axiom')
+  counts.push count(of-verdict(result, 'declined'), 'declined')
+
+  flex fields, no-item-fields()
+
+  sift result.file
+    case some
+      take written
+      fields.push field('file', written)
+    case none
+      save fields, fields
+
+  firm total
+    make-typed-item
+      make item-input
+        bind glyph, glyph
+        bind verb, 'lean'
+        bind subject, subject
+        bind fields, fields
+  save total.tallies, counts
+
+  report-typed(total)
+
+# Exported Lean definition hashes, theorem signatures, and
+# hygiene status collected for `--emit-proof`, `--manifest`, and
+# `--lock-specs`.
+form lean-lock-snapshot
+  link definition-hashes
+    like hash
+      like text
+      like text
+  link theorem-signatures
+    like hash
+      like text
+      like text
+  link hygiene-ok, like boolean
+  link tamper-findings, like list, like text
+
+task collect-lean-lock-snapshot
+  take root, like text
+  take files, like list, like text
+  like lean-lock-snapshot
+
+  flex empty-hashes
+    like hash
+      like text
+      like text
+    make hash
+  flex empty-signatures
+    like hash
+      like text
+      like text
+    make hash
+  flex empty-findings, like list, like text
+    make list
+  flex reads, make list
+  walk files
+    take file
+    reads.push read-file(file)
+
+  flex fallback-root, find-install-root()
+
+  case is-absent(fallback-root)
+    save fallback-root, root
+
+  firm resolver, make-project-resolver(root, 'node', fallback-root)
+  firm order
+    make join-order
+      bind order, make list
+      bind seen, make list
+      bind dropped, make list
+      bind read, reads
+  flex has-claims, false
+
+  walk reads
+    take one
+
+    case is-above(one.claims.length, 0)
+      save has-claims, true
+
+      visit(order, root, resolver, one.file)
+
+  case not(has-claims)
+    back
+      make lean-lock-snapshot
+        bind definition-hashes, empty-hashes
+        bind theorem-signatures, empty-signatures
+        bind hygiene-ok, true
+        bind tamper-findings, empty-findings
+
+  flex sources, like list, like lean-source
+    make list
+
+  walk order.order
+    take file
+    sources.push
+      make lean-source
+        bind file, relative-path(root, file)
+        bind text, read-text(file)
+
+  fork
+    mark unsafe
+    firm joined, join-sources(sources)
+    firm front, lean-front-of(joined, new-state())
+    flex exported, export-lean(front)
+    firm definition-hashes, hash-lean-definitions(exported.lean)
+    firm theorem-signatures, extract-theorem-signatures(exported.lean)
+    firm source-audit, audit-lean-source-with(exported.lean, exported.axioms)
+    firm anti-cheat-audit
+      audit-exported-lean-anti-cheat(exported.lean, exported.axioms)
+    flex findings, like list, like text
+      make list
+    walk source-audit.findings
+      take finding
+      findings.push('{finding.rule} (line {finding.line}): {finding.detail}')
+    walk anti-cheat-audit.findings
+      take cheat-finding
+      findings.push
+        'anti-cheat ({cheat-finding.line}:{cheat-finding.column}): {cheat-finding.detail}'
+    back
+      make lean-lock-snapshot
+        bind definition-hashes, definition-hashes
+        bind theorem-signatures, theorem-signatures
+        bind hygiene-ok, and(source-audit.ok, anti-cheat-audit.passed)
+        bind tamper-findings, findings
+
+  halt take
+    take problem
+    empty-findings.push 'lean export failed: {strip-export-prefix(raised-message(problem))}'
+
+    back
+      make lean-lock-snapshot
+        bind definition-hashes, empty-hashes
+        bind theorem-signatures, empty-signatures
+        bind hygiene-ok, false
+        bind tamper-findings, empty-findings

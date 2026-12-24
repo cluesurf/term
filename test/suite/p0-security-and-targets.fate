@@ -1,0 +1,658 @@
+# P0 security, web deploy target, native Cask, LSP readiness/UX,
+# package manager, and security audit regression suite.
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-hex, name bytes-to-hex
+
+load @fate/base/cryptography/digest
+  find sha256, name sha256-bytes
+
+load @fate/base/file/blocking
+  find write-path, name write-text-file
+
+load @fate/base/file/directory
+  find make, name make-directory
+  find remove, name remove-directory
+
+load @fate/base/file/temporary
+  find make, name make-temporary-folder
+
+load @fate/base/json
+  find from-text, name json-from-text
+  find get-field, name json-get-field
+  find is-boolean, name json-is-boolean
+  find make-object, name json-make-object
+  find parse, name json-parse
+  find set-field, name json-set-field
+  find as-boolean, name json-as-boolean
+  find as-text, name json-as-text
+
+load @fate/base/list
+  find get, name list-get
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains, name text-contains
+  find index-of, name text-index-of
+
+load @fate/command/work/bundle/bundle-targets
+  find audit-static-routes-source
+  find bundle-artifact
+  find plan-node-bundle
+  find plan-rust-bundle
+  find plan-vercel-bundle
+
+load @fate/command/work/boot/boot-running
+  find is-loopback-origin
+
+load @fate/native/update-security
+  find is-allowed-update-url
+  find is-monotonic-update-build
+  find is-safe-update-asset-path
+  find is-valid-update-id
+  find verify-update-manifest-metadata
+
+load @fate/native/scope
+  find in-scope
+
+load @fate/language-server/generated-sync
+  find deduplicate-generated-diagnostics
+  find generated-command-text
+  find generated-missing-hint
+  find is-generated-unresolved-load
+  find missing-generated-paths
+
+load @fate/language-server/mentions
+  find declarations-of
+
+load @fate/package/version
+  find code-match
+  find parse, name parse-package-version
+  find parse-code-hold
+
+load @fate/package/lockfile/reading
+  find has-merge-conflict-markers
+  find parse-lockfile-by-hand
+  find write-lockfile
+
+load @fate/package/linking
+  find verify-tarball-integrity
+  find virtual-store-key
+
+load @fate/package/installing
+  find verify-install
+
+load @fate/package/grammar-reading
+  find default-grammars
+
+load @fate/package/workspace-finding
+  find find-workspaces
+  find topological-sort
+
+load @fate/audit/osv-reading
+  find from-osv-all
+  find score-cvss-v3
+
+load @fate/audit/version-range
+  find read-code, name read-audit-version
+  find satisfies, name satisfies-audit-range
+
+load @fate/audit/scan/shapes
+  find advisory
+  find dependency-node
+  find scan-finding
+  find scan-point
+  find scan-result
+  find tally-of
+
+load @fate/audit/scan/running
+  find fails-threshold
+
+task find-artifact-content, mark private
+  take artifacts, like list, like bundle-artifact
+  take target-path, like text
+  like text
+
+  walk artifacts
+    take artifact
+
+    case is-equal(artifact.relative-path, target-path)
+      back artifact.content
+
+  back ''
+
+task make-placed-diagnostic, mark private
+  take name-text, like text
+  take message-text, like text
+  like dynamic
+
+  firm name-json, json-from-text(name-text)
+  flex data-object, json-make-object()
+  save data-object
+    json-set-field
+      bind value, data-object
+      bind key, 'name'
+      bind field, name-json
+
+  firm message-json, json-from-text(message-text)
+  flex item, json-make-object()
+  save item
+    json-set-field
+      bind value, item
+      bind key, 'message'
+      bind field, message-json
+  save item
+    json-set-field
+      bind value, item
+      bind key, 'data'
+      bind field, data-object
+
+  back item
+
+task empty-audit-finding, mark private
+  take severity-label, like text
+  like scan-finding
+
+  firm empty-advisory
+    make advisory
+      bind id, 'ADV-1'
+      bind package-name, '@demo/pkg'
+      bind severity, severity-label
+      bind title, 'Test advisory'
+      bind url, 'https://example.test/adv-1'
+      bind ranges, make list
+      bind versions, make list
+      bind fixed-versions, make list
+      bind range-expression, ''
+      bind references, make list
+      bind written, json-make-object()
+  firm empty-node
+    make dependency-node
+      bind name, '@demo/pkg'
+      bind registry-name, '@demo/pkg'
+      bind version, '1.0.0'
+      bind direct, true
+      bind path, make list
+  firm zero-point
+    make scan-point
+      bind file, ''
+      bind line, 0
+      bind column, 0
+
+  back
+    make scan-finding
+      bind kind, 'dependency'
+      bind severity, severity-label
+      bind advisory, empty-advisory
+      bind node, empty-node
+      bind fix-version, ''
+      bind rule-id, ''
+      bind message, ''
+      bind at, zero-point
+      bind trace, make list
+
+# ---- 1. Web deploy target security (Node, Rust, Vercel, Static, HMR) ----
+
+test 'P0 web targets: Node server rejects host override and traversal with async streaming and 413 cap'
+  firm plan
+    plan-node-bundle
+      bind app-name, 'demo-app'
+      bind asset-manifest-json, '\{\}'
+      bind import-map-json, '\{\}'
+      bind has-source-map, true
+
+  firm server-source, find-artifact-content(plan.artifacts, 'server.mjs')
+
+  want, text-contains(server-source, 'rawUrl.startsWith("//")')
+  want, text-contains(server-source, 'from "node:fs/promises"')
+  want, text-contains(server-source, 'createReadStream(realFilePath)')
+  want, not(text-contains(server-source, 'readFileSync'))
+  want, text-contains(server-source, 'segment === "." || segment === ".."')
+  want, text-contains(server-source, 'outgoing.writeHead(413')
+  want, text-contains(server-source, 'response.headers.getSetCookie')
+  want, text-contains(server-source, 'responseStream.on("error"')
+
+test 'P0 web targets: Rust crate wires compiled dispatch with 413 body cap and path guards'
+  flex assets, like list, like text
+    make list
+
+  assets.push('app.js')
+
+  firm plan
+    plan-rust-bundle
+      bind app-name, 'demo-rust-app'
+      bind asset-entries, assets
+      bind compiled-app-rust, ''
+
+  firm main-source, find-artifact-content(plan.artifacts, 'src/main.rs')
+
+  want, text-contains(main-source, 'app::dispatch_compiled_route')
+  want, text-contains(main-source, 'Limited::new(req.into_body(), max_body_bytes)')
+  want, text-contains(main-source, 'StatusCode::PAYLOAD_TOO_LARGE')
+  want, text-contains(main-source, 'path.starts_with("//")')
+  want, text-contains(main-source, 'segment == "." || segment == ".."')
+
+test 'P0 web targets: Vercel function trims forwarded host, caps 413, and preserves Set-Cookie'
+  firm plan
+    plan-vercel-bundle
+      bind app-name, 'demo-vercel-app'
+      bind asset-manifest-json, '\{\}'
+      bind has-source-map, false
+
+  firm entry-source, find-artifact-content(plan.artifacts, 'functions/index.func/index.mjs')
+
+  want, text-contains(entry-source, 'rawForwardedHost.split(",")[0].trim()')
+  want, text-contains(entry-source, 'outgoing.writeHead(413')
+  want, text-contains(entry-source, 'response.headers.getSetCookie')
+  want, text-contains(entry-source, 'responseStream.on("error"')
+
+test 'P0 web targets: static AST privacy audit ignores comments/strings and blocks private/transitive routes'
+  firm safe-source
+    text
+      # Mentioning private session cookie in comments is completely safe.
+      hook /docs
+        task render-page
+          like text
+          back 'Read our private session and cookie guide'
+
+  firm safe-audit, audit-static-routes-source(safe-source)
+
+  want, safe-audit.ok
+  want, is-equal(safe-audit.violations.length, 0)
+
+  firm unsafe-source
+    text
+      task read-account-session
+        like text
+        back read-session()
+
+      hook /dashboard
+        task render-page
+          like text
+          back read-account-session()
+
+  firm unsafe-audit, audit-static-routes-source(unsafe-source)
+
+  want, not(unsafe-audit.ok)
+  want, is-above(unsafe-audit.violations.length, 0)
+
+test 'P0 dev server: HMR loopback origin check allows localhost only and rejects remote origins'
+  want, is-loopback-origin('http://localhost:3000')
+  want, is-loopback-origin('http://127.0.0.1:5173')
+  want, is-loopback-origin('https://[::1]:8443')
+  want, not(is-loopback-origin('*'))
+  want, not(is-loopback-origin('https://evil.example'))
+  want, not(is-loopback-origin('http://localhost.evil.example'))
+  want, not(is-loopback-origin('http://localhost:3000/escape'))
+
+# ---- 2. Native Cask WebView OTA update and capability scope security ----
+
+test 'P0 Cask security: OTA updater enforces HTTPS, monotonic builds, and path traversal checks'
+  want, is-allowed-update-url('https://updates.example.com/release.tar.gz', false)
+  want, not(is-allowed-update-url('http://updates.example.com/release.tar.gz', false))
+  want, not(is-allowed-update-url('file:///tmp/release.tar.gz', false))
+  want, is-allowed-update-url('file:///tmp/release.tar.gz', true)
+
+  want, is-valid-update-id('release-2026.12.23')
+  want, not(is-valid-update-id('../escape'))
+  want, not(is-valid-update-id('.hidden'))
+
+  want, is-safe-update-asset-path('assets/app.js')
+  want, not(is-safe-update-asset-path('../../etc/passwd'))
+  want, not(is-safe-update-asset-path('/absolute/path'))
+
+  want, is-monotonic-update-build(5, 6)
+  want, not(is-monotonic-update-build(5, 4))
+
+  firm downgraded
+    verify-update-manifest-metadata
+      bind id, 'release-4'
+      bind manifest-platform, 'macos'
+      bind runtime-platform, 'macos'
+      bind manifest-channel, 'stable'
+      bind requested-channel, 'stable'
+      bind current-build, 5
+      bind manifest-build, 4
+
+  want, text-contains(downgraded, 'downgrade rejected')
+
+  firm allowed
+    verify-update-manifest-metadata
+      bind id, 'release-6'
+      bind manifest-platform, 'macos'
+      bind runtime-platform, 'macos'
+      bind manifest-channel, 'stable'
+      bind requested-channel, 'stable'
+      bind current-build, 5
+      bind manifest-build, 6
+
+  want, is-equal(allowed, 'ok')
+
+test 'P0 Cask security: scope blocks NUL bytes and dot-dot traversal while matching nested globs'
+  want
+    not
+      in-scope
+        bind value, '/app/data/../../etc/passwd'
+        bind patterns, '$data/**'
+        bind kind, 'path'
+        bind data, '/app/data'
+        bind bundle, '/app/bundle'
+        bind home, '/Users/demo'
+
+  want
+    not
+      in-scope
+        bind value, '/app/data/file.txt\0.png'
+        bind patterns, '$data/**'
+        bind kind, 'path'
+        bind data, '/app/data'
+        bind bundle, '/app/bundle'
+        bind home, '/Users/demo'
+
+  want
+    in-scope
+      bind value, '/app/data/nested/folder/report.json'
+      bind patterns, '$data/**'
+      bind kind, 'path'
+      bind data, '/app/data'
+      bind bundle, '/app/bundle'
+      bind home, '/Users/demo'
+
+# ---- 3. LSP firm/flex declarations and missing /generated/ auto-sync & dedup ----
+
+test 'P0 LSP: mentions recognizes firm and flex top-level declarations'
+  firm module-source
+    text
+      firm primary-limit, 100
+      flex mutable-state, 0
+      task compute-sum
+        like number
+        back primary-limit
+
+  firm declared, declarations-of('sample.term', module-source)
+
+  want, is-equal(declared.length, 3)
+
+test 'P0 LSP: missing /generated/ diagnostics enrich with command hint and collapse transitive duplicates'
+  firm temp-workspace
+    make-temporary-folder
+      bind kind, 'directory'
+      bind prefix, 'term-p0-gen-'
+      bind suffix, ''
+      wait true
+  firm task-folder, path-join(temp-workspace, 'task')
+
+  make-directory(task-folder)
+  write-text-file(path-join(task-folder, 'make-generated.term'), '# generator placeholder\n')
+
+  firm missing, missing-generated-paths(temp-workspace)
+
+  want, is-above(missing.length, 0)
+  want, is-generated-unresolved-load('unresolved-load', 'nothing answers load ./generated/grammar')
+  want, is-generated-unresolved-load('unresolved-load', 'nothing answers load ./mill/generated/grammar')
+  want, not(is-generated-unresolved-load('unresolved-load', 'nothing answers load ./helper'))
+
+  flex incoming, like list, like dynamic
+    make list
+
+  incoming.push(make-placed-diagnostic('unresolved-load', 'nothing answers load ./generated/grammar'))
+  incoming.push(make-placed-diagnostic('unresolved-load', 'a.term:1: nothing answers load ./mill/generated/grammar'))
+  incoming.push(make-placed-diagnostic('unresolved-load', 'b.term:4: nothing answers load ./generated/grammar'))
+  incoming.push(make-placed-diagnostic('type-mismatch', 'expected number, got text'))
+
+  firm collapsed
+    deduplicate-generated-diagnostics
+      bind diagnostics, incoming
+      bind workspace-root, temp-workspace
+      bind failure-detail, ''
+
+  want, is-equal(collapsed.length, 2)
+
+  firm first-diagnostic, list-get(collapsed, 0)
+  firm first-message, json-as-text(json-get-field(first-diagnostic, 'message'))
+  firm first-data, json-get-field(first-diagnostic, 'data')
+  firm flagged-value, json-get-field(first-data, 'generatedMissing')
+
+  want, text-contains(first-message, generated-command-text())
+  want, text-contains(first-message, '3 unresolved imports collapsed')
+  want, and(json-is-boolean(flagged-value), json-as-boolean(flagged-value))
+
+  firm hint-with-failure, generated-missing-hint(temp-workspace, 'permission denied')
+
+  want, text-contains(hint-with-failure, 'permission denied')
+  want, text-contains(hint-with-failure, generated-command-text())
+
+  remove-directory(temp-workspace)
+
+# ---- 4. Package manager prerelease semver, lockfile conflict, integrity, and workspace cycles ----
+
+test 'P0 package: prerelease with x parses cleanly and caret gates prereleases'
+  firm next-version, parse-package-version('1.0.0-next.1')
+  firm next-hold, parse-code-hold('^1.0.0-next.1')
+  firm caret-stable, parse-code-hold('^1.2.0')
+  firm future-alpha, parse-package-version('2.0.0-alpha.1')
+  firm mid-beta, parse-package-version('1.3.0-beta.1')
+  firm matching-stable, parse-package-version('1.4.2')
+
+  want, code-match(next-version, next-hold)
+  want, not(code-match(future-alpha, caret-stable))
+  want, not(code-match(mid-beta, caret-stable))
+  want, code-match(matching-stable, caret-stable)
+
+test 'P0 package: lockfile fails closed on merge conflicts and writes sorted entries'
+  firm conflicted
+    text
+      lock 1
+      <<<<<<< HEAD
+      deck alpha
+        code 1.0.0
+      =======
+      deck alpha
+        code 2.0.0
+      >>>>>>> branch
+
+  want, has-merge-conflict-markers(conflicted)
+
+  flex halted-conflict, false
+
+  fork
+    mark unsafe
+    firm ignored, parse-lockfile-by-hand(conflicted)
+    want, is-equal(ignored.version, 1)
+  halt take
+    take conflict-error
+    save halted-conflict, true
+
+  want, halted-conflict
+
+  firm unsorted
+    text
+      lock '1'
+      deck zeta
+        code '1.0.0'
+        hash 'sha256-abc'
+        site 'https://registry.example/zeta.tgz'
+        link beta, code '^1.0.0'
+        link alpha, code '^1.0.0'
+      deck alpha
+        code '1.0.0'
+        hash 'sha256-def'
+        site 'https://registry.example/alpha.tgz'
+
+  firm parsed-lock, parse-lockfile-by-hand(unsorted)
+  firm serialized, write-lockfile(parsed-lock)
+
+  want, is-below(text-index-of(serialized, 'deck alpha'), text-index-of(serialized, 'deck zeta'))
+  want, is-below(text-index-of(serialized, 'link alpha'), text-index-of(serialized, 'link beta'))
+
+test 'P0 package: verify-tarball-integrity rejects tampered bytes and verify-install validates virtual store'
+  firm payload, bytes-from-text('authentic-package-tarball-bytes')
+  firm tampered, bytes-from-text('tampered-package-tarball-bytes')
+  firm digest-hex, bytes-to-hex(sha256-bytes(payload))
+  firm expected-integrity, 'sha256-{digest-hex}'
+
+  want, verify-tarball-integrity(payload, expected-integrity)
+  want, not(verify-tarball-integrity(tampered, expected-integrity))
+  want, not(verify-tarball-integrity(payload, ''))
+
+  firm project-root
+    make-temporary-folder
+      bind kind, 'directory'
+      bind prefix, 'term-p0-verify-'
+      bind suffix, ''
+      wait true
+  firm store-key, virtual-store-key('@acme/widget', '1.2.3')
+  firm store-entry, path-join(path-join(path-join(project-root, 'link'), '.store'), store-key)
+
+  make-directory(store-entry)
+  write-text-file
+    path-join(project-root, 'lock.term')
+    'lock \'1\'\ndeck @acme/widget\n  code \'1.2.3\'\n  hash \'{expected-integrity}\'\n  site \'https://registry.example/widget.tgz\'\n'
+  write-text-file(path-join(store-entry, '.integrity'), expected-integrity)
+
+  firm valid-verify, verify-install(project-root)
+
+  want, valid-verify.ok
+  want, is-equal(valid-verify.missing.length, 0)
+  want, is-equal(valid-verify.outdated.length, 0)
+
+  write-text-file(path-join(store-entry, '.integrity'), 'sha256-0000000000000000000000000000000000000000000000000000000000000000')
+
+  firm tampered-verify, verify-install(project-root)
+
+  want, not(tampered-verify.ok)
+  want, is-equal(tampered-verify.outdated.length, 1)
+
+  remove-directory(project-root)
+
+test 'P0 package: find-workspaces and topological-sort halt cleanly on workspace dependency cycles'
+  firm workspace-root
+    make-temporary-folder
+      bind kind, 'directory'
+      bind prefix, 'term-p0-cycle-'
+      bind suffix, ''
+      wait true
+  firm deck-a, path-join(path-join(workspace-root, 'deck'), 'alpha')
+  firm deck-b, path-join(path-join(workspace-root, 'deck'), 'beta')
+  firm grammars, default-grammars()
+
+  make-directory(deck-a)
+  make-directory(deck-b)
+  write-text-file(path-join(workspace-root, 'deck.term'), 'deck root\n  mark \'1.0.0\'\n')
+  write-text-file(path-join(deck-a, 'deck.term'), 'deck alpha\n  mark \'1.0.0\'\n  link beta, code \'^1.0.0\'\n')
+  write-text-file(path-join(deck-b, 'deck.term'), 'deck beta\n  mark \'1.0.0\'\n  link alpha, code \'^1.0.0\'\n')
+
+  firm found, find-workspaces(workspace-root, grammars)
+  flex manifests, make hash
+
+  walk found.keys()
+    take deck-name
+    manifests.set(deck-name, found.get(deck-name).manifest)
+
+  want, is-minimum(manifests.size, 2)
+
+  flex cycle-rejected, false
+
+  fork
+    mark unsafe
+    firm order, topological-sort(manifests)
+    want, is-equal(order.length, 0)
+  halt take
+    take cycle-error
+    save cycle-rejected, true
+
+  want, cycle-rejected
+  remove-directory(workspace-root)
+
+# ---- 5. Security audit OSV multi-package, semver ranges, and CRITICAL/HIGH exit gate ----
+
+test 'P0 audit: OSV preserves multi-package affected entries and scores CVSS v3.1 vectors'
+  firm osv-json
+    text
+      \{
+        "id": "GHSA-multi-0001",
+        "summary": "Multi-package vulnerability",
+        "severity": [
+          \{ "type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" \}
+        ],
+        "affected": [
+          \{
+            "package": \{ "ecosystem": "term", "name": "@demo/first" \},
+            "ranges": [
+              \{ "type": "SEMVER", "events": [\{ "introduced": "0" \}, \{ "fixed": "1.2.0" \}] \}
+            ]
+          \},
+          \{
+            "package": \{ "ecosystem": "term", "name": "@demo/second" \},
+            "ranges": [
+              \{ "type": "SEMVER", "events": [\{ "introduced": "0" \}, \{ "fixed": "2.0.0" \}] \}
+            ]
+          \}
+        ]
+      \}
+
+  firm parsed-osv, json-parse(osv-json)
+  firm advisories, from-osv-all(parsed-osv, 'term')
+
+  want, is-equal(advisories.length, 2)
+  want, is-equal(list-get(advisories, 0).severity, 'critical')
+
+  flex cvss-critical, false
+  sift score-cvss-v3('CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H')
+    case some
+      take score
+      save cvss-critical, is-minimum(score, 9.0)
+    case none
+      save cvss-critical, false
+
+  want, cvss-critical
+
+test 'P0 audit: semver range handles build metadata, partial caret/tilde, empty rejection, and prerelease gating'
+  firm parsed-build, read-audit-version('1.2.3+build.45')
+
+  want, parsed-build.found
+  want, is-equal(parsed-build.code.build, 'build.45')
+
+  want, satisfies-audit-range('1.2.5+meta.1', '^1.2')
+  want, satisfies-audit-range('1.0.9', '~1')
+  want, not(satisfies-audit-range('1.0.0', ''))
+  want, not(satisfies-audit-range('2.0.0-alpha.1', '>=1.2.0 <2.0.0'))
+  want, not(satisfies-audit-range('2.0.0-alpha.1', '1.2.0 - 2.0.0'))
+  want, satisfies-audit-range('2.0.0-alpha.1', '>=2.0.0-alpha.0 <2.0.0')
+
+test 'P0 audit: fails-threshold triggers non-zero gate for CRITICAL and HIGH findings'
+  flex high-list, like list, like scan-finding
+    make list
+
+  high-list.push(empty-audit-finding('high'))
+
+  firm high-result
+    make scan-result
+      bind findings, high-list
+      bind dependency-count, 1
+      bind file-count, 0
+      bind by-severity, tally-of(high-list)
+      bind advisory-sources, make list
+      bind unavailable-sources, make list
+
+  want, fails-threshold(high-result, 'high')
+
+  flex low-list, like list, like scan-finding
+    make list
+
+  low-list.push(empty-audit-finding('low'))
+
+  firm low-result
+    make scan-result
+      bind findings, low-list
+      bind dependency-count, 1
+      bind file-count, 0
+      bind by-severity, tally-of(low-list)
+      bind advisory-sources, make list
+      bind unavailable-sources, make list
+
+  want, not(fails-threshold(low-result, 'high'))

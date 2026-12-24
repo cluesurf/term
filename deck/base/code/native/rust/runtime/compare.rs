@@ -122,7 +122,7 @@ mod compare_runtime {
             return x == y;
         }
 
-        // a JSON array or object @term/base/json made or parsed, held in a cell so set-field and push-item change it
+        // a JSON array or object @fate/base/json made or parsed, held in a cell so set-field and push-item change it
         // in place (item 1790)
         let json_a = a.downcast_ref::<RefCell<serde_json::Value>>();
         let json_b = b.downcast_ref::<RefCell<serde_json::Value>>();

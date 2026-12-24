@@ -1,0 +1,978 @@
+# GRAMMAR SCOPES: a stretch of a file written in a built-in
+# grammar literal or embedded language role, unwrapped to its
+# text node before the code grammar ever sees it
+# (note/project/term/mill/02-role-scopes.md).
+#
+#   save formula, math(x^2 + 2x + 1)
+#   save formula, $x^2 + 2x + 1$
+#   save snippet, role rust
+#     fn main() {}
+#
+# The lexer (parser/token.term) has already handed each scope
+# over whole, as a text literal under its opener, so nothing
+# here reads `.term` syntax. This pass:
+#
+# 1. takes the grammar imports out of the file's loads: a `find role <name>`, or a
+#    find token.term's `is-grammar-load` says names a grammar. They import no
+#    module, so the module graph never sees them
+# 2. finds each scope: a group headed `role <name>` (any name other than a file's
+#    non-code roles) holding a literal, headed by a name the file imports as a
+#    grammar and holding one, or headed by a built-in grammar-literal scope
+#    (`math`, `text`, `glob`, `pattern`, `schedule`, `query`, and the catalog).
+#    A literal written out (`role math, 'x + y'`) is the same scope as one the
+#    lexer made
+# 3. unwraps recognized built-in grammar literals and embedded language roles to
+#    their text literal (recursively expanding nested scopes inside interpolation
+#    holes) and refuses unknown grammar names with `unknown-grammar`
+#
+# One function for the build and for the import scan
+# (compile/loading.term `scan-parsed`), so grammar imports are
+# stripped before module resolution. Browser-safe.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/unit
+  find unit-table
+  find unit-entry
+
+load ./math-lower
+  find lower-math-nodes
+
+load ./host-configuration
+  find expand-host-configurations
+  find has-host-configuration-or-sugar
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+  find zero-span
+  find diagnostic
+  find diagnostic-input
+  find diagnose
+  find diagnostic-name
+
+load @fate/compiler/parser/token
+  find token-source
+  find is-grammar-load
+  find is-file-role
+  find is-catalog-scope
+
+load @fate/compiler/parser/tree
+  find node
+  find root-node
+  find parse
+
+# what the pass gives: the file's tree with every scope
+# expanded, and what it refused
+form scope-result
+  link tree, like root-node
+  link diagnostics, like list, like diagnostic
+
+# a name the file imports as a grammar, and the grammar it names
+form grammar-name
+  link alias, like text
+  link grammar, like text
+
+# a name the lowered code calls, and the module it comes from:
+# `find <name>`, or `find <name>, name <alias>`
+form scope-need
+  link path, like text
+  link name, like text
+  link alias, like text
+
+form scope-pass, mark shared
+  link file, like text
+  link grammars, like list, like grammar-name
+  link registry, like list, like unit-entry
+  link needs, like list, like scope-need
+  link diagnostics, like list, like diagnostic
+
+task expand-scopes
+  take tree, like root-node
+  take file, like text
+  like scope-result
+
+  firm pass
+    make scope-pass
+      bind file, file
+      bind grammars, make list
+      bind registry, unit-table()
+      bind needs, make list
+      bind diagnostics, make list
+  flex top, make list
+
+  sift tree
+    case root
+      take given
+      save top, given
+
+  flex kept, make list
+
+  walk top
+    take one
+    firm trimmed, without-grammar-finds(pass, one)
+
+    sift trimmed
+      case some
+        take group
+        kept.push(group)
+      case none
+        firm nothing, 0
+
+  # almost every file holds no scope: hand its tree back as it
+  # came, rather than rebuild every group of it
+  case
+    and
+      is-equal(pass.grammars.length, 0)
+      not(holds-role(top))
+      not(has-host-configuration-or-sugar(top))
+
+    back
+      make scope-result
+        bind tree, tree
+        bind diagnostics, pass.diagnostics
+
+  flex math-aliases, make list
+  flex math-shadowed, false
+
+  walk pass.grammars
+    take entry
+
+    fork
+      case is-equal(entry.grammar, 'math')
+        math-aliases.push(entry.alias)
+      miss
+        case is-equal(entry.alias, 'math')
+          save math-shadowed, true
+
+  firm math-result
+    lower-math-nodes(kept, pass.file, pass.registry, math-aliases, math-shadowed)
+  save kept, math-result.nodes
+
+  walk math-result.needs
+    take need
+    require-load-as(pass, need.path, need.name, need.alias)
+
+  walk math-result.diagnostics
+    take problem
+    pass.diagnostics.push(problem)
+
+  firm host-result
+    expand-host-configurations(kept, pass.file)
+  save kept, host-result.nodes
+
+  walk host-result.needs
+    take need
+    require-load-as(pass, need.path, need.name, need.alias)
+
+  walk host-result.diagnostics
+    take problem
+    pass.diagnostics.push(problem)
+
+  flex out, make list
+  walk kept
+    take one
+    out.push(expand(pass, one))
+
+  case is-above(pass.needs.length, 0)
+    firm loads, loads-for(pass, out)
+    flex both, make list
+    walk loads
+      take one
+      both.push(one)
+
+    walk out
+      take one
+      both.push(one)
+
+    save out, both
+
+  firm expanded, make root, bind nodes, out
+
+  back
+    make scope-result
+      bind tree, expanded
+      bind diagnostics, pass.diagnostics
+
+# whether any node in these holds a `role` scope or a built-in
+# grammar-literal scope (including inside text interpolations)
+task holds-role, mark private
+  take nodes, like list, like node
+  like boolean
+
+  walk nodes
+    take one
+
+    sift one
+      case text
+        walk parts
+          take part
+
+          sift part
+            case interpolation
+              sift group
+                case some
+                  take held
+                  flex single, make list
+
+                  single.push(held)
+
+                  case holds-role(single)
+                    back true
+
+                case none
+                  firm nothing, 0
+
+            miss firm nothing, 0
+
+      miss firm nothing, 0
+
+    firm kids, nodes-of(one)
+    firm head, word-of-head(one)
+
+    case
+      and
+        is-equal(head, 'role')
+        is-above(kids.length, 1)
+
+      back true
+    case
+      and
+        is-catalog-scope(head)
+        is-equal(kids.length, 2)
+        is-scoped-text(get(kids, 1))
+
+      back true
+    case and(is-above(kids.length, 1), holds-role(kids))
+      back true
+
+  back false
+
+# whether a node is a `node/text` opened by a grammar scope
+# (`scope` is `some(...)`)
+task is-scoped-text, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case text
+      sift scope
+        case some
+          back true
+        case none
+          back false
+
+    miss back false
+
+# ---- grammar imports ----
+# a top-level group with its grammar finds taken out, or none
+# when it was a load that imported grammars alone
+task without-grammar-finds, mark private
+  take pass, like scope-pass
+  take one, like node
+  like maybe, like node
+
+  case not(is-equal(word-of-head(one), 'load'))
+    back make some, one
+
+  firm kids, nodes-of(one)
+
+  case is-below(kids.length, 2)
+    back make some, one
+
+  firm path, word-of-head(get(kids, 1))
+  flex kept, make list
+
+  kept.push(get(kids, 0))
+  kept.push(get(kids, 1))
+
+  flex finds, 0
+  flex grammar-finds, 0
+  flex k, 2
+
+  walk case, is-below(k, kids.length)
+    firm child, get(kids, k)
+    save k, add(k, 1)
+
+    case not(is-equal(word-of-head(child), 'find'))
+      kept.push(child)
+      turn next
+
+    save finds, add(finds, 1)
+    firm parts, nodes-of(child)
+
+    case is-below(parts.length, 2)
+      kept.push(child)
+      turn next
+
+    firm target, get(parts, 1)
+    flex found, word-of-head(target)
+    flex role, false
+
+    # `find role math`: the role and its name nest,
+    # `role > math`
+    case
+      and
+        is-equal(found, 'role')
+        is-above(nodes-of(target).length, 1)
+
+      save role, true
+      save found, word-of-head(get(nodes-of(target), 1))
+
+    case not(or(role, is-grammar-load(path, found)))
+      kept.push(child)
+      turn next
+
+    save grammar-finds, add(grammar-finds, 1)
+    firm alias, alias-in(parts, found)
+
+    case not(is-grammar(found))
+      refuse pass
+        make unknown-grammar
+        span-of-node(child)
+        '`{found}` is no grammar the compiler has'
+        'the grammars are `math`, `text`, `glob`, `pattern`, `schedule`, `query`, `sql`, `xml`, `html`, `latex`, embedded language roles (`typescript`, `javascript`, `rust`, `swift`, `kotlin`, `term`, `code`, `json`, `html`, `css`, `shell`), and the grammar-literal catalog'
+
+    pass.grammars.push(grammar-of(alias, found))
+
+  case
+    and
+      is-above(grammar-finds, 0)
+      is-equal(grammar-finds, finds)
+
+    back make none
+  case is-equal(grammar-finds, 0)
+    back make some, one
+
+  firm rebuilt, group-of(kept)
+  back make some, rebuilt
+
+# `find x, name y`: the comma leaves `name y` a sibling of `x`
+# under the `find`
+task alias-in, mark private
+  take parts, like list, like node
+  take found, like text
+  like text
+
+  flex k, 2
+
+  walk case, is-below(k, parts.length)
+    firm part, get(parts, k)
+
+    case
+      and
+        is-equal(word-of-head(part), 'name')
+        is-above(nodes-of(part).length, 1)
+
+      back word-of-head(get(nodes-of(part), 1))
+
+    save k, add(k, 1)
+
+  back found
+
+# the grammars the compiler has
+task is-grammar, mark private
+  take name, like text
+  like boolean
+
+  back is-catalog-scope(name)
+
+task grammar-of, mark private
+  take alias, like text
+  take grammar, like text
+  like grammar-name
+
+  back
+    make grammar-name
+      bind alias, alias
+      bind grammar, grammar
+
+# the grammar a name the file imported stands for, or empty
+task grammar-named, mark private
+  take pass, like scope-pass
+  take name, like text
+  like text
+
+  walk pass.grammars
+    take one
+
+    case is-equal(one.alias, name)
+      back one.grammar
+
+  back ''
+
+# ---- finding scopes ----
+# A node with the grammar scopes in it expanded.
+task expand, mark private
+  take pass, like scope-pass
+  take one, like node
+  like node
+
+  sift one
+    case text
+      back expand-text-parts(pass, one)
+    miss firm nothing, 0
+
+  firm kids, nodes-of(one)
+
+  case is-equal(kids.length, 0)
+    back one
+
+  sift scope-of(pass, one)
+    case some
+      take found
+      back lower-scope(pass, one, found)
+    case none
+      firm nothing, 0
+
+  flex out, make list
+  flex k, 0
+
+  walk kids
+    take kid
+
+    case is-equal(k, 0)
+      out.push(kid)
+
+      save k, 1
+      turn next
+
+    out.push(expand(pass, kid))
+
+    save k, add(k, 1)
+
+  back regroup(one, out)
+
+# recursively expand any grammar scopes inside a text node's
+# interpolation holes
+task expand-text-parts, mark private
+  take pass, like scope-pass
+  take one, like node
+  like node
+
+  sift one
+    case text
+      flex changed, false
+      flex out, make list
+
+      walk parts
+        take part
+
+        sift part
+          case interpolation
+            sift group
+              case some
+                take held
+                flex next-group, expand(pass, held)
+
+                # interpolation/group must remain a `node/group`
+                # (minting-values matches `case group` only);
+                # wrap an unwrapped scope text node as
+                # `text <...>`
+                case is-text(next-group)
+                  flex wrapped, make list
+
+                  wrapped.push(text-head-of(span-of-node(held)))
+                  wrapped.push(next-group)
+
+                  save next-group, group-of(wrapped)
+
+                save changed, true
+                firm rebuilt
+                  make interpolation
+                    bind depth, depth
+                    bind group, make some, next-group
+                    bind call, call
+
+                out.push(rebuilt)
+
+              case none
+                out.push(part)
+
+          miss out.push(part)
+
+      case not(changed)
+        back one
+
+      back
+        make text
+          bind parts, out
+          bind raw, raw
+          bind scope, scope
+          bind comments, comments
+
+    miss back one
+
+# the grammar a group is a scope of, and the literal holding its
+# text
+form scope-found
+  link grammar, like text
+  link text, like node
+
+task scope-of, mark private
+  take pass, like scope-pass
+  take group, like node
+  like maybe, like scope-found
+
+  firm kids, nodes-of(group)
+
+  case is-below(kids.length, 2)
+    back make none
+
+  firm head, word-of-head(group)
+
+  # `role math, x + y` (role > [math, text]) and
+  # `role math(x + y)` / `role math` block (role > math > text)
+  case
+    and
+      is-equal(head, 'role')
+      is-group(get(kids, 1))
+
+    firm named, word-of-head(get(kids, 1))
+
+    case
+      or
+        is-absent(named)
+        and is-file-role(named), is-unequal(named, 'code')
+
+      back make none
+
+    case
+      and
+        is-equal(kids.length, 3)
+        is-text(get(kids, 2))
+
+      firm beside, found-of(named, get(kids, 2))
+      back make some, beside
+
+    firm inner, nodes-of(get(kids, 1))
+
+    case
+      and
+        is-equal(kids.length, 2)
+        is-equal(inner.length, 2)
+        is-text(get(inner, 1))
+
+      firm under, found-of(named, get(inner, 1))
+      back make some, under
+
+    back make none
+
+  # explicit imported grammar alias takes priority (e.g.
+  # `find math, name eq` resolves `eq` to `math`)
+  firm grammar, grammar-named(pass, head)
+
+  case
+    and
+      is-present(grammar)
+      is-equal(kids.length, 2)
+      is-text(get(kids, 1))
+
+    firm named-scope, found-of(grammar, get(kids, 1))
+    back make some, named-scope
+
+  # built-in grammar-literal scopes (`text`, `glob`, `pattern`,
+  # `math`, `schedule`, `query`, and catalog paren forms):
+  # require `is-scoped-text` so `text '...'` stays a `seed-text`
+  # group
+  case
+    and
+      is-catalog-scope(head)
+      is-equal(kids.length, 2)
+      is-scoped-text(get(kids, 1))
+
+    firm builtin-scope, found-of(head, get(kids, 1))
+    back make some, builtin-scope
+
+  back make none
+
+task found-of, mark private
+  take grammar, like text
+  take literal, like node
+  like scope-found
+
+  back
+    make scope-found
+      bind grammar, grammar
+      bind text, literal
+
+# ---- lowering one scope ----
+task lower-scope, mark private
+  take pass, like scope-pass
+  take group, like node
+  take found, like scope-found
+  like node
+
+  firm where, span-of-node(group)
+
+  case not(is-grammar(found.grammar))
+    refuse pass
+      make unknown-grammar
+      where
+      '`{found.grammar}` is no grammar the compiler has'
+      'the grammars are `math`, `text`, `glob`, `pattern`, `schedule`, `query`, `sql`, `xml`, `html`, `latex`, embedded language roles (`typescript`, `javascript`, `rust`, `swift`, `kotlin`, `term`, `code`, `json`, `html`, `css`, `shell`), and the grammar-literal catalog'
+
+    back group
+
+  # built-in grammar literals and verbatim embedded language
+  # roles unwrap directly to their `node/text` child (keeping
+  # interpolations intact for `text`, `math`, `pattern`,
+  # `query`, `schedule`, and verbatim raw text for all embedded
+  # language roles and other catalog literals)
+  back expand-text-parts(pass, found.text)
+
+# ---- reading the tree ----
+task nodes-of, mark private
+  take one, like node
+  like list, like node
+
+  sift one
+    case group
+      take nodes, name kids
+      back kids
+    miss back make list
+
+task is-group, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case group
+      back true
+    miss back false
+
+task is-text, mark private
+  take one, like node
+  like boolean
+
+  sift one
+    case text
+      back true
+    miss back false
+
+# the plain word a group is headed by (or a name is), or empty
+# when it is not one plain word
+task word-of-head, mark private
+  take one, like node
+  like text
+
+  sift one
+    case group
+      take nodes, name kids
+
+      case is-equal(kids.length, 0)
+        back ''
+
+      back word-of-head(get(kids, 0))
+
+    case name
+      case is-unequal(parts.length, 1)
+        back ''
+
+      # matched through a named local, whose form the emitter
+      # knows: matched on the call itself, a `chunk` arm was
+      # read as compile/node.tree's `chunk`, whose field is
+      # `value`, once both forms were in one program
+      firm first-part, get(parts, 0)
+
+      sift first-part
+        case chunk
+          take text, name chunk-text
+          back chunk-text
+        miss back ''
+
+    miss back ''
+
+task position-at, mark private
+  take line, like number
+  take column, like number
+  like position
+
+  back
+    make position
+      bind line, line
+      bind column, column
+
+# the span a node's first chunk or number stands at
+task head-span, mark private
+  take one, like node
+  like maybe, like span
+
+  sift one
+    case group
+      take nodes, name kids
+
+      walk kids
+        take kid
+
+        sift head-span(kid)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      back make none
+
+    case name
+      walk parts
+        take part
+
+        sift head-span(part)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      back make none
+
+    case text
+      walk parts
+        take part
+
+        sift head-span(part)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      back make none
+
+    case chunk
+      back make some, span
+    case integer
+      back make some, span
+    case decimal
+      back make some, span
+    case radix
+      back make some, span
+    miss back make none
+
+task span-of-node, mark private
+  take one, like node
+  like span
+
+  sift head-span(one)
+    case some
+      take found
+      back found
+    case none
+      back zero-span()
+
+# ---- building ----
+task regroup, mark private
+  take one, like node
+  take kids, like list, like node
+  like node
+
+  sift one
+    case group
+      take nodes, name old
+      take optional
+      take comments
+      back
+        make group
+          bind nodes, kids
+          bind optional, optional
+          bind comments, comments
+
+    miss back one
+
+task group-of, mark private
+  take kids, like list, like node
+  like node
+
+  back
+    make group
+      bind nodes, kids
+      bind optional, make none
+      bind comments, make none
+
+task text-head-of, mark private
+  take where, like span
+  like node
+
+  flex parts, make list
+  firm part
+    make chunk
+      bind text, 'text'
+      bind span, where
+      bind follows, make none
+
+  parts.push(part)
+  back make name, bind parts, parts
+
+# ---- the loads lowered math code needs ----
+task require-load-as, mark private
+  take pass, like scope-pass
+  take path, like text
+  take name, like text
+  take alias, like text
+
+  walk pass.needs
+    take one
+
+    case
+      and
+        is-equal(one.path, path)
+        is-equal(one.alias, alias)
+
+      back
+
+  firm one
+    make scope-need
+      bind path, path
+      bind name, name
+      bind alias, alias
+
+  pass.needs.push(one)
+
+task has-text-item, mark private
+  take items, like list, like text
+  take target, like text
+  like boolean
+
+  walk items
+    take one
+
+    case is-equal(one, target)
+      back true
+
+  back false
+
+# one load per module the lowered code needs, holding what the
+# file does not already find there
+task loads-for, mark private
+  take pass, like scope-pass
+  take top, like list, like node
+  like list, like node
+
+  flex paths, make list
+
+  walk pass.needs
+    take one
+
+    case not(has-text-item(paths, one.path))
+      paths.push(one.path)
+
+  flex lines, make list
+
+  walk paths
+    take path
+    flex finds, make list
+
+    walk pass.needs
+      take one
+
+      case
+        and
+          is-equal(one.path, path)
+          not(already-found(top, path, one.alias))
+
+        fork
+          case is-equal(one.name, one.alias)
+            finds.push('  find {one.name}')
+          miss
+            finds.push('  find {one.name}, name {one.alias}')
+
+    case is-above(finds.length, 0)
+      lines.push('load {path}')
+
+      walk finds
+        take line
+        lines.push(line)
+
+  case is-equal(lines.length, 0)
+    back make list
+
+  firm source
+    make token-source
+      bind file, pass.file
+      bind text, join(lines, '\n')
+  firm parsed, parse(source)
+
+  sift parsed.tree
+    case root
+      take given
+      back given
+
+# whether the file already finds `name` under a load of `path`
+task already-found, mark private
+  take top, like list, like node
+  take path, like text
+  take name, like text
+  like boolean
+
+  walk top
+    take one
+
+    case
+      and
+        is-equal(word-of-head(one), 'load')
+        is-equal(word-of-head(get-or-void(nodes-of(one), 1)), path)
+
+      firm kids, nodes-of(one)
+      flex k, 2
+
+      walk case, is-below(k, kids.length)
+        firm child, get(kids, k)
+
+        case
+          and
+            is-equal(word-of-head(child), 'find')
+            is-equal(alias-in(nodes-of(child), word-of-head(get-or-void(nodes-of(child), 1))), name)
+
+          back true
+
+        save k, add(k, 1)
+
+  back false
+
+task get-or-void, mark private
+  take nodes, like list, like node
+  take at, like number
+  like node
+
+  case is-below(at, nodes.length)
+    back get(nodes, at)
+
+  back name-node-of('', zero-span())
+
+task name-node-of, mark private
+  take word, like text
+  take where, like span
+  like node
+
+  flex parts, make list
+  firm part
+    make chunk
+      bind text, word
+      bind span, where
+      bind follows, make none
+
+  parts.push(part)
+  back make name, bind parts, parts
+
+# ---- refusing ----
+task refuse, mark private
+  take pass, like scope-pass
+  take name, like diagnostic-name
+  take where, like span
+  take message, like text
+  take hint, like text
+
+  firm input
+    make diagnostic-input
+      bind file, pass.file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+
+  pass.diagnostics.push(diagnose(name, input))

@@ -1,6 +1,6 @@
 // Minimal BroadcastChannel transport and async wakeup shim for browser IPC.
 // Server/connection registry, message queues, and chunk slicing live in pure Term
-// (`native/browser/system/ipc.term`). Reached only through `@term/base/system/ipc`.
+// (`native/browser/system/ipc.term`). Reached only through `@fate/base/system/ipc`.
 const systemIpc = (() => {
   let nextChannelId = 1
   const channels = new Map<number, BroadcastChannel>()

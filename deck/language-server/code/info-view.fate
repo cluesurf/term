@@ -1,0 +1,690 @@
+# THE PROOF VIEW in VS Code: a panel beside the editor that
+# shows where each rule of the active `.fate` file stands, as
+# the language server answers `proof/state`
+# (code/proof-state.fate). The server computes the goals and
+# script-free panel HTML, and this client wraps it with a
+# per-render CSP nonce, custom `fate.proofView.style` CSS, and
+# interactive Pin / Pause / Refresh / Jump / Copy controls
+# without ever stealing editor focus.
+load @fate/base/cryptography/random
+  find fill-bytes
+
+load @fate/base/encoding/hex
+  find encode, name proof-hex-encode
+
+load @fate/base/json
+  find from-text
+  find make-object
+  find set-field
+
+load @fate/base/text
+  find contains
+  find replace-all
+  find trim
+
+bind vscode, name 'vscode'
+
+bind vscode-host, name '@fate/language-server/code/runtime/vscode-host'
+
+form proof-view-state, mark shared
+  link panel, like dynamic
+  link client, like dynamic
+  link turn, like number
+  link audit-turn, like number
+  link last-editor, like dynamic
+  link timer, like dynamic
+  link pinned, like boolean
+  link paused, like boolean
+  link pinned-uri, like text
+  link pinned-line, like number
+  link pinned-character, like number
+  link last-html, like text
+  link audit-html, like text
+
+# `proof/state` asks with LSP's TextDocumentPositionParams, as
+# every position request the server answers
+form document-ref
+  link uri, like text
+
+form cursor-place
+  link line, like number
+  link character, like number
+
+form proof-params
+  link text-document, like document-ref
+  link position, like cursor-place
+
+firm view
+  make proof-view-state
+    bind panel, vscode-host.no-value()
+    bind client, vscode-host.no-value()
+    bind turn, 0
+    bind audit-turn, 0
+    bind last-editor, vscode-host.no-value()
+    bind timer, vscode-host.no-value()
+    bind pinned, false
+    bind paused, false
+    bind pinned-uri, ''
+    bind pinned-line, 0
+    bind pinned-character, 0
+    bind last-html, ''
+    bind audit-html, ''
+
+task is-tree-editor, mark private
+  take editor, like dynamic
+  like boolean
+
+  back vscode-host.is-tree-editor(editor)
+
+task config-auto-open, mark private
+  like boolean
+
+  back vscode-host.config-auto-open(vscode)
+
+task config-debounce-ms, mark private
+  like number
+
+  back vscode-host.config-debounce-milliseconds(vscode)
+
+task config-custom-style, mark private
+  like text
+
+  back vscode-host.config-custom-style(vscode)
+
+task affects-proof-style, mark private
+  take event, like dynamic
+  like boolean
+
+  back vscode-host.affects-proof-style(event)
+
+task has-html, mark private
+  take answer, like dynamic
+  like boolean
+
+  back vscode-host.hasHtml(answer)
+
+task answer-html, mark private
+  take answer, like dynamic
+  like text
+
+  back vscode-host.answerHtml(answer)
+
+task document-uri, mark private
+  take editor, like dynamic
+  like text
+
+  back vscode-host.documentUri(editor)
+
+task cursor-line, mark private
+  take editor, like dynamic
+  like number
+
+  back vscode-host.cursor-line(editor)
+
+task cursor-character, mark private
+  take editor, like dynamic
+  like number
+
+  back vscode-host.cursor-character(editor)
+
+task message-type, mark private
+  take message, like dynamic
+  like text
+
+  back vscode-host.message-type(message)
+
+task message-text, mark private
+  take message, like dynamic
+  like text
+
+  back vscode-host.message-text(message)
+
+task message-line, mark private
+  take message, like dynamic
+  like number
+
+  back vscode-host.message-line(message)
+
+task loading-html, mark private
+  like text
+
+  flex html, '\<!doctype html>\n<html>\n<head>\n<style>\n'
+
+  save html
+    '{html}  body \{ color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size, 13px); line-height: 1.5; margin: 0; padding: 12px 14px; \}\n'
+
+  save html
+    '{html}  .toolbar \{ display: flex; align-items: center; gap: 6px; margin-bottom: 10px; \}\n'
+
+  save html
+    '{html}  .toolbar-note \{ margin-left: auto; font-size: 0.8em; color: var(--vscode-descriptionForeground); \}\n'
+
+  save html
+    '{html}  button.tool \{ background: transparent; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-panel-border); border-radius: 4px; padding: 1px 7px; font-family: inherit; font-size: 0.8em; cursor: pointer; \}\n'
+
+  save html
+    '{html}  button.tool.active \{ border-color: var(--vscode-focusBorder); color: var(--vscode-editor-foreground); background: var(--vscode-list-hoverBackground); \}\n'
+
+  save html
+    '{html}  .empty \{ color: var(--vscode-descriptionForeground); margin: 12px 0; \}\n'
+
+  save html, '{html}\</style>\n</head>\n<body>\n'
+
+  save html
+    '{html}  <p class="empty">Starting Fate language server...</p>\n'
+
+  back '{html}\</body>\n</html>'
+
+task is-panel-open, mark private
+  like boolean
+
+  back vscode-host.is-given(view.panel)
+
+task target-editor, mark private
+  like dynamic
+
+  firm active, vscode-host.active-editor(vscode)
+
+  case is-tree-editor(active)
+    save view.last-editor, active
+    back active
+
+  case is-tree-editor(view.last-editor)
+    back view.last-editor
+
+  back vscode-host.no-value()
+
+lace proof-toolbar-html
+  take pinned, like boolean
+  take paused, like boolean
+
+  '<div class="toolbar">'
+  fork
+    case pinned
+      '<button class="tool active" type="button" data-action="pin">Unpin</button>'
+    miss
+      '<button class="tool" type="button" data-action="pin">Pin</button>'
+  fork
+    case paused
+      '<button class="tool active" type="button" data-action="pause">Resume</button>'
+    miss
+      '<button class="tool" type="button" data-action="pause">Pause</button>'
+  '<button class="tool" type="button" data-action="refresh">Refresh</button>'
+  '<button class="tool" type="button" data-action="audit-oracle">Run Audit &amp; Oracle</button>'
+  fork
+    case and(pinned, paused)
+      '<span class="toolbar-note">Pinned, paused</span>'
+    case pinned
+      '<span class="toolbar-note">Pinned</span>'
+    case paused
+      '<span class="toolbar-note">Paused</span>'
+  '</div>'
+
+lace proof-webview-script
+  take nonce, like text
+
+  '<script nonce="{nonce}">(function()\{'
+  'const api=acquireVsCodeApi();'
+  'document.addEventListener("click",function(ev)\{'
+  'const btn=ev.target&&ev.target.closest?ev.target.closest("button"):null;'
+  'if(!btn)return;'
+  'const act=btn.getAttribute("data-action");'
+  'if(act==="pin"||act==="pause"||act==="refresh"||act==="audit-oracle")\{api.postMessage(\{type:act\});return;\}'
+  'if(act==="tactic")\{'
+  'const ln=Number(btn.getAttribute("data-line"));'
+  'const insertText=btn.getAttribute("data-insert")||"";'
+  'const tacticName=btn.getAttribute("data-tactic")||"";'
+  'if(!Number.isNaN(ln)&&insertText)\{'
+  'api.postMessage(\{type:"tactic",tactic:tacticName,line:ln,text:insertText\});'
+  'const prev=btn.textContent;btn.textContent="Applied";'
+  'setTimeout(function()\{btn.textContent=prev;\},1200);'
+  '\}return;\}'
+  'if(btn.classList.contains("jump"))\{'
+  'const ln=Number(btn.getAttribute("data-line"));'
+  'if(!Number.isNaN(ln))\{api.postMessage(\{type:"reveal",line:ln\});\}'
+  'return;\}'
+  'if(btn.classList.contains("copy"))\{'
+  'const item=btn.closest("li");if(!item)return;'
+  'const nameEl=item.querySelector("b");'
+  'const badgeEl=item.querySelector(".badge");'
+  'const detailEl=item.querySelector(".detail");'
+  'const head=(nameEl?nameEl.textContent:"")+(badgeEl?" ("+badgeEl.textContent+")":"");'
+  'const body=detailEl?detailEl.textContent:"";'
+  'const out=body?head+"\\n"+body:head;'
+  'api.postMessage(\{type:"copy",text:out\});'
+  'const prev=btn.textContent;btn.textContent="Copied";'
+  'setTimeout(function()\{btn.textContent=prev;\},1200);'
+  '\}\});\})();</script>'
+
+task decorate-proof-html
+  mark private
+  take raw-html, like text
+  take audit-html, like text
+  take pinned, like boolean
+  take paused, like boolean
+  take custom-style, like text
+  like text
+
+  firm nonce, proof-hex-encode(fill-bytes(16))
+  firm csp
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'nonce-{nonce}\';">'
+  firm safe-style, replace-all(custom-style, '</style', '<\\/style')
+  firm toolbar, lace proof-toolbar-html(pinned, paused)
+  firm script, lace proof-webview-script(nonce)
+  flex output, raw-html
+
+  case contains(output, '<head>')
+    save output, replace-all(output, '<head>', '<head>\n{csp}')
+
+  case is-unequal(trim(safe-style), '')
+    case contains(output, '</head>')
+      save output, replace-all(output, '</head>', '\n<style>\n{safe-style}\n</style>\n</head>')
+
+  case contains(output, '<body>')
+    save output, replace-all(output, '<body>', '<body>\n  {toolbar}')
+
+  case contains(output, '</body>')
+    flex tail, '  {script}\n</body>'
+
+    case is-present(audit-html)
+      save tail, '  {audit-html}\n  {script}\n</body>'
+
+    save output, replace-all(output, '</body>', tail)
+
+  back output
+
+task render-current, mark private
+  like void
+
+  case not(is-panel-open())
+    back
+
+  flex raw, view.last-html
+
+  case is-absent(raw)
+    save raw, loading-html()
+
+  firm style, config-custom-style()
+
+  vscode-host.setPanelHtml view.panel
+    decorate-proof-html(raw, view.audit-html, view.pinned, view.paused, style)
+
+task cancel-timer, mark private
+  like void
+
+  vscode-host.clear-pending-timer(view.timer)
+
+  save view.timer, vscode-host.no-value()
+
+# ask the server for the target `.fate` document's proof state;
+# scalar `view/turn` ensures only the latest reply paints
+task refresh-proof, mark private
+  take force, like boolean
+  like void
+
+  case not(is-panel-open())
+    back
+
+  case and(view.paused, is-equal(force, false))
+    back
+
+  flex uri, ''
+  flex line, 0
+  flex character, 0
+
+  fork
+    case and(view.pinned, is-present(view.pinned-uri))
+      save uri, view.pinned-uri
+      save line, view.pinned-line
+      save character, view.pinned-character
+    miss
+      firm editor, target-editor()
+
+      case not(is-tree-editor(editor))
+        back
+
+      save uri, document-uri(editor)
+      save line, cursor-line(editor)
+      save character, cursor-character(editor)
+
+  save view.turn, add(view.turn, 1)
+  firm turn, view.turn
+
+  firm asked
+    make proof-params
+      bind text-document, make document-ref, bind uri, uri
+      bind position
+        make cursor-place
+          bind line, line
+          bind character, character
+
+  vscode-host.send-proof-state view.client, asked
+    task
+      take answer, like dynamic
+      like void
+
+      case not(is-equal(turn, view.turn))
+        back
+
+      case not(is-panel-open())
+        back
+
+      case not(has-html(answer))
+        back
+
+      save view.last-html, answer-html(answer)
+
+      render-current()
+
+task schedule-refresh, mark private
+  like void
+
+  case not(is-panel-open())
+    back
+
+  case or(view.paused, view.pinned)
+    back
+
+  cancel-timer()
+
+  firm delay, config-debounce-ms()
+
+  case is-equal(delay, 0)
+    refresh-proof(false)
+    back
+
+  save view.timer
+    vscode-host.schedule-timer delay
+      task
+        like void
+
+        save view.timer, vscode-host.no-value()
+
+        refresh-proof(false)
+
+task handle-message, mark private
+  take message, like dynamic
+  like void
+
+  firm kind, message-type(message)
+
+  case is-equal(kind, 'pin')
+    fork
+      case view.pinned
+        save view.pinned, false
+        save view.pinned-uri, ''
+
+        render-current()
+        refresh-proof(true)
+      miss
+        firm editor, target-editor()
+
+        case is-tree-editor(editor)
+          save view.pinned-uri, document-uri(editor)
+          save view.pinned-line, cursor-line(editor)
+          save view.pinned-character, cursor-character(editor)
+
+        save view.pinned, true
+
+        render-current()
+
+    back
+
+  case is-equal(kind, 'pause')
+    fork
+      case view.paused
+        save view.paused, false
+
+        render-current()
+        refresh-proof(true)
+      miss
+        save view.paused, true
+
+        render-current()
+
+    back
+
+  case is-equal(kind, 'refresh')
+    refresh-proof(true)
+    back
+
+  case is-equal(kind, 'audit-oracle')
+    run-audit-oracle()
+    back
+
+  case is-equal(kind, 'copy')
+    vscode-host.copy-to-clipboard(vscode, message-text(message))
+    back
+
+  case is-equal(kind, 'reveal')
+    flex jump-uri, ''
+
+    fork
+      case and(view.pinned, is-present(view.pinned-uri))
+        save jump-uri, view.pinned-uri
+      miss
+        firm editor, target-editor()
+
+        case is-tree-editor(editor)
+          save jump-uri, document-uri(editor)
+
+    vscode-host.reveal-editor-line vscode
+      jump-uri
+      view.last-editor
+      message-line(message)
+
+    back
+
+  case is-equal(kind, 'tactic')
+    flex target-uri, ''
+
+    fork
+      case and(view.pinned, is-present(view.pinned-uri))
+        save target-uri, view.pinned-uri
+      miss
+        firm editor, target-editor()
+
+        case is-tree-editor(editor)
+          save target-uri, document-uri(editor)
+
+    firm snippet, message-text(message)
+
+    case is-present(snippet)
+      vscode-host.insert-tactic-at-line vscode
+        target-uri
+        view.last-editor
+        message-line(message)
+        snippet
+
+      refresh-proof(true)
+
+# open the panel (preserving focus), or reveal the open one,
+# then refresh it
+task show-proof, mark private
+  like void
+
+  fork
+    case is-panel-open()
+      vscode-host.reveal-panel(view.panel)
+    miss
+      firm made, vscode-host.create-proof-panel(vscode)
+      save view.panel, made
+
+      render-current()
+
+      vscode-host.on-panel-message made
+        task
+          take message, like dynamic
+          like void
+
+          handle-message(message)
+
+      vscode-host.on-panel-dispose made
+        task
+          like void
+
+          cancel-timer()
+
+          save view.panel, vscode-host.no-value()
+
+  refresh-proof(true)
+
+# `fate.toggleProof`: close the panel if open, otherwise open it
+# beside the editor without stealing focus
+task toggle-proof, mark private
+  like void
+
+  fork
+    case is-panel-open()
+      vscode-host.dispose-panel(view.panel)
+    miss
+      show-proof()
+
+# run `proof/auditOracle` for the pinned or active Fate file and
+# render the resulting Audit & Oracle card inside Proof View
+task run-audit-oracle
+  like void
+
+  case not(is-panel-open())
+    show-proof()
+
+  flex target-uri, ''
+
+  fork
+    case and(view.pinned, is-present(view.pinned-uri))
+      save target-uri, view.pinned-uri
+    miss
+      firm editor, target-editor()
+
+      case is-tree-editor(editor)
+        save target-uri, document-uri(editor)
+
+  case is-absent(target-uri)
+    back
+
+  case not(vscode-host.is-given(view.client))
+    back
+
+  save view.audit-turn, add(view.audit-turn, 1)
+  firm request-turn, view.audit-turn
+  firm document-ref, set-field(make-object(), 'uri', from-text(target-uri))
+  firm params, set-field(make-object(), 'textDocument', document-ref)
+
+  fork
+    mark unsafe
+    firm pending, view.client.send-request('proof/auditOracle', params)
+    pending.then
+      task
+        take answer, like dynamic
+        like void
+
+        case is-unequal(request-turn, view.audit-turn)
+          back
+
+        case not(is-panel-open())
+          back
+
+        case has-html(answer)
+          save view.audit-html, answer-html(answer)
+          render-current()
+      task
+        take problem, like dynamic
+        like void
+        firm ignored, true
+  halt take
+    take problem
+    firm ignored, true
+
+# swap the client reference when the language server restarts
+task set-proof-client
+  take client, like dynamic
+  like void
+
+  save view.client, client
+
+# refresh an open Proof View as soon as the language server
+# reaches Running
+task notify-server-ready
+  like void
+
+  case is-panel-open()
+    refresh-proof(false)
+
+# register Proof View commands and editor listeners on the
+# extension context
+task start-proof-view
+  take context, like dynamic
+  take client, like dynamic
+  like void
+
+  save view.client, client
+  firm initial, vscode-host.active-editor(vscode)
+
+  case is-tree-editor(initial)
+    save view.last-editor, initial
+
+    case config-auto-open()
+      show-proof()
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command vscode, 'fate.showProof'
+      task
+        like void
+
+        show-proof()
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command vscode, 'fate.toggleProof'
+      task
+        like void
+
+        toggle-proof()
+
+  vscode-host.keep-subscription context
+    vscode-host.register-command vscode, 'fate.proveAuditOracle'
+      task
+        like void
+
+        run-audit-oracle()
+
+  vscode-host.keep-subscription context
+    vscode-host.on-selection-change vscode
+      task
+        like void
+
+        schedule-refresh()
+
+  vscode-host.keep-subscription context
+    vscode-host.on-active-editor-change vscode
+      task
+        take editor, like dynamic
+        like void
+
+        case is-tree-editor(editor)
+          save view.last-editor, editor
+
+          fork
+            case
+              and
+                config-auto-open()
+                is-equal(is-panel-open(), false)
+
+              show-proof()
+            miss
+              schedule-refresh()
+
+  vscode-host.keep-subscription context
+    vscode-host.on-document-save vscode
+      task
+        like void
+
+        refresh-proof(false)
+
+  vscode-host.keep-subscription context
+    vscode-host.on-configuration-change vscode
+      task
+        take event, like dynamic
+        like void
+
+        case affects-proof-style(event)
+          render-current()

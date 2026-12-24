@@ -1,0 +1,995 @@
+# Every path through a task that promises a value ends by
+# sending one back.
+#
+# A task whose `like` names a value, with a `hook hold` that
+# returns and no `hook miss`, built clean, and the TypeScript it
+# emitted fell out of the bottom: the caller got `undefined`
+# where the type said text (guides: language/branching,
+# 2026-10-03). Rust closes such a body with `unreachable!()`, so
+# there it stopped at run time instead. Now the build refuses it
+# as `missing-back`.
+#
+# A path ends when it returns, raises, stops the program, loops
+# forever, or calls a task that itself never returns (one whose
+# every path raises, such as a `refuse-...` helper). The
+# analysis is syntactic over the built program, the same reading
+# a host compiler's own return check makes, so it agrees with
+# what each backend will accept.
+#
+# Ported from check/returns.ts (self-hosting, 2026-10-05). Its
+# one reflection walk, for a `return` anywhere in a body, is a
+# walk over the nested statement blocks: a return is a
+# statement, and the expressions it skipped hold one only inside
+# a closure, whose return is its own.
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find declared-signature
+  find function-param
+  find closure-param
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+load @fate/compiler/parser/span-files
+  find is-in-file
+
+task without-name, mark private
+  take values, like list, like text
+  take excluded, like text
+  like list, like text
+
+  case
+    or
+      is-equal(values.length, 0)
+      is-absent(excluded)
+      not(has-text(values, excluded))
+
+    back values
+
+  flex out, make list
+
+  walk values
+    take one
+
+    case is-unequal(one, excluded)
+      out.push(one)
+
+  back out
+
+task without-names, mark private
+  take values, like list, like text
+  take excluded, like list, like text
+  like list, like text
+
+  case
+    or
+      is-equal(values.length, 0)
+      is-equal(excluded.length, 0)
+
+    back values
+
+  flex out, make list
+
+  walk values
+    take one
+
+    case not(has-text(excluded, one))
+      out.push(one)
+
+  back out
+
+task function-param-names, mark private
+  take params, like list, like function-param
+  like list, like text
+
+  flex out, make list
+  walk params
+    take param
+    out.push(param.name)
+
+  back out
+
+task closure-param-names, mark private
+  take params, like list, like closure-param
+  like list, like text
+
+  flex out, make list
+  walk params
+    take param
+    out.push(param.name)
+
+  back out
+
+task block-nested-function-names, mark private
+  take body, like list, like statement
+  like list, like text
+
+  flex out, make list
+
+  walk body
+    take one
+
+    sift one
+      case function
+        out.push(name)
+      miss firm nothing, 0
+
+  back out
+
+# a result type that is a value: anything but the unit. The
+# result AS WRITTEN (`declared`, recorded before the checker
+# runs): this pass runs after it, and the checker fills an
+# unwritten result from what the paths send back, so a task with
+# no `like` whose early exits send a call's value back (zone's
+# `toss`) read as promising one
+task is-value-result, mark private
+  take result, like maybe, like type
+  like boolean
+
+  sift result
+    case some
+      take given
+
+      sift given
+        case unit
+          back false
+        case named
+          back
+            and
+              is-unequal(name, 'void')
+              is-unequal(name, 'unit')
+        miss back true
+
+    case none
+      back false
+
+task promises-value, mark private
+  take declared, like maybe, like declared-signature
+  take result, like maybe, like type
+  like boolean
+
+  sift declared
+    case some
+      take signature
+      back is-value-result(signature.result)
+    case none
+      back is-value-result(result)
+
+# does a loop body leave the loop at `depth == 0` (bare `halt`
+# at depth 0, or labeled `halt target-label` at any non-shadowed
+# nesting depth)
+task breaks-out-of, mark private
+  take body, like list, like statement
+  take target-label, like text
+  take depth, like number
+  like boolean
+
+  walk body
+    take one
+
+    sift one
+      case break
+        fork
+          case is-absent(label)
+            case is-equal(depth, 0)
+              back true
+          miss
+            case
+              and
+                is-present(target-label)
+                is-equal(label, target-label)
+
+              back true
+
+      case while
+        case
+          and
+            is-present(target-label)
+            is-unequal(label, target-label)
+
+          case breaks-out-of(body, target-label, add(depth, 1))
+            back true
+
+      case for-each
+        case
+          and
+            is-present(target-label)
+            is-unequal(label, target-label)
+
+          case breaks-out-of(body, target-label, add(depth, 1))
+            back true
+
+      case if
+        walk branches
+          take branch
+
+          case breaks-out-of(branch.body, target-label, depth)
+            back true
+
+        case maybe-breaks-out-of(otherwise, target-label, depth)
+          back true
+
+      case match
+        walk cases
+          take arm
+
+          case breaks-out-of(arm.body, target-label, depth)
+            back true
+
+        case maybe-breaks-out-of(otherwise, target-label, depth)
+          back true
+
+      case guard
+        case breaks-out-of(body, target-label, depth)
+          back true
+
+        walk catches
+          take clause
+
+          firm clause-breaks
+            breaks-out-of
+              bind body, clause.body
+              bind target-label, target-label
+              bind depth, depth
+
+          case clause-breaks
+            back true
+
+        firm finally-breaks
+          maybe-breaks-out-of
+            bind block, finally
+            bind target-label, target-label
+            bind depth, depth
+
+        case finally-breaks
+          back true
+
+      miss turn next
+
+  back false
+
+task maybe-breaks-out-of, mark private
+  take block, like maybe, like list, like statement
+  take target-label, like text
+  take depth, like number
+  like boolean
+
+  sift block
+    case some
+      take body
+      back breaks-out-of(body, target-label, depth)
+    case none
+      back false
+
+task called-name, mark private
+  take value, like expression
+  like text
+
+  sift value
+    case await
+      back called-name(expr)
+    case call
+      sift callee
+        case variable
+          back name
+        miss back ''
+    miss back ''
+
+# does this statement list end every path through it, given the
+# tasks known never to return; when `require-value` is true,
+# bare `back` does not satisfy a value return
+task leaves, mark private
+  take body, like list, like statement
+  take never, like list, like text
+  take require-value, like boolean
+  like boolean
+
+  flex active-never, without-names(never, block-nested-function-names(body))
+
+  walk body
+    take one
+
+    case statement-leaves(one, active-never, require-value)
+      back true
+
+    sift one
+      case let
+        save active-never, without-name(active-never, name)
+      miss firm nothing, 0
+
+  back false
+
+task statement-leaves, mark private
+  take one, like statement
+  take never, like list, like text
+  take require-value, like boolean
+  like boolean
+
+  sift one
+    case return
+      case not(require-value)
+        back true
+
+      sift value
+        case some
+          back true
+        case none
+          back false
+
+    case throw
+      back true
+    case exit
+      back true
+
+    case if
+      sift otherwise
+        case some
+          take miss-body
+
+          walk branches
+            take branch
+
+            case not(leaves(branch.body, never, require-value))
+              back false
+
+          back leaves(miss-body, never, require-value)
+
+        case none
+          back false
+
+    case match
+      # without `otherwise`, only an exhaustive enum match
+      # (`closed`) or a match on a caught exception (whose
+      # unmatched exceptions re-raise and also leave) ends every
+      # path; a non-enum `sift` without `miss` can fall through
+      walk cases
+        take arm
+
+        case not(leaves(arm.body, without-names(never, arm.binds), require-value))
+          back false
+
+      sift otherwise
+        case some
+          take miss-body
+          back leaves(miss-body, never, require-value)
+        case none
+          back or(closed, is-above(exception-arms.length, 0))
+
+    case while
+      sift cond
+        case boolean
+          back and(value, not(breaks-out-of(body, label, 0)))
+        miss back false
+
+    case guard
+      sift finally
+        case some
+          take finally-body
+
+          firm finally-leaves
+            leaves
+              bind body, finally-body
+              bind never, never
+              bind require-value, require-value
+
+          case finally-leaves
+            back true
+        case none
+          firm nothing, 0
+
+      case not(leaves(body, never, require-value))
+        back false
+
+      walk catches
+        take clause
+
+        case not(leaves(clause.body, without-name(never, clause.name), require-value))
+          back false
+
+      back true
+
+    case expression
+      firm name, called-name(expr)
+      back and(is-present(name), has-text(never, name))
+    miss back false
+
+# tasks that never return a value: every path raises or stops,
+# and none sends anything back; separately compiled stubs
+# carrying `never-returns` in `stub-facts` are honored too
+task never-returning, mark private
+  take program, like list, like statement
+  like list, like text
+
+  flex never, make list
+  flex grew, true
+
+  walk case, grew
+    save grew, false
+
+    walk program
+      take one
+
+      sift one
+        case function
+          case stub
+            sift stub-facts
+              case some
+                take facts
+
+                case
+                  and
+                    has-text(facts, 'never-returns')
+                    not(has-text(never, name))
+
+                  never.push(name)
+
+                  save grew, true
+
+              case none
+                firm nothing, 0
+
+            turn next
+
+          case is-equal(body.length, 0)
+            turn next
+
+          firm scoped-never, without-names(never, function-param-names(params))
+
+          case
+            and
+              not(has-text(never, name))
+              leaves(body, scoped-never, false)
+              not(contains-return(body))
+
+            never.push(name)
+
+            save grew, true
+
+        miss turn next
+
+  back never
+
+# find the first bare `back` (returning no value) directly
+# inside this function or closure body, without descending into
+# nested functions or closures
+task first-bare-return, mark private
+  take body, like list, like statement
+  like maybe, like span
+
+  walk body
+    take one
+
+    sift one
+      case return
+        sift value
+          case none
+            back make some, span
+          case some
+            turn next
+
+      case if
+        walk branches
+          take branch
+
+          sift first-bare-return(branch.body)
+            case some
+              take found
+              back make some, found
+            case none
+              firm nothing, 0
+
+        sift maybe-bare-return(otherwise)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      case while
+        sift first-bare-return(body)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      case for-each
+        sift first-bare-return(body)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      case match
+        walk cases
+          take arm
+
+          sift first-bare-return(arm.body)
+            case some
+              take found
+              back make some, found
+            case none
+              firm nothing, 0
+
+        sift maybe-bare-return(otherwise)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      case guard
+        sift first-bare-return(body)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+        walk catches
+          take clause
+
+          sift first-bare-return(clause.body)
+            case some
+              take found
+              back make some, found
+            case none
+              firm nothing, 0
+
+        sift maybe-bare-return(finally)
+          case some
+            take found
+            back make some, found
+          case none
+            firm nothing, 0
+
+      miss turn next
+
+  back make none
+
+task maybe-bare-return, mark private
+  take block, like maybe, like list, like statement
+  like maybe, like span
+
+  sift block
+    case some
+      take body
+      back first-bare-return(body)
+    case none
+      back make none
+
+# a `return` anywhere in these statements' blocks. A closure's
+# or a nested task's return is its own
+task contains-return, mark private
+  take body, like list, like statement
+  like boolean
+
+  walk body
+    take one
+
+    sift one
+      case return
+        back true
+
+      case if
+        walk branches
+          take branch
+
+          case contains-return(branch.body)
+            back true
+
+        case maybe-contains-return(otherwise)
+          back true
+
+      case while
+        case contains-return(body)
+          back true
+      case for-each
+        case contains-return(body)
+          back true
+
+      case match
+        walk cases
+          take arm
+
+          case contains-return(arm.body)
+            back true
+
+        case maybe-contains-return(otherwise)
+          back true
+
+      case guard
+        case contains-return(body)
+          back true
+
+        walk catches
+          take clause
+
+          case contains-return(clause.body)
+            back true
+
+        case maybe-contains-return(finally)
+          back true
+
+      miss turn next
+
+  back false
+
+task maybe-contains-return, mark private
+  take block, like maybe, like list, like statement
+  like boolean
+
+  sift block
+    case some
+      take body
+      back contains-return(body)
+    case none
+      back false
+
+task span-has-no-file, mark private
+  take at, like span
+  like boolean
+
+  sift at.file
+    case some
+      back false
+    case none
+      back true
+
+form return-collector, mark shared
+  link diagnostics, like list, like diagnostic
+
+task emit-missing-back, mark private
+  take file, like text
+  take at, like span
+  take message, like text
+  take collected, like return-collector
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+  firm kind, make missing-back
+
+  collected.diagnostics.push(diagnose(kind, input))
+
+task check-expression-returns, mark private
+  take expr, like expression
+  take file, like text
+  take in-file, like boolean
+  take never, like list, like text
+  take collected, like return-collector
+
+  sift expr
+    case closure
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+      firm closure-never, without-names(never, closure-param-names(params))
+
+      case
+        and
+          owned
+          is-above(body.length, 0)
+          is-value-result(result)
+
+        sift first-bare-return(body)
+          case some
+            take bare-span
+            emit-missing-back file
+              bare-span
+              'a bare `back` in a closure sends no value back, though it promises one'
+              collected
+
+          case none
+            case not(leaves(body, closure-never, true))
+              emit-missing-back file
+                span
+                'a path through a closure ends without sending a value back, though it promises one'
+                collected
+
+      check-block-returns(body, file, owned, closure-never, collected)
+
+    case call
+      check-expression-returns(callee, file, in-file, never, collected)
+
+      walk args
+        take argument
+        check-expression-returns(argument, file, in-file, never, collected)
+    case binary
+      check-expression-returns(left, file, in-file, never, collected)
+      check-expression-returns(right, file, in-file, never, collected)
+    case unary
+      check-expression-returns(operand, file, in-file, never, collected)
+
+    case member
+      check-expression-returns(target, file, in-file, never, collected)
+
+      sift index
+        case some
+          take at
+          check-expression-returns(at, file, in-file, never, collected)
+        case none
+          firm nothing, 0
+
+    case array
+      walk items
+        take item
+        check-expression-returns(item, file, in-file, never, collected)
+    case map
+      walk entries
+        take entry
+        check-expression-returns(entry.key, file, in-file, never, collected)
+        check-expression-returns(entry.value, file, in-file, never, collected)
+
+    case record
+      walk fields
+        take field
+        check-expression-returns(field.value, file, in-file, never, collected)
+
+      walk positional
+        take item
+        check-expression-returns(item, file, in-file, never, collected)
+
+    case conditional
+      walk branches
+        take branch
+        check-expression-returns(branch.cond, file, in-file, never, collected)
+        check-expression-returns(branch.value, file, in-file, never, collected)
+
+      sift otherwise
+        case some
+          take rest
+          check-expression-returns(rest, file, in-file, never, collected)
+        case none
+          firm nothing, 0
+
+    case await
+      check-expression-returns(expr, file, in-file, never, collected)
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            check-expression-returns(inner, file, in-file, never, collected)
+          case chunk
+            firm nothing, 0
+
+    miss firm nothing, 0
+
+task check-statement-returns, mark private
+  take one, like statement
+  take file, like text
+  take in-file, like boolean
+  take never, like list, like text
+  take collected, like return-collector
+
+  sift one
+    case function
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+      firm body-never, without-names(never, function-param-names(params))
+
+      case
+        and
+          owned
+          not(or(stub, claim, theorem, is-equal(body.length, 0)))
+
+        case promises-value(declared, result)
+          flex shown, name
+
+          sift method
+            case some
+              take of
+              save shown, of.name
+            case none
+              save shown, name
+
+          sift first-bare-return(body)
+            case some
+              take bare-span
+              emit-missing-back file
+                bare-span
+                'a bare `back` in `{shown}` sends no value back, though it promises one'
+                collected
+
+            case none
+              case not(leaves(body, body-never, true))
+                emit-missing-back file
+                  span
+                  'a path through `{shown}` ends without sending a value back, though it promises one'
+                  collected
+
+      check-block-returns(body, file, owned, body-never, collected)
+
+    case let
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-expression-returns(init, file, owned, never, collected)
+
+    case assign
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-expression-returns(target, file, owned, never, collected)
+      check-expression-returns(value, file, owned, never, collected)
+
+    case expression
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-expression-returns(expr, file, owned, never, collected)
+
+    case return
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      sift value
+        case some
+          take returned
+          check-expression-returns(returned, file, owned, never, collected)
+        case none
+          firm nothing, 0
+
+    case throw
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-expression-returns(value, file, owned, never, collected)
+
+    case if
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      walk branches
+        take branch
+        check-expression-returns(branch.cond, file, owned, never, collected)
+        check-block-returns(branch.body, file, owned, never, collected)
+
+      sift otherwise
+        case some
+          take miss-body
+          check-block-returns(miss-body, file, owned, never, collected)
+        case none
+          firm nothing, 0
+
+    case while
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-expression-returns(cond, file, owned, never, collected)
+      check-block-returns(body, file, owned, never, collected)
+
+    case for-each
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-expression-returns(iterable, file, owned, never, collected)
+
+      firm loop-never, without-name(without-name(never, item), index)
+
+      check-block-returns(body, file, owned, loop-never, collected)
+
+    case match
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-expression-returns(subject, file, owned, never, collected)
+
+      walk cases
+        take arm
+        check-block-returns arm.body
+          file
+          owned
+          without-names(never, arm.binds)
+          collected
+
+      sift otherwise
+        case some
+          take miss-body
+          check-block-returns(miss-body, file, owned, never, collected)
+        case none
+          firm nothing, 0
+
+    case guard
+      firm owned
+        or
+          is-in-file(span, file)
+          and in-file, span-has-no-file(span)
+
+      check-block-returns(body, file, owned, never, collected)
+
+      walk catches
+        take clause
+        check-block-returns clause.body
+          file
+          owned
+          without-name(never, clause.name)
+          collected
+
+      sift finally
+        case some
+          take finally-body
+          check-block-returns
+            bind body, finally-body
+            bind file, file
+            bind in-file, owned
+            bind never, never
+            bind collected, collected
+        case none
+          firm nothing, 0
+
+    miss firm nothing, 0
+
+task check-block-returns, mark private
+  take body, like list, like statement
+  take file, like text
+  take in-file, like boolean
+  take never, like list, like text
+  take collected, like return-collector
+
+  flex active-never, without-names(never, block-nested-function-names(body))
+
+  walk body
+    take one
+    check-statement-returns(one, file, in-file, active-never, collected)
+
+    sift one
+      case let
+        save active-never, without-name(active-never, name)
+      miss firm nothing, 0
+
+task check-missing-backs
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  firm never, never-returning(program)
+  firm collected, make return-collector, bind diagnostics, make list
+
+  walk program
+    take one
+    check-statement-returns(one, file, true, never, collected)
+
+  back collected.diagnostics

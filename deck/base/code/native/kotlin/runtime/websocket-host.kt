@@ -1,5 +1,5 @@
 // Runtime WebSocket client bridge for Kotlin over java.net.http.WebSocket.
-// Reached only through `@term/base/websocket`.
+// Reached only through `@fate/base/websocket`.
 object websocketHost {
     fun connect(url: String, headers: Map<String, String>, protocols: List<String>): Any {
         val state = java.util.concurrent.ConcurrentHashMap<String, Any>()

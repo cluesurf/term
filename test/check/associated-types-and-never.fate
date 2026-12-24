@@ -1,0 +1,462 @@
+# Regression suite for associated types on `mask` and `wear`,
+# projection resolution, default associated types, sibling
+# consistency, `mask-defaults` substitution, and the formal
+# `never` bottom type lattice (`join`, `meet`, subtyping,
+# diverging branches).
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/minting
+  find mill, name mill-tree
+
+load @fate/compiler/compile/node
+  find statement
+  find type
+
+load @fate/compiler/check/type/relations
+  find never-type
+  find is-never-type
+  find is-subtype-type
+  find try-join-types
+  find join-types
+  find meet-types
+  find canonical-type-key
+  find make-associated-projection-type
+  find split-associated-projection
+  find is-associated-projection
+  find resolve-associated-projection
+
+load @fate/compiler/check/traits
+  find collect-mask-associated-types
+  find resolve-associated-type
+  find check-associated-type-consistency
+  find check-traits
+
+load @fate/compiler/check/mask-defaults
+  find fill-mask-defaults
+
+task compile-probe
+  take source, like text
+  like compile-outcome
+
+  back
+    compile-text source
+      make compile-choice
+        bind file, 'associated-types-and-never-probe.term'
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind lean, true
+
+task mill-source
+  take source, like text
+  take file-name, like text
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source
+  firm no-role, make none
+  firm milled, mill-tree(parsed.tree, file-name, no-role, false)
+
+  back milled.program
+
+task empty-alias-map
+  like hash
+    like text
+    like type
+
+  flex aliases
+    like hash
+      like text
+      like type
+    make hash
+
+  back aliases
+
+# ---- 1. Associated type projection helpers ----
+
+test 'associated type projection splitting and nested substitution work cleanly'
+  firm projection-type, make-associated-projection-type('self', 'item')
+
+  want is-associated-projection(projection-type)
+  want not(is-associated-projection(make type.number))
+
+  sift split-associated-projection('self.item')
+    case some
+      take parts
+      want is-equal(parts.owner, 'self')
+      want is-equal(parts.member, 'item')
+    case none
+      want false
+
+  sift split-associated-projection('plain')
+    case some
+      want false
+    case none
+      want true
+
+  flex bindings
+    like hash
+      like text
+      like type
+    make hash
+  firm self-item-key, 'self.item'
+  save bindings.{self-item-key}, make type.number
+  firm list-of-item, make type.array, bind element, projection-type
+  firm resolved-list, resolve-associated-projection(list-of-item, bindings)
+
+  want is-equal(canonical-type-key(resolved-list), 'list(number)')
+
+# ---- 2. Mask associated types, defaults, and wear resolution ----
+
+firm mask-associated-explicit-source
+  role fate
+    mask container
+      link item, like type
+      task first
+        take self
+        like self.item
+
+    form number-box
+      link value, like number
+
+    suit number-box
+      wear container
+        like number
+        task first
+          take self
+          like number
+          back self.value
+
+test 'mask associated type binds cleanly from wear type argument and passes trait checking'
+  firm program, mill-source(mask-associated-explicit-source, 'assoc-explicit.term')
+  firm table, collect-mask-associated-types(program)
+
+  sift resolve-associated-type(table, 'container', 'number-box', 'item')
+    case some
+      take bound-type
+      want is-equal(canonical-type-key(bound-type), 'number')
+    case none
+      want false
+
+  firm diagnostics, check-traits(program, 'assoc-explicit.term')
+
+  want is-equal(diagnostics.length, 0)
+
+  firm outcome, compile-probe(mask-associated-explicit-source)
+
+  want outcome.ok
+
+firm mask-associated-default-source
+  role fate
+    mask labeler
+      link label, like type, fall text
+      task describe
+        take self
+        like self.label
+
+    form tag
+      link name, like text
+
+    suit tag
+      wear labeler
+        task describe
+          take self
+          like text
+          back self.name
+
+firm mask-associated-default-mismatch-source
+  role fate
+    mask labeler
+      link label, like type, fall text
+      task describe
+        take self
+        like self.label
+
+    form bad-tag
+      link count, like number
+
+    suit bad-tag
+      wear labeler
+        task describe
+          take self
+          like number
+          back self.count
+
+test 'mask default associated type applies when wear omits it and rejects conflicting method signature'
+  firm good-program
+    mill-source(mask-associated-default-source, 'assoc-default-good.term')
+  firm table, collect-mask-associated-types(good-program)
+
+  sift resolve-associated-type(table, 'labeler', 'tag', 'label')
+    case some
+      take bound-type
+      want is-equal(canonical-type-key(bound-type), 'text')
+    case none
+      want false
+
+  want is-equal(check-traits(good-program, 'assoc-default-good.term').length, 0)
+
+  firm bad-program
+    mill-source(mask-associated-default-mismatch-source, 'assoc-default-bad.term')
+  firm bad-diagnostics, check-traits(bad-program, 'assoc-default-bad.term')
+
+  want is-above(bad-diagnostics.length, 0)
+
+firm mask-associated-sibling-mismatch-source
+  role fate
+    mask storage
+      link item, like type
+      task load-one
+        take self
+        like self.item
+      task store-one
+        take self
+        take entry, like self.item
+        like unit
+
+    form broken-store
+      link value, like number
+
+    suit broken-store
+      wear storage
+        task load-one
+          take self
+          like number
+          back self.value
+        task store-one
+          take self
+          take entry, like text
+          like unit
+          back
+
+test 'unbound associated type enforces consistency across sibling methods of the same wear'
+  firm program
+    mill-source(mask-associated-sibling-mismatch-source, 'assoc-sibling.term')
+  firm diagnostics, check-traits(program, 'assoc-sibling.term')
+
+  want is-above(diagnostics.length, 0)
+
+firm mask-associated-excess-args-source
+  role fate
+    mask single-slot
+      link item, like type
+      task read-one
+        take self
+        like self.item
+
+    form holder
+      link value, like number
+
+    suit holder
+      wear single-slot
+        like number
+        like text
+        task read-one
+          take self
+          like number
+          back self.value
+
+test 'check-associated-type-consistency flags excess type arguments passed to a mask'
+  firm program, mill-source(mask-associated-excess-args-source, 'assoc-excess.term')
+  firm diagnostics, check-associated-type-consistency(program, 'assoc-excess.term')
+
+  want is-above(diagnostics.length, 0)
+
+firm mask-associated-default-method-source
+  role fate
+    mask producer
+      link item, like type, fall number
+      task make-one
+        take self
+        like self.item
+      task duplicate-one
+        take self
+        like self.item
+        back self.make-one()
+
+    form counter
+      link count, like number
+
+    suit counter
+      wear producer
+        task make-one
+          take self
+          like number
+          back self.count
+
+test 'fill-mask-defaults resolves self.item associated projection on synthesized default methods'
+  firm program
+    mill-source(mask-associated-default-method-source, 'assoc-default-method.term')
+  flex empty-files, make list
+  firm filled, fill-mask-defaults(program, false, empty-files)
+  flex resolved-default-result, false
+
+  walk filled
+    take statement-item
+
+    sift statement-item
+      case function
+        take name
+        take result
+
+        case is-equal(name, 'counter_duplicate-one')
+          sift result
+            case some
+              take result-type
+
+              case is-equal(canonical-type-key(result-type), 'number')
+                save resolved-default-result, true
+            case none
+              flex missing-result, 0
+
+      miss turn next
+
+  want resolved-default-result
+
+# ---- 3. Formal `never` bottom type lattice laws ----
+
+test 'never bottom type obeys subtype, join, and meet lattice identities'
+  firm aliases, empty-alias-map()
+  firm bottom, never-type()
+  firm number-t, make type.number
+  firm text-t, make type.string
+  firm unit-t, make type.unit
+
+  want is-never-type(bottom)
+  want not(is-never-type(unit-t))
+  want not(is-never-type(make type.unknown))
+
+  # Subtyping: `never <: T` for all `T`, while concrete types
+  # are not subtypes of `never`.
+  want is-subtype-type(bottom, number-t, aliases)
+  want is-subtype-type(bottom, text-t, aliases)
+  want is-subtype-type(bottom, bottom, aliases)
+  want not(is-subtype-type(number-t, bottom, aliases))
+  want not(is-subtype-type(unit-t, bottom, aliases))
+
+  # Function variance: `(number) -> never <: (number) -> text`.
+  flex parameters, make list
+  parameters.push(number-t)
+
+  firm fn-to-never
+    make type.function
+      bind params, parameters
+      bind result, bottom
+  firm fn-to-text
+    make type.function
+      bind params, parameters
+      bind result, text-t
+
+  want is-subtype-type(fn-to-never, fn-to-text, aliases)
+  want not(is-subtype-type(fn-to-text, fn-to-never, aliases))
+
+  # Join: `join(never, T) = T` and `join(T, never) = T`.
+  want
+    is-equal(canonical-type-key(join-types(bottom, number-t, aliases)), 'number')
+  want is-equal(canonical-type-key(join-types(text-t, bottom, aliases)), 'text')
+  want is-equal(canonical-type-key(join-types(bottom, bottom, aliases)), 'never')
+
+  sift try-join-types(number-t, text-t, aliases)
+    case some
+      want false
+    case none
+      want true
+
+  # Meet: `meet(never, T) = never` and disjoint concrete types
+  # meet at `never`.
+  want is-never-type(meet-types(bottom, number-t, aliases))
+  want is-never-type(meet-types(text-t, bottom, aliases))
+  want
+    is-equal(canonical-type-key(meet-types(number-t, number-t, aliases)), 'number')
+  want is-never-type(meet-types(number-t, text-t, aliases))
+
+# ---- 4. End-to-end `never` type checking in functions and diverging branches ----
+
+firm never-valid-source
+  role fate
+    task fail-now
+      take reason, like text
+      like never
+      halt '\{reason\}'
+
+    task take-number
+      take value, like number
+      like number
+      back add(value, 1)
+
+    task diverge-into-number
+      take flag, like boolean
+      like number
+      fork test, flag
+        hold
+          back 42
+        miss
+          back fail-now('unreachable')
+
+    task diverge-into-argument
+      like number
+      back take-number(fail-now('stopped'))
+
+    task conditional-join-never
+      take flag, like boolean
+      like number
+      firm chosen
+        fork test, flag
+          hold
+            7
+          miss
+            fail-now('missing')
+      back chosen
+
+    task conditional-all-never
+      take flag, like boolean
+      like text
+      firm chosen
+        fork test, flag
+          hold
+            fail-now('left')
+          miss
+            fail-now('right')
+      back chosen
+
+firm never-invalid-source
+  role fate
+    task needs-never
+      take impossible, like never
+      like never
+      back impossible
+
+    task pass-number-to-never
+      like never
+      back needs-never(123)
+
+test 'never flows into any expected type and refuses concrete values where never is required'
+  firm valid-outcome, compile-probe(never-valid-source)
+
+  want valid-outcome.ok
+
+  firm invalid-outcome, compile-probe(never-invalid-source)
+
+  want not(invalid-outcome.ok)

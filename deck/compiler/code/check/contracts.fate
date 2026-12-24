@@ -1,0 +1,4557 @@
+# Contracts, lowered into `hold`s. A task's `have` / `must` /
+# `down` and a walk's `must` / `down` are not code that runs:
+# they are claims about the code, and every one of them becomes
+# an ordinary `hold` in a COPY of the program that only the
+# checker reads. The provers then discharge them exactly as they
+# discharge a hold the programmer wrote, under the same path
+# facts (check/purity.tree). Nothing here reaches a backend, and
+# the real program keeps its kernel verification and its
+# transparent definitions, which a body full of extra holds
+# would lose.
+#
+# What each line becomes, in the copy:
+#
+#   task  have P      the body runs under `if P`, so every fact in it may assume P,
+# and at every call to the task, a hold of P with the arguments
+# in place of the parameters ('need') task must Q at every
+# `send back v`: `host back = v`, a hold of Q ('must'), `send
+# back back` task down m at every call the task makes to itself:
+# a hold that m, with the arguments in place, is below
+#                     m on entry, and that m is a natural number on entry ('down')
+# walk must I a hold of I before the walk ('keep-entry'); the
+# turn runs under `if I`; a hold of I at the end of the turn,
+# before every `turn next` and before every `halt`
+# ('keep-turn'); and what follows the walk runs under `if I`,
+# and under the negated condition too when nothing breaks out
+# walk down m at the top of a turn, a hold that m is a natural
+# number, and its value kept; at the end of the turn and before
+# every `turn next`, a hold that m is below the kept value
+# ('down')
+#
+# See note/project/term/proof/vocabulary.md for the words and
+# readme.md for why it is a copy.
+#
+# Ported from check/contract.ts (self-hosting, 2026-10-06),
+# which stays as the face: it reads the width switch
+# (check/width-range.ts) and hands it in, and it says whether a
+# node carries a contract at all, since an absent list and an
+# empty one read alike here. The original walked nodes by their
+# keys. The port walks them by their forms, in the order the
+# keys came: forward where the original visited, and backward
+# where it popped a stack (`calls-in`). A task is told apart by
+# its POSITION in the copy, where the original compared objects,
+# and what each task lifts is kept by that position. The copy of
+# a node with a field replaced is check/unfolding.tree's
+# `shallow-copy`, and a whole copy is `deep-copy`
+# (`structuredClone` on TypeScript, the value itself natively,
+# where a value is already a copy).
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/float
+  find to-number
+
+load @fate/base/text
+  find split
+  find rune-at
+  find rune-count
+
+load @fate/base/text/number
+  find host-parse-float
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find binding
+  find function-param
+  find value-branch
+  find field-value
+  find map-entry
+  find template-part
+  find statement-branch
+  find match-case
+  find catch-clause
+  find hold-origin
+  find expression-type
+  find expression-span
+  find with-type
+  find form-field
+  find variant-field
+  find refinement
+  find value-part
+  find chunk-part
+  find binary-op
+
+load @fate/compiler/compile/node/reach
+  find reach-statements
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load ./purity
+  find subtree
+  find read-names
+
+load ./unfolding
+  find shallow-copy
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+bind shallow-copy-statement
+  take value, like statement
+  like statement
+
+  case node
+    role typescript
+      ({ ...{value} })
+  case browser
+    role typescript
+      ({ ...{value} })
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+bind shallow-copy-type
+  take value, like type
+  like type
+
+  case node
+    role typescript
+      ({ ...{value} })
+  case browser
+    role typescript
+      ({ ...{value} })
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+bind shallow-copy-case
+  take value, like match-case
+  like match-case
+
+  case node
+    role typescript
+      ({ ...{value} })
+  case browser
+    role typescript
+      ({ ...{value} })
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+# a copy sharing nothing with the node it was made from, as
+# `structuredClone` made one
+bind deep-copy
+  take value, like statement
+  like statement
+
+  case node
+    role typescript
+      structuredClone({value})
+  case browser
+    role typescript
+      structuredClone({value})
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+bind deep-copy-block
+  take value, like list, like statement
+  like list, like statement
+
+  case node
+    role typescript
+      structuredClone({value})
+  case browser
+    role typescript
+      structuredClone({value})
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+# ---- the expressions this pass makes ----
+task variable-of
+  take name, like text
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, at
+
+task integer-of
+  take value, like number
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, at
+
+task hold-of
+  take claim, like expression
+  take origin, like hold-origin
+  take at, like span
+  like statement
+  mark private
+
+  back
+    make statement.hold
+      bind expr, claim
+      bind span, at
+      bind origin, make some, origin
+
+task not-of
+  take operand, like expression
+  take at, like span
+  like expression
+  mark private
+
+  flex op, make not
+
+  back
+    make unary
+      bind op, op
+      bind operand, operand
+      bind span, at
+
+task binary-of
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind span, at
+
+task below-of
+  take left, like expression
+  take right, like expression
+  take at, like span
+  like expression
+  mark private
+
+  flex op, make below
+  back binary-of(op, left, right, at)
+
+task at-least-zero
+  take value, like expression
+  take at, like span
+  like expression
+  mark private
+
+  flex op, make at-least
+  back binary-of(op, value, integer-of(0, at), at)
+
+task or-of
+  take left, like expression
+  take right, like expression
+  take at, like span
+  like expression
+  mark private
+
+  flex op, make either
+  back binary-of(op, left, right, at)
+
+task and-of
+  take left, like expression
+  take right, like expression
+  take at, like span
+  like expression
+  mark private
+
+  flex op, make both
+  back binary-of(op, left, right, at)
+
+task let-of
+  take name, like text
+  take init, like expression
+  take at, like span
+  like statement
+  mark private
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, false
+      bind span, at
+
+# run `body` under each condition in turn, as nested branches
+# with no else: what the checker may assume there
+task under
+  take conditions, like list, like expression
+  take body, like list, like statement
+  take at, like span
+  like list, like statement
+
+  flex out, body
+  flex i, subtract(conditions.length, 1)
+
+  walk case, is-minimum(i, 0)
+    flex branches, make list
+    flex branch
+      make statement-branch
+        bind cond, get(conditions, i)
+        bind body, out
+
+    branches.push(branch)
+
+    flex wrapped
+      make statement.if
+        bind branches, branches
+        bind span, at
+    save out, make list
+
+    out.push(wrapped)
+
+    save i, subtract(i, 1)
+
+  back out
+
+task joined
+  take a, like list, like expression
+  take b, like list, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+  walk a
+    take one
+    out.push(one)
+
+  walk b
+    take one
+    out.push(one)
+
+  back out
+
+task with-one
+  take a, like list, like expression
+  take one, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+  walk a
+    take each
+    out.push(each)
+
+  out.push(one)
+  back out
+
+task append-all
+  take out, like list, like statement
+  take more, like list, like statement
+  like void
+  mark private
+
+  walk more
+    take one
+    out.push(one)
+
+# ---- names ----
+task names-read
+  take e, like expression
+  like list, like text
+  mark private
+
+  flex parts, make list
+  flex part, make in-expression, bind node, e
+
+  parts.push(part)
+  back read-names(parts)
+
+task has-name
+  take names, like list, like text
+  take wanted, like text
+  like boolean
+  mark private
+
+  walk names
+    take one
+
+    case is-equal(one, wanted)
+      back true
+
+  back false
+
+# ---- substitution ----
+# replace every read of a name by an expression, without
+# entering a closure (whose parameters may shadow it). Every
+# node on the way is a copy, as the original's walk made one
+task substitute
+  take e, like expression
+  take bound
+    like hash
+      like text
+      like expression
+  like expression
+
+  sift e
+    case variable
+      case bound.has(name)
+        back bound.get(name)
+
+      back shallow-copy(e)
+    case closure
+      back e
+
+    case binary
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case binary
+          save copy.left, substitute(left, bound)
+          save copy.right, substitute(right, bound)
+        miss flex nothing, 0
+
+      back copy
+
+    case unary
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case unary
+          save copy.operand, substitute(operand, bound)
+        miss flex nothing, 0
+
+      back copy
+
+    case call
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case call
+          flex new-args, make list
+          walk args
+            take arg
+            new-args.push(substitute(arg, bound))
+
+          save copy.callee, substitute(callee, bound)
+          save copy.args, new-args
+
+          sift into
+            case some
+              take made-into
+              flex walked-into, substitute-type(made-into, bound)
+              save copy.into, make some, walked-into
+            case none
+              flex nothing, 0
+
+        miss flex nothing, 0
+
+      back copy
+
+    case array
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case array
+          flex new-items, make list
+          walk items
+            take item
+            new-items.push(substitute(item, bound))
+
+          save copy.items, new-items
+
+        miss flex nothing, 0
+
+      back copy
+
+    case map
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case map
+          flex new-entries, make list
+
+          walk entries
+            take entry
+            flex made
+              make map-entry
+                bind key, substitute(entry.key, bound)
+                bind value, substitute(entry.value, bound)
+
+            new-entries.push(made)
+
+          save copy.entries, new-entries
+
+        miss flex nothing, 0
+
+      back copy
+
+    case record
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case record
+          flex new-fields, make list
+
+          walk fields
+            take field
+            flex made
+              make field-value
+                bind name, field.name
+                bind value, substitute(field.value, bound)
+
+            new-fields.push(made)
+
+          save copy.fields, new-fields
+          flex new-positional, make list
+          walk positional
+            take one
+            new-positional.push(substitute(one, bound))
+
+          case is-above(new-positional.length, 0)
+            save copy.positional, new-positional
+
+        miss flex nothing, 0
+
+      back copy
+
+    case member
+      flex copy, shallow-copy(e)
+      flex folded, false
+      flex found, e
+
+      sift copy
+        case member
+          flex walked-target, substitute(target, bound)
+          save copy.target, walked-target
+
+          sift index
+            case some
+              take at
+              flex walked-index, substitute(at, bound)
+              save copy.index, make some, walked-index
+
+            case none
+              # a field read of a record built in place is the
+              # value bound to that field: a callee's `have` on
+              # `color/red`, handed
+              # `make rgb-color / bind red, code 255`, owes `255
+              # >= 0`, which the provers read
+              sift walked-target
+                case record
+                  take name, name record-name
+                  take fields, name record-fields
+
+                  walk record-fields
+                    take field
+
+                    case and(not(folded), is-equal(field.name, name))
+                      save folded, true
+                      save found, field.value
+
+                miss flex nothing, 0
+
+        miss flex nothing, 0
+
+      case folded
+        back found
+
+      back copy
+
+    case await
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case await
+          save copy.expr, substitute(expr, bound)
+        miss flex nothing, 0
+
+      back copy
+
+    case conditional
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case conditional
+          flex new-branches, make list
+
+          walk branches
+            take branch
+            flex made
+              make value-branch
+                bind cond, substitute(branch.cond, bound)
+                bind value, substitute(branch.value, bound)
+
+            new-branches.push(made)
+
+          save copy.branches, new-branches
+
+          sift otherwise
+            case some
+              take last
+              flex walked-last, substitute(last, bound)
+              save copy.otherwise, make some, walked-last
+            case none
+              flex nothing, 0
+
+        miss flex nothing, 0
+
+      back copy
+
+    case template
+      flex copy, shallow-copy(e)
+
+      sift copy
+        case template
+          flex new-parts, make list
+          walk parts
+            take part
+            new-parts.push(substitute-part(part, bound))
+
+          save copy.parts, new-parts
+
+        miss flex nothing, 0
+
+      back copy
+
+    miss back shallow-copy(e)
+
+task substitute-part
+  take part, like template-part
+  take bound
+    like hash
+      like text
+      like expression
+  like template-part
+  mark private
+
+  sift part
+    case value
+      take inner
+      back value-part(substitute(inner, bound))
+    case chunk
+      take text-value
+      back chunk-part(text-value)
+
+# a call's `into` type, walked as the original walked every key
+# but `type`: a value index is an expression
+task substitute-type
+  take t, like type
+  take bound
+    like hash
+      like text
+      like expression
+  like type
+  mark private
+
+  flex copy, shallow-copy-type(t)
+
+  sift copy
+    case named
+      flex new-args, make list
+      walk args
+        take one
+        new-args.push(substitute-type(one, bound))
+
+      case is-above(new-args.length, 0)
+        save copy.args, new-args
+
+      flex new-values, make list
+      walk value-args
+        take one
+        new-values.push(substitute(one, bound))
+
+      case is-above(new-values.length, 0)
+        save copy.value-args, new-values
+
+    case array
+      save copy.element, substitute-type(element, bound)
+    case map
+      save copy.key, substitute-type(key, bound)
+      save copy.value, substitute-type(value, bound)
+
+    case function
+      flex new-params, make list
+      walk params
+        take one
+        new-params.push(substitute-type(one, bound))
+
+      save copy.params, new-params
+      save copy.result, substitute-type(result, bound)
+
+    miss flex nothing, 0
+
+  back copy
+
+# ---- every call an expression makes ----
+# without entering a closure (a closure's calls happen when it
+# runs, not here), in the order the original's stack popped
+# them: a node before what it holds, what it holds last key
+# first, and a list last item first
+task calls-in
+  take expressions, like list, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+  flex i, subtract(expressions.length, 1)
+
+  walk case, is-minimum(i, 0)
+    calls-walk(get(expressions, i), out)
+
+    save i, subtract(i, 1)
+
+  back out
+
+task calls-walk-list
+  take values, like list, like expression
+  take out, like list, like expression
+  like void
+  mark private
+
+  flex i, subtract(values.length, 1)
+
+  walk case, is-minimum(i, 0)
+    calls-walk(get(values, i), out)
+
+    save i, subtract(i, 1)
+
+task calls-walk
+  take node, like expression
+  take out, like list, like expression
+  like void
+  mark private
+
+  sift node
+    case closure
+      flex nothing, 0
+
+    case call
+      out.push(node)
+
+      sift into
+        case some
+          take called-into
+          calls-walk-type(called-into, out)
+        case none
+          flex nothing, 0
+
+      calls-walk-list(args, out)
+      calls-walk(callee, out)
+
+    case binary
+      calls-walk(right, out)
+      calls-walk(left, out)
+    case unary
+      calls-walk(operand, out)
+
+    case member
+      sift index
+        case some
+          take at
+          calls-walk(at, out)
+        case none
+          flex nothing, 0
+
+      calls-walk(target, out)
+
+    case record
+      flex given-positional, make list
+      walk positional
+        take one
+        given-positional.push(one)
+
+      calls-walk-list(given-positional, out)
+
+      flex i, subtract(fields.length, 1)
+
+      walk case, is-minimum(i, 0)
+        flex field, get(fields, i)
+
+        calls-walk(field.value, out)
+
+        save i, subtract(i, 1)
+
+    case map
+      flex i, subtract(entries.length, 1)
+
+      walk case, is-minimum(i, 0)
+        flex entry, get(entries, i)
+
+        calls-walk(entry.value, out)
+        calls-walk(entry.key, out)
+
+        save i, subtract(i, 1)
+
+    case array
+      calls-walk-list(items, out)
+
+    case conditional
+      sift otherwise
+        case some
+          take last
+          calls-walk(last, out)
+        case none
+          flex nothing, 0
+
+      flex i, subtract(branches.length, 1)
+
+      walk case, is-minimum(i, 0)
+        flex branch, get(branches, i)
+
+        calls-walk(branch.value, out)
+        calls-walk(branch.cond, out)
+
+        save i, subtract(i, 1)
+
+    case await
+      calls-walk(expr, out)
+
+    case template
+      flex i, subtract(parts.length, 1)
+
+      walk case, is-minimum(i, 0)
+        sift get(parts, i)
+          case value
+            take inner
+            calls-walk(inner, out)
+          case chunk
+            flex nothing, 0
+
+        save i, subtract(i, 1)
+
+    miss flex nothing, 0
+
+task calls-walk-type
+  take t, like type
+  take out, like list, like expression
+  like void
+  mark private
+
+  sift t
+    case named
+      flex values, make list
+      walk value-args
+        take one
+        values.push(one)
+
+      calls-walk-list(values, out)
+
+      flex applied, make list
+      walk args
+        take one
+        applied.push(one)
+
+      flex i, subtract(applied.length, 1)
+
+      walk case, is-minimum(i, 0)
+        calls-walk-type(get(applied, i), out)
+
+        save i, subtract(i, 1)
+
+    case array
+      calls-walk-type(element, out)
+    case map
+      calls-walk-type(value, out)
+      calls-walk-type(key, out)
+
+    case function
+      calls-walk-type(result, out)
+
+      flex i, subtract(params.length, 1)
+
+      walk case, is-minimum(i, 0)
+        calls-walk-type(get(params, i), out)
+
+        save i, subtract(i, 1)
+
+    miss flex nothing, 0
+
+# ---- the lowering's state ----
+# what an accessor lifts onto its callers (lifted-of), one entry
+# per obligation
+form lifted-one
+  link expr, like expression
+  link origin, like hold-origin
+
+# the program's tasks, and what each one lifts, made once per
+# lowering and shared by every task's context: a task is its
+# position in the copy
+form contract-tasks
+  # one record every task's lowering writes through: the fresh
+  # names count on across the whole program, as the original's
+  # one counter did, and what an accessor lifts is worked out
+  # once
+  mark shared
+  link program, like list, like statement
+  link nested, like list, like statement
+  link functions
+    like hash
+      like text
+      like number
+  link lifted
+    like hash
+      like number
+      like list, like lifted-one
+  # a counter for the names this pass makes up, which no source
+  # can spell (a `#` is not a name character)
+  link fresh, like number
+  # the width switch (check/width-range.ts), read by the face
+  link widths, like boolean
+  # each width-typed field, `<form>/<field>` to its width, and a
+  # positional one as `<form>#<n>`, the nth `slot`. A case's
+  # fields are keyed by the case's name, which is the name its
+  # construction carries. Two definitions that give one key
+  # different widths leave it the empty text, which owes nothing
+  # (D12)
+  link field-widths
+    like hash
+      like text
+      like text
+
+form contract-context
+  link tasks, like contract-tasks
+  # the task whose body is being lowered
+  link current, like number
+  # the value of the task's `down` on entry, when it has one
+  link down-at-entry, like maybe, like text
+  # write tier-0 obligations for this task (only for the tasks
+  # of the file being compiled)
+  link tier0, like boolean
+  # entry snapshots for parameters referenced by `must` and
+  # mutated or shadowed in body
+  link param-entry
+    like hash
+      like text
+      like text
+  # parameter types for entry snapshots so record/list access in
+  # `must` stays typed
+  link param-entry-types
+    like hash
+      like text
+      like maybe, like type
+
+task fresh-name
+  take tasks, like contract-tasks
+  take stem, like text
+  like text
+  mark private
+
+  flex name, '{stem}#{tasks.fresh}'
+  save tasks.fresh, add(tasks.fresh, 1)
+
+  back name
+
+task function-at
+  take tasks, like contract-tasks
+  take at, like number
+  like statement
+  mark private
+
+  case is-below(at, tasks.program.length)
+    back get(tasks.program, at)
+
+  back get(tasks.nested, subtract(at, tasks.program.length))
+
+task register-nested-function
+  take tasks, like contract-tasks
+  take definition, like statement
+  like number
+  mark private
+
+  tasks.nested.push(definition)
+  back add(tasks.program.length, subtract(tasks.nested.length, 1))
+
+form scoped-function-binding
+  link name, like text
+  link previous, like number
+
+task restore-scoped-functions
+  take functions
+    like hash
+      like text
+      like number
+  take saved, like list, like scoped-function-binding
+  like void
+  mark private
+
+  flex index, subtract(saved.length, 1)
+
+  walk case, is-minimum(index, 0)
+    flex entry, get(saved, index)
+    save functions.{entry.name}, entry.previous
+    save index, subtract(index, 1)
+
+# the position of the task a name calls, or -1
+task function-named
+  take tasks, like contract-tasks
+  take name, like text
+  like number
+  mark private
+
+  case tasks.functions.has(name)
+    back tasks.functions.get(name)
+
+  back -1
+
+# the arguments in place of the parameters, a parameter left
+# without one left out
+task bound-of
+  take callee, like statement
+  take args, like list, like expression
+  like hash
+    like text
+    like expression
+  mark private
+
+  flex out, make hash
+
+  sift callee
+    case function
+      flex at, 0
+
+      walk params
+        take param
+
+        case is-below(at, args.length)
+          save out.{param.name}, get(args, at)
+
+        save at, add(at, 1)
+
+    miss flex nothing, 0
+
+  back out
+
+# ---- widths ----
+form width-bound
+  link value, like number
+  link digits, like text
+  # inside 2^53, so the provers can read it as a literal
+  link exact, like boolean
+
+form width-range
+  link low, like width-bound
+  link high, like width-bound
+
+task width-bound-of
+  take value, like number
+  take digits, like text
+  take exact, like boolean
+  like width-bound
+  mark private
+
+  back
+    make width-bound
+      bind value, value
+      bind digits, digits
+      bind exact, exact
+
+task range-of
+  take low, like width-bound
+  take high, like width-bound
+  like maybe, like width-range
+  mark private
+
+  flex made
+    make width-range
+      bind low, low
+      bind high, high
+
+  back make some, made
+
+# the range of each width alias of `number` (matching
+# `checker-switches.term` exact decimal bounds). A bound past
+# 2^53 is never owed in float arithmetic, so its float value is
+# never read
+task width-range-of
+  take width, like text
+  like maybe, like width-range
+  mark private
+
+  case is-equal(width, 'u8')
+    back range-of(width-bound-of(0, '0', true), width-bound-of(255, '255', true))
+  case is-equal(width, 'u16')
+    back range-of(width-bound-of(0, '0', true), width-bound-of(65535, '65535', true))
+  case is-equal(width, 'u32')
+    back
+      range-of width-bound-of(0, '0', true)
+        width-bound-of(4294967295, '4294967295', true)
+  case is-equal(width, 'u64')
+    back
+      range-of width-bound-of(0, '0', true)
+        width-bound-of(0, '18446744073709551615', false)
+  case is-equal(width, 'i8')
+    back
+      range-of(width-bound-of(-128, '-128', true), width-bound-of(127, '127', true))
+  case is-equal(width, 'i16')
+    back
+      range-of width-bound-of(-32768, '-32768', true)
+        width-bound-of(32767, '32767', true)
+  case is-equal(width, 'i32')
+    back
+      range-of width-bound-of(-2147483648, '-2147483648', true)
+        width-bound-of(2147483647, '2147483647', true)
+  case is-equal(width, 'i64')
+    back
+      range-of width-bound-of(0, '-9223372036854775808', false)
+        width-bound-of(0, '9223372036854775807', false)
+
+  back make none
+
+task bound-literal
+  take bound, like width-bound
+  take at, like span
+  like expression
+  mark private
+
+  back
+    make expression.integer
+      bind value, bound.value
+      bind digits, bound.digits
+      bind span, at
+
+# `low <= value <= high` for a width, owed where its guards
+# hold, or none for a name that is no width
+task width-hold
+  take value, like expression
+  take width, like text
+  take guards, like list, like expression
+  take at, like span
+  like maybe, like statement
+  mark private
+
+  sift width-range-of(width)
+    case none
+      back make none
+
+    case some
+      take range
+      flex parts, make list
+
+      case range.low.exact
+        flex at-least, make at-least
+
+        parts.push(binary-of(at-least, value, bound-literal(range.low, at), at))
+
+      case range.high.exact
+        flex at-most, make at-most
+
+        parts.push(binary-of(at-most, value, bound-literal(range.high, at), at))
+
+      case is-equal(parts.length, 0)
+        back make none
+
+      flex origin, make width
+      flex made, hold-of(guarded(conjunction(parts, at), guards, at), origin, at)
+
+      back make some, made
+
+# the guards joined left to right, as `reduce` joined them
+task conjunction
+  take parts, like list, like expression
+  take at, like span
+  like expression
+  mark private
+
+  flex all, get(parts, 0)
+  flex i, 1
+
+  walk case, is-below(i, parts.length)
+    save all, and-of(all, get(parts, i), at)
+    save i, add(i, 1)
+
+  back all
+
+# an obligation that is owed only where its guards hold:
+# `!(g1 && g2) || claim`. The prover splits the disjunction,
+# assuming the guards while it proves the claim
+task guarded
+  take claim, like expression
+  take guards, like list, like expression
+  take at, like span
+  like expression
+  mark private
+
+  case is-equal(guards.length, 0)
+    back claim
+
+  back or-of(not-of(conjunction(guards, at), at), claim, at)
+
+# ---- tier 0 ----
+task is-array-typed
+  take e, like expression
+  like boolean
+  mark private
+
+  sift expression-type(e)
+    case some
+      take known
+
+      sift known
+        case array
+          back true
+        miss back false
+
+    case none
+      back false
+
+task is-float-typed
+  take e, like expression
+  like boolean
+  mark private
+
+  sift expression-type(e)
+    case some
+      take known
+
+      sift known
+        case float
+          back true
+        miss back false
+
+    case none
+      back false
+
+# `0 <= index < target/length`, under the guards the expression
+# sits beneath
+task owes-index
+  take target, like expression
+  take index, like expression
+  take at, like span
+  take guards, like list, like expression
+  take out, like list, like statement
+  like void
+  mark private
+
+  flex length
+    make member
+      bind target, target
+      bind name, 'length'
+      bind span, at
+  flex origin, make index
+
+  out.push
+    hold-of(guarded(and-of(at-least-zero(index, at), below-of(index, length, at), at), guards, at), origin, at)
+
+task all-digits
+  take value, like text
+  like boolean
+  mark private
+
+  case is-equal(rune-count(value), 0)
+    back false
+
+  flex digits, split('0123456789', '')
+  flex i, 0
+
+  walk case, is-below(i, rune-count(value))
+    case not(has-text(digits, rune-at(value, i)))
+      back false
+
+    save i, add(i, 1)
+
+  back true
+
+# TIER 0: the failures every task is proven free of with nothing
+# written. Each list read owes its index inside the list, and
+# each division owes a divisor other than zero. A read on the
+# right of `&&` is owed only where the left holds, on the right
+# of `||` only where it does not, and in a conditional only in
+# its own branch, because that is where it runs. A closure's
+# body runs later and is not walked here
+task obligations-in
+  take node, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  take tasks, like contract-tasks
+  like void
+  mark private
+
+  sift node
+    case closure
+      flex nothing, 0
+
+    case member
+      obligations-in(target, guards, out, tasks)
+
+      # `read xs/{i}` computes its index, and `read xs/0` writes
+      # a literal one as a plain segment
+      sift index
+        case some
+          take at
+          obligations-in(at, guards, out, tasks)
+
+          case is-array-typed(target)
+            owes-index(target, at, span, guards, out)
+
+        case none
+          case all-digits(name)
+            case is-array-typed(target)
+              flex literal, integer-of(to-number(host-parse-float(name)), span)
+
+              owes-index(target, literal, span, guards, out)
+
+    case binary
+      obligations-in(left, guards, out, tasks)
+
+      sift op
+        case both
+          obligations-in(right, with-one(guards, left), out, tasks)
+        case either
+          obligations-in(right, with-one(guards, not-of(left, span)), out, tasks)
+        miss obligations-in(right, guards, out, tasks)
+
+      flex divides, false
+
+      sift op
+        case divide
+          save divides, true
+        case remainder
+          save divides, true
+        miss flex nothing, 0
+
+      case and(divides, not(is-float-typed(node)))
+        flex unequal, make unequal
+        flex nonzero, binary-of(unequal, right, integer-of(0, span), span)
+        flex origin, make zero
+
+        out.push(hold-of(guarded(nonzero, guards, span), origin, span))
+
+    case conditional
+      flex earlier, make list
+
+      walk branches
+        take branch
+        obligations-in(branch.cond, joined(guards, earlier), out, tasks)
+        obligations-in branch.value
+          with-one(joined(guards, earlier), branch.cond)
+          out
+          tasks
+        earlier.push(not-of(branch.cond, span))
+
+      sift otherwise
+        case some
+          take last
+          obligations-in(last, joined(guards, earlier), out, tasks)
+        case none
+          flex nothing, 0
+
+    case template
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            obligations-in(inner, guards, out, tasks)
+          case chunk
+            flex nothing, 0
+
+    case unary
+      obligations-in(operand, guards, out, tasks)
+
+    case array
+      walk items
+        take item
+        obligations-in(item, guards, out, tasks)
+
+      # a list literal built as a list of a width (width-0011):
+      # each item that is not a literal is owed the range. A
+      # literal item is held to the width where it is written
+      # (check/literals.ts)
+      case tasks.widths
+        walk items
+          take item
+
+          case not(is-integer-literal(item))
+            element-owed(node, item, guards, out)
+
+    case map
+      walk entries
+        take entry
+        obligations-in(entry.key, guards, out, tasks)
+        obligations-in(entry.value, guards, out, tasks)
+
+    case record
+      walk fields
+        take field
+        obligations-in(field.value, guards, out, tasks)
+
+      walk positional
+        take one
+        obligations-in(one, guards, out, tasks)
+
+      case tasks.widths
+        record-owed(node, guards, out, tasks)
+
+    case await
+      obligations-in(expr, guards, out, tasks)
+
+    case call
+      obligations-in(callee, guards, out, tasks)
+
+      walk args
+        take arg
+        obligations-in(arg, guards, out, tasks)
+
+      call-obligations(node, guards, out, tasks)
+
+    miss flex nothing, 0
+
+# what a call owes on top of its parts: `xs/get i`, `xs/at i`
+# and `xs/set i, v` on a list are the same read or write as
+# `read xs/{i}`, and a call to an accessor owes what the
+# accessor lifted, with the arguments in place, and a value
+# passed to a width-typed parameter is inside the width, under
+# the switch
+task call-obligations
+  take node, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  take tasks, like contract-tasks
+  like void
+  mark private
+
+  sift node
+    case call
+      take callee, name called
+      take args, name given
+      take span, name at
+
+      sift called
+        case member
+          take target, name list-target
+          take name, name method
+          take index, name method-index
+
+          sift method-index
+            case none
+              flex wanted-args, 1
+
+              case is-equal(method, 'set')
+                save wanted-args, 2
+
+              case
+                or
+                  or(is-equal(method, 'get'), is-equal(method, 'at'))
+                  is-equal(method, 'set')
+
+                case
+                  and
+                    is-array-typed(list-target)
+                    is-equal(given.length, wanted-args)
+
+                  owes-index(list-target, get(given, 0), at, guards, out)
+
+              case tasks.widths
+                member-list-writes(list-target, method, given, guards, out)
+
+            case some
+              flex nothing, 0
+
+        case variable
+          take name, name callee-name
+          flex position, function-named(tasks, callee-name)
+
+          case is-minimum(position, 0)
+            flex callee, function-at(tasks, position)
+            flex bound, bound-of(callee, given)
+
+            walk lifted-of(position, tasks)
+              take one
+              out.push
+                hold-of(guarded(substitute(one.expr, bound), guards, at), one.origin, at)
+
+            case tasks.widths
+              width-owed(callee, given, guards, out)
+
+          case tasks.widths
+            free-list-writes(callee-name, given, guards, out)
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+# the width of a list's element, or the empty text:
+# `like list, like u8` is an array of a number carrying `u8`
+task element-width
+  take e, like expression
+  like text
+  mark private
+
+  sift expression-type(e)
+    case some
+      take known
+
+      sift known
+        case array
+          sift element
+            case number
+              back width
+            miss back ''
+        miss back ''
+
+    case none
+      back ''
+
+# a value written into a list of a width is inside the width
+# (D12, width-0004), owed where its guards hold. A literal is
+# owed too: the prover settles one inside the width and names
+# one outside it
+task element-owed
+  take target, like expression
+  take value, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  like void
+  mark private
+
+  flex width, element-width(target)
+
+  case is-present(width)
+    sift width-hold(value, width, guards, expression-span(value))
+      case some
+        take owed
+        out.push(owed)
+      case none
+        flex nothing, 0
+
+# the values a call to the list form's own task writes into the
+# list it is given first: `push(xs, v)` is `list_push`,
+# `set(xs, i, v)` is `list_set`
+task free-list-writes
+  take name, like text
+  take given, like list, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  like void
+  mark private
+
+  case is-equal(given.length, 0)
+    back
+
+  flex target, get(given, 0)
+
+  case is-equal(name, 'list_push')
+    flex i, 1
+
+    walk case, is-below(i, given.length)
+      element-owed(target, get(given, i), guards, out)
+
+      save i, add(i, 1)
+
+  case
+    and
+      is-equal(name, 'list_set')
+      is-equal(given.length, 3)
+
+    element-owed(target, get(given, 2), guards, out)
+
+# the values a member call writes into its list: `xs/push(v)`
+# and `xs/unshift(v)` each argument, `xs/set(i, v)` the second,
+# and `xs/splice(at, count, ...)` each item after the first two
+task member-list-writes
+  take target, like expression
+  take method, like text
+  take given, like list, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  like void
+  mark private
+
+  flex from, -1
+
+  case
+    or
+      is-equal(method, 'push')
+      is-equal(method, 'unshift')
+
+    save from, 0
+
+  case
+    and
+      is-equal(method, 'set')
+      is-equal(given.length, 2)
+
+    save from, 1
+
+  case is-equal(method, 'splice')
+    save from, 2
+
+  case is-below(from, 0)
+    back
+
+  flex i, from
+
+  walk case, is-below(i, given.length)
+    element-owed(target, get(given, i), guards, out)
+
+    save i, add(i, 1)
+
+# a value passed to a width-typed parameter is inside the width.
+# A literal is refused outright by check/literals.ts and owes
+# nothing here
+task width-owed
+  take callee, like statement
+  take given, like list, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  like void
+  mark private
+
+  sift callee
+    case function
+      flex at, 0
+
+      walk params
+        take param
+
+        case is-below(at, given.length)
+          flex argument, get(given, at)
+
+          case
+            and
+              is-present(param.width)
+              not(is-integer-literal(argument))
+
+            sift
+              width-hold(argument, param.width, guards, expression-span(argument))
+              case some
+                take owed
+                out.push(owed)
+              case none
+                flex nothing, 0
+
+        save at, add(at, 1)
+
+    miss flex nothing, 0
+
+# one key of the field-width table. A second definition that
+# disagrees leaves the key the empty text, so a name two forms
+# share with two widths owes nothing rather than the wrong range
+task note-width
+  take table
+    like hash
+      like text
+      like text
+  take key, like text
+  take width, like text
+  like void
+  mark private
+
+  fork
+    case table.has(key)
+      case is-unequal(table.get(key), width)
+        save table.{key}, ''
+    miss
+      save table.{key}, width
+
+# a form's width-typed fields, by name and, for a `slot` when
+# `slots` is set, by position
+task note-field-widths
+  take table
+    like hash
+      like text
+      like text
+  take form, like text
+  take fields, like list, like form-field
+  take slots, like boolean
+  like void
+  mark private
+
+  flex slot, 0
+
+  walk fields
+    take field
+
+    # `width` is absent on a field written without one:
+    # `width-range-of` answers none for that and for any name
+    # that is no width
+    sift width-range-of(field.width)
+      case some
+        note-width(table, '{form}/{field.name}', field.width)
+
+        case and(slots, field.positional)
+          note-width(table, '{form}#{slot}', field.width)
+      case none
+        flex nothing, 0
+
+    case field.positional
+      save slot, add(slot, 1)
+
+# a case's width-typed fields, keyed by the case's name, which
+# is what its construction carries
+task note-variant-widths
+  take table
+    like hash
+      like text
+      like text
+  take variant, like text
+  take fields, like list, like variant-field
+  take slots, like boolean
+  like void
+  mark private
+
+  flex slot, 0
+
+  walk fields
+    take field
+
+    sift width-range-of(field.width)
+      case some
+        note-width(table, '{variant}/{field.name}', field.width)
+
+        case and(slots, field.positional)
+          note-width(table, '{variant}#{slot}', field.width)
+      case none
+        flex nothing, 0
+
+    case field.positional
+      save slot, add(slot, 1)
+
+# EACH WIDTH-TYPED FIELD of the program, `<form>/<field>` to its
+# width: a form's own fields under the form's name, a case's
+# under the case's, which is the name a construction of it
+# carries. Two definitions that give one key different widths
+# leave it the empty text, which says nothing (`note-width`).
+# With `slots`, a `slot` field is keyed by position too
+# (`<form>#<n>`), which a positional construction owes; the hold
+# walk reads a field by its name only, so it asks without them
+# (check/hold-walk.tree, holds.ts `fieldWidthsOf` until item
+# 0071)
+task field-widths-of
+  take program, like list, like statement
+  take slots, like boolean
+  like hash
+    like text
+    like text
+
+  flex table
+    like hash
+      like text
+      like text
+    make hash
+
+  walk program
+    take s
+
+    sift s
+      case record-type
+        note-field-widths(table, name, fields, slots)
+
+        walk variants
+          take variant
+          note-variant-widths(table, variant.name, variant.fields, slots)
+      miss flex nothing, 0
+
+  back table
+
+# a value put in a width-typed field is inside the width, as one
+# passed to a width-typed parameter is (width-owed). A literal
+# is refused outright by check/literals.ts and owes nothing here
+task record-owed
+  take node, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  take tasks, like contract-tasks
+  like void
+  mark private
+
+  sift node
+    case record
+      walk fields
+        take field
+        field-owed(tasks, '{name}/{field.name}', field.value, guards, out)
+
+      flex slot, 0
+
+      walk positional
+        take one
+        field-owed(tasks, '{name}#{slot}', one, guards, out)
+
+        save slot, add(slot, 1)
+
+    miss flex nothing, 0
+
+task field-owed
+  take tasks, like contract-tasks
+  take key, like text
+  take value, like expression
+  take guards, like list, like expression
+  take out, like list, like statement
+  like void
+  mark private
+
+  case
+    and
+      tasks.field-widths.has(key)
+      not(is-integer-literal(value))
+
+    flex width, tasks.field-widths.get(key)
+
+    case is-present(width)
+      sift width-hold(value, width, guards, expression-span(value))
+        case some
+          take owed
+          out.push(owed)
+        case none
+          flex nothing, 0
+
+task is-integer-literal
+  take e, like expression
+  like boolean
+  mark private
+
+  sift e
+    case integer
+      back true
+    miss back false
+
+# AN ACCESSOR'S OBLIGATION IS ITS CALLER'S. A task whose whole
+# body is one `send back` owes a list read or a division over
+# nothing but its parameters, which no fact inside it can
+# settle: whether `index` is inside `self` is the caller's to
+# know. Such an obligation is LIFTED: the accessor assumes it,
+# and every call owes it, with the arguments in place
+task lifted-of
+  take at, like number
+  take tasks, like contract-tasks
+  like list, like lifted-one
+  mark private
+
+  case tasks.lifted.has(at)
+    back tasks.lifted.get(at)
+
+  # set before the body is read, so an accessor that reaches
+  # itself lifts nothing rather than looping
+  save tasks.lifted.{at}, make list
+  flex out, make list
+  flex fn, function-at(tasks, at)
+
+  sift fn
+    case function
+      flex stated, 0
+
+      walk
+        have
+        take one
+        save stated, add(stated, 1)
+
+      case
+        and
+          is-equal(body.length, 1)
+          is-equal(stated, 0)
+
+        sift get(body, 0)
+          case return
+            sift value
+              case some
+                take sent
+                flex holds, make list
+                flex no-guards, make list
+
+                obligations-in(sent, no-guards, holds, tasks)
+
+                walk holds
+                  take h
+
+                  sift h
+                    case hold
+                      take expr, name claim
+                      take name, name claim-name
+                      take proof, name claim-proof
+                      take span, name claim-span
+                      take origin, name claim-origin
+
+                      sift claim-origin
+                        case some
+                          take origin
+
+                          case reads-only-params(claim, fn)
+                            flex lifted
+                              make lifted-one
+                                bind expr, claim
+                                bind origin, origin
+
+                            out.push(lifted)
+
+                        case none
+                          flex nothing, 0
+
+                    miss flex nothing, 0
+
+              case none
+                flex nothing, 0
+
+          miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  save tasks.lifted.{at}, out
+  back out
+
+# does an expression read nothing but the task's parameters (and
+# constants)
+task reads-only-params
+  take e, like expression
+  take fn, like statement
+  like boolean
+  mark private
+
+  flex param-names, make list
+
+  sift fn
+    case function
+      walk params
+        take param
+        param-names.push(param.name)
+    miss flex nothing, 0
+
+  flex names, names-read(e)
+
+  case is-equal(names.length, 0)
+    back false
+
+  walk names
+    take one
+
+    case not(has-name(param-names, one))
+      back false
+
+  back true
+
+# ---- natural-number & contract-escape helpers ----
+task has-param-refinement
+  take p, like function-param
+  like boolean
+  mark private
+
+  sift p.refine
+    case some
+      take refinement
+      back true
+    case none
+      back false
+
+task is-integer-param-type
+  take p, like function-param
+  like boolean
+  mark private
+
+  sift p.type
+    case some
+      take known
+
+      sift known
+        case number
+          back true
+        miss back false
+
+    case none
+      back false
+
+task is-natural-param
+  take p, like function-param
+  like boolean
+  mark private
+
+  case not(is-integer-param-type(p))
+    back false
+
+  sift p.refine
+    case some
+      take refinement
+      flex natural-refinement, make refinement.natural
+
+      back is-equal(refinement, natural-refinement)
+    case none
+      back false
+
+task is-natural-result
+  take width, like text
+  like boolean
+  mark private
+
+  back is-equal(width, 'natural-number')
+
+task is-have-guarded
+  take tasks, like contract-tasks
+  take name, like text
+  like boolean
+  mark private
+
+  flex pos, function-named(tasks, name)
+
+  case is-below(pos, 0)
+    back false
+
+  sift function-at(tasks, pos)
+    case function
+      case is-above(have.length, 0)
+        back true
+
+      walk params
+        take param
+
+        case has-param-refinement(param)
+          back true
+
+      back false
+
+    miss back false
+
+task is-function-ref
+  take bound, like maybe, like binding
+  like boolean
+  mark private
+
+  sift bound
+    case some
+      take kind
+
+      sift kind
+        case parameter
+          back false
+        case local
+          back false
+        case builtin
+          back false
+        miss back true
+
+    case none
+      back true
+
+task escape-hold-of
+  take callee-name, like text
+  take at, like span
+  like statement
+  mark private
+
+  flex denied
+    make expression.boolean
+      bind value, false
+      bind span, at
+  flex origin, make need
+
+  back
+    make statement.hold
+      bind expr, denied
+      bind name, 'contract-escape:{callee-name}'
+      bind span, at
+      bind origin, make some, origin
+
+# detect references to a `have`-guarded task as a bare
+# first-class value (outside direct call-callee position).
+# Closure bodies are lowered separately by
+# `lower-closures-expr`, which checks escapes inside them in
+# their own scope
+task escaped-contract-holds
+  take expressions, like list, like expression
+  take context, like contract-context
+  take into, like list, like statement
+  like list, like statement
+  mark private
+
+  flex out, into
+
+  walk expressions
+    take e
+    save out, escaped-contract-walk(e, context, out)
+
+  back out
+
+task escaped-contract-walk
+  take node, like expression
+  take context, like contract-context
+  take into, like list, like statement
+  like list, like statement
+  mark private
+
+  flex out, into
+
+  sift node
+    case closure
+      back out
+
+    case call
+      take callee, name called
+      take args, name given
+      flex direct-var, false
+
+      sift called
+        case variable
+          save direct-var, true
+        miss flex nothing, 0
+
+      case not(direct-var)
+        save out, escaped-contract-walk(called, context, out)
+
+      walk given
+        take arg
+        save out, escaped-contract-walk(arg, context, out)
+
+      back out
+
+    case variable
+      take name, name var-name
+      take span, name var-span
+      take type, name var-type
+      take binding, name var-binding
+
+      case
+        and
+          is-function-ref(var-binding)
+          is-have-guarded(context.tasks, var-name)
+
+        out.push(escape-hold-of(var-name, var-span))
+
+      back out
+
+    case binary
+      take op
+      take left
+      take right
+      save out, escaped-contract-walk(left, context, out)
+
+      back escaped-contract-walk(right, context, out)
+
+    case unary
+      take op
+      take operand
+      back escaped-contract-walk(operand, context, out)
+
+    case member
+      take target
+      take name, name member-name
+      take index, name member-index
+      save out, escaped-contract-walk(target, context, out)
+
+      sift member-index
+        case some
+          take at
+          save out, escaped-contract-walk(at, context, out)
+        case none
+          flex nothing, 0
+
+      back out
+
+    case record
+      take name, name record-name
+      take fields
+      take span, name record-span
+      take type, name record-type
+      take positional
+
+      walk fields
+        take field
+        save out, escaped-contract-walk(field.value, context, out)
+
+      walk positional
+        take one
+        save out, escaped-contract-walk(one, context, out)
+
+      back out
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        save out, escaped-contract-walk(entry.key, context, out)
+        save out, escaped-contract-walk(entry.value, context, out)
+
+      back out
+
+    case array
+      take items
+
+      walk items
+        take item
+        save out, escaped-contract-walk(item, context, out)
+
+      back out
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        save out, escaped-contract-walk(branch.cond, context, out)
+        save out, escaped-contract-walk(branch.value, context, out)
+
+      sift otherwise
+        case some
+          take last
+          save out, escaped-contract-walk(last, context, out)
+        case none
+          flex nothing, 0
+
+      back out
+
+    case await
+      take expr, name inner
+      back escaped-contract-walk(inner, context, out)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            save out, escaped-contract-walk(inner, context, out)
+          case chunk
+            flex nothing, 0
+
+      back out
+
+    miss back out
+
+# lower contracts inside every closure body within an
+# expression, using a closure context (no enclosing
+# `must`/`down`)
+task closure-context-of
+  take context, like contract-context
+  like contract-context
+  mark private
+
+  back
+    make contract-context
+      bind tasks, context.tasks
+      bind current, -1
+      bind down-at-entry, make none
+      bind tier0, context.tier0
+      bind param-entry, make hash
+      bind param-entry-types, make hash
+
+task lower-closures-expr
+  take node, like expression
+  take context, like contract-context
+  like expression
+  mark private
+
+  sift node
+    case closure
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case closure
+          flex empty-turns, make list
+          save copy.body, lower-list(body, closure-context-of(context), empty-turns)
+        miss flex nothing, 0
+
+      back copy
+
+    case call
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case call
+          flex new-args, make list
+          walk args
+            take arg
+            new-args.push(lower-closures-expr(arg, context))
+
+          save copy.callee, lower-closures-expr(callee, context)
+          save copy.args, new-args
+
+        miss flex nothing, 0
+
+      back copy
+
+    case binary
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case binary
+          save copy.left, lower-closures-expr(left, context)
+          save copy.right, lower-closures-expr(right, context)
+        miss flex nothing, 0
+
+      back copy
+
+    case unary
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case unary
+          save copy.operand, lower-closures-expr(operand, context)
+        miss flex nothing, 0
+
+      back copy
+
+    case array
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case array
+          flex new-items, make list
+          walk items
+            take item
+            new-items.push(lower-closures-expr(item, context))
+
+          save copy.items, new-items
+
+        miss flex nothing, 0
+
+      back copy
+
+    case map
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case map
+          flex new-entries, make list
+
+          walk entries
+            take entry
+            flex made
+              make map-entry
+                bind key, lower-closures-expr(entry.key, context)
+                bind value, lower-closures-expr(entry.value, context)
+
+            new-entries.push(made)
+
+          save copy.entries, new-entries
+
+        miss flex nothing, 0
+
+      back copy
+
+    case record
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case record
+          flex new-fields, make list
+
+          walk fields
+            take field
+            flex made
+              make field-value
+                bind name, field.name
+                bind value, lower-closures-expr(field.value, context)
+
+            new-fields.push(made)
+
+          save copy.fields, new-fields
+          flex new-positional, make list
+          walk positional
+            take one
+            new-positional.push(lower-closures-expr(one, context))
+
+          case is-above(new-positional.length, 0)
+            save copy.positional, new-positional
+
+        miss flex nothing, 0
+
+      back copy
+
+    case member
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case member
+          save copy.target, lower-closures-expr(target, context)
+
+          sift index
+            case some
+              take at
+              flex lowered-at, lower-closures-expr(at, context)
+              save copy.index, make some, lowered-at
+            case none
+              flex nothing, 0
+
+        miss flex nothing, 0
+
+      back copy
+
+    case await
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case await
+          save copy.expr, lower-closures-expr(expr, context)
+        miss flex nothing, 0
+
+      back copy
+
+    case conditional
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case conditional
+          flex new-branches, make list
+
+          walk branches
+            take branch
+            flex made
+              make value-branch
+                bind cond, lower-closures-expr(branch.cond, context)
+                bind value, lower-closures-expr(branch.value, context)
+
+            new-branches.push(made)
+
+          save copy.branches, new-branches
+
+          sift otherwise
+            case some
+              take last
+              flex lowered-last, lower-closures-expr(last, context)
+              save copy.otherwise, make some, lowered-last
+            case none
+              flex nothing, 0
+
+        miss flex nothing, 0
+
+      back copy
+
+    case template
+      flex copy, shallow-copy(node)
+
+      sift copy
+        case template
+          flex new-parts, make list
+
+          walk parts
+            take part
+
+            sift part
+              case value
+                take inner
+                new-parts.push(value-part(lower-closures-expr(inner, context)))
+              case chunk
+                take text-value
+                new-parts.push(chunk-part(text-value))
+
+          save copy.parts, new-parts
+
+        miss flex nothing, 0
+
+      back copy
+
+    miss back node
+
+# ---- what a statement owes ----
+# what a statement's own expressions owe before it runs: each
+# callee's `have`, natural-number parameter bounds, uncontracted
+# escape of a `have`-guarded task, the measure of a self-call,
+# and (when tier 0 is on) every list read and division in them
+task owed-at
+  take expressions, like list, like expression
+  take context, like contract-context
+  take guards, like list, like expression
+  like list, like statement
+  mark private
+
+  flex owed, owed-at-calls(expressions, context)
+
+  case context.tier0
+    flex own, make list
+
+    walk expressions
+      take one
+      obligations-in(one, guards, own, context.tasks)
+
+    fork
+      case is-minimum(context.current, 0)
+        # an accessor's own obligations over its parameters
+        # are its callers' (lifted-of), so they are not owed
+        # here
+        flex lifted, lifted-of(context.current, context.tasks)
+        flex current, function-at(context.tasks, context.current)
+
+        walk own
+          take s
+          flex kept, true
+          case is-above(lifted.length, 0)
+            sift s
+              case hold
+                take expr, name claim
+
+                case reads-only-params(claim, current)
+                  save kept, false
+              miss flex nothing, 0
+
+          case kept
+            owed.push(s)
+      miss
+        append-all(owed, own)
+
+  back owed
+
+# the holds a statement's own expressions owe at their calls:
+# each callee's `have`, each natural-number parameter's
+# `arg >= 0` bound, uncontracted escapes of `have`-guarded
+# tasks, and the measure of a self-call
+task owed-at-calls
+  take expressions, like list, like expression
+  take context, like contract-context
+  like list, like statement
+  mark private
+
+  flex owed, make list
+
+  walk calls-in(expressions)
+    take one
+
+    sift one
+      case call
+        take callee, name called
+        take args, name given
+        take span, name at
+
+        sift called
+          case variable
+            take name, name callee-name
+            flex position, function-named(context.tasks, callee-name)
+
+            case is-minimum(position, 0)
+              flex callee, function-at(context.tasks, position)
+              flex bound, bound-of(callee, given)
+
+              sift callee
+                case function
+                  walk
+                    have
+                    take precondition
+                    flex origin, make need
+
+                    owed.push(hold-of(substitute(precondition, bound), origin, at))
+
+                  flex param-at, 0
+
+                  walk params
+                    take param
+
+                    case is-below(param-at, given.length)
+                      fork
+                        case is-natural-param(param)
+                          flex origin, make need
+
+                          owed.push
+                            hold-of(at-least-zero(get(given, param-at), at), origin, at)
+                        miss
+                          case has-param-refinement(param)
+                            flex denied
+                              make expression.boolean
+                                bind value, false
+                                bind span, at
+                            flex origin, make need
+
+                            owed.push(hold-of(denied, origin, at))
+
+                    save param-at, add(param-at, 1)
+
+                  case
+                    and
+                      is-minimum(context.current, 0)
+                      is-equal(position, context.current)
+
+                    sift down
+                      case some
+                        take measure
+
+                        sift context.down-at-entry
+                          case some
+                            take kept
+                            flex falls
+                              below-of substitute(measure, bound)
+                                variable-of(kept, at)
+                                at
+                            flex origin, make down
+
+                            owed.push(hold-of(falls, origin, at))
+
+                          case none
+                            flex nothing, 0
+
+                      case none
+                        flex nothing, 0
+
+                miss flex nothing, 0
+
+          miss flex nothing, 0
+
+      miss flex nothing, 0
+
+  save owed, escaped-contract-holds(expressions, context, owed)
+  back owed
+
+# the facts a bound or assignment `x = call f(args)` may assume
+# afterwards: f's `must` lines (and `back >= 0` for a
+# `like natural-number` return), with `back` as x and each
+# parameter as its argument, each a `given` hold in line after
+# it. Empty unless the value is exactly a call to a task of the
+# program that carries a `must` or natural-number result. An
+# argument that reads x itself is the OLD x, which the write
+# replaced, so such a promise is about a value nothing names any
+# more and is dropped
+task promised-by
+  take written, like text
+  take init, like expression
+  take at, like span
+  take context, like contract-context
+  like list, like statement
+  mark private
+
+  flex out, make list
+
+  sift init
+    case call
+      take callee, name called
+      take args, name given
+
+      sift called
+        case variable
+          take name, name callee-name
+          flex position, function-named(context.tasks, callee-name)
+
+          case is-below(position, 0)
+            back out
+
+          flex callee, function-at(context.tasks, position)
+
+          sift callee
+            case function
+              flex promises, make list
+              flex written-promises, read must
+
+              walk written-promises
+                take one
+                promises.push(one)
+
+              case is-natural-result(result-width)
+                promises.push(at-least-zero(variable-of('back', at), at))
+
+              case is-equal(promises.length, 0)
+                back out
+
+              # `back` is the caller's name for the result,
+              # carrying the result's type so a field of it can
+              # be read
+              flex bound, make hash
+              flex back-of, variable-of(written, at)
+
+              sift expression-type(init)
+                case some
+                  take known
+                  save back-of, with-type(back-of, known)
+                case none
+                  flex nothing, 0
+
+              flex back-key, 'back'
+              save bound.{back-key}, back-of
+
+              # the parameters whose argument reads the name
+              # being written: after the write, that argument
+              # means something else
+              flex stale, make list
+              flex i, 0
+
+              walk params
+                take param
+
+                case is-below(i, given.length)
+                  flex argument, get(given, i)
+                  save bound.{param.name}, argument
+
+                  case has-name(names-read(argument), written)
+                    stale.push(param.name)
+
+                save i, add(i, 1)
+
+              walk promises
+                take promise
+                flex dropped, false
+
+                walk names-read(promise)
+                  take name-read
+
+                  case has-name(stale, name-read)
+                    save dropped, true
+
+                case not(dropped)
+                  flex origin, make given
+
+                  out.push(hold-of(substitute(promise, bound), origin, at))
+
+            miss flex nothing, 0
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  back out
+
+# the measure a walk's condition implies: while `a < b` runs,
+# `b - a` is a natural number, and so on for each comparison.
+# None for a condition of any other shape, including `true`
+task inferred-measure
+  take cond, like expression
+  like maybe, like expression
+  mark private
+
+  sift cond
+    case binary
+      take op, name op-of
+      take left, name left-of
+      take right, name right-of
+      take span, name at
+      flex minus, make minus
+      flex plus, make plus
+
+      sift op-of
+        # `a && b` holds only where a does, so a's measure is
+        # natural at the top of every turn
+        case both
+          sift inferred-measure(left-of)
+            case some
+              take found
+              back make some, found
+            case none
+              back inferred-measure(right-of)
+
+        case below
+          flex made, binary-of(minus, right-of, left-of, at)
+          back make some, made
+
+        case at-most
+          flex made
+            binary-of plus
+              binary-of(minus, right-of, left-of, at)
+              integer-of(1, at)
+              at
+
+          back make some, made
+
+        case above
+          flex made, binary-of(minus, left-of, right-of, at)
+          back make some, made
+
+        case at-least
+          flex made
+            binary-of plus
+              binary-of(minus, left-of, right-of, at)
+              integer-of(1, at)
+              at
+
+          back make some, made
+
+        miss back make none
+
+    miss back make none
+
+# a loop's end-of-turn obligations: the invariant again, and the
+# measure below its value at the top of the turn
+form turn-measure
+  link down, like expression
+  link kept, like text
+  link origin, like hold-origin
+
+form turn
+  link label, like text
+  link invariants, like list, like expression
+  # a measure that must fall every turn: a written `down` (owed
+  # as 'down', a contract), or one inferred from the walk's
+  # condition (owed as 'ends', tier 0)
+  link measure, like maybe, like turn-measure
+  # what the condition owes when it is evaluated again for the
+  # next turn
+  link again, like list, like statement
+  link span, like span
+
+task target-turn
+  take turns, like list, like turn
+  take label, like text
+  like maybe, like turn
+  mark private
+
+  case is-equal(turns.length, 0)
+    back make none
+
+  case is-absent(label)
+    flex innermost, get(turns, subtract(turns.length, 1))
+    back make some, innermost
+
+  flex index, subtract(turns.length, 1)
+
+  walk case, is-minimum(index, 0)
+    flex candidate, get(turns, index)
+
+    case is-equal(candidate.label, label)
+      back make some, candidate
+
+    save index, subtract(index, 1)
+
+  back make none
+
+task append-turn
+  take turns, like list, like turn
+  take added, like turn
+  like list, like turn
+  mark private
+
+  flex out, make list
+  walk turns
+    take existing
+    out.push(existing)
+
+  out.push(added)
+  back out
+
+task end-of-turn
+  take given, like maybe, like turn
+  like list, like statement
+  mark private
+
+  flex out, make list
+
+  sift given
+    case none
+      back out
+
+    case some
+      take one
+
+      walk one.invariants
+        take invariant
+        flex origin, make keep-turn
+
+        out.push(hold-of(invariant, origin, one.span))
+
+      append-all(out, deep-copy-block(one.again))
+
+      sift one.measure
+        case some
+          take measure
+          flex falls
+            below-of(measure.down, variable-of(measure.kept, one.span), one.span)
+
+          out.push(hold-of(falls, measure.origin, one.span))
+        case none
+          flex nothing, 0
+
+  back out
+
+# does a body break out of the loop at `depth == 0` (bare `halt`
+# at depth 0, or labeled `halt target-label` at any non-shadowed
+# nesting depth)
+task breaks-out-of
+  take body, like list, like statement
+  take target-label, like text
+  take depth, like number
+  like boolean
+  mark private
+
+  walk body
+    take one
+
+    sift one
+      case break
+        take label, name break-label
+
+        fork
+          case is-absent(break-label)
+            case is-equal(depth, 0)
+              back true
+          miss
+            case
+              and
+                is-present(target-label)
+                is-equal(break-label, target-label)
+
+              back true
+
+      case while
+        take cond, name inner-cond
+        take body, name inner-body
+        take span, name inner-span
+        take must, name inner-must
+        take down, name inner-down
+        take label, name inner-label
+
+        case
+          and
+            is-present(target-label)
+            is-unequal(inner-label, target-label)
+
+          case breaks-out-of(inner-body, target-label, add(depth, 1))
+            back true
+
+      case for-each
+        take item, name inner-item
+        take index, name inner-index
+        take iterable, name inner-iterable
+        take body, name inner-body
+        take span, name inner-span
+        take must, name inner-must
+        take label, name inner-label
+
+        case
+          and
+            is-present(target-label)
+            is-unequal(inner-label, target-label)
+
+          case breaks-out-of(inner-body, target-label, add(depth, 1))
+            back true
+
+      case if
+        walk branches
+          take branch
+
+          case breaks-out-of(branch.body, target-label, depth)
+            back true
+
+        sift otherwise
+          case some
+            take rest
+
+            case breaks-out-of(rest, target-label, depth)
+              back true
+          case none
+            flex nothing, 0
+
+      case match
+        walk cases
+          take arm
+
+          case breaks-out-of(arm.body, target-label, depth)
+            back true
+
+        sift otherwise
+          case some
+            take rest
+
+            case breaks-out-of(rest, target-label, depth)
+              back true
+          case none
+            flex nothing, 0
+
+      case guard
+        case breaks-out-of(body, target-label, depth)
+          back true
+
+        walk catches
+          take handler
+
+          firm handler-breaks
+            breaks-out-of
+              bind body, handler.body
+              bind target-label, target-label
+              bind depth, depth
+
+          case handler-breaks
+            back true
+
+        sift finally
+          case some
+            take finally-body
+
+            firm finally-breaks
+              breaks-out-of
+                bind body, finally-body
+                bind target-label, target-label
+                bind depth, depth
+
+            case finally-breaks
+              back true
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+  back false
+
+# build substitution map from parameters snapshotted at function
+# entry to their immutable snapshot locals
+task entry-substitutions
+  take context, like contract-context
+  take at, like span
+  like hash
+    like text
+    like expression
+  mark private
+
+  flex bound, make hash
+
+  walk context.param-entry.keys()
+    take parameter-name
+    flex snapshot-name, context.param-entry.get(parameter-name)
+    flex snapshot-expression, variable-of(snapshot-name, at)
+
+    case context.param-entry-types.has(parameter-name)
+      sift context.param-entry-types.get(parameter-name)
+        case some
+          take known-type
+          save snapshot-expression, with-type(snapshot-expression, known-type)
+        case none
+          flex nothing, 0
+
+    save bound.{parameter-name}, snapshot-expression
+
+  back bound
+
+# shared collector for names rebound inside a function body (D1
+# value-semantics safe)
+form rebound-collector, mark shared
+  link names
+    like hash
+      like text
+      like boolean
+
+# collect all variable names assigned or rebound anywhere inside
+# a block (including nested branches, loops, matches, guards,
+# and closures)
+task collect-rebound-in-expression
+  take expr, like expression
+  take rebound, like rebound-collector
+  mark private
+
+  sift expr
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+      collect-rebound-in-block(closure-body, rebound)
+
+    case call
+      take callee
+      take args
+      collect-rebound-in-expression(callee, rebound)
+
+      walk args
+        take argument
+        collect-rebound-in-expression(argument, rebound)
+
+    case binary
+      take op
+      take left
+      take right
+      collect-rebound-in-expression(left, rebound)
+      collect-rebound-in-expression(right, rebound)
+
+    case unary
+      take op
+      take operand
+      collect-rebound-in-expression(operand, rebound)
+
+    case member
+      take target
+      take name, name member-name
+      take index
+      collect-rebound-in-expression(target, rebound)
+
+      sift index
+        case some
+          take at
+          collect-rebound-in-expression(at, rebound)
+        case none
+          flex nothing, 0
+
+    case array
+      take items
+
+      walk items
+        take item
+        collect-rebound-in-expression(item, rebound)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        collect-rebound-in-expression(entry.key, rebound)
+        collect-rebound-in-expression(entry.value, rebound)
+
+    case record
+      take name, name record-name
+      take fields
+      take span, name record-span
+      take type, name record-type
+      take positional
+
+      walk fields
+        take field
+        collect-rebound-in-expression(field.value, rebound)
+
+      walk positional
+        take item
+        collect-rebound-in-expression(item, rebound)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        collect-rebound-in-expression(branch.cond, rebound)
+        collect-rebound-in-expression(branch.value, rebound)
+
+      sift otherwise
+        case some
+          take rest
+          collect-rebound-in-expression(rest, rebound)
+        case none
+          flex nothing, 0
+
+    case await
+      take expr, name inner
+      collect-rebound-in-expression(inner, rebound)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            collect-rebound-in-expression(inner, rebound)
+          case chunk
+            flex nothing, 0
+
+    miss flex nothing, 0
+
+task collect-rebound-in-block
+  take body, like list, like statement
+  take rebound, like rebound-collector
+  mark private
+
+  walk body
+    take statement
+
+    sift statement
+      case let
+        take name, name let-name
+        take init
+        save rebound.names.{let-name}, true
+
+        collect-rebound-in-expression(init, rebound)
+
+      case assign
+        take target
+        take op
+        take value
+
+        sift target
+          case variable
+            take name, name target-name
+            save rebound.names.{target-name}, true
+          miss flex nothing, 0
+
+        collect-rebound-in-expression(target, rebound)
+        collect-rebound-in-expression(value, rebound)
+
+      case expression
+        take expr
+        collect-rebound-in-expression(expr, rebound)
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            collect-rebound-in-expression(returned, rebound)
+          case none
+            flex nothing, 0
+
+      case throw
+        take value, name thrown
+        collect-rebound-in-expression(thrown, rebound)
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          collect-rebound-in-expression(branch.cond, rebound)
+          collect-rebound-in-block(branch.body, rebound)
+
+        sift otherwise
+          case some
+            take rest
+            collect-rebound-in-block(rest, rebound)
+          case none
+            flex nothing, 0
+
+      case while
+        take cond
+        take body, name loop-body
+        collect-rebound-in-expression(cond, rebound)
+        collect-rebound-in-block(loop-body, rebound)
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body, name loop-body
+        save rebound.names.{item}, true
+
+        case is-present(index)
+          save rebound.names.{index}, true
+
+        collect-rebound-in-expression(iterable, rebound)
+        collect-rebound-in-block(loop-body, rebound)
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        collect-rebound-in-expression(subject, rebound)
+
+        walk cases
+          take arm
+
+          walk arm.binds
+            take bound-name
+            save rebound.names.{bound-name}, true
+
+          collect-rebound-in-block(arm.body, rebound)
+
+        sift otherwise
+          case some
+            take rest
+            collect-rebound-in-block(rest, rebound)
+          case none
+            flex nothing, 0
+
+      case guard
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
+        collect-rebound-in-block(guard-body, rebound)
+
+        walk guard-catches
+          take clause
+
+          case is-present(clause.name)
+            save rebound.names.{clause.name}, true
+
+          collect-rebound-in-block(clause.body, rebound)
+
+        sift guard-finally
+          case some
+            take finally-body
+            collect-rebound-in-block(finally-body, rebound)
+          case none
+            flex nothing, 0
+
+      case function
+        take name, name nested-name
+        take params, name nested-params
+        take body, name nested-body
+        save rebound.names.{nested-name}, true
+
+        collect-rebound-in-block(nested-body, rebound)
+
+      miss flex nothing, 0
+
+task is-value-return-type
+  take result, like maybe, like type
+  like boolean
+  mark private
+
+  sift result
+    case some
+      take known
+
+      sift known
+        case unit
+          back false
+
+        case named
+          take name, name type-name
+          back
+            and
+              is-unequal(type-name, 'void')
+              is-unequal(type-name, 'unit')
+
+        miss back true
+
+    case none
+      back false
+
+task block-ends-directly
+  take body, like list, like statement
+  like boolean
+  mark private
+
+  case is-equal(body.length, 0)
+    back false
+
+  sift get(body, subtract(body.length, 1))
+    case return
+      back true
+    case throw
+      back true
+    case exit
+      back true
+    miss back false
+
+# build `must` postcondition holds for a bare `back` or void
+# function fall-through
+task void-must-holds
+  take context, like contract-context
+  take at, like span
+  like list, like statement
+  mark private
+
+  flex out, make list
+
+  case is-below(context.current, 0)
+    back out
+
+  flex current, function-at(context.tasks, context.current)
+
+  sift current
+    case function
+      take result-width
+      take must
+      flex promises, read must
+      flex needs-natural, is-natural-result(result-width)
+
+      case
+        and
+          is-equal(promises.length, 0)
+          not(needs-natural)
+
+        back out
+
+      flex bound, entry-substitutions(context, at)
+
+      walk promises
+        take one
+        flex origin, make must
+        fork
+          case has-name(names-read(one), 'back')
+            flex denied
+              make expression.boolean
+                bind value, false
+                bind span, at
+
+            out.push(hold-of(denied, origin, at))
+          miss
+            out.push(hold-of(substitute(one, bound), origin, at))
+
+      case needs-natural
+        flex denied
+          make expression.boolean
+            bind value, false
+            bind span, at
+        flex origin, make must
+
+        out.push(hold-of(denied, origin, at))
+
+    miss flex nothing, 0
+
+  back out
+
+task one-of
+  take e, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+  out.push(e)
+
+  back out
+
+task two-of
+  take a, like expression
+  take b, like expression
+  like list, like expression
+  mark private
+
+  flex out, make list
+
+  out.push(a)
+  out.push(b)
+
+  back out
+
+# Lower a `return` with `must` postconditions or width-typed
+# result. When the returned expression is a value-position
+# `conditional` (`fork test`), split across its branches so
+# `hold-walk` verifies each arm under its branch facts.
+task lower-return-with-musts
+  take context, like contract-context
+  take sent, like expression
+  take musts, like list, like expression
+  take sent-type, like maybe, like type
+  take sent-width, like text
+  take return-span, like span
+  take statement, like statement
+  like list, like statement
+  mark private
+
+  flex out, make list
+
+  sift sent
+    case conditional
+      take branches, name cond-branches
+      take otherwise, name cond-otherwise
+      take span, name cond-span
+      flex stmt-branches, make list
+
+      walk cond-branches
+        take branch
+        flex arm-body
+          lower-return-with-musts context
+            branch.value
+            musts
+            sent-type
+            sent-width
+            return-span
+            statement
+        flex made
+          make statement-branch
+            bind cond, branch.cond
+            bind body, arm-body
+
+        stmt-branches.push(made)
+
+      flex stmt-otherwise, make none
+
+      sift cond-otherwise
+        case some
+          take else-value
+          flex else-body
+            lower-return-with-musts context
+              else-value
+              musts
+              sent-type
+              sent-width
+              return-span
+              statement
+          save stmt-otherwise, make some, else-body
+
+        case none
+          flex nothing, 0
+
+      flex split-if
+        make statement.if
+          bind branches, stmt-branches
+          bind otherwise, stmt-otherwise
+          bind span, cond-span
+
+      out.push(split-if)
+      back out
+
+    miss flex nothing, 0
+
+  # a width-typed result is owed where it is sent back, as a
+  # width-typed argument is at a call. A literal is held to it
+  # by check/literals.ts
+  case
+    and
+      and context.tier0, context.tasks.widths
+      and is-present(sent-width), not(is-integer-literal(sent))
+
+    flex no-guards, make list
+
+    sift width-hold(sent, sent-width, no-guards, expression-span(sent))
+      case some
+        take owed
+        out.push(owed)
+      case none
+        flex nothing, 0
+
+  case is-equal(musts.length, 0)
+    flex copy, shallow-copy-statement(statement)
+
+    sift copy
+      case return
+        save copy.value, make some, sent
+      miss flex nothing, 0
+
+    out.push(copy)
+    back out
+
+  # `back` names the value being returned, inside a `must`. It
+  # is bound once, so the value is computed once
+  flex back-name, fresh-name(context.tasks, 'back')
+
+  # typed as the value it names, so a `must` on a field of a
+  # returned record can read it
+  flex back-of, variable-of(back-name, return-span)
+
+  sift expression-type(sent)
+    case some
+      take known
+      save back-of, with-type(back-of, known)
+
+    case none
+      sift sent-type
+        case some
+          take declared
+          save back-of, with-type(back-of, declared)
+        case none
+          flex nothing, 0
+
+  flex bound, entry-substitutions(context, return-span)
+  flex back-key, 'back'
+  save bound.{back-key}, back-of
+
+  out.push(let-of(back-name, sent, return-span))
+
+  walk musts
+    take one
+    flex origin, make must
+
+    out.push(hold-of(substitute(one, bound), origin, return-span))
+
+  flex sent-name, variable-of(back-name, return-span)
+  flex replaced, shallow-copy-statement(statement)
+
+  sift replaced
+    case return
+      save replaced.value, make some, sent-name
+    miss flex nothing, 0
+
+  out.push(replaced)
+  back out
+
+# lower one statement list. `turns` is the stack of enclosing
+# loops (innermost last), so bare and labeled `turn next` /
+# `halt` check the targeted loop's obligations
+task lower-list
+  take statements, like list, like statement
+  take context, like contract-context
+  take turns, like list, like turn
+  like list, like statement
+
+  flex nested-indices
+    like hash
+      like number
+      like number
+    make hash
+  flex saved-functions, make list
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, statements.length)
+    flex candidate, get(statements, scan-index)
+
+    sift candidate
+      case function
+        case not(or(is-equal(claim, true), is-equal(stub, true)))
+          flex registered, register-nested-function(context.tasks, candidate)
+          save nested-indices.{scan-index}, registered
+          flex previous, function-named(context.tasks, name)
+
+          saved-functions.push
+            make scoped-function-binding
+              bind name, name
+              bind previous, previous
+
+          save context.tasks.functions.{name}, registered
+
+      miss flex nothing, 0
+
+    save scan-index, add(scan-index, 1)
+
+  flex out, make list
+  flex at, 0
+
+  walk case, is-below(at, statements.length)
+    flex statement, get(statements, at)
+    save at, add(at, 1)
+
+    sift statement
+      # WHAT A CALLEE PROMISES. `save x, call f(...)` where f
+      # carries a `must`: what follows may assume it, with
+      # `back` read as x and f's parameters as the arguments
+      case let
+        take name, name let-name
+        take init, name let-init
+        take mutable, name let-mutable
+        take span, name let-span
+        append-all(out, owed-at(one-of(let-init), context, make list))
+
+        flex lowered-init, lower-closures-expr(let-init, context)
+        flex copy, shallow-copy-statement(statement)
+
+        sift copy
+          case let
+            save copy.init, lowered-init
+          miss flex nothing, 0
+
+        out.push(copy)
+        append-all(out, promised-by(let-name, let-init, let-span, context))
+
+      case assign
+        take target, name assign-target
+        take op, name assign-op
+        take value, name assign-value
+        take span, name assign-span
+        append-all out
+          owed-at(two-of(assign-target, assign-value), context, make list)
+
+        # `save xs/{i}, v` into a list of a width owes v the
+        # width, as a `push` does (width-0004)
+        case and(context.tier0, context.tasks.widths)
+          sift assign-target
+            case member
+              take target, name written-list
+              take name, name written-name
+              take index, name written-index
+
+              sift written-index
+                case some
+                  flex no-guards, make list
+
+                  element-owed(written-list, assign-value, no-guards, out)
+                case none
+                  flex nothing, 0
+
+            miss flex nothing, 0
+
+        flex lowered-target, lower-closures-expr(assign-target, context)
+        flex lowered-value, lower-closures-expr(assign-value, context)
+        flex copy, shallow-copy-statement(statement)
+
+        sift copy
+          case assign
+            save copy.target, lowered-target
+            save copy.value, lowered-value
+          miss flex nothing, 0
+
+        out.push(copy)
+
+        sift assign-target
+          case variable
+            take name, name target-name
+
+            sift assign-op
+              case set
+                append-all out
+                  promised-by(target-name, assign-value, assign-span, context)
+              miss flex nothing, 0
+
+          miss flex nothing, 0
+
+      # a call made for its effect promises what its callee's
+      # `must` says about the arguments afterwards. A `must`
+      # about `back` has no name to land on here and is
+      # dropped
+      case expression
+        take expr, name effect
+        take span, name effect-span
+        append-all(out, owed-at(one-of(effect), context, make list))
+
+        flex lowered-effect, lower-closures-expr(effect, context)
+        flex copy, shallow-copy-statement(statement)
+
+        sift copy
+          case expression
+            save copy.expr, lowered-effect
+          miss flex nothing, 0
+
+        out.push(copy)
+
+        walk promised-by('back', effect, effect-span, context)
+          take given
+
+          sift given
+            case hold
+              take expr, name given-claim
+
+              case not(has-name(names-read(given-claim), 'back'))
+                out.push(given)
+            miss out.push(given)
+
+      case throw
+        take value, name thrown
+        append-all(out, owed-at(one-of(thrown), context, make list))
+
+        flex lowered-thrown, lower-closures-expr(thrown, context)
+        flex copy, shallow-copy-statement(statement)
+
+        sift copy
+          case throw
+            save copy.value, lowered-thrown
+          miss flex nothing, 0
+
+        out.push(copy)
+
+      case return
+        take value, name sent-back
+        take span, name return-span
+
+        sift sent-back
+          case none
+            append-all(out, void-must-holds(context, return-span))
+            out.push(statement)
+
+          case some
+            take sent
+            append-all(out, owed-at(one-of(sent), context, make list))
+
+            flex lowered-sent, lower-closures-expr(sent, context)
+            flex sent-width, ''
+            flex sent-type, make none
+            flex musts, make list
+
+            case is-minimum(context.current, 0)
+              flex current, function-at(context.tasks, context.current)
+
+              sift current
+                case function
+                  take result
+                  take result-width
+                  take must
+
+                  case is-present(result-width)
+                    save sent-width, result-width
+
+                  save sent-type, result
+                  flex promises, read must
+
+                  walk promises
+                    take one
+                    musts.push(one)
+
+                  case is-natural-result(result-width)
+                    musts.push
+                      at-least-zero(variable-of('back', return-span), return-span)
+
+                miss flex nothing, 0
+
+            fork
+              case
+                and
+                  is-equal(musts.length, 0)
+                  is-absent(sent-width)
+
+                flex copy, shallow-copy-statement(statement)
+
+                sift copy
+                  case return
+                    save copy.value, make some, lowered-sent
+                  miss flex nothing, 0
+
+                out.push(copy)
+              miss
+                append-all out
+                  lower-return-with-musts context
+                    lowered-sent
+                    musts
+                    sent-type
+                    sent-width
+                    return-span
+                    statement
+
+      case continue
+        take label, name continue-label
+        append-all(out, end-of-turn(target-turn(turns, continue-label)))
+        out.push(statement)
+
+      case break
+        take label, name break-label
+        take span, name break-span
+
+        sift target-turn(turns, break-label)
+          case some
+            take inside
+
+            walk inside.invariants
+              take invariant
+              flex origin, make keep-turn
+
+              out.push(hold-of(invariant, origin, break-span))
+
+          case none
+            flex nothing, 0
+
+        out.push(statement)
+
+      case if
+        take branches, name if-branches
+        take otherwise, name if-otherwise
+        take span, name if-span
+
+        # a later condition is evaluated only when every
+        # earlier one was false
+        flex earlier, make list
+        flex owed, make list
+
+        walk if-branches
+          take branch
+          append-all owed
+            owed-at(one-of(branch.cond), context, joined(earlier, make list))
+          earlier.push(not-of(branch.cond, if-span))
+
+        append-all(out, owed)
+
+        flex copy, shallow-copy-statement(statement)
+
+        sift copy
+          case if
+            flex new-branches, make list
+
+            walk if-branches
+              take branch
+              flex made
+                make statement-branch
+                  bind cond, lower-closures-expr(branch.cond, context)
+                  bind body, lower-list(branch.body, context, turns)
+
+              new-branches.push(made)
+
+            save copy.branches, new-branches
+
+            sift if-otherwise
+              case some
+                take rest
+                flex lowered-rest, lower-list(rest, context, turns)
+                save copy.otherwise, make some, lowered-rest
+              case none
+                flex nothing, 0
+
+          miss flex nothing, 0
+
+        out.push(copy)
+
+      case match
+        take subject, name match-subject
+        take cases, name match-cases
+        take otherwise, name match-otherwise
+        append-all(out, owed-at(one-of(match-subject), context, make list))
+
+        flex copy, shallow-copy-statement(statement)
+
+        sift copy
+          case match
+            save copy.subject, lower-closures-expr(match-subject, context)
+            flex new-cases, make list
+
+            walk match-cases
+              take arm
+              flex made, shallow-copy-case(arm)
+              save made.body, lower-list(arm.body, context, turns)
+
+              new-cases.push(made)
+
+            save copy.cases, new-cases
+
+            sift match-otherwise
+              case some
+                take rest
+                flex lowered-rest, lower-list(rest, context, turns)
+                save copy.otherwise, make some, lowered-rest
+              case none
+                flex nothing, 0
+
+          miss flex nothing, 0
+
+        out.push(copy)
+
+      case guard
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
+        flex copy, shallow-copy-statement(statement)
+
+        sift copy
+          case guard
+            save copy.body, lower-list(guard-body, context, turns)
+
+            flex catches-out, like list, like catch-clause
+              make list
+
+            walk guard-catches
+              take handler
+              flex made
+                make catch-clause
+                  bind name, handler.name
+                  bind body
+                    lower-list
+                      bind statements, handler.body
+                      bind context, context
+                      bind turns, turns
+                  bind span, handler.span
+                  bind type, handler.type
+                  bind identity, handler.identity
+              catches-out.push(made)
+
+            save copy.catches, catches-out
+
+            sift guard-finally
+              case some
+                take finally-body
+                firm lowered-finally
+                  lower-list
+                    bind statements, finally-body
+                    bind context, context
+                    bind turns, turns
+                save copy.finally, make some, lowered-finally
+              case none
+                flex nothing, 0
+
+          miss flex nothing, 0
+
+        out.push(copy)
+
+      case while
+        take cond, name while-cond
+        take body, name while-body
+        take span, name while-span
+        take must, name while-must
+        take down, name while-down
+        take label, name while-label
+        flex rest, rest-of(statements, at)
+        flex stated, make list
+        walk while-must
+          take one
+          stated.push(one)
+
+        flex ended
+          lower-walk statement
+            true
+            while-cond
+            while-body
+            while-span
+            stated
+            while-down
+            while-label
+            context
+            turns
+            out
+            rest
+
+        case ended
+          restore-scoped-functions(context.tasks.functions, saved-functions)
+          back out
+
+      case for-each
+        take item, name each-item
+        take index, name each-index
+        take iterable, name each-iterable
+        take body, name each-body
+        take span, name each-span
+        take must, name each-must
+        take label, name each-label
+        flex rest, rest-of(statements, at)
+        flex no-down, make none
+        flex stated, make list
+        walk each-must
+          take one
+          stated.push(one)
+
+        flex ended
+          lower-walk statement
+            false
+            each-iterable
+            each-body
+            each-span
+            stated
+            no-down
+            each-label
+            context
+            turns
+            out
+            rest
+
+        case ended
+          restore-scoped-functions(context.tasks.functions, saved-functions)
+          back out
+
+      case function
+        flex statement-index, subtract(at, 1)
+
+        fork
+          case nested-indices.has(statement-index)
+            flex lowered-nested
+              lower-function-body statement
+                context.tasks
+                nested-indices.get(statement-index)
+                context.tier0
+
+            out.push(lowered-nested)
+          miss
+            out.push(statement)
+
+      miss out.push(statement)
+
+  restore-scoped-functions(context.tasks.functions, saved-functions)
+  back out
+
+task rest-of
+  take statements, like list, like statement
+  take from, like number
+  like list, like statement
+  mark private
+
+  flex out, make list
+  flex i, from
+
+  walk case, is-below(i, statements.length)
+    out.push(get(statements, i))
+
+    save i, add(i, 1)
+
+  back out
+
+# a walk, lowered into `out`. `is-while` says which kind: a
+# while's `walked` is its condition, a list walk's its sequence.
+# True when the rest of the list was lowered here too, under the
+# walk's invariant
+task lower-walk
+  take statement, like statement
+  take is-while, like boolean
+  take walked, like expression
+  take body, like list, like statement
+  take at, like span
+  take stated, like list, like expression
+  take written, like maybe, like expression
+  take loop-label, like text
+  take context, like contract-context
+  take turns, like list, like turn
+  take out, like list, like statement
+  take rest, like list, like statement
+  like boolean
+  mark private
+
+  flex invariants, make list
+  walk stated
+    take one
+    invariants.push(one)
+
+  flex roams, false
+
+  case is-minimum(context.current, 0)
+    sift function-at(context.tasks, context.current)
+      case function
+        take name, name fn-name
+        save roams, is-equal(roam, true)
+      miss flex nothing, 0
+
+  # TERMINATION BY DEFAULT: a `walk test` with no `down` of its
+  # own gets one inferred from its condition (`i < n` falls as
+  # `n - i`), owed as tier 0. A condition with no such shape
+  # owes an obligation nothing proves, so a walk nobody showed
+  # to end is counted rather than passed. A task marked `roam`
+  # runs forever on purpose
+  flex has-written, false
+
+  sift written
+    case some
+      take w
+      save has-written, true
+    case none
+      flex nothing, 0
+
+  flex owes-end
+    and
+      and is-while, not(has-written)
+      and context.tier0, not(roams)
+  flex inferred, make none
+
+  case owes-end
+    save inferred, inferred-measure(walked)
+
+  flex down, written
+  flex measure-origin, make down
+
+  case not(has-written)
+    save down, inferred
+    save measure-origin, make ends
+
+  flex kept, make none
+
+  sift down
+    case some
+      take d
+      flex kept-name, fresh-name(context.tasks, 'down')
+      save kept, make some, kept-name
+    case none
+      flex nothing, 0
+
+  case owes-end
+    sift inferred
+      case none
+        flex never
+          make expression.boolean
+            bind value, false
+            bind span, at
+        flex origin, make ends
+
+        out.push(hold-of(never, origin, at))
+
+      case some
+        take found
+        flex nothing, 0
+
+  flex owed, owed-at(one-of(walked), context, make list)
+
+  # a while's condition is evaluated again before every turn, so
+  # what it owes is owed again at the end of each one (a list
+  # walk's sequence is evaluated once)
+  flex again, make list
+
+  case is-while
+    save again, owed
+
+  flex measure, make none
+
+  sift down
+    case some
+      take d
+
+      sift kept
+        case some
+          take k
+          flex made
+            make turn-measure
+              bind down, d
+              bind kept, k
+              bind origin, measure-origin
+          save measure, make some, made
+
+        case none
+          flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  flex current-turn
+    make turn
+      bind label, loop-label
+      bind invariants, invariants
+      bind measure, measure
+      bind again, again
+      bind span, at
+  flex inner-turns, append-turn(turns, current-turn)
+
+  # the turn: the measure is a natural number and is kept, then
+  # the body, then the end-of-turn holds
+  flex turn-body, make list
+
+  sift down
+    case some
+      take d
+
+      sift kept
+        case some
+          take k
+          turn-body.push(hold-of(at-least-zero(d, at), measure-origin, at))
+          turn-body.push(let-of(k, d, at))
+        case none
+          flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  flex wrapped-turn, make some, current-turn
+
+  append-all(turn-body, lower-list(body, context, inner-turns))
+  append-all(turn-body, end-of-turn(wrapped-turn))
+  append-all(out, owed)
+
+  walk invariants
+    take invariant
+    flex origin, make keep-entry
+
+    out.push(hold-of(invariant, origin, at))
+
+  flex copy, shallow-copy-statement(statement)
+  flex wrapped, under(invariants, turn-body, at)
+
+  sift copy
+    case while
+      save copy.body, wrapped
+    case for-each
+      save copy.body, wrapped
+    miss flex nothing, 0
+
+  out.push(copy)
+
+  # what follows a walk with an invariant may assume it, and the
+  # negated condition too when nothing breaks out early
+  # (including labeled breaks from nested loops). The rest of
+  # the list is lowered inside that assumption
+  case is-above(invariants.length, 0)
+    flex after, joined(invariants, make list)
+
+    case
+      and
+        is-while
+        not(breaks-out-of(body, loop-label, 0))
+
+      after.push(not-of(walked, at))
+
+    append-all(out, under(after, lower-list(rest, context, turns), at))
+    back true
+
+  back false
+
+# ---- the whole program ----
+form lowered-program
+  link program, like list, like statement
+  link lowered, like list, like text
+
+task same-file
+  take a, like maybe, like text
+  take b, like maybe, like text
+  like boolean
+  mark private
+
+  sift a
+    case none
+      sift b
+        case none
+          back true
+        case some
+          take other
+          back false
+
+    case some
+      take mine
+
+      sift b
+        case none
+          back false
+        case some
+          take other
+          back is-equal(mine, other)
+
+task own-task
+  take s, like statement
+  take stamped, like boolean
+  take file, like maybe, like text
+  like boolean
+  mark private
+
+  sift s
+    case function
+      case or(is-equal(claim, true), is-equal(stub, true))
+        back false
+      case stamped
+        back same-file(span.file, file)
+
+      back true
+
+    miss back false
+
+# lower one function's body with its own fresh contract-context
+# (shared between top-level tasks in `lower-contracts` and
+# nested tasks in `lower-list`)
+task lower-function-body
+  take definition, like statement
+  take tasks, like contract-tasks
+  take current-index, like number
+  take tier0, like boolean
+  like statement
+  mark private
+
+  flex chosen, definition
+
+  sift definition
+    case function
+      flex param-entry
+        like hash
+          like text
+          like text
+        make hash
+      flex param-entry-types
+        like hash
+          like text
+          like maybe, like type
+        make hash
+      flex context
+        make contract-context
+          bind tasks, tasks
+          bind current, current-index
+          bind down-at-entry, make none
+          bind tier0, tier0
+          bind param-entry, param-entry
+          bind param-entry-types, param-entry-types
+      flex entry, make list
+
+      # snapshot any parameter referenced by `must` that is
+      # mutated or shadowed in the body so postconditions always
+      # refer to entry parameter values
+      case is-above(must.length, 0)
+        flex must-names, make list
+        flex must-clauses, read must
+
+        walk must-clauses
+          take one
+
+          walk names-read(one)
+            take read-name
+
+            case not(has-name(must-names, read-name))
+              must-names.push(read-name)
+
+        flex rebound, make rebound-collector, bind names, make hash
+
+        collect-rebound-in-block(body, rebound)
+
+        walk params
+          take param
+
+          case
+            and
+              has-name(must-names, param.name)
+              rebound.names.has(param.name)
+
+            flex snapshot-name, fresh-name(tasks, 'entry')
+            save param-entry.{param.name}, snapshot-name
+            save param-entry-types.{param.name}, param.type
+            flex param-variable, variable-of(param.name, span)
+
+            sift param.type
+              case some
+                take known-type
+                save param-variable, with-type(param-variable, known-type)
+              case none
+                flex nothing, 0
+
+            entry.push(let-of(snapshot-name, param-variable, span))
+
+      sift down
+        case some
+          take measure
+          flex kept, fresh-name(tasks, 'down')
+          save context.down-at-entry, make some, kept
+          flex origin, make down
+
+          entry.push(hold-of(at-least-zero(measure, span), origin, span))
+          entry.push(let-of(kept, measure, span))
+
+        case none
+          flex nothing, 0
+
+      flex empty-turns, make list
+
+      append-all(entry, lower-list(body, context, empty-turns))
+
+      case
+        and
+          is-above(must.length, 0)
+          and not(is-value-return-type(result)), not(block-ends-directly(body))
+
+        append-all(entry, void-must-holds(context, span))
+
+      flex conditions, make list
+      walk
+        have
+        take one
+        conditions.push(one)
+
+      save chosen, shallow-copy-statement(definition)
+
+      sift chosen
+        case function
+          save chosen.body, under(conditions, entry, span)
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  back chosen
+
+# the checker's copy of a program, with every contract lowered
+# into holds, and the tier-0 obligations of the tasks that
+# belong to `file` (when `tier0` is set) written in beside them
+task lower-contracts
+  take program, like list, like statement
+  take file, like maybe, like text
+  take tier0, like boolean
+  take widths, like boolean
+  like lowered-program
+
+  # every top-level node is stamped with the file it came from
+  # when modules merge. A task with no file was made by a pass
+  # and belongs to no file; only when NOTHING is stamped (a bare
+  # program) is every task the entry's own
+  flex stamped, false
+
+  walk program
+    take s
+
+    sift s
+      case function
+        sift span.file
+          case some
+            take stamp
+            save stamped, true
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+  # ONLY THIS FILE'S OWN TASKS are copied and lowered. Every
+  # other task is shared with the real program untouched
+  flex copy, make list
+  flex functions, make hash
+  flex field-widths
+    like hash
+      like text
+      like text
+    make hash
+
+  case widths
+    save field-widths, field-widths-of(program, true)
+
+  flex at, 0
+
+  walk program
+    take s
+
+    fork
+      case own-task(s, stamped, file)
+        copy.push(deep-copy(s))
+      miss
+        copy.push(s)
+
+    sift s
+      case function
+        save functions.{name}, at
+      miss flex nothing, 0
+
+    save at, add(at, 1)
+
+  flex tasks
+    make contract-tasks
+      bind program, copy
+      bind nested, make list
+      bind functions, functions
+      bind lifted, make hash
+      bind fresh, 0
+      bind widths, widths
+      bind field-widths, field-widths
+  flex lowered, make list
+  flex out, make list
+  save at, 0
+
+  walk copy
+    take s
+    flex chosen, s
+    case own-task(s, stamped, file)
+      sift s
+        case function
+          case not(has-name(lowered, name))
+            lowered.push(name)
+
+          save chosen, lower-function-body(s, tasks, at, tier0)
+        miss flex nothing, 0
+
+    out.push(chosen)
+
+    save at, add(at, 1)
+
+  back
+    make lowered-program
+      bind program, out
+      bind lowered, lowered
+
+# does any task or walk in the program carry a contract (if not,
+# there is nothing to lower and no copy to make). A contract is
+# carried when its list holds a clause or its `down` is there:
+# the mill writes a contract's list only when the source wrote a
+# clause, so an absent list and an empty one never meant two
+# things (item 0071, where check/contract.ts asked each node
+# whether the field was present)
+task has-contracts
+  take program, like list, like statement
+  like boolean
+
+  flex seen, reach-statements(program, make list)
+
+  walk seen.statements
+    take one
+
+    sift one
+      case function
+        take params
+        take result-width
+        take have
+        take must
+        take down
+
+        case
+          or
+            or(is-above(have.length, 0), is-above(must.length, 0))
+            or(is-down(down), is-natural-result(result-width))
+
+          back true
+
+        walk params
+          take p
+
+          case has-param-refinement(p)
+            back true
+
+      case while
+        take must
+        take down
+
+        case or(is-above(must.length, 0), is-down(down))
+          back true
+      case for-each
+        take must
+
+        case is-above(must.length, 0)
+          back true
+      miss flex nothing, 0
+
+  back false
+
+# whether a walk's or a task's `down` is written
+task is-down
+  take down, like maybe, like expression
+  like boolean
+  mark private
+
+  sift down
+    case some
+      back true
+    case none
+      back false

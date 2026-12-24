@@ -1,6 +1,6 @@
 // Node Multicast DNS (RFC 6762) transport runtime using `node:dgram` UDP
 // multicast on 224.0.0.251:5353. Reached only through
-// `@term/base/network/mdns`.
+// `@fate/base/network/mdns`.
 import * as networkMdnsDgram from 'node:dgram'
 
 const networkMdns = {

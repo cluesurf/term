@@ -1,0 +1,462 @@
+# Unit and wiring tests for:
+#
+# - `@fate/audit/zero-panic-gate` (silent fallback swallowers,
+#   panic stubs, Perceus RC==2 COW-traps inside `walk` loops,
+#   `# allow-fallback:` escape hatch, `--strict-directories`
+#   ratcheting, text/JSON formatting)
+# - `@fate/proof/anti-cheat` live execution & `term prove` wiring
+# - `@fate/language-server/mcp-bridge` wiring into `term serve mcp`
+
+load @fate/audit/zero-panic-gate
+  find format-zero-panic-report
+  find scan-zero-panic-directory
+  find scan-zero-panic-source
+  find zero-panic-finding
+  find zero-panic-report
+  find zero-panic-report-to-json
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file-text
+  find write-path
+
+load @fate/base/file/directory
+  find make, name make-directory
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains
+
+load @fate/proof/anti-cheat
+  find anti-cheat-finding
+  find anti-cheat-report
+  find audit-proof-source
+  find audit-proof-source-with-allowlist
+  find compute-proof-manifest
+  find proof-file-entry
+  find proof-language
+  find verify-proof-manifest
+
+task resolve-repo-file, mark private
+  take relative-from-root, like text
+  like text
+
+  case path-exists(relative-from-root)
+    back relative-from-root
+
+  firm from-audit-deck, '../../{relative-from-root}'
+
+  case path-exists(from-audit-deck)
+    back from-audit-deck
+
+  back relative-from-root
+
+test 'detects silent fallback swallowers in halt take, case none, and case error'
+  firm source
+    role fate
+      task load-count
+        like number
+
+        fork
+          mark unsafe
+          back 42
+        halt take
+          take problem
+          back 0
+
+      task read-label
+        take entry, like maybe, like text
+        like text
+
+        sift entry
+          case some
+            take value
+            back value
+          case none
+            back ''
+
+      task check-result
+        take outcome, like result, like boolean
+        like boolean
+
+        sift outcome
+          case ok
+            take flag
+            back flag
+          case error
+            take failure
+            back false
+  firm report
+    scan-zero-panic-source('code/swallowers.term', source)
+
+  want not(report.passed)
+  want is-equal(report.silent-fallback-count, 3)
+  want is-equal(report.panic-stub-count, 0)
+  want is-equal(report.cow-trap-count, 0)
+  want is-equal(report.strict-findings, 3)
+
+test 'allows documented # allow-fallback: escape hatch and propagating handlers'
+  firm fixture-text
+    role fate
+      task read-optional-name
+        take entry, like maybe, like text
+        like text
+
+        sift entry
+          case some
+            take value
+            back value
+          # allow-fallback: absent optional label renders blank in CLI table
+          case none
+            back ''
+
+      task fail-loudly
+        like number
+
+        fork
+          mark unsafe
+          back 7
+        halt take
+          take problem
+          log-fail(problem.note)
+          back 0
+  firm report
+    scan-zero-panic-source('code/documented.term', fixture-text)
+
+  want report.passed
+  want is-equal(report.silent-fallback-count, 0)
+  want is-equal(report.strict-findings, 0)
+
+test 'detects panic stubs in production code while ignoring comments and strings'
+  firm source
+    role fate
+      # todo: clean comment should never trigger
+      task describe-note
+        like text
+
+        back 'unreachable panic todo unimplemented inside string'
+
+      task broken-stubs
+        take flag, like boolean
+        like number
+
+        case flag
+          todo('finish branch')
+        case not(flag)
+          back unreachable()
+        unimplemented()
+        panic('boom')
+  firm report
+    scan-zero-panic-source('code/stubs.term', source)
+
+  want not(report.passed)
+  want is-equal(report.panic-stub-count, 4)
+  want is-equal(report.silent-fallback-count, 0)
+  want is-equal(report.cow-trap-count, 0)
+
+test 'detects Perceus RC==2 COW-trap when sibling alias or fallback branch keeps mutated collection live'
+  firm lines-text
+    role fate
+      task buggy-alias-loop
+        take items, like list, like number
+        like list, like number
+
+        walk items
+          take value
+          firm snapshot, items
+          items.push(value)
+          firm previous-size, snapshot.length
+
+        back items
+
+      task buggy-fallback-loop
+        take table, like hash, like text, like number
+        take keys, like list, like text
+        like hash, like text, like number
+
+        fork
+          mark unsafe
+          walk keys
+            take key
+            table.set(key, 1)
+        halt take
+          # allow-fallback: return prior snapshot on write failure
+          take failure
+          back table
+
+        back table
+  firm report
+    scan-zero-panic-source('code/cow-traps.term', lines-text)
+
+  want not(report.passed)
+  want is-equal(report.cow-trap-count, 2)
+  want is-equal(report.silent-fallback-count, 0)
+  want is-equal(report.panic-stub-count, 0)
+
+  firm rendered, format-zero-panic-report(report)
+  firm json-text, zero-panic-report-to-json(report)
+
+  want contains(rendered, 'zero-panic gate: FAIL')
+  want contains(rendered, 'cow-trap')
+  want contains(json-text, '"passed":false')
+  want contains(json-text, '"cowTrapCount":2')
+
+test 'passes clean in-place walk loop without alias or fallback capture'
+  firm source
+    role fate
+      task clean-loop
+        take inputs, like list, like number
+        like list, like number
+
+        flex output, like list, like number
+          make list
+
+        walk inputs
+          take value
+          firm current-count, output.length
+          output.push(add(value, current-count))
+
+        back output
+  firm report
+    scan-zero-panic-source('code/clean-loop.term', source)
+
+  want report.passed
+  want is-equal(report.cow-trap-count, 0)
+  want is-equal(report.strict-findings, 0)
+
+test 'enforces --strict-directories ratchet over multi-directory workspace'
+  firm root, temp-folder('zero-panic-ratchet-')
+  firm clean-dir, path-join(root, 'code/strict')
+  firm legacy-dir, path-join(root, 'code/legacy')
+
+  make-directory(clean-dir)
+  make-directory(legacy-dir)
+
+  firm clean-source
+    role fate
+      task add-one
+        take value, like number
+        like number
+
+        back add(value, 1)
+  write-path(path-join(clean-dir, 'ok.term'), clean-source)
+
+  firm legacy-source
+    role fate
+      task unfinished
+        like number
+
+        back todo()
+  write-path(path-join(legacy-dir, 'debt.term'), legacy-source)
+
+  # Ratcheted to `code/strict`: legacy finding is advisory only
+  # so gate passes.
+  flex strict-only, like list, like text
+    make list
+
+  strict-only.push('code/strict')
+
+  firm ratcheted, scan-zero-panic-directory(root, strict-only)
+
+  want ratcheted.passed
+  want is-equal(ratcheted.scanned-files, 2)
+  want is-equal(ratcheted.strict-findings, 0)
+  want is-equal(ratcheted.advisory-findings, 1)
+
+  # Ratcheted to `code/legacy`: finding becomes strict error and
+  # fails gate.
+  flex legacy-strict, like list, like text
+    make list
+
+  legacy-strict.push('code/legacy')
+
+  firm failed, scan-zero-panic-directory(root, legacy-strict)
+
+  want not(failed.passed)
+  want is-equal(failed.strict-findings, 1)
+  want is-equal(failed.advisory-findings, 0)
+
+test 'anti-cheat catches Lean 4 and Term proof bypasses and verifies manifest lock'
+  flex bad-lean-lines, like list, like text
+    make list
+
+  bad-lean-lines.push('-- sorry in comment is ignored')
+  bad-lean-lines.push('theorem bogus : True := by sorry')
+  bad-lean-lines.push('axiom trust_me : False')
+  bad-lean-lines.push('theorem fast : 1 = 1 := by native_decide')
+
+  firm lean-report
+    audit-proof-source('proof.lean', join(bad-lean-lines, '\n'), make lean4)
+
+  want not(lean-report.passed)
+  want is-equal(lean-report.findings.length, 3)
+
+  flex bad-term-lines, like list, like text
+    make list
+
+  bad-term-lines.push('# mark cheat in comment is ignored')
+  bad-term-lines.push('rule fake-law')
+  bad-term-lines.push('  mark cheat')
+  bad-term-lines.push('  assume true')
+
+  firm term-report
+    audit-proof-source('law.term', join(bad-term-lines, '\n'), make term)
+
+  want not(term-report.passed)
+  want is-equal(term-report.findings.length, 2)
+
+  flex files, like list, like proof-file-entry
+    make list
+
+  files.push
+    make proof-file-entry
+      bind path, 'code/law.term'
+      bind content, 'rule id\n  show true\n'
+
+  firm manifest, compute-proof-manifest(files)
+  firm ok-check, verify-proof-manifest(manifest, files)
+
+  want ok-check.passed
+  want is-equal(ok-check.verified-count, 1)
+
+  # Tampered content fails closed with digest-mismatch.
+  flex tampered-files, like list, like proof-file-entry
+    make list
+
+  tampered-files.push
+    make proof-file-entry
+      bind path, 'code/law.term'
+      bind content, 'rule id\n  assume true\n'
+
+  firm tampered-check, verify-proof-manifest(manifest, tampered-files)
+
+  want not(tampered-check.passed)
+  want is-equal(tampered-check.verified-count, 0)
+  want is-equal(tampered-check.findings.length, 1)
+
+  # Lean 4 forbidden attributes and directives fail closed.
+  firm attr-lean-source
+    text
+      @[extern "c_cheat"] def sneak : Nat := 0
+      @[implemented_by sneak] def clean : Nat := 1
+      unsafe def raw : Nat := 0
+      partial def loop : Nat := loop
+      theorem open_goal : True := by admit
+  firm attr-report
+    audit-proof-source 'attrs.lean', attr-lean-source, make lean4
+
+  want not(attr-report.passed)
+  want is-equal(attr-report.findings.length, 5)
+
+test 'detects list.set, hash.set, set-at, and miss-branch COW-traps and honors # allow-cow-trap:'
+  flex lines, like list, like text
+    make list
+
+  lines.push('task miss-branch-cow')
+  lines.push('  take buffer, like list, like number')
+  lines.push('  take entries, like list, like number')
+  lines.push('  like list, like number')
+  lines.push('')
+  lines.push('  walk entries')
+  lines.push('    take entry')
+  lines.push('    fork test, is-above(entry, 0)')
+  lines.push('      hold')
+  lines.push('        set-at(buffer, 0, entry)')
+  lines.push('      miss')
+  lines.push('        back buffer')
+  lines.push('')
+  lines.push('  back buffer')
+  lines.push('')
+  lines.push('task module-prefix-cow')
+  lines.push('  take map, like hash, like text, like number')
+  lines.push('  take keys, like list, like text')
+  lines.push('  like hash, like text, like number')
+  lines.push('')
+  lines.push('  walk keys')
+  lines.push('    take key')
+  lines.push('    firm prior, map')
+  lines.push('    hash.set(map, key, 1)')
+  lines.push('    firm count, prior.length')
+  lines.push('')
+  lines.push('  back map')
+  lines.push('')
+  lines.push('task documented-cow')
+  lines.push('  take items, like list, like number')
+  lines.push('  like list, like number')
+  lines.push('')
+  lines.push '  # allow-cow-trap: bounded tiny list intentionally snapshotted'
+  lines.push('  walk items')
+  lines.push('    take item')
+  lines.push('    firm copy, items')
+  lines.push('    list.set(items, 0, item)')
+  lines.push('    firm size, copy.length')
+  lines.push('')
+  lines.push('  back items')
+
+  firm report
+    scan-zero-panic-source('code/more-cow.term', join(lines, '\n'))
+
+  want not(report.passed)
+  want is-equal(report.cow-trap-count, 2)
+  want is-equal(report.strict-findings, 2)
+
+test 'zero-panic-gate, anti-cheat, and mcp-bridge are wired into CLI commands'
+  firm cli-source
+    read-file-text(resolve-repo-file('deck/command/code/line/base.term'))
+
+  firm audit-cmd-source
+    read-file-text
+      resolve-repo-file('deck/command/code/work/tool/audit-command.term')
+
+  firm prove-gate-source
+    read-file-text
+      resolve-repo-file('deck/command/code/work/hold/prove-gate.term')
+
+  firm lean-check-source
+    read-file-text
+      resolve-repo-file('deck/command/code/work/hold/lean-check.term')
+
+  firm serve-verbs-source
+    read-file-text
+      resolve-repo-file('deck/command/code/work/serve-verbs.term')
+
+  firm serve-mcp-source
+    read-file-text
+      resolve-repo-file('deck/command/code/work/serve/mcp/base.term')
+
+  firm mcp-bridge-source
+    read-file-text
+      resolve-repo-file('deck/language-server/code/mcp-bridge.term')
+
+  # 1. `term audit --zero-panic --strict-directories/--strict-dirs` wiring
+  want contains(cli-source, 'take zero-panic, like boolean')
+  want contains(cli-source, 'take strict-directories, name strict-dirs')
+  want contains(audit-cmd-source, 'load @fate/audit/zero-panic-gate')
+  want contains(audit-cmd-source, 'scan-zero-panic-directory')
+
+  # 2. `@fate/proof/anti-cheat` wiring in `term prove`
+  want contains(prove-gate-source, 'load @fate/proof/anti-cheat')
+  want contains(prove-gate-source, 'audit-project-anti-cheat')
+  want contains(lean-check-source, 'load @fate/proof/anti-cheat')
+  want contains(lean-check-source, 'audit-exported-lean-anti-cheat')
+
+  # 3. `@fate/language-server/mcp-bridge` wiring in `term serve mcp`
+  want contains(cli-source, 'take bridge, like boolean')
+  want contains(serve-verbs-source, 'run-mcp-bridge-stdio')
+  want contains(serve-mcp-source, 'load @fate/language-server/mcp-bridge')
+  want contains(serve-mcp-source, 'bridge-handle-mcp-request')
+  want contains(mcp-bridge-source, 'task handle-mcp-request')
+  want contains(mcp-bridge-source, 'term_check_file')
+  want contains(mcp-bridge-source, 'term_update_buffer')

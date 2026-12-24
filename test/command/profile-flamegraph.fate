@@ -1,0 +1,171 @@
+# End-to-end verification suite for V8 call-stack tree reconstruction,
+# Brendan-Gregg folded-stack conservation, WebAssembly & generic sample
+# folding, and declarative `lace` standalone SVG flamegraph rendering.
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+  find starts-with
+
+load @fate/compiler/time/cpu-profiling
+  find parse-v8-profile-json
+
+load @fate/compiler/time/flamegraph
+  find build-flamegraph-document
+  find count-folded-samples
+  find fold-trace-samples
+  find fold-v8-profile
+  find fold-wasm-samples
+  find render-flamegraph-svg
+  find render-folded-stacks
+  find render-v8-flamegraph-svg
+  find stack-trace-sample
+  find wasm-sample-entry
+
+firm sample-v8-cpuprofile-json
+  text
+    {
+      "nodes": [
+        { "id": 1, "callFrame": { "functionName": "(root)", "url": "", "lineNumber": -1 }, "children": [2, 6] },
+        { "id": 2, "callFrame": { "functionName": "main", "url": "app.mjs", "lineNumber": 1 }, "children": [3] },
+        { "id": 3, "callFrame": { "functionName": "compile", "url": "compiler.mjs", "lineNumber": 10 }, "children": [4, 5] },
+        { "id": 4, "callFrame": { "functionName": "parse<expr>", "url": "parser.mjs", "lineNumber": 42 }, "children": [] },
+        { "id": 5, "callFrame": { "functionName": "emit_native", "url": "emit.mjs", "lineNumber": 88 }, "children": [] },
+        { "id": 6, "callFrame": { "functionName": "(idle)", "url": "", "lineNumber": -1 }, "children": [] }
+      ],
+      "startTime": 1000,
+      "endTime": 6000,
+      "samples": [4, 4, 4, 5, 5, 3, 6],
+      "timeDeltas": [500, 500, 500, 500, 500, 500, 2000]
+    }
+
+test 'parse-v8-profile-json preserves children edges and fold-v8-profile conserves user samples'
+  firm profile, parse-v8-profile-json(sample-v8-cpuprofile-json)
+
+  want is-equal(profile.nodes.length, 6)
+  want is-equal(profile.nodes.get(0).children.length, 2)
+  want is-equal(profile.nodes.get(2).children.length, 2)
+
+  firm folded, fold-v8-profile(profile)
+
+  # 6 user samples (node 6 is synthetic `(idle)` and excluded)
+  want is-equal(count-folded-samples(folded), 6)
+  want is-equal(folded.length, 3)
+
+  firm folded-text, render-folded-stacks(folded)
+
+  want contains(folded-text, 'main;compile 1')
+  want contains(folded-text, 'main;compile;emit_native 2')
+  want contains(folded-text, 'main;compile;parse<expr> 3')
+  want not(contains(folded-text, '(idle)'))
+  want not(contains(folded-text, '(root)'))
+
+test 'fold-wasm-samples and fold-trace-samples conserve sample totals deterministically'
+  flex wasm-entries, like list, like wasm-sample-entry
+    make list
+
+  flex callers-parse, like list, like text
+    make list
+
+  callers-parse.push('compile')
+
+  wasm-entries.push
+    make wasm-sample-entry
+      bind function-name, 'parse'
+      bind step-count, 120
+      bind call-count, 4
+      bind caller-chain, callers-parse
+
+  wasm-entries.push
+    make wasm-sample-entry
+      bind function-name, 'alloc-arena'
+      bind step-count, 80
+      bind call-count, 2
+      bind caller-chain, make list
+
+  firm wasm-folded, fold-wasm-samples('wasm-main', wasm-entries)
+
+  want is-equal(count-folded-samples(wasm-folded), 200)
+  want is-equal(wasm-folded.length, 2)
+
+  firm wasm-text, render-folded-stacks(wasm-folded)
+
+  want contains(wasm-text, 'wasm-main;alloc-arena 80')
+  want contains(wasm-text, 'wasm-main;compile;parse 120')
+
+  # Generic stack trace folding merges identical stacks and conserves totals
+  flex stack-a, like list, like text
+    make list
+
+  stack-a.push('main')
+  stack-a.push('render')
+
+  flex stack-b, like list, like text
+    make list
+
+  stack-b.push('main')
+  stack-b.push('render')
+
+  flex stack-c, like list, like text
+    make list
+
+  stack-c.push('main')
+  stack-c.push('dwarf5-emit')
+
+  flex traces, like list, like stack-trace-sample
+    make list
+
+  traces.push
+    make stack-trace-sample
+      bind frames, stack-a
+      bind sample-count, 15
+
+  traces.push
+    make stack-trace-sample
+      bind frames, stack-b
+      bind sample-count, 25
+
+  traces.push
+    make stack-trace-sample
+      bind frames, stack-c
+      bind sample-count, 10
+
+  firm trace-folded, fold-trace-samples(traces)
+
+  want is-equal(count-folded-samples(trace-folded), 50)
+  want is-equal(trace-folded.length, 2)
+
+  firm trace-text, render-folded-stacks(trace-folded)
+
+  want contains(trace-text, 'main;dwarf5-emit 10')
+  want contains(trace-text, 'main;render 40')
+
+test 'declarative lace flamegraph SVG emits valid SVG with tooltips, XML escaping, and Tailwind palette'
+  firm profile, parse-v8-profile-json(sample-v8-cpuprofile-json)
+  firm folded, fold-v8-profile(profile)
+  firm document, build-flamegraph-document('Compiler Profile <v5>', folded, 1000)
+
+  want is-equal(document.total-samples, 6)
+  want is-equal(document.maximum-depth, 3)
+  want is-equal(document.width, 1000)
+  # Root `all` + `main` + `compile` + `emit_native` + `parse<expr>` = 5 merged bars
+  want is-equal(document.frames.length, 5)
+
+  firm svg, render-flamegraph-svg(document)
+
+  want starts-with(svg, '<svg xmlns="http://www.w3.org/2000/svg"')
+  want contains(svg, '</svg>')
+  want contains(svg, 'Compiler Profile &lt;v5&gt;')
+  want contains(svg, '<title>parse&lt;expr&gt; (50.0% self, 50.0% total, 3 samples)</title>')
+  want contains(svg, '<title>compile (16.7% self, 100.0% total, 6 samples)</title>')
+  want contains(svg, '<title>emit_native (33.3% self, 33.3% total, 2 samples)</title>')
+  want contains(svg, '#dbeafe')
+  want contains(svg, '#d1fae5')
+
+  firm direct-svg, render-v8-flamegraph-svg('Quick', profile, 960)
+
+  want starts-with(direct-svg, '<svg xmlns="http://www.w3.org/2000/svg"')
+  want contains(direct-svg, 'viewBox="0 0 960')
+  want contains(direct-svg, '</svg>')

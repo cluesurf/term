@@ -1,0 +1,2036 @@
+# Linear-memory binary encoding, static Data Section interning,
+# and runtime helper function builders (`__alloc`, `cabi_realloc`,
+# UTF-8 string helpers, bounds-checked byte buffers, and
+# linear-memory numeric arrays/slices) for the direct WebAssembly
+# backend.
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-right
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/float
+  find round-down
+  find to-number
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+# WebAssembly value types emitted by this backend.
+form wasm-value-type, mark text
+  case i32-type
+    text 'i32'
+  case i64-type
+    text 'i64'
+  case f64-type
+    text 'f64'
+  case void-type
+    text 'void'
+
+# High-level semantic layout kind for values lowered to linear
+# memory pointers (`i32`) or scalars.
+form wasm-semantic-kind, mark text
+  case scalar-kind
+    text 'scalar'
+  case string-kind
+    text 'string'
+  case bytes-kind
+    text 'bytes'
+  case array-i64-kind
+    text 'array-i64'
+  case array-f64-kind
+    text 'array-f64'
+  case array-i32-kind
+    text 'array-i32'
+  case record-kind
+    text 'record'
+
+form wasm-function-signature
+  link name, like text
+  link index, like number
+  link type-index, like number
+  link parameter-names, like list text
+  link parameter-types, like list wasm-value-type
+  link parameter-kinds, like list wasm-semantic-kind
+  link result-type, like wasm-value-type
+  link result-kind, like wasm-semantic-kind
+  link exported, like boolean
+
+form wasm-local-slot
+  link name, like text
+  link index, like number
+  link value-type, like wasm-value-type
+  link semantic-kind, like wasm-semantic-kind
+
+form compiled-wasm-function
+  link signature, like wasm-function-signature
+  link extra-locals, like list wasm-local-slot
+  link wat-lines, like list text
+  link bytecode, like list number
+
+form octet-buffer, mark shared
+  link octets, like list number
+
+form wasm-data-segment
+  link offset, like number
+  link octets, like list number
+
+form wasm-code-sink, mark shared
+  link wat-lines, like list text
+  link bytecode, like octet-buffer
+
+task wasm-identifier
+  take name, like text
+  like text
+
+  back name.replace-all('-', '_')
+
+task value-type-opcode
+  take value-type, like wasm-value-type
+  like number
+
+  sift value-type
+    case i32-type
+      back 127
+    case i64-type
+      back 126
+    case f64-type
+      back 124
+    case void-type
+      back 64
+
+task value-type-name
+  take value-type, like wasm-value-type
+  like text
+
+  sift value-type
+    case i32-type
+      back 'i32'
+    case i64-type
+      back 'i64'
+    case f64-type
+      back 'f64'
+    case void-type
+      back ''
+
+task is-float-value-type
+  take value-type, like wasm-value-type
+  like boolean
+
+  sift value-type
+    case f64-type
+      back true
+    miss
+      back false
+
+task is-i32-value-type
+  take value-type, like wasm-value-type
+  like boolean
+
+  sift value-type
+    case i32-type
+      back true
+    miss
+      back false
+
+task is-void-value-type
+  take value-type, like wasm-value-type
+  like boolean
+
+  sift value-type
+    case void-type
+      back true
+    miss
+      back false
+
+task is-string-semantic-kind
+  take kind, like wasm-semantic-kind
+  like boolean
+
+  sift kind
+    case string-kind
+      back true
+    miss
+      back false
+
+task is-bytes-semantic-kind
+  take kind, like wasm-semantic-kind
+  like boolean
+
+  sift kind
+    case bytes-kind
+      back true
+    miss
+      back false
+
+task is-array-semantic-kind
+  take kind, like wasm-semantic-kind
+  like boolean
+
+  sift kind
+    case array-i64-kind
+    case array-f64-kind
+    case array-i32-kind
+      back true
+    miss
+      back false
+
+task array-element-value-type
+  take kind, like wasm-semantic-kind
+  like wasm-value-type
+
+  sift kind
+    case array-f64-kind
+      back make f64-type
+    case array-i32-kind
+      back make i32-type
+    miss
+      back make i64-type
+
+task element-byte-size
+  take value-type, like wasm-value-type
+  like number
+
+  sift value-type
+    case i32-type
+      back 4
+    miss
+      back 8
+
+# ---- Binary encoding helpers ----
+
+task new-octet-buffer
+  like octet-buffer
+
+  back
+    make octet-buffer
+      bind octets, make list
+
+task write-octet
+  take buffer, like octet-buffer
+  take octet, like number
+
+  buffer.octets.push(octet)
+
+task push-unsigned-leb128
+  take buffer, like octet-buffer
+  take value, like number
+
+  flex remaining, value
+
+  case is-below(remaining, 0)
+    save remaining, 0
+
+  walk case, true
+    firm octet, bitwise-and(remaining, 127)
+    save remaining, unsigned-shift-right(remaining, 7)
+
+    fork
+      case is-unequal(remaining, 0)
+        buffer.octets.push(bitwise-or(octet, 128))
+      miss
+        buffer.octets.push(octet)
+        halt
+
+task push-signed-leb128
+  take buffer, like octet-buffer
+  take value, like number
+
+  flex remaining, value
+  flex done, false
+
+  walk case, not(done)
+    firm octet, bitwise-and(remaining, 127)
+    save remaining, shift-right(remaining, 7)
+    firm sign-bit, bitwise-and(octet, 64)
+    firm positive-done
+      and
+        is-equal(remaining, 0)
+        is-equal(sign-bit, 0)
+    firm negative-done
+      and
+        is-equal(remaining, -1)
+        is-unequal(sign-bit, 0)
+
+    fork
+      case or(positive-done, negative-done)
+        buffer.octets.push(octet)
+        save done, true
+      miss
+        buffer.octets.push(bitwise-or(octet, 128))
+
+task push-u32-le
+  take buffer, like octet-buffer
+  take value, like number
+
+  buffer.octets.push
+    bitwise-and(value, 255)
+    bitwise-and(unsigned-shift-right(value, 8), 255)
+    bitwise-and(unsigned-shift-right(value, 16), 255)
+    bitwise-and(unsigned-shift-right(value, 24), 255)
+
+# Encode an IEEE-754 binary64 float as 8 little-endian octets.
+task push-ieee754-f64
+  take buffer, like octet-buffer
+  take value, like float
+
+  case is-equal(value, 0.0)
+    flex index, 0
+
+    walk case, is-below(index, 8)
+      buffer.octets.push(0)
+      save index, add(index, 1)
+
+    back
+
+  flex sign, 0
+  flex magnitude, value
+
+  case is-below(magnitude, 0.0)
+    save sign, 1
+    save magnitude, subtract(0.0, magnitude)
+
+  flex exponent, 0
+
+  walk case, is-minimum(magnitude, 2.0)
+    save magnitude, divide(magnitude, 2.0)
+    save exponent, add(exponent, 1)
+
+  walk case, is-below(magnitude, 1.0)
+    save magnitude, multiply(magnitude, 2.0)
+    save exponent, subtract(exponent, 1)
+
+  firm biased, add(exponent, 1023)
+  firm fraction, subtract(magnitude, 1.0)
+  firm scaled-high, multiply(fraction, 16.0)
+  firm top-nibble, to-number(round-down(scaled-high))
+  flex remainder-fraction, subtract(scaled-high, round-down(scaled-high))
+  flex low-bytes, like list number
+    make list
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, 6)
+    firm scaled, multiply(remainder-fraction, 256.0)
+    firm chunk, to-number(round-down(scaled))
+
+    low-bytes.push(chunk)
+    save remainder-fraction, subtract(scaled, round-down(scaled))
+    save byte-index, add(byte-index, 1)
+
+  firm byte-seven, bitwise-or(multiply(sign, 128), shift-right(biased, 4))
+  firm byte-six
+    bitwise-or(multiply(bitwise-and(biased, 15), 16), bitwise-and(top-nibble, 15))
+
+  buffer.octets.push
+    low-bytes.get(5)
+    low-bytes.get(4)
+    low-bytes.get(3)
+    low-bytes.get(2)
+    low-bytes.get(1)
+    low-bytes.get(0)
+    byte-six
+    byte-seven
+
+task push-utf8-name
+  take buffer, like octet-buffer
+  take name, like text
+
+  firm raw, bytes-from-text(name)
+  firm total, bytes-length(raw)
+
+  push-unsigned-leb128(buffer, total)
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    buffer.octets.push
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+    save index, add(index, 1)
+
+task push-section
+  take buffer, like octet-buffer
+  take section-id, like number
+  take payload, like octet-buffer
+
+  buffer.octets.push(section-id)
+  push-unsigned-leb128(buffer, payload.octets.length)
+
+  walk payload.octets
+    take octet
+
+    buffer.octets.push(octet)
+
+task hex-nibble, mark private
+  take nibble, like number
+  like text
+
+  sift nibble
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'a'
+    case 11
+      back 'b'
+    case 12
+      back 'c'
+    case 13
+      back 'd'
+    case 14
+      back 'e'
+    case 15
+      back 'f'
+    miss
+      back '0'
+
+task octets-to-hex-text
+  take octets, like list number
+  like text
+
+  flex parts, like list text
+    make list
+
+  walk octets
+    take octet
+
+    firm clamped, bitwise-and(octet, 255)
+    firm high, shift-right(clamped, 4)
+    firm low, bitwise-and(clamped, 15)
+
+    parts.push('{hex-nibble(high)}{hex-nibble(low)}')
+
+  back join(parts, '')
+
+# ---- Static Data Section interning helpers ----
+
+task align-up-8
+  take offset, like number
+  like number
+
+  firm remainder, modulo(offset, 8)
+
+  case is-equal(remainder, 0)
+    back offset
+
+  back add(offset, subtract(8, remainder))
+
+# Build one static active data segment encoding an 8-byte UTF-8
+# string header `(data_ptr: i32, byte_len: i32)` immediately
+# followed by its raw UTF-8 bytes at `header-offset`.
+task build-string-data-segment
+  take header-offset, like number
+  take raw-text, like text
+  like wasm-data-segment
+
+  firm utf8, bytes-from-text(raw-text)
+  firm byte-count, bytes-length(utf8)
+  firm payload-offset, add(header-offset, 8)
+  firm buffer, new-octet-buffer()
+
+  push-u32-le(buffer, payload-offset)
+  push-u32-le(buffer, byte-count)
+
+  flex index, 0
+
+  walk case, is-below(index, byte-count)
+    buffer.octets.push
+      byte-at-or
+        bind value, utf8
+        bind index, index
+        bind fallback, 0
+    save index, add(index, 1)
+
+  back
+    make wasm-data-segment
+      bind offset, header-offset
+      bind octets, buffer.octets
+
+# Format a static data segment as a valid WAT `(data (i32.const
+# <offset>) "...")` declaration using `\hh` byte escapes.
+task format-wat-data-segment
+  take segment, like wasm-data-segment
+  like text
+
+  flex parts, like list text
+    make list
+
+  walk segment.octets
+    take octet
+
+    firm clamped, bitwise-and(octet, 255)
+    firm is-printable
+      and
+        is-minimum(clamped, 32)
+        is-maximum(clamped, 126)
+        is-unequal(clamped, 34)
+        is-unequal(clamped, 92)
+
+    fork
+      case is-printable
+        parts.push(rune-to-text(clamped))
+      miss
+        firm high, shift-right(clamped, 4)
+        firm low, bitwise-and(clamped, 15)
+
+        parts.push('\\{hex-nibble(high)}{hex-nibble(low)}')
+
+  firm body, join(parts, '')
+
+  back '  (data (i32.const {segment.offset}) "{body}")'
+
+# Encode active Data Section (section 11) payload for all static
+# segments targeting memory 0.
+task encode-data-section
+  take segments, like list wasm-data-segment
+  like octet-buffer
+
+  firm payload, new-octet-buffer()
+
+  push-unsigned-leb128(payload, segments.length)
+
+  walk segments
+    take segment
+
+    write-octet(payload, 0)
+    write-octet(payload, 65)
+    push-signed-leb128(payload, segment.offset)
+    write-octet(payload, 11)
+    push-unsigned-leb128(payload, segment.octets.length)
+
+    walk segment.octets
+      take octet
+
+      write-octet(payload, octet)
+
+  back payload
+
+# ---- Synchronized WAT + bytecode instruction emitters ----
+
+task make-code-sink, mark private
+  like wasm-code-sink
+
+  back
+    make wasm-code-sink
+      bind wat-lines, make list
+      bind bytecode, new-octet-buffer()
+
+task slot-i32, mark private
+  take name, like text
+  take index, like number
+  like wasm-local-slot
+
+  back
+    make wasm-local-slot
+      bind name, name
+      bind index, index
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+
+task slot-i64, mark private
+  take name, like text
+  take index, like number
+  like wasm-local-slot
+
+  back
+    make wasm-local-slot
+      bind name, name
+      bind index, index
+      bind value-type, make i64-type
+      bind semantic-kind, make scalar-kind
+
+task slot-typed, mark private
+  take name, like text
+  take index, like number
+  take value-type, like wasm-value-type
+  like wasm-local-slot
+
+  back
+    make wasm-local-slot
+      bind name, name
+      bind index, index
+      bind value-type, value-type
+      bind semantic-kind, make scalar-kind
+
+task instruction-opcode, mark private
+  take instruction, like text
+  like number
+
+  sift instruction
+    case 'unreachable'
+      back 0
+    case 'else'
+      back 5
+    case 'end'
+      back 11
+    case 'return'
+      back 15
+    case 'i32.eqz'
+      back 69
+    case 'i32.eq'
+      back 70
+    case 'i32.ne'
+      back 71
+    case 'i32.lt_u'
+      back 73
+    case 'i32.gt_u'
+      back 75
+    case 'i32.le_u'
+      back 77
+    case 'i32.ge_u'
+      back 79
+    case 'i64.lt_s'
+      back 83
+    case 'i64.gt_s'
+      back 85
+    case 'i64.ge_s'
+      back 89
+    case 'i32.add'
+      back 106
+    case 'i32.sub'
+      back 107
+    case 'i32.mul'
+      back 108
+    case 'i32.and'
+      back 113
+    case 'i32.or'
+      back 114
+    case 'i32.xor'
+      back 115
+    case 'i32.shl'
+      back 116
+    case 'i32.shr_u'
+      back 118
+    case 'i32.wrap_i64'
+      back 167
+    case 'i64.extend_i32_u'
+      back 173
+    miss
+      back 1
+
+task emit-inst, mark private
+  take sink, like wasm-code-sink
+  take instruction, like text
+
+  sink.wat-lines.push('    {instruction}')
+  sink.bytecode.octets.push(instruction-opcode(instruction))
+
+task emit-get, mark private
+  take sink, like wasm-code-sink
+  take slot, like wasm-local-slot
+
+  sink.wat-lines.push('    local.get ${wasm-identifier(slot.name)}')
+  sink.bytecode.octets.push(32)
+  push-unsigned-leb128(sink.bytecode, slot.index)
+
+task emit-set, mark private
+  take sink, like wasm-code-sink
+  take slot, like wasm-local-slot
+
+  sink.wat-lines.push('    local.set ${wasm-identifier(slot.name)}')
+  sink.bytecode.octets.push(33)
+  push-unsigned-leb128(sink.bytecode, slot.index)
+
+task emit-i32, mark private
+  take sink, like wasm-code-sink
+  take value, like number
+
+  sink.wat-lines.push('    i32.const {value}')
+  sink.bytecode.octets.push(65)
+  push-signed-leb128(sink.bytecode, value)
+
+task emit-i64, mark private
+  take sink, like wasm-code-sink
+  take value, like number
+
+  sink.wat-lines.push('    i64.const {value}')
+  sink.bytecode.octets.push(66)
+  push-signed-leb128(sink.bytecode, value)
+
+task emit-call-alloc, mark private
+  take sink, like wasm-code-sink
+  take alloc-index, like number
+
+  sink.wat-lines.push('    call $__alloc')
+  sink.bytecode.octets.push(16)
+  push-unsigned-leb128(sink.bytecode, alloc-index)
+
+task emit-if-block, mark private
+  take sink, like wasm-code-sink
+  take result-byte, like number
+
+  fork
+    case is-equal(result-byte, 64)
+      sink.wat-lines.push('    if')
+    miss
+      sink.wat-lines.push('    if (result i32)')
+
+  sink.bytecode.octets.push(4)
+  sink.bytecode.octets.push(result-byte)
+
+task emit-block-loop, mark private
+  take sink, like wasm-code-sink
+
+  sink.wat-lines.push('    block')
+  sink.bytecode.octets.push(2)
+  sink.bytecode.octets.push(64)
+  sink.wat-lines.push('    loop')
+  sink.bytecode.octets.push(3)
+  sink.bytecode.octets.push(64)
+
+task emit-br, mark private
+  take sink, like wasm-code-sink
+  take depth, like number
+
+  sink.wat-lines.push('    br {depth}')
+  sink.bytecode.octets.push(12)
+  push-unsigned-leb128(sink.bytecode, depth)
+
+task emit-br-if, mark private
+  take sink, like wasm-code-sink
+  take depth, like number
+
+  sink.wat-lines.push('    br_if {depth}')
+  sink.bytecode.octets.push(13)
+  push-unsigned-leb128(sink.bytecode, depth)
+
+task emit-heap-get, mark private
+  take sink, like wasm-code-sink
+
+  sink.wat-lines.push('    global.get $__heap')
+  sink.bytecode.octets.push(35)
+  push-unsigned-leb128(sink.bytecode, 0)
+
+task emit-heap-set, mark private
+  take sink, like wasm-code-sink
+
+  sink.wat-lines.push('    global.set $__heap')
+  sink.bytecode.octets.push(36)
+  push-unsigned-leb128(sink.bytecode, 0)
+
+task emit-i32-load-at, mark private
+  take sink, like wasm-code-sink
+  take offset, like number
+
+  sink.wat-lines.push('    (i32.load offset={offset})')
+  sink.bytecode.octets.push(40)
+  push-unsigned-leb128(sink.bytecode, 2)
+  push-unsigned-leb128(sink.bytecode, offset)
+
+task emit-i32-store-at, mark private
+  take sink, like wasm-code-sink
+  take offset, like number
+
+  sink.wat-lines.push('    (i32.store offset={offset})')
+  sink.bytecode.octets.push(54)
+  push-unsigned-leb128(sink.bytecode, 2)
+  push-unsigned-leb128(sink.bytecode, offset)
+
+task emit-byte-load, mark private
+  take sink, like wasm-code-sink
+
+  sink.wat-lines.push('    (i32.load8_u offset=0)')
+  sink.bytecode.octets.push(45)
+  push-unsigned-leb128(sink.bytecode, 0)
+  push-unsigned-leb128(sink.bytecode, 0)
+
+task emit-byte-store, mark private
+  take sink, like wasm-code-sink
+
+  sink.wat-lines.push('    (i32.store8 offset=0)')
+  sink.bytecode.octets.push(58)
+  push-unsigned-leb128(sink.bytecode, 0)
+  push-unsigned-leb128(sink.bytecode, 0)
+
+task emit-typed-load, mark private
+  take sink, like wasm-code-sink
+  take element-type, like wasm-value-type
+
+  sift element-type
+    case f64-type
+      sink.wat-lines.push('    (f64.load offset=0)')
+      sink.bytecode.octets.push(43)
+      push-unsigned-leb128(sink.bytecode, 3)
+      push-unsigned-leb128(sink.bytecode, 0)
+    case i32-type
+      emit-i32-load-at(sink, 0)
+    miss
+      sink.wat-lines.push('    (i64.load offset=0)')
+      sink.bytecode.octets.push(41)
+      push-unsigned-leb128(sink.bytecode, 3)
+      push-unsigned-leb128(sink.bytecode, 0)
+
+task emit-typed-store, mark private
+  take sink, like wasm-code-sink
+  take element-type, like wasm-value-type
+
+  sift element-type
+    case f64-type
+      sink.wat-lines.push('    (f64.store offset=0)')
+      sink.bytecode.octets.push(57)
+      push-unsigned-leb128(sink.bytecode, 3)
+      push-unsigned-leb128(sink.bytecode, 0)
+    case i32-type
+      emit-i32-store-at(sink, 0)
+    miss
+      sink.wat-lines.push('    (i64.store offset=0)')
+      sink.bytecode.octets.push(55)
+      push-unsigned-leb128(sink.bytecode, 3)
+      push-unsigned-leb128(sink.bytecode, 0)
+
+task emit-index-bounds-check, mark private
+  take sink, like wasm-code-sink
+  take slot-index, like wasm-local-slot
+  take slot-length, like wasm-local-slot
+
+  emit-get(sink, slot-index)
+  emit-i64(sink, 0)
+  emit-inst(sink, 'i64.lt_s')
+  emit-get(sink, slot-index)
+  emit-get(sink, slot-length)
+  emit-inst(sink, 'i64.extend_i32_u')
+  emit-inst(sink, 'i64.ge_s')
+  emit-inst(sink, 'i32.or')
+  emit-if-block(sink, 64)
+
+task finish-helper-function, mark private
+  take signature, like wasm-function-signature
+  take extra-locals, like list wasm-local-slot
+  take sink, like wasm-code-sink
+  like compiled-wasm-function
+
+  sink.bytecode.octets.push(11)
+
+  back
+    make compiled-wasm-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind wat-lines, sink.wat-lines
+      bind bytecode, sink.bytecode.octets
+
+task make-helper-signature, mark private
+  take name, like text
+  take function-index, like number
+  take parameter-names, like list text
+  take parameter-types, like list wasm-value-type
+  take result-type, like wasm-value-type
+  take exported, like boolean
+  like wasm-function-signature
+
+  flex parameter-kinds, like list wasm-semantic-kind
+    make list
+
+  walk parameter-names
+    take parameter-name
+
+    parameter-kinds.push(make scalar-kind)
+
+  back
+    make wasm-function-signature
+      bind name, name
+      bind index, function-index
+      bind type-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind parameter-kinds, parameter-kinds
+      bind result-type, result-type
+      bind result-kind, make scalar-kind
+      bind exported, exported
+
+# ---- Runtime Helper 1: `__alloc(size: i32) -> i32` ----
+
+task build-alloc-function
+  take function-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push('size')
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push(make i32-type)
+
+  firm signature
+    make-helper-signature
+      bind name, '__alloc'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i32-type
+      bind exported, false
+
+  firm slot-size, slot-i32('size', 0)
+  firm slot-aligned, slot-i32('aligned', 1)
+  firm slot-pointer, slot-i32('pointer', 2)
+  firm slot-next, slot-i32('next', 3)
+  firm slot-current-bytes, slot-i32('current_bytes', 4)
+  firm slot-needed-pages, slot-i32('needed_pages', 5)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-aligned
+    slot-pointer
+    slot-next
+    slot-current-bytes
+    slot-needed-pages
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-size)
+  emit-i32(sink, 2147483632)
+  emit-inst(sink, 'i32.gt_u')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-size)
+  emit-i32(sink, 7)
+  emit-inst(sink, 'i32.add')
+  emit-i32(sink, -8)
+  emit-inst(sink, 'i32.and')
+  emit-set(sink, slot-aligned)
+
+  emit-heap-get(sink)
+  emit-set(sink, slot-pointer)
+  emit-get(sink, slot-pointer)
+  emit-get(sink, slot-aligned)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-next)
+
+  emit-get(sink, slot-next)
+  emit-get(sink, slot-pointer)
+  emit-inst(sink, 'i32.lt_u')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  sink.wat-lines.push('    memory.size')
+  sink.bytecode.octets.push(63)
+  sink.bytecode.octets.push(0)
+  emit-i32(sink, 16)
+  emit-inst(sink, 'i32.shl')
+  emit-set(sink, slot-current-bytes)
+
+  emit-get(sink, slot-next)
+  emit-get(sink, slot-current-bytes)
+  emit-inst(sink, 'i32.gt_u')
+  emit-if-block(sink, 64)
+  emit-get(sink, slot-next)
+  emit-get(sink, slot-current-bytes)
+  emit-inst(sink, 'i32.sub')
+  emit-i32(sink, 65535)
+  emit-inst(sink, 'i32.add')
+  emit-i32(sink, 16)
+  emit-inst(sink, 'i32.shr_u')
+  emit-set(sink, slot-needed-pages)
+  emit-get(sink, slot-needed-pages)
+  sink.wat-lines.push('    memory.grow')
+  sink.bytecode.octets.push(64)
+  sink.bytecode.octets.push(0)
+  emit-i32(sink, -1)
+  emit-inst(sink, 'i32.eq')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-next)
+  emit-heap-set(sink)
+  emit-get(sink, slot-pointer)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+# ---- Runtime Helper 2: `cabi_realloc` (WASI Component Model) ----
+
+task build-cabi-realloc-function
+  take function-index, like number
+  take alloc-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'old_pointer'
+    'old_size'
+    'alignment'
+    'new_size'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i32-type
+    make i32-type
+    make i32-type
+
+  firm signature
+    make-helper-signature
+      bind name, 'cabi_realloc'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i32-type
+      bind exported, true
+
+  firm slot-old-pointer, slot-i32('old_pointer', 0)
+  firm slot-old-size, slot-i32('old_size', 1)
+  firm slot-alignment, slot-i32('alignment', 2)
+  firm slot-new-size, slot-i32('new_size', 3)
+  firm slot-new-pointer, slot-i32('new_pointer', 4)
+  firm slot-copy-length, slot-i32('copy_length', 5)
+  firm slot-index, slot-i32('index', 6)
+  firm slot-mask, slot-i32('mask', 7)
+  firm slot-padded, slot-i32('padded', 8)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-new-pointer
+    slot-copy-length
+    slot-index
+    slot-mask
+    slot-padded
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-alignment)
+  emit-i32(sink, 8)
+  emit-inst(sink, 'i32.gt_u')
+  emit-if-block(sink, 64)
+  emit-get(sink, slot-alignment)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.sub')
+  emit-set(sink, slot-mask)
+  emit-heap-get(sink)
+  emit-get(sink, slot-mask)
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-mask)
+  emit-i32(sink, -1)
+  emit-inst(sink, 'i32.xor')
+  emit-inst(sink, 'i32.and')
+  emit-set(sink, slot-padded)
+  emit-get(sink, slot-padded)
+  emit-heap-get(sink)
+  emit-inst(sink, 'i32.lt_u')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+  emit-get(sink, slot-padded)
+  emit-heap-set(sink)
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-new-size)
+  emit-call-alloc(sink, alloc-index)
+  emit-set(sink, slot-new-pointer)
+
+  emit-get(sink, slot-old-pointer)
+  emit-i32(sink, 0)
+  emit-inst(sink, 'i32.ne')
+  emit-if-block(sink, 64)
+  emit-get(sink, slot-old-size)
+  emit-get(sink, slot-new-size)
+  emit-inst(sink, 'i32.lt_u')
+  emit-if-block(sink, 127)
+  emit-get(sink, slot-old-size)
+  emit-inst(sink, 'else')
+  emit-get(sink, slot-new-size)
+  emit-inst(sink, 'end')
+  emit-set(sink, slot-copy-length)
+  emit-i32(sink, 0)
+  emit-set(sink, slot-index)
+  emit-block-loop(sink)
+  emit-get(sink, slot-index)
+  emit-get(sink, slot-copy-length)
+  emit-inst(sink, 'i32.ge_u')
+  emit-br-if(sink, 1)
+  emit-get(sink, slot-new-pointer)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-old-pointer)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-byte-store(sink)
+  emit-get(sink, slot-index)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-index)
+  emit-br(sink, 0)
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-new-pointer)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+# ---- Runtime Helpers 3-5: UTF-8 Strings ----
+
+task build-str-eq-function
+  take function-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'left'
+    'right'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i32-type
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_str_eq'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i32-type
+      bind exported, false
+
+  firm slot-left, slot-i32('left', 0)
+  firm slot-right, slot-i32('right', 1)
+  firm slot-left-len, slot-i32('left_length', 2)
+  firm slot-right-len, slot-i32('right_length', 3)
+  firm slot-left-data, slot-i32('left_data', 4)
+  firm slot-right-data, slot-i32('right_data', 5)
+  firm slot-index, slot-i32('index', 6)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-left-len
+    slot-right-len
+    slot-left-data
+    slot-right-data
+    slot-index
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-left)
+  emit-get(sink, slot-right)
+  emit-inst(sink, 'i32.eq')
+  emit-if-block(sink, 64)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'return')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-left)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-left-len)
+  emit-get(sink, slot-right)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-right-len)
+  emit-get(sink, slot-left-len)
+  emit-get(sink, slot-right-len)
+  emit-inst(sink, 'i32.ne')
+  emit-if-block(sink, 64)
+  emit-i32(sink, 0)
+  emit-inst(sink, 'return')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-left)
+  emit-i32-load-at(sink, 0)
+  emit-set(sink, slot-left-data)
+  emit-get(sink, slot-right)
+  emit-i32-load-at(sink, 0)
+  emit-set(sink, slot-right-data)
+  emit-i32(sink, 0)
+  emit-set(sink, slot-index)
+
+  emit-block-loop(sink)
+  emit-get(sink, slot-index)
+  emit-get(sink, slot-left-len)
+  emit-inst(sink, 'i32.ge_u')
+  emit-br-if(sink, 1)
+  emit-get(sink, slot-left-data)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-get(sink, slot-right-data)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-inst(sink, 'i32.ne')
+  emit-if-block(sink, 64)
+  emit-i32(sink, 0)
+  emit-inst(sink, 'return')
+  emit-inst(sink, 'end')
+  emit-get(sink, slot-index)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-index)
+  emit-br(sink, 0)
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+
+  emit-i32(sink, 1)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+task build-str-concat-function
+  take function-index, like number
+  take alloc-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'left'
+    'right'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i32-type
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_str_concat'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i32-type
+      bind exported, false
+
+  firm slot-left, slot-i32('left', 0)
+  firm slot-right, slot-i32('right', 1)
+  firm slot-left-data, slot-i32('left_data', 2)
+  firm slot-left-len, slot-i32('left_length', 3)
+  firm slot-right-data, slot-i32('right_data', 4)
+  firm slot-right-len, slot-i32('right_length', 5)
+  firm slot-total-len, slot-i32('total_length', 6)
+  firm slot-header, slot-i32('header', 7)
+  firm slot-data, slot-i32('data', 8)
+  firm slot-index, slot-i32('index', 9)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-left-data
+    slot-left-len
+    slot-right-data
+    slot-right-len
+    slot-total-len
+    slot-header
+    slot-data
+    slot-index
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-left)
+  emit-i32-load-at(sink, 0)
+  emit-set(sink, slot-left-data)
+  emit-get(sink, slot-left)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-left-len)
+  emit-get(sink, slot-right)
+  emit-i32-load-at(sink, 0)
+  emit-set(sink, slot-right-data)
+  emit-get(sink, slot-right)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-right-len)
+
+  emit-get(sink, slot-left-len)
+  emit-get(sink, slot-right-len)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-total-len)
+
+  emit-get(sink, slot-total-len)
+  emit-get(sink, slot-left-len)
+  emit-inst(sink, 'i32.lt_u')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-i32(sink, 8)
+  emit-call-alloc(sink, alloc-index)
+  emit-set(sink, slot-header)
+  emit-get(sink, slot-total-len)
+  emit-call-alloc(sink, alloc-index)
+  emit-set(sink, slot-data)
+
+  emit-get(sink, slot-header)
+  emit-get(sink, slot-data)
+  emit-i32-store-at(sink, 0)
+  emit-get(sink, slot-header)
+  emit-get(sink, slot-total-len)
+  emit-i32-store-at(sink, 4)
+
+  emit-i32(sink, 0)
+  emit-set(sink, slot-index)
+  emit-block-loop(sink)
+  emit-get(sink, slot-index)
+  emit-get(sink, slot-left-len)
+  emit-inst(sink, 'i32.ge_u')
+  emit-br-if(sink, 1)
+  emit-get(sink, slot-data)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-left-data)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-byte-store(sink)
+  emit-get(sink, slot-index)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-index)
+  emit-br(sink, 0)
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+
+  emit-i32(sink, 0)
+  emit-set(sink, slot-index)
+  emit-block-loop(sink)
+  emit-get(sink, slot-index)
+  emit-get(sink, slot-right-len)
+  emit-inst(sink, 'i32.ge_u')
+  emit-br-if(sink, 1)
+  emit-get(sink, slot-data)
+  emit-get(sink, slot-left-len)
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-right-data)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-byte-store(sink)
+  emit-get(sink, slot-index)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-index)
+  emit-br(sink, 0)
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-header)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+task build-str-rune-count-function
+  take function-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push('header')
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push(make i32-type)
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_str_rune_count'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i64-type
+      bind exported, false
+
+  firm slot-header, slot-i32('header', 0)
+  firm slot-data, slot-i32('data', 1)
+  firm slot-length, slot-i32('byte_length', 2)
+  firm slot-index, slot-i32('index', 3)
+  firm slot-count, slot-i32('count', 4)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-data
+    slot-length
+    slot-index
+    slot-count
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-header)
+  emit-i32-load-at(sink, 0)
+  emit-set(sink, slot-data)
+  emit-get(sink, slot-header)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-length)
+  emit-i32(sink, 0)
+  emit-set(sink, slot-index)
+  emit-i32(sink, 0)
+  emit-set(sink, slot-count)
+
+  emit-block-loop(sink)
+  emit-get(sink, slot-index)
+  emit-get(sink, slot-length)
+  emit-inst(sink, 'i32.ge_u')
+  emit-br-if(sink, 1)
+  emit-get(sink, slot-data)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-i32(sink, 192)
+  emit-inst(sink, 'i32.and')
+  emit-i32(sink, 128)
+  emit-inst(sink, 'i32.ne')
+  emit-if-block(sink, 64)
+  emit-get(sink, slot-count)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-count)
+  emit-inst(sink, 'end')
+  emit-get(sink, slot-index)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-index)
+  emit-br(sink, 0)
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-count)
+  emit-inst(sink, 'i64.extend_i32_u')
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+# ---- Runtime Helpers 6-9: Bounds-checked `bytes` buffers ----
+
+task build-make-bytes-function
+  take function-index, like number
+  take alloc-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push('length')
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push(make i64-type)
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_make_bytes'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i32-type
+      bind exported, false
+
+  firm slot-length, slot-i64('length', 0)
+  firm slot-len32, slot-i32('byte_length', 1)
+  firm slot-header, slot-i32('header', 2)
+  firm slot-data, slot-i32('data', 3)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-len32
+    slot-header
+    slot-data
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-length)
+  emit-i64(sink, 0)
+  emit-inst(sink, 'i64.lt_s')
+  emit-get(sink, slot-length)
+  emit-i64(sink, 2147483632)
+  emit-inst(sink, 'i64.gt_s')
+  emit-inst(sink, 'i32.or')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-length)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-set(sink, slot-len32)
+
+  emit-i32(sink, 8)
+  emit-call-alloc(sink, alloc-index)
+  emit-set(sink, slot-header)
+  emit-get(sink, slot-len32)
+  emit-call-alloc(sink, alloc-index)
+  emit-set(sink, slot-data)
+
+  emit-get(sink, slot-header)
+  emit-get(sink, slot-data)
+  emit-i32-store-at(sink, 0)
+  emit-get(sink, slot-header)
+  emit-get(sink, slot-len32)
+  emit-i32-store-at(sink, 4)
+  emit-get(sink, slot-header)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+task build-bytes-at-function
+  take function-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'buffer'
+    'index'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i64-type
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_bytes_at'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i64-type
+      bind exported, false
+
+  firm slot-buffer, slot-i32('buffer', 0)
+  firm slot-index, slot-i64('index', 1)
+  firm slot-length, slot-i32('byte_length', 2)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push(slot-length)
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-buffer)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-length)
+
+  emit-index-bounds-check
+    bind sink, sink
+    bind slot-index, slot-index
+    bind slot-length, slot-length
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-buffer)
+  emit-i32-load-at(sink, 0)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-inst(sink, 'i64.extend_i32_u')
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+task build-bytes-at-or-function
+  take function-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'buffer'
+    'index'
+    'fallback'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i64-type
+    make i64-type
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_bytes_at_or'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i64-type
+      bind exported, false
+
+  firm slot-buffer, slot-i32('buffer', 0)
+  firm slot-index, slot-i64('index', 1)
+  firm slot-fallback, slot-i64('fallback', 2)
+  firm slot-length, slot-i32('byte_length', 3)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push(slot-length)
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-buffer)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-length)
+
+  emit-index-bounds-check
+    bind sink, sink
+    bind slot-index, slot-index
+    bind slot-length, slot-length
+  emit-get(sink, slot-fallback)
+  emit-inst(sink, 'return')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-buffer)
+  emit-i32-load-at(sink, 0)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-inst(sink, 'i32.add')
+  emit-byte-load(sink)
+  emit-inst(sink, 'i64.extend_i32_u')
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+task build-bytes-set-function
+  take function-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'buffer'
+    'index'
+    'value'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i64-type
+    make i64-type
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_bytes_set'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make void-type
+      bind exported, false
+
+  firm slot-buffer, slot-i32('buffer', 0)
+  firm slot-index, slot-i64('index', 1)
+  firm slot-value, slot-i64('value', 2)
+  firm slot-length, slot-i32('byte_length', 3)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push(slot-length)
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-buffer)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-length)
+
+  emit-index-bounds-check
+    bind sink, sink
+    bind slot-index, slot-index
+    bind slot-length, slot-length
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-buffer)
+  emit-i32-load-at(sink, 0)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-value)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-byte-store(sink)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+# ---- Runtime Helpers 10-12: Linear-memory arrays and slices ----
+
+task build-array-get-function
+  take function-index, like number
+  take element-type, like wasm-value-type
+  take helper-name, like text
+  like compiled-wasm-function
+
+  firm stride, element-byte-size(element-type)
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'array'
+    'index'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i64-type
+
+  firm signature
+    make-helper-signature
+      bind name, helper-name
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, element-type
+      bind exported, false
+
+  firm slot-array, slot-i32('array', 0)
+  firm slot-index, slot-i64('index', 1)
+  firm slot-length, slot-i32('length', 2)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push(slot-length)
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-array)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-length)
+
+  emit-index-bounds-check
+    bind sink, sink
+    bind slot-index, slot-index
+    bind slot-length, slot-length
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-array)
+  emit-i32-load-at(sink, 0)
+  emit-get(sink, slot-index)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-i32(sink, stride)
+  emit-inst(sink, 'i32.mul')
+  emit-inst(sink, 'i32.add')
+  emit-typed-load(sink, element-type)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+task build-array-slice-function
+  take function-index, like number
+  take alloc-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'array'
+    'start'
+    'end_position'
+    'element_size'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    make i64-type
+    make i64-type
+    make i32-type
+
+  firm signature
+    make-helper-signature
+      bind name, '__term_array_slice'
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make i32-type
+      bind exported, false
+
+  firm slot-array, slot-i32('array', 0)
+  firm slot-start, slot-i64('start', 1)
+  firm slot-end-pos, slot-i64('end_position', 2)
+  firm slot-elem-size, slot-i32('element_size', 3)
+  firm slot-length, slot-i32('length', 4)
+  firm slot-start32, slot-i32('start_index', 5)
+  firm slot-new-length, slot-i32('new_length', 6)
+  firm slot-header, slot-i32('header', 7)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-length
+    slot-start32
+    slot-new-length
+    slot-header
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-array)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-length)
+
+  emit-get(sink, slot-start)
+  emit-i64(sink, 0)
+  emit-inst(sink, 'i64.lt_s')
+  emit-get(sink, slot-end-pos)
+  emit-get(sink, slot-start)
+  emit-inst(sink, 'i64.lt_s')
+  emit-inst(sink, 'i32.or')
+  emit-get(sink, slot-end-pos)
+  emit-get(sink, slot-length)
+  emit-inst(sink, 'i64.extend_i32_u')
+  emit-inst(sink, 'i64.gt_s')
+  emit-inst(sink, 'i32.or')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-start)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-set(sink, slot-start32)
+
+  emit-get(sink, slot-end-pos)
+  emit-inst(sink, 'i32.wrap_i64')
+  emit-get(sink, slot-start32)
+  emit-inst(sink, 'i32.sub')
+  emit-set(sink, slot-new-length)
+
+  emit-i32(sink, 12)
+  emit-call-alloc(sink, alloc-index)
+  emit-set(sink, slot-header)
+
+  emit-get(sink, slot-header)
+  emit-get(sink, slot-array)
+  emit-i32-load-at(sink, 0)
+  emit-get(sink, slot-start32)
+  emit-get(sink, slot-elem-size)
+  emit-inst(sink, 'i32.mul')
+  emit-inst(sink, 'i32.add')
+  emit-i32-store-at(sink, 0)
+
+  emit-get(sink, slot-header)
+  emit-get(sink, slot-new-length)
+  emit-i32-store-at(sink, 4)
+
+  emit-get(sink, slot-header)
+  emit-get(sink, slot-new-length)
+  emit-i32-store-at(sink, 8)
+
+  emit-get(sink, slot-header)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink
+
+task build-array-push-function
+  take function-index, like number
+  take alloc-index, like number
+  take element-type, like wasm-value-type
+  take helper-name, like text
+  like compiled-wasm-function
+
+  firm stride, element-byte-size(element-type)
+
+  flex parameter-names, like list text
+    make list
+  parameter-names.push
+    'array'
+    'value'
+
+  flex parameter-types, like list wasm-value-type
+    make list
+  parameter-types.push
+    make i32-type
+    element-type
+
+  firm signature
+    make-helper-signature
+      bind name, helper-name
+      bind function-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind result-type, make void-type
+      bind exported, false
+
+  firm slot-array, slot-i32('array', 0)
+  firm slot-value
+    slot-typed
+      bind name, 'value'
+      bind index, 1
+      bind value-type, element-type
+  firm slot-data, slot-i32('data', 2)
+  firm slot-length, slot-i32('length', 3)
+  firm slot-capacity, slot-i32('capacity', 4)
+  firm slot-new-capacity, slot-i32('new_capacity', 5)
+  firm slot-new-data, slot-i32('new_data', 6)
+  firm slot-index, slot-i32('index', 7)
+
+  flex extra-locals, like list wasm-local-slot
+    make list
+  extra-locals.push
+    slot-data
+    slot-length
+    slot-capacity
+    slot-new-capacity
+    slot-new-data
+    slot-index
+
+  firm sink, make-code-sink()
+
+  emit-get(sink, slot-array)
+  emit-i32-load-at(sink, 0)
+  emit-set(sink, slot-data)
+  emit-get(sink, slot-array)
+  emit-i32-load-at(sink, 4)
+  emit-set(sink, slot-length)
+  emit-get(sink, slot-array)
+  emit-i32-load-at(sink, 8)
+  emit-set(sink, slot-capacity)
+
+  emit-get(sink, slot-length)
+  emit-get(sink, slot-capacity)
+  emit-inst(sink, 'i32.ge_u')
+  emit-if-block(sink, 64)
+  emit-get(sink, slot-capacity)
+  emit-inst(sink, 'i32.eqz')
+  emit-if-block(sink, 127)
+  emit-i32(sink, 4)
+  emit-inst(sink, 'else')
+  emit-get(sink, slot-capacity)
+  emit-i32(sink, 2)
+  emit-inst(sink, 'i32.mul')
+  emit-inst(sink, 'end')
+  emit-set(sink, slot-new-capacity)
+
+  emit-get(sink, slot-new-capacity)
+  emit-get(sink, slot-capacity)
+  emit-inst(sink, 'i32.le_u')
+  emit-get(sink, slot-new-capacity)
+  emit-i32(sink, divide(2147483632, stride))
+  emit-inst(sink, 'i32.gt_u')
+  emit-inst(sink, 'i32.or')
+  emit-if-block(sink, 64)
+  emit-inst(sink, 'unreachable')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-new-capacity)
+  emit-i32(sink, stride)
+  emit-inst(sink, 'i32.mul')
+  emit-call-alloc(sink, alloc-index)
+  emit-set(sink, slot-new-data)
+
+  emit-i32(sink, 0)
+  emit-set(sink, slot-index)
+  emit-block-loop(sink)
+  emit-get(sink, slot-index)
+  emit-get(sink, slot-length)
+  emit-inst(sink, 'i32.ge_u')
+  emit-br-if(sink, 1)
+  emit-get(sink, slot-new-data)
+  emit-get(sink, slot-index)
+  emit-i32(sink, stride)
+  emit-inst(sink, 'i32.mul')
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-data)
+  emit-get(sink, slot-index)
+  emit-i32(sink, stride)
+  emit-inst(sink, 'i32.mul')
+  emit-inst(sink, 'i32.add')
+  emit-typed-load(sink, element-type)
+  emit-typed-store(sink, element-type)
+  emit-get(sink, slot-index)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-set(sink, slot-index)
+  emit-br(sink, 0)
+  emit-inst(sink, 'end')
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-new-data)
+  emit-set(sink, slot-data)
+  emit-get(sink, slot-array)
+  emit-get(sink, slot-data)
+  emit-i32-store-at(sink, 0)
+  emit-get(sink, slot-array)
+  emit-get(sink, slot-new-capacity)
+  emit-i32-store-at(sink, 8)
+  emit-inst(sink, 'end')
+
+  emit-get(sink, slot-data)
+  emit-get(sink, slot-length)
+  emit-i32(sink, stride)
+  emit-inst(sink, 'i32.mul')
+  emit-inst(sink, 'i32.add')
+  emit-get(sink, slot-value)
+  emit-typed-store(sink, element-type)
+
+  emit-get(sink, slot-array)
+  emit-get(sink, slot-length)
+  emit-i32(sink, 1)
+  emit-inst(sink, 'i32.add')
+  emit-i32-store-at(sink, 4)
+
+  back
+    finish-helper-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind sink, sink

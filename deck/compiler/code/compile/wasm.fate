@@ -1,0 +1,3950 @@
+# Direct standalone WebAssembly backend: emits both WebAssembly
+# Text (WAT) and executable WebAssembly binary bytes
+# (`\0asm\x01\0\0\0`) directly from the monomorphized Term AST.
+#
+# Supported fragment:
+#
+# - Numeric scalars (`number` -> `i64`, `float` -> `f64`, `boolean` -> `i32`, `unit` -> void)
+# - Arithmetic, comparisons, boolean logic, unary negation/not
+# - Structured control flow (`if`/`else`, value conditionals, `while`, `break`, `continue`)
+# - Named function calls and direct recursion
+# - Flat records and tagged algebraic data types allocated via linear-memory bump allocator
+#   with `sift` (`match`) dispatch and field projection
+# - UTF-8 strings (`text`) in linear memory with deduplicated active Data Section interning,
+#   8-byte `(ptr, byte_len)` headers, `rune-count`, `byte-length`, equality, concatenation,
+#   and template interpolation
+# - Typed byte buffers (`bytes`) with bounds-checked `make-bytes`, `bytes-length`, `byte-at`,
+#   `byte-at-or`, and `set-byte`
+# - Linear-memory numeric arrays and zero-copy slices (`list number`, `list float`, `slice`)
+#   with 12-byte `(ptr, len, cap)` headers, literals, `.length`, bounds-checked `get`,
+#   zero-copy `slice`, and grow-on-demand `push`
+# - Automatic WASI Component Model `cabi_realloc` export whenever linear memory is used
+#
+# Constructs outside this fragment (closures, maps, exceptions,
+# native FFI, async/await, and IO calls) record structured
+# `fragment-gap` diagnostics.
+load @fate/base/bit
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find bytes
+  find from-hex
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/ir/monomorphize
+  find monomorphize
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load ./backend/registry
+  find experimental-banner
+
+load ./hvm
+  find fragment-gap
+
+load ./lace/desugar
+  find desugar-lace-program
+
+load ./node
+  find assign-op
+  find binary-op
+  find expression
+  find expression-span
+  find expression-type
+  find field-value
+  find form-field
+  find form-variant
+  find match-case
+  find statement
+  find statement-branch
+  find statement-span
+  find template-part
+  find type
+  find unary-op
+  find value-branch
+
+load ./wasm/memory-runtime
+  find align-up-8
+  find array-element-value-type
+  find build-alloc-function
+  find build-array-get-function
+  find build-array-push-function
+  find build-array-slice-function
+  find build-bytes-at-function
+  find build-bytes-at-or-function
+  find build-bytes-set-function
+  find build-cabi-realloc-function
+  find build-make-bytes-function
+  find build-str-concat-function
+  find build-str-eq-function
+  find build-str-rune-count-function
+  find build-string-data-segment
+  find compiled-wasm-function
+  find element-byte-size
+  find encode-data-section
+  find format-wat-data-segment
+  find is-array-semantic-kind
+  find is-bytes-semantic-kind
+  find is-float-value-type
+  find is-i32-value-type
+  find is-string-semantic-kind
+  find is-void-value-type
+  find new-octet-buffer
+  find octet-buffer
+  find octets-to-hex-text
+  find push-ieee754-f64
+  find push-section
+  find push-signed-leb128
+  find push-unsigned-leb128
+  find push-utf8-name
+  find value-type-name
+  find value-type-opcode
+  find wasm-data-segment
+  find wasm-function-signature
+  find wasm-identifier
+  find wasm-local-slot
+  find wasm-semantic-kind
+  find wasm-value-type
+  find write-octet
+
+form wasm-field-layout
+  link name, like text
+  link offset, like number
+  link value-type, like wasm-value-type
+  link semantic-kind, like wasm-semantic-kind
+
+form wasm-variant-layout
+  link name, like text
+  link form-name, like text
+  link tag, like number
+  link total-bytes, like number
+  link fields, like list wasm-field-layout
+
+form wasm-record-layout
+  link name, like text
+  link is-tagged, like boolean
+  link total-bytes, like number
+  link fields, like list wasm-field-layout
+  link variants, like list wasm-variant-layout
+
+form wasm-loop-target
+  link label, like text
+  link break-depth, like number
+  link continue-depth, like number
+
+form wasm-module-state, mark shared
+  link gaps, like list fragment-gap
+  link unsupported, like list text
+  link records, like hash text wasm-record-layout
+  link variants, like hash text wasm-variant-layout
+  link functions, like hash text wasm-function-signature
+  link function-order, like list wasm-function-signature
+  link data-segments, like list wasm-data-segment
+  link interned-strings, like hash text number
+  link next-data-offset, like number
+  link uses-memory, like boolean
+  link uses-alloc, like boolean
+  link uses-cabi-realloc, like boolean
+  link has-any-string, like boolean
+  link uses-any-equality, like boolean
+  link has-array-i64, like boolean
+  link has-array-f64, like boolean
+  link has-array-i32, like boolean
+  link uses-any-array-get, like boolean
+  link uses-any-array-push, like boolean
+  link uses-str-eq, like boolean
+  link uses-str-concat, like boolean
+  link uses-str-rune-count, like boolean
+  link uses-i64-to-str, like boolean
+  link uses-make-bytes, like boolean
+  link uses-bytes-at, like boolean
+  link uses-bytes-at-or, like boolean
+  link uses-bytes-set, like boolean
+  link uses-array-get-i64, like boolean
+  link uses-array-get-f64, like boolean
+  link uses-array-get-i32, like boolean
+  link uses-array-slice, like boolean
+  link uses-array-push-i64, like boolean
+  link uses-array-push-f64, like boolean
+  link uses-array-push-i32, like boolean
+  link alloc-function-index, like number
+  link cabi-realloc-index, like number
+  link str-eq-index, like number
+  link str-concat-index, like number
+  link str-rune-count-index, like number
+  link i64-to-str-index, like number
+  link make-bytes-index, like number
+  link bytes-at-index, like number
+  link bytes-at-or-index, like number
+  link bytes-set-index, like number
+  link array-get-i64-index, like number
+  link array-get-f64-index, like number
+  link array-get-i32-index, like number
+  link array-slice-index, like number
+  link array-push-i64-index, like number
+  link array-push-f64-index, like number
+  link array-push-i32-index, like number
+
+form wasm-function-context, mark shared
+  link module-state, like wasm-module-state
+  link current-name, like text
+  link result-type, like wasm-value-type
+  link locals, like hash text wasm-local-slot
+  link extra-locals, like list wasm-local-slot
+  link next-local-index, like number
+  link wat-lines, like list text
+  link bytecode, like octet-buffer
+  link block-depth, like number
+  link loops, like list wasm-loop-target
+  link scratch-counter, like number
+
+task record-wasm-gap, mark private
+  take state, like wasm-module-state
+  take construct, like text
+  take at, like span
+
+  firm entry
+    make fragment-gap
+      bind form, construct
+      bind span
+        make some, bind value, at
+
+  state.gaps.push(entry)
+
+  flex seen, false
+
+  walk state.unsupported
+    take existing
+
+    case is-equal(existing, construct)
+      save seen, true
+
+  case not(seen)
+    state.unsupported.push(construct)
+
+# ---- Type lowering and semantic classification ----
+
+task is-pointer-named-type, mark private
+  take name, like text
+  take state, like wasm-module-state
+  like boolean
+
+  sift name
+    case 'text'
+    case 'string'
+    case 'bytes'
+    case 'list'
+    case 'slice'
+      back true
+    miss
+      back
+        or
+          state.records.has(name)
+          state.variants.has(name)
+
+task classify-element-type, mark private
+  take element, like type
+  take state, like wasm-module-state
+  like wasm-semantic-kind
+
+  sift element
+    case float
+      back make array-f64-kind
+    case number
+      back make array-i64-kind
+    case boolean
+    case string
+    case bytes
+    case array
+      back make array-i32-kind
+    case named
+      case is-pointer-named-type(name, state)
+        back make array-i32-kind
+
+      back make array-i64-kind
+    miss
+      back make array-i64-kind
+
+task classify-concrete-semantic-type, mark private
+  take known, like type
+  take state, like wasm-module-state
+  like wasm-semantic-kind
+
+  sift known
+    case string
+      back make string-kind
+    case bytes
+      back make bytes-kind
+    case array
+      back classify-element-type(element, state)
+    case named
+      sift name
+        case 'text'
+        case 'string'
+          back make string-kind
+        case 'bytes'
+          back make bytes-kind
+        case 'list'
+        case 'slice'
+          case is-above(args.length, 0)
+            back classify-element-type(args.get(0), state)
+
+          back make array-i64-kind
+        miss
+          case
+            or
+              state.records.has(name)
+              state.variants.has(name)
+
+            back make record-kind
+
+          back make scalar-kind
+    miss
+      back make scalar-kind
+
+task classify-semantic-type, mark private
+  take given, like maybe type
+  take state, like wasm-module-state
+  like wasm-semantic-kind
+
+  sift given
+    case some
+      take known
+
+      back classify-concrete-semantic-type(known, state)
+    case none
+      back make scalar-kind
+
+task lower-concrete-type, mark private
+  take known, like type
+  take state, like wasm-module-state
+  like wasm-value-type
+
+  sift known
+    case number
+      back make i64-type
+    case float
+      back make f64-type
+    case boolean
+      back make i32-type
+    case unit
+      back make void-type
+    case string
+    case bytes
+    case array
+      back make i32-type
+    case named
+      case is-pointer-named-type(name, state)
+        back make i32-type
+
+      back make i64-type
+    miss
+      back make i64-type
+
+task lower-value-type, mark private
+  take given, like maybe type
+  take state, like wasm-module-state
+  like wasm-value-type
+
+  sift given
+    case some
+      take known
+
+      back lower-concrete-type(known, state)
+    case none
+      back make i64-type
+
+# ---- Static Data Section string interning ----
+
+task intern-string-literal, mark private
+  take state, like wasm-module-state
+  take raw-text, like text
+  like number
+
+  save state.uses-memory, true
+
+  case state.interned-strings.has(raw-text)
+    back state.interned-strings.get(raw-text)
+
+  firm header-offset, state.next-data-offset
+  firm segment, build-string-data-segment(header-offset, raw-text)
+
+  state.data-segments.push(segment)
+  state.interned-strings.set(raw-text, header-offset)
+  save state.next-data-offset, align-up-8(add(header-offset, segment.octets.length))
+
+  back header-offset
+
+# ---- Feature pre-scan for exact runtime helper indexing ----
+
+task mark-semantic-kind-usage, mark private
+  take state, like wasm-module-state
+  take kind, like wasm-semantic-kind
+
+  sift kind
+    case string-kind
+      save state.uses-memory, true
+      save state.has-any-string, true
+    case bytes-kind
+      save state.uses-memory, true
+    case array-i64-kind
+      save state.uses-memory, true
+      save state.has-array-i64, true
+    case array-f64-kind
+      save state.uses-memory, true
+      save state.has-array-f64, true
+    case array-i32-kind
+      save state.uses-memory, true
+      save state.has-array-i32, true
+    case record-kind
+      save state.uses-memory, true
+    case scalar-kind
+      flex idle, 0
+
+task mark-builtin-name-usage, mark private
+  take state, like wasm-module-state
+  take builtin-name, like text
+
+  sift builtin-name
+    case 'is-equal'
+    case 'is-same'
+    case 'is-unequal'
+    case 'is-different'
+      save state.uses-any-equality, true
+    case 'concat'
+      save state.uses-memory, true
+      save state.uses-alloc, true
+      save state.has-any-string, true
+      save state.uses-str-concat, true
+    case 'to-text'
+      save state.uses-memory, true
+      save state.uses-alloc, true
+      save state.has-any-string, true
+      save state.uses-i64-to-str, true
+    case 'from-text'
+      save state.uses-memory, true
+      save state.has-any-string, true
+    case 'rune-count'
+      save state.uses-memory, true
+      save state.has-any-string, true
+      save state.uses-str-rune-count, true
+    case 'byte-length'
+    case 'byte-count'
+    case 'bytes-length'
+    case 'list-length'
+    case 'length'
+      save state.uses-memory, true
+    case 'make-bytes'
+      save state.uses-memory, true
+      save state.uses-alloc, true
+      save state.uses-make-bytes, true
+    case 'byte-at'
+      save state.uses-memory, true
+      save state.uses-bytes-at, true
+    case 'byte-at-or'
+      save state.uses-memory, true
+      save state.uses-bytes-at-or, true
+    case 'set-byte'
+      save state.uses-memory, true
+      save state.uses-bytes-set, true
+    case 'get'
+      save state.uses-memory, true
+      save state.uses-any-array-get, true
+    case 'slice'
+      save state.uses-memory, true
+      save state.uses-alloc, true
+      save state.uses-array-slice, true
+    case 'push'
+      save state.uses-memory, true
+      save state.uses-alloc, true
+      save state.uses-any-array-push, true
+    miss
+      flex idle, 0
+
+task prescan-expression, mark private
+  take node, like expression
+  take state, like wasm-module-state
+
+  sift node
+    case string
+      save state.uses-memory, true
+      save state.has-any-string, true
+
+    case template
+      save state.uses-memory, true
+      save state.has-any-string, true
+
+      case is-above(parts.length, 1)
+        save state.uses-alloc, true
+        save state.uses-str-concat, true
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            prescan-expression(value, state)
+          case chunk
+            flex idle, 0
+
+    case array
+      save state.uses-memory, true
+      save state.uses-alloc, true
+
+      firm array-kind, classify-semantic-type(type, state)
+
+      fork
+        case is-array-semantic-kind(array-kind)
+          mark-semantic-kind-usage(state, array-kind)
+        case is-above(items.length, 0)
+          sift items.get(0)
+            case float
+              save state.has-array-f64, true
+            case boolean
+            case string
+            case template
+            case record
+            case array
+              save state.has-array-i32, true
+            miss
+              save state.has-array-i64, true
+        miss
+          save state.has-array-i64, true
+
+      walk items
+        take item
+
+        prescan-expression(item, state)
+
+    case binary
+      sift op
+        case equal
+        case unequal
+          save state.uses-any-equality, true
+        miss
+          flex idle, 0
+
+      prescan-expression(left, state)
+      prescan-expression(right, state)
+
+    case unary
+      prescan-expression(operand, state)
+
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+
+          mark-builtin-name-usage(state, callee-name)
+        case member
+          take target, name method-target
+          take name, name method-name
+
+          prescan-expression(method-target, state)
+          mark-builtin-name-usage(state, method-name)
+        miss
+          prescan-expression(callee, state)
+
+      walk args
+        take argument
+
+        prescan-expression(argument, state)
+
+    case conditional
+      walk branches
+        take branch
+
+        prescan-expression(branch.cond, state)
+        prescan-expression(branch.value, state)
+
+      sift otherwise
+        case some
+          take fallback
+
+          prescan-expression(fallback, state)
+        case none
+          flex idle, 0
+
+    case record
+      save state.uses-memory, true
+      save state.uses-alloc, true
+
+      walk fields
+        take field
+
+        prescan-expression(field.value, state)
+
+      walk positional
+        take item
+
+        prescan-expression(item, state)
+
+    case member
+      save state.uses-memory, true
+      prescan-expression(target, state)
+
+      sift index
+        case some
+          take index-expression
+
+          prescan-expression(index-expression, state)
+        case none
+          flex idle, 0
+
+    miss
+      flex idle, 0
+
+task prescan-statement-list, mark private
+  take statements, like list statement
+  take state, like wasm-module-state
+
+  walk statements
+    take current
+
+    prescan-statement(current, state)
+
+task prescan-statement, mark private
+  take current, like statement
+  take state, like wasm-module-state
+
+  sift current
+    case let
+      mark-semantic-kind-usage(state, classify-semantic-type(type, state))
+      prescan-expression(init, state)
+
+    case assign
+      prescan-expression(target, state)
+      prescan-expression(value, state)
+
+    case expression
+      prescan-expression(expr, state)
+
+    case if
+      walk branches
+        take branch
+
+        prescan-expression(branch.cond, state)
+        prescan-statement-list(branch.body, state)
+
+      sift otherwise
+        case some
+          take fallback-body
+
+          prescan-statement-list(fallback-body, state)
+        case none
+          flex idle, 0
+
+    case while
+      prescan-expression(cond, state)
+      prescan-statement-list(body, state)
+
+    case match
+      save state.uses-memory, true
+      prescan-expression(subject, state)
+
+      walk cases
+        take arm
+
+        prescan-statement-list(arm.body, state)
+
+      sift otherwise
+        case some
+          take fallback-body
+
+          prescan-statement-list(fallback-body, state)
+        case none
+          flex idle, 0
+
+    case return
+      sift value
+        case some
+          take returned
+
+          prescan-expression(returned, state)
+        case none
+          flex idle, 0
+
+    miss
+      flex idle, 0
+
+task prescan-program-memory-features, mark private
+  take program, like list statement
+  take state, like wasm-module-state
+
+  walk state.function-order
+    take signature
+
+    walk signature.parameter-kinds
+      take parameter-kind
+
+      mark-semantic-kind-usage(state, parameter-kind)
+
+    mark-semantic-kind-usage(state, signature.result-kind)
+
+  walk program
+    take current
+
+    sift current
+      case function
+        case not(async)
+          prescan-statement-list(body, state)
+      miss
+        flex idle, 0
+
+  case and(state.has-any-string, state.uses-any-equality)
+    save state.uses-str-eq, true
+
+  firm no-typed-array
+    and
+      not(state.has-array-i64)
+      not(state.has-array-f64)
+      not(state.has-array-i32)
+
+  case state.uses-any-array-get
+    case or(state.has-array-i64, no-typed-array)
+      save state.uses-array-get-i64, true
+    case state.has-array-f64
+      save state.uses-array-get-f64, true
+    case state.has-array-i32
+      save state.uses-array-get-i32, true
+
+  case state.uses-any-array-push
+    case or(state.has-array-i64, no-typed-array)
+      save state.uses-array-push-i64, true
+    case state.has-array-f64
+      save state.uses-array-push-f64, true
+    case state.has-array-i32
+      save state.uses-array-push-i32, true
+
+  # Automatically export `cabi_realloc` (backed by `$__alloc`)
+  # whenever the module touches linear memory.
+  case state.uses-memory
+    save state.uses-alloc, true
+    save state.uses-cabi-realloc, true
+
+  flex next-index, state.function-order.length
+
+  case state.uses-alloc
+    save state.alloc-function-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-cabi-realloc
+    save state.cabi-realloc-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-str-eq
+    save state.str-eq-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-str-concat
+    save state.str-concat-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-str-rune-count
+    save state.str-rune-count-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-i64-to-str
+    save state.i64-to-str-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-make-bytes
+    save state.make-bytes-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-bytes-at
+    save state.bytes-at-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-bytes-at-or
+    save state.bytes-at-or-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-bytes-set
+    save state.bytes-set-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-array-get-i64
+    save state.array-get-i64-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-array-get-f64
+    save state.array-get-f64-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-array-get-i32
+    save state.array-get-i32-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-array-slice
+    save state.array-slice-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-array-push-i64
+    save state.array-push-i64-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-array-push-f64
+    save state.array-push-f64-index, next-index
+    save next-index, add(next-index, 1)
+
+  case state.uses-array-push-i32
+    save state.array-push-i32-index, next-index
+    save next-index, add(next-index, 1)
+
+# ---- Local allocation and record layouts ----
+
+task allocate-local, mark private
+  take context, like wasm-function-context
+  take name, like text
+  take value-type, like wasm-value-type
+  take semantic-kind, like wasm-semantic-kind
+  like wasm-local-slot
+
+  flex safe-type, value-type
+
+  case is-void-value-type(safe-type)
+    save safe-type, make i32-type
+
+  case context.locals.has(name)
+    back context.locals.get(name)
+
+  firm slot
+    make wasm-local-slot
+      bind name, name
+      bind index, context.next-local-index
+      bind value-type, safe-type
+      bind semantic-kind, semantic-kind
+
+  save context.next-local-index, add(context.next-local-index, 1)
+  context.locals.set(name, slot)
+  context.extra-locals.push(slot)
+
+  back slot
+
+task allocate-scratch-local, mark private
+  take context, like wasm-function-context
+  take prefix, like text
+  take value-type, like wasm-value-type
+  like wasm-local-slot
+
+  save context.scratch-counter, add(context.scratch-counter, 1)
+  firm scratch-name, '__{prefix}_{context.scratch-counter}'
+
+  back
+    allocate-local
+      bind context, context
+      bind name, scratch-name
+      bind value-type, value-type
+      bind semantic-kind, make scalar-kind
+
+task register-record-layouts, mark private
+  take program, like list statement
+  take state, like wasm-module-state
+
+  walk program
+    take current
+
+    sift current
+      case record-type
+        firm placeholder
+          make wasm-record-layout
+            bind name, name
+            bind is-tagged, is-above(variants.length, 0)
+            bind total-bytes, 8
+            bind fields, make list
+            bind variants, make list
+
+        state.records.set(name, placeholder)
+      miss
+        flex idle, 0
+
+  walk program
+    take current
+
+    sift current
+      case record-type
+        fork
+          case is-equal(variants.length, 0)
+            flex layout-fields, like list wasm-field-layout
+              make list
+            flex offset, 0
+
+            walk fields
+              take field
+
+              layout-fields.push
+                make wasm-field-layout
+                  bind name, field.name
+                  bind offset, offset
+                  bind value-type, lower-concrete-type(field.type, state)
+                  bind semantic-kind, classify-concrete-semantic-type(field.type, state)
+
+              save offset, add(offset, 8)
+
+            flex size, offset
+
+            case is-equal(size, 0)
+              save size, 8
+
+            firm layout
+              make wasm-record-layout
+                bind name, name
+                bind is-tagged, false
+                bind total-bytes, size
+                bind fields, layout-fields
+                bind variants, make list
+
+            state.records.set(name, layout)
+          miss
+            flex maximum-fields, 0
+
+            walk variants
+              take variant
+
+              case is-above(variant.fields.length, maximum-fields)
+                save maximum-fields, variant.fields.length
+
+            firm total-bytes, multiply(add(maximum-fields, 1), 8)
+            flex variant-layouts, like list wasm-variant-layout
+              make list
+            flex tag-index, 0
+
+            walk variants
+              take variant
+
+              flex variant-fields, like list wasm-field-layout
+                make list
+              flex field-offset, 8
+
+              walk variant.fields
+                take field
+
+                variant-fields.push
+                  make wasm-field-layout
+                    bind name, field.name
+                    bind offset, field-offset
+                    bind value-type, lower-concrete-type(field.type, state)
+                    bind semantic-kind, classify-concrete-semantic-type(field.type, state)
+
+                save field-offset, add(field-offset, 8)
+
+              firm variant-layout
+                make wasm-variant-layout
+                  bind name, variant.name
+                  bind form-name, name
+                  bind tag, tag-index
+                  bind total-bytes, total-bytes
+                  bind fields, variant-fields
+
+              variant-layouts.push(variant-layout)
+              state.variants.set(variant.name, variant-layout)
+              save tag-index, add(tag-index, 1)
+
+            firm layout
+              make wasm-record-layout
+                bind name, name
+                bind is-tagged, true
+                bind total-bytes, total-bytes
+                bind fields, make list
+                bind variants, variant-layouts
+
+            state.records.set(name, layout)
+      miss
+        flex idle, 0
+
+task register-function-signatures, mark private
+  take program, like list statement
+  take state, like wasm-module-state
+
+  flex function-index, 0
+
+  walk program
+    take current
+
+    sift current
+      case function
+        fork
+          case async
+            record-wasm-gap
+              bind state, state
+              bind construct, 'async function'
+              bind at, span
+          miss
+            flex parameter-names, like list text
+              make list
+            flex parameter-types, like list wasm-value-type
+              make list
+            flex parameter-kinds, like list wasm-semantic-kind
+              make list
+
+            walk params
+              take parameter
+
+              parameter-names.push(parameter.name)
+              parameter-types.push(lower-value-type(parameter.type, state))
+              parameter-kinds.push(classify-semantic-type(parameter.type, state))
+
+            firm result-type, lower-value-type(result, state)
+            firm result-kind, classify-semantic-type(result, state)
+            firm signature
+              make wasm-function-signature
+                bind name, name
+                bind index, function-index
+                bind type-index, function-index
+                bind parameter-names, parameter-names
+                bind parameter-types, parameter-types
+                bind parameter-kinds, parameter-kinds
+                bind result-type, result-type
+                bind result-kind, result-kind
+                bind exported, not(private)
+
+            state.functions.set(name, signature)
+            state.function-order.push(signature)
+            save function-index, add(function-index, 1)
+      miss
+        flex idle, 0
+
+# ---- Semantic kind and value type inference ----
+
+task infer-expression-semantic-kind, mark private
+  take node, like expression
+  take context, like wasm-function-context
+  like wasm-semantic-kind
+
+  sift node
+    case string
+    case template
+      back make string-kind
+
+    case variable
+      case context.locals.has(name)
+        back context.locals.get(name).semantic-kind
+
+      back classify-semantic-type(type, context.module-state)
+
+    case array
+      firm typed-kind, classify-semantic-type(type, context.module-state)
+
+      case is-array-semantic-kind(typed-kind)
+        back typed-kind
+
+      case is-above(items.length, 0)
+        firm first-type, infer-expression-value-type(items.get(0), context)
+
+        case is-float-value-type(first-type)
+          back make array-f64-kind
+        case is-i32-value-type(first-type)
+          back make array-i32-kind
+
+      back make array-i64-kind
+
+    case record
+      back make record-kind
+
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case context.module-state.functions.has(callee-name)
+            back context.module-state.functions.get(callee-name).result-kind
+
+          sift callee-name
+            case 'concat'
+            case 'to-text'
+              back make string-kind
+            case 'make-bytes'
+            case 'from-text'
+              back make bytes-kind
+            case 'slice'
+              case is-above(args.length, 0)
+                back infer-expression-semantic-kind(args.get(0), context)
+
+              back make array-i64-kind
+            miss
+              back classify-semantic-type(type, context.module-state)
+
+        case member
+          take target, name method-target
+          take name, name method-name
+
+          sift method-name
+            case 'concat'
+              back make string-kind
+            case 'slice'
+              back infer-expression-semantic-kind(method-target, context)
+            miss
+              back classify-semantic-type(type, context.module-state)
+
+        miss
+          back classify-semantic-type(type, context.module-state)
+
+    case conditional
+      case is-above(branches.length, 0)
+        back infer-expression-semantic-kind(branches.get(0).value, context)
+
+      back classify-semantic-type(type, context.module-state)
+
+    miss
+      back classify-semantic-type(expression-type(node), context.module-state)
+
+task infer-builtin-result-type, mark private
+  take builtin-name, like text
+  take target-kind, like wasm-semantic-kind
+  like maybe wasm-value-type
+
+  sift builtin-name
+    case 'is-equal'
+    case 'is-same'
+    case 'is-unequal'
+    case 'is-different'
+    case 'concat'
+    case 'to-text'
+    case 'from-text'
+    case 'make-bytes'
+    case 'slice'
+      back make some, bind value, make i32-type
+    case 'rune-count'
+    case 'byte-length'
+    case 'byte-count'
+    case 'bytes-length'
+    case 'list-length'
+    case 'length'
+    case 'byte-at'
+    case 'byte-at-or'
+    case 'bitwise-and'
+    case 'bitwise-or'
+    case 'bitwise-exclusive-or'
+    case 'shift-left'
+    case 'shift-right'
+    case 'unsigned-shift-right'
+    case 'float32-bits'
+    case 'float64-bits'
+      back make some, bind value, make i64-type
+    case 'set-byte'
+    case 'push'
+      back make some, bind value, make void-type
+    case 'get'
+      back make some, bind value, array-element-value-type(target-kind)
+    miss
+      back make none
+
+task infer-expression-value-type, mark private
+  take node, like expression
+  take context, like wasm-function-context
+  like wasm-value-type
+
+  sift node
+    case integer
+      back make i64-type
+    case float
+      back make f64-type
+    case boolean
+    case null
+    case string
+    case template
+    case array
+    case record
+      back make i32-type
+    case unit
+      back make void-type
+
+    case variable
+      case context.locals.has(name)
+        back context.locals.get(name).value-type
+
+      back lower-value-type(type, context.module-state)
+
+    case binary
+      sift op
+        case equal
+        case unequal
+        case below
+        case at-most
+        case above
+        case at-least
+        case both
+        case either
+          back make i32-type
+        miss
+          back infer-expression-value-type(left, context)
+
+    case unary
+      sift op
+        case not
+          back make i32-type
+        case negate
+          back infer-expression-value-type(operand, context)
+
+    case call
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case context.module-state.functions.has(callee-name)
+            back context.module-state.functions.get(callee-name).result-type
+
+          flex first-kind, make scalar-kind
+
+          case is-above(args.length, 0)
+            save first-kind, infer-expression-semantic-kind(args.get(0), context)
+
+          sift infer-builtin-result-type(callee-name, first-kind)
+            case some
+              take known-result
+
+              back known-result
+            case none
+              flex idle, 0
+
+        case member
+          take target, name method-target
+          take name, name method-name
+
+          firm target-kind, infer-expression-semantic-kind(method-target, context)
+
+          sift infer-builtin-result-type(method-name, target-kind)
+            case some
+              take known-result
+
+              back known-result
+            case none
+              flex idle, 0
+
+        miss
+          flex idle, 0
+
+      back lower-value-type(type, context.module-state)
+
+    case member
+      case is-equal(name, 'length')
+        firm target-kind, infer-expression-semantic-kind(target, context)
+        firm has-header-length
+          or
+            is-string-semantic-kind(target-kind)
+            is-bytes-semantic-kind(target-kind)
+            is-array-semantic-kind(target-kind)
+
+        case has-header-length
+          back make i64-type
+
+      firm member-type, expression-type(node)
+
+      sift member-type
+        case some
+          back lower-value-type(member-type, context.module-state)
+        case none
+          walk context.module-state.records.keys()
+            take record-name
+
+            firm layout, context.module-state.records.get(record-name)
+
+            walk layout.fields
+              take field
+
+              case is-equal(field.name, name)
+                back field.value-type
+
+          back make i64-type
+
+    case conditional
+      case is-above(branches.length, 0)
+        back infer-expression-value-type(branches.get(0).value, context)
+
+      back lower-value-type(type, context.module-state)
+
+    miss
+      back make i64-type
+
+# ---- Instruction emission helpers ----
+
+task emit-load, mark private
+  take context, like wasm-function-context
+  take value-type, like wasm-value-type
+  take offset, like number
+
+  sift value-type
+    case f64-type
+      context.wat-lines.push('    (f64.load offset={offset})')
+      context.bytecode.octets.push(43)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+    case i32-type
+      context.wat-lines.push('    (i32.load offset={offset})')
+      context.bytecode.octets.push(40)
+      push-unsigned-leb128(context.bytecode, 2)
+      push-unsigned-leb128(context.bytecode, offset)
+    miss
+      context.wat-lines.push('    (i64.load offset={offset})')
+      context.bytecode.octets.push(41)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+
+task emit-store, mark private
+  take context, like wasm-function-context
+  take value-type, like wasm-value-type
+  take offset, like number
+
+  sift value-type
+    case f64-type
+      context.wat-lines.push('    (f64.store offset={offset})')
+      context.bytecode.octets.push(57)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+    case i32-type
+      context.wat-lines.push('    (i32.store offset={offset})')
+      context.bytecode.octets.push(54)
+      push-unsigned-leb128(context.bytecode, 2)
+      push-unsigned-leb128(context.bytecode, offset)
+    miss
+      context.wat-lines.push('    (i64.store offset={offset})')
+      context.bytecode.octets.push(55)
+      push-unsigned-leb128(context.bytecode, 3)
+      push-unsigned-leb128(context.bytecode, offset)
+
+task emit-local-get, mark private
+  take context, like wasm-function-context
+  take slot, like wasm-local-slot
+
+  context.wat-lines.push('    local.get ${wasm-identifier(slot.name)}')
+  context.bytecode.octets.push(32)
+  push-unsigned-leb128(context.bytecode, slot.index)
+
+task emit-local-set, mark private
+  take context, like wasm-function-context
+  take slot, like wasm-local-slot
+
+  context.wat-lines.push('    local.set ${wasm-identifier(slot.name)}')
+  context.bytecode.octets.push(33)
+  push-unsigned-leb128(context.bytecode, slot.index)
+
+task emit-i32-const, mark private
+  take context, like wasm-function-context
+  take value, like number
+
+  context.wat-lines.push('    i32.const {value}')
+  context.bytecode.octets.push(65)
+  push-signed-leb128(context.bytecode, value)
+
+task emit-i64-const, mark private
+  take context, like wasm-function-context
+  take value, like number
+
+  context.wat-lines.push('    i64.const {value}')
+  context.bytecode.octets.push(66)
+  push-signed-leb128(context.bytecode, value)
+
+task emit-f64-const, mark private
+  take context, like wasm-function-context
+  take value, like float
+
+  context.wat-lines.push('    f64.const {value}')
+  context.bytecode.octets.push(68)
+  push-ieee754-f64(context.bytecode, value)
+
+task emit-direct-call, mark private
+  take context, like wasm-function-context
+  take helper-name, like text
+  take function-index, like number
+
+  context.wat-lines.push('    call ${helper-name}')
+  context.bytecode.octets.push(16)
+  push-unsigned-leb128(context.bytecode, function-index)
+
+task emit-default-value, mark private
+  take context, like wasm-function-context
+  take value-type, like wasm-value-type
+
+  sift value-type
+    case f64-type
+      emit-f64-const(context, 0.0)
+    case i32-type
+      emit-i32-const(context, 0)
+    case i64-type
+      emit-i64-const(context, 0)
+    case void-type
+      flex idle, 0
+
+task emit-binary-opcode, mark private
+  take context, like wasm-function-context
+  take operator, like binary-op
+  take operand-type, like wasm-value-type
+
+  case is-float-value-type(operand-type)
+    sift operator
+      case plus
+        context.wat-lines.push('    f64.add')
+        context.bytecode.octets.push(160)
+      case minus
+        context.wat-lines.push('    f64.sub')
+        context.bytecode.octets.push(161)
+      case times
+        context.wat-lines.push('    f64.mul')
+        context.bytecode.octets.push(162)
+      case divide
+        context.wat-lines.push('    f64.div')
+        context.bytecode.octets.push(163)
+      case equal
+        context.wat-lines.push('    f64.eq')
+        context.bytecode.octets.push(97)
+      case unequal
+        context.wat-lines.push('    f64.ne')
+        context.bytecode.octets.push(98)
+      case below
+        context.wat-lines.push('    f64.lt')
+        context.bytecode.octets.push(99)
+      case above
+        context.wat-lines.push('    f64.gt')
+        context.bytecode.octets.push(100)
+      case at-most
+        context.wat-lines.push('    f64.le')
+        context.bytecode.octets.push(101)
+      case at-least
+        context.wat-lines.push('    f64.ge')
+        context.bytecode.octets.push(102)
+      miss
+        context.wat-lines.push('    f64.add')
+        context.bytecode.octets.push(160)
+
+    back
+
+  case is-i32-value-type(operand-type)
+    sift operator
+      case both
+        context.wat-lines.push('    i32.and')
+        context.bytecode.octets.push(113)
+      case either
+        context.wat-lines.push('    i32.or')
+        context.bytecode.octets.push(114)
+      case equal
+        context.wat-lines.push('    i32.eq')
+        context.bytecode.octets.push(70)
+      case unequal
+        context.wat-lines.push('    i32.ne')
+        context.bytecode.octets.push(71)
+      case below
+        context.wat-lines.push('    i32.lt_s')
+        context.bytecode.octets.push(72)
+      case above
+        context.wat-lines.push('    i32.gt_s')
+        context.bytecode.octets.push(74)
+      case at-most
+        context.wat-lines.push('    i32.le_s')
+        context.bytecode.octets.push(76)
+      case at-least
+        context.wat-lines.push('    i32.ge_s')
+        context.bytecode.octets.push(78)
+      case plus
+        context.wat-lines.push('    i32.add')
+        context.bytecode.octets.push(106)
+      case minus
+        context.wat-lines.push('    i32.sub')
+        context.bytecode.octets.push(107)
+      miss
+        context.wat-lines.push('    i32.and')
+        context.bytecode.octets.push(113)
+
+    back
+
+  sift operator
+    case plus
+      context.wat-lines.push('    i64.add')
+      context.bytecode.octets.push(124)
+    case minus
+      context.wat-lines.push('    i64.sub')
+      context.bytecode.octets.push(125)
+    case times
+      context.wat-lines.push('    i64.mul')
+      context.bytecode.octets.push(126)
+    case divide
+      context.wat-lines.push('    i64.div_s')
+      context.bytecode.octets.push(127)
+    case remainder
+      context.wat-lines.push('    i64.rem_s')
+      context.bytecode.octets.push(129)
+    case equal
+      context.wat-lines.push('    i64.eq')
+      context.bytecode.octets.push(81)
+    case unequal
+      context.wat-lines.push('    i64.ne')
+      context.bytecode.octets.push(82)
+    case below
+      context.wat-lines.push('    i64.lt_s')
+      context.bytecode.octets.push(83)
+    case above
+      context.wat-lines.push('    i64.gt_s')
+      context.bytecode.octets.push(85)
+    case at-most
+      context.wat-lines.push('    i64.le_s')
+      context.bytecode.octets.push(87)
+    case at-least
+      context.wat-lines.push('    i64.ge_s')
+      context.bytecode.octets.push(89)
+    case both
+      context.wat-lines.push('    i64.and')
+      context.bytecode.octets.push(131)
+    case either
+      context.wat-lines.push('    i64.or')
+      context.bytecode.octets.push(132)
+
+task lookup-field-expression, mark private
+  take fields, like list field-value
+  take positional, like list expression
+  take field-name, like text
+  take position, like number
+  like maybe expression
+
+  walk fields
+    take field
+
+    case is-equal(field.name, field-name)
+      back make some, bind value, field.value
+
+  case is-below(position, positional.length)
+    back make some, bind value, positional.get(position)
+
+  back make none
+
+task emit-bump-allocate, mark private
+  take context, like wasm-function-context
+  take byte-count, like number
+  like wasm-local-slot
+
+  save context.module-state.uses-memory, true
+  save context.module-state.uses-alloc, true
+
+  firm pointer-slot
+    allocate-scratch-local
+      bind context, context
+      bind prefix, 'alloc_ptr'
+      bind value-type, make i32-type
+
+  emit-i32-const(context, byte-count)
+  emit-direct-call
+    bind context, context
+    bind helper-name, '__alloc'
+    bind function-index, context.module-state.alloc-function-index
+  emit-local-set(context, pointer-slot)
+
+  back pointer-slot
+
+task find-field-layout, mark private
+  take node, like expression
+  take field-name, like text
+  take context, like wasm-function-context
+  like maybe wasm-field-layout
+
+  sift expression-type(node)
+    case some
+      take target-type
+
+      sift target-type
+        case named
+          case context.module-state.records.has(name)
+            firm layout, context.module-state.records.get(name)
+
+            walk layout.fields
+              take field
+
+              case is-equal(field.name, field-name)
+                back make some, bind value, field
+        miss
+          flex idle, 0
+    case none
+      flex idle, 0
+
+  walk context.module-state.records.keys()
+    take record-name
+
+    firm layout, context.module-state.records.get(record-name)
+
+    walk layout.fields
+      take field
+
+      case is-equal(field.name, field-name)
+        back make some, bind value, field
+
+  back make none
+
+# ---- Linear-memory builtin call emission ----
+
+task emit-header-length, mark private
+  take context, like wasm-function-context
+  take target, like expression
+
+  emit-expression(context, target)
+  emit-load
+    bind context, context
+    bind value-type, make i32-type
+    bind offset, 4
+  context.wat-lines.push('    i64.extend_i32_u')
+  context.bytecode.octets.push(173)
+
+task try-emit-builtin-call, mark private
+  take context, like wasm-function-context
+  take builtin-name, like text
+  take arguments, like list expression
+  take call-span, like span
+  like boolean
+
+  firm state, context.module-state
+
+  sift builtin-name
+    case 'is-equal'
+    case 'is-same'
+      case is-equal(arguments.length, 2)
+        firm left-arg, arguments.get(0)
+        firm right-arg, arguments.get(1)
+        firm left-kind, infer-expression-semantic-kind(left-arg, context)
+
+        emit-expression(context, left-arg)
+        emit-expression(context, right-arg)
+
+        fork
+          case is-string-semantic-kind(left-kind)
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_str_eq'
+              bind function-index, state.str-eq-index
+          miss
+            emit-binary-opcode
+              bind context, context
+              bind operator, make equal
+              bind operand-type, infer-expression-value-type(left-arg, context)
+
+        back true
+
+    case 'is-unequal'
+    case 'is-different'
+      case is-equal(arguments.length, 2)
+        firm left-arg, arguments.get(0)
+        firm right-arg, arguments.get(1)
+        firm left-kind, infer-expression-semantic-kind(left-arg, context)
+
+        emit-expression(context, left-arg)
+        emit-expression(context, right-arg)
+
+        fork
+          case is-string-semantic-kind(left-kind)
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_str_eq'
+              bind function-index, state.str-eq-index
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'i32.eqz'
+              bind opcode, 69
+          miss
+            emit-binary-opcode
+              bind context, context
+              bind operator, make unequal
+              bind operand-type, infer-expression-value-type(left-arg, context)
+
+        back true
+
+    case 'concat'
+      case is-minimum(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+
+        flex index, 1
+
+        walk case, is-below(index, arguments.length)
+          emit-expression(context, arguments.get(index))
+          emit-direct-call
+            bind context, context
+            bind helper-name, '__term_str_concat'
+            bind function-index, state.str-concat-index
+          save index, add(index, 1)
+
+        back true
+
+    case 'rune-count'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        emit-direct-call
+          bind context, context
+          bind helper-name, '__term_str_rune_count'
+          bind function-index, state.str-rune-count-index
+        back true
+
+    case 'byte-length'
+    case 'byte-count'
+    case 'bytes-length'
+    case 'list-length'
+    case 'length'
+      case is-equal(arguments.length, 1)
+        emit-header-length(context, arguments.get(0))
+        back true
+
+    case 'make-bytes'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        emit-direct-call
+          bind context, context
+          bind helper-name, '__term_make_bytes'
+          bind function-index, state.make-bytes-index
+        back true
+
+    case 'byte-at'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-direct-call
+          bind context, context
+          bind helper-name, '__term_bytes_at'
+          bind function-index, state.bytes-at-index
+        back true
+
+    case 'byte-at-or'
+      case is-equal(arguments.length, 3)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-expression(context, arguments.get(2))
+        emit-direct-call
+          bind context, context
+          bind helper-name, '__term_bytes_at_or'
+          bind function-index, state.bytes-at-or-index
+        back true
+
+    case 'set-byte'
+      case is-equal(arguments.length, 3)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-expression(context, arguments.get(2))
+        emit-direct-call
+          bind context, context
+          bind helper-name, '__term_bytes_set'
+          bind function-index, state.bytes-set-index
+        back true
+
+    case 'get'
+      case is-equal(arguments.length, 2)
+        firm array-kind, infer-expression-semantic-kind(arguments.get(0), context)
+
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+
+        sift array-kind
+          case array-f64-kind
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_array_get_f64'
+              bind function-index, state.array-get-f64-index
+          case array-i32-kind
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_array_get_i32'
+              bind function-index, state.array-get-i32-index
+          miss
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_array_get_i64'
+              bind function-index, state.array-get-i64-index
+
+        back true
+
+    case 'slice'
+      case is-equal(arguments.length, 3)
+        firm array-kind, infer-expression-semantic-kind(arguments.get(0), context)
+        firm stride, element-byte-size(array-element-value-type(array-kind))
+
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-expression(context, arguments.get(2))
+        emit-i32-const(context, stride)
+        emit-direct-call
+          bind context, context
+          bind helper-name, '__term_array_slice'
+          bind function-index, state.array-slice-index
+        back true
+
+    case 'push'
+      case is-minimum(arguments.length, 2)
+        firm array-kind, infer-expression-semantic-kind(arguments.get(0), context)
+        firm array-slot
+          allocate-scratch-local
+            bind context, context
+            bind prefix, 'push_array'
+            bind value-type, make i32-type
+
+        emit-expression(context, arguments.get(0))
+        emit-local-set(context, array-slot)
+
+        flex index, 1
+
+        walk case, is-below(index, arguments.length)
+          emit-local-get(context, array-slot)
+          emit-expression(context, arguments.get(index))
+
+          sift array-kind
+            case array-f64-kind
+              emit-direct-call
+                bind context, context
+                bind helper-name, '__term_array_push_f64'
+                bind function-index, state.array-push-f64-index
+            case array-i32-kind
+              emit-direct-call
+                bind context, context
+                bind helper-name, '__term_array_push_i32'
+                bind function-index, state.array-push-i32-index
+            miss
+              emit-direct-call
+                bind context, context
+                bind helper-name, '__term_array_push_i64'
+                bind function-index, state.array-push-i64-index
+
+          save index, add(index, 1)
+
+        back true
+
+    case 'to-text'
+      case is-equal(arguments.length, 1)
+        firm target-argument, arguments.get(0)
+        firm target-kind, infer-expression-semantic-kind(target-argument, context)
+        firm target-type, infer-expression-value-type(target-argument, context)
+
+        fork
+          case is-string-semantic-kind(target-kind)
+            emit-expression(context, target-argument)
+          case is-i32-value-type(target-type)
+            firm true-offset, intern-string-literal(state, 'true')
+            firm false-offset, intern-string-literal(state, 'false')
+            emit-expression(context, target-argument)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'if (result i32)'
+              bind opcode, 4
+            write-octet(context.bytecode, 127)
+            emit-i32-const(context, true-offset)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'else'
+              bind opcode, 5
+            emit-i32-const(context, false-offset)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'end'
+              bind opcode, 11
+          case is-float-value-type(target-type)
+            emit-expression(context, target-argument)
+            emit-wasm-op
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode
+              bind instruction, 'i64.trunc_f64_s'
+              bind opcode, 176
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_i64_to_str'
+              bind function-index, state.i64-to-str-index
+          miss
+            emit-expression(context, target-argument)
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_i64_to_str'
+              bind function-index, state.i64-to-str-index
+
+        back true
+
+    case 'from-text'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        back true
+
+    case 'bitwise-and'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.and'
+          bind opcode, 131
+        back true
+
+    case 'bitwise-or'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.or'
+          bind opcode, 132
+        back true
+
+    case 'bitwise-exclusive-or'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.xor'
+          bind opcode, 133
+        back true
+
+    case 'shift-left'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.shl'
+          bind opcode, 134
+        back true
+
+    case 'shift-right'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.shr_s'
+          bind opcode, 135
+        back true
+
+    case 'unsigned-shift-right'
+      case is-equal(arguments.length, 2)
+        emit-expression(context, arguments.get(0))
+        emit-expression(context, arguments.get(1))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.shr_u'
+          bind opcode, 136
+        back true
+
+    case 'float32-bits'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'f32.demote_f64'
+          bind opcode, 182
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i32.reinterpret_f32'
+          bind opcode, 188
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.extend_i32_u'
+          bind opcode, 173
+        back true
+
+    case 'float64-bits'
+      case is-equal(arguments.length, 1)
+        emit-expression(context, arguments.get(0))
+        emit-wasm-op
+          bind wat-lines, context.wat-lines
+          bind bytecode, context.bytecode
+          bind instruction, 'i64.reinterpret_f64'
+          bind opcode, 189
+        back true
+
+    miss
+      back false
+
+  back false
+
+# ---- Expression emission ----
+
+task emit-template-part, mark private
+  take context, like wasm-function-context
+  take part, like template-part
+  take template-span, like span
+
+  sift part
+    case chunk
+      firm offset, intern-string-literal(context.module-state, value)
+
+      emit-i32-const(context, offset)
+    case value
+      firm part-kind, infer-expression-semantic-kind(value, context)
+
+      fork
+        case is-string-semantic-kind(part-kind)
+          emit-expression(context, value)
+        miss
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'template non-text interpolation'
+            bind at, template-span
+          emit-i32-const(context, intern-string-literal(context.module-state, ''))
+
+task emit-expression, mark private
+  take context, like wasm-function-context
+  take node, like expression
+
+  sift node
+    case integer
+      emit-i64-const(context, value)
+    case float
+      emit-f64-const(context, value)
+
+    case boolean
+      fork
+        case value
+          emit-i32-const(context, 1)
+        miss
+          emit-i32-const(context, 0)
+
+    case unit
+      flex idle, 0
+    case null
+      emit-i32-const(context, 0)
+
+    case string
+      firm header-offset, intern-string-literal(context.module-state, value)
+
+      emit-i32-const(context, header-offset)
+
+    case template
+      fork
+        case is-equal(parts.length, 0)
+          emit-i32-const(context, intern-string-literal(context.module-state, ''))
+        miss
+          emit-template-part
+            bind context, context
+            bind part, parts.get(0)
+            bind template-span, span
+
+          flex index, 1
+
+          walk case, is-below(index, parts.length)
+            emit-template-part
+              bind context, context
+              bind part, parts.get(index)
+              bind template-span, span
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_str_concat'
+              bind function-index, context.module-state.str-concat-index
+            save index, add(index, 1)
+
+    case array
+      firm array-kind, infer-expression-semantic-kind(node, context)
+      firm element-type, array-element-value-type(array-kind)
+      firm stride, element-byte-size(element-type)
+      firm header-slot, emit-bump-allocate(context, 12)
+
+      fork
+        case is-equal(items.length, 0)
+          emit-local-get(context, header-slot)
+          emit-i32-const(context, 0)
+          emit-store
+            bind context, context
+            bind value-type, make i32-type
+            bind offset, 0
+          emit-local-get(context, header-slot)
+          emit-i32-const(context, 0)
+          emit-store
+            bind context, context
+            bind value-type, make i32-type
+            bind offset, 4
+          emit-local-get(context, header-slot)
+          emit-i32-const(context, 0)
+          emit-store
+            bind context, context
+            bind value-type, make i32-type
+            bind offset, 8
+        miss
+          firm data-slot, emit-bump-allocate(context, multiply(items.length, stride))
+
+          emit-local-get(context, header-slot)
+          emit-local-get(context, data-slot)
+          emit-store
+            bind context, context
+            bind value-type, make i32-type
+            bind offset, 0
+          emit-local-get(context, header-slot)
+          emit-i32-const(context, items.length)
+          emit-store
+            bind context, context
+            bind value-type, make i32-type
+            bind offset, 4
+          emit-local-get(context, header-slot)
+          emit-i32-const(context, items.length)
+          emit-store
+            bind context, context
+            bind value-type, make i32-type
+            bind offset, 8
+
+          flex item-index, 0
+
+          walk items
+            take item
+
+            emit-local-get(context, data-slot)
+            emit-expression(context, item)
+            emit-store
+              bind context, context
+              bind value-type, element-type
+              bind offset, multiply(item-index, stride)
+            save item-index, add(item-index, 1)
+
+      emit-local-get(context, header-slot)
+
+    case variable
+      fork
+        case context.locals.has(name)
+          emit-local-get(context, context.locals.get(name))
+        miss
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'external variable "{name}"'
+            bind at, span
+          emit-i64-const(context, 0)
+
+    case binary
+      firm left-kind, infer-expression-semantic-kind(left, context)
+      firm left-type, infer-expression-value-type(left, context)
+
+      emit-expression(context, left)
+      emit-expression(context, right)
+
+      case is-string-semantic-kind(left-kind)
+        sift op
+          case equal
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_str_eq'
+              bind function-index, context.module-state.str-eq-index
+            back
+          case unequal
+            emit-direct-call
+              bind context, context
+              bind helper-name, '__term_str_eq'
+              bind function-index, context.module-state.str-eq-index
+            context.wat-lines.push('    i32.eqz')
+            context.bytecode.octets.push(69)
+            back
+          miss
+            flex idle, 0
+
+      emit-binary-opcode
+        bind context, context
+        bind operator, op
+        bind operand-type, left-type
+
+    case unary
+      firm operand-type, infer-expression-value-type(operand, context)
+
+      sift op
+        case negate
+          fork
+            case is-float-value-type(operand-type)
+              emit-expression(context, operand)
+              context.wat-lines.push('    f64.neg')
+              context.bytecode.octets.push(154)
+            miss
+              emit-i64-const(context, 0)
+              emit-expression(context, operand)
+              context.wat-lines.push('    i64.sub')
+              context.bytecode.octets.push(125)
+
+        case not
+          emit-expression(context, operand)
+          context.wat-lines.push('    i32.eqz')
+          context.bytecode.octets.push(69)
+
+    case call
+      firm call-span, span
+      firm call-args, args
+
+      case background
+        record-wasm-gap
+          bind state, context.module-state
+          bind construct, 'background call'
+          bind at, call-span
+        emit-i64-const(context, 0)
+        back
+
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case context.module-state.functions.has(callee-name)
+            firm signature, context.module-state.functions.get(callee-name)
+
+            walk call-args
+              take argument
+
+              emit-expression(context, argument)
+
+            emit-direct-call
+              bind context, context
+              bind helper-name, wasm-identifier(signature.name)
+              bind function-index, signature.index
+            back
+
+          firm handled
+            try-emit-builtin-call
+              bind context, context
+              bind builtin-name, callee-name
+              bind arguments, call-args
+              bind call-span, call-span
+
+          case handled
+            back
+
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'call "{callee-name}"'
+            bind at, call-span
+          emit-i64-const(context, 0)
+
+        case member
+          take target, name method-target
+          take name, name method-name
+
+          flex method-arguments, like list expression
+            make list
+
+          method-arguments.push(method-target)
+
+          walk call-args
+            take argument
+
+            method-arguments.push(argument)
+
+          firm handled
+            try-emit-builtin-call
+              bind context, context
+              bind builtin-name, method-name
+              bind arguments, method-arguments
+              bind call-span, call-span
+
+          case handled
+            back
+
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'method call "{method-name}"'
+            bind at, call-span
+          emit-i64-const(context, 0)
+
+        miss
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'computed call'
+            bind at, call-span
+          emit-i64-const(context, 0)
+
+    case conditional
+      firm result-type, infer-expression-value-type(node, context)
+
+      emit-conditional-chain
+        bind context, context
+        bind branches, branches
+        bind index, 0
+        bind otherwise, otherwise
+        bind result-type, result-type
+
+    case record
+      case context.module-state.variants.has(name)
+        firm variant, context.module-state.variants.get(name)
+        firm pointer-slot, emit-bump-allocate(context, variant.total-bytes)
+
+        emit-local-get(context, pointer-slot)
+        emit-i32-const(context, variant.tag)
+        emit-store
+          bind context, context
+          bind value-type, make i32-type
+          bind offset, 0
+
+        flex field-position, 0
+
+        walk variant.fields
+          take field-layout
+
+          emit-local-get(context, pointer-slot)
+
+          sift
+            lookup-field-expression
+              bind fields, fields
+              bind positional, positional
+              bind field-name, field-layout.name
+              bind position, field-position
+            case some
+              take field-expression
+
+              emit-expression(context, field-expression)
+            case none
+              emit-default-value(context, field-layout.value-type)
+
+          emit-store
+            bind context, context
+            bind value-type, field-layout.value-type
+            bind offset, field-layout.offset
+          save field-position, add(field-position, 1)
+
+        emit-local-get(context, pointer-slot)
+        back
+
+      case context.module-state.records.has(name)
+        firm layout, context.module-state.records.get(name)
+        firm pointer-slot, emit-bump-allocate(context, layout.total-bytes)
+        flex field-position, 0
+
+        walk layout.fields
+          take field-layout
+
+          emit-local-get(context, pointer-slot)
+
+          sift
+            lookup-field-expression
+              bind fields, fields
+              bind positional, positional
+              bind field-name, field-layout.name
+              bind position, field-position
+            case some
+              take field-expression
+
+              emit-expression(context, field-expression)
+            case none
+              emit-default-value(context, field-layout.value-type)
+
+          emit-store
+            bind context, context
+            bind value-type, field-layout.value-type
+            bind offset, field-layout.offset
+          save field-position, add(field-position, 1)
+
+        emit-local-get(context, pointer-slot)
+        back
+
+      record-wasm-gap
+        bind state, context.module-state
+        bind construct, 'unknown record "{name}"'
+        bind at, span
+      emit-i32-const(context, 0)
+
+    case member
+      sift index
+        case some
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'dynamic member index'
+            bind at, span
+          emit-i64-const(context, 0)
+          back
+        case none
+          flex idle, 0
+
+      case is-equal(name, 'length')
+        firm target-kind, infer-expression-semantic-kind(target, context)
+        firm has-header-length
+          or
+            is-string-semantic-kind(target-kind)
+            is-bytes-semantic-kind(target-kind)
+            is-array-semantic-kind(target-kind)
+
+        case has-header-length
+          save context.module-state.uses-memory, true
+          emit-header-length(context, target)
+          back
+
+      sift
+        find-field-layout
+          bind node, target
+          bind field-name, name
+          bind context, context
+        case some
+          take field-layout
+
+          save context.module-state.uses-memory, true
+          emit-expression(context, target)
+          emit-load
+            bind context, context
+            bind value-type, field-layout.value-type
+            bind offset, field-layout.offset
+        case none
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'member "{name}"'
+            bind at, span
+          emit-i64-const(context, 0)
+
+    case await
+      record-wasm-gap
+        bind state, context.module-state
+        bind construct, 'await'
+        bind at, span
+      emit-i64-const(context, 0)
+    case map
+      record-wasm-gap
+        bind state, context.module-state
+        bind construct, 'map'
+        bind at, span
+      emit-i64-const(context, 0)
+    case closure
+      record-wasm-gap
+        bind state, context.module-state
+        bind construct, 'closure'
+        bind at, span
+      emit-i64-const(context, 0)
+    case hole
+      record-wasm-gap
+        bind state, context.module-state
+        bind construct, 'hole'
+        bind at, span
+      emit-i64-const(context, 0)
+
+task emit-conditional-chain, mark private
+  take context, like wasm-function-context
+  take branches, like list value-branch
+  take index, like number
+  take otherwise, like maybe expression
+  take result-type, like wasm-value-type
+
+  case is-minimum(index, branches.length)
+    sift otherwise
+      case some
+        take fallback
+
+        emit-expression(context, fallback)
+      case none
+        emit-default-value(context, result-type)
+
+    back
+
+  firm branch, branches.get(index)
+
+  emit-expression(context, branch.cond)
+
+  firm result-annotation, value-type-name(result-type)
+
+  fork
+    case is-absent(result-annotation)
+      context.wat-lines.push('    if')
+    miss
+      context.wat-lines.push('    if (result {result-annotation})')
+
+  context.bytecode.octets.push(4)
+  context.bytecode.octets.push(value-type-opcode(result-type))
+  save context.block-depth, add(context.block-depth, 1)
+
+  emit-expression(context, branch.value)
+  context.wat-lines.push('    else')
+  context.bytecode.octets.push(5)
+  emit-conditional-chain
+    bind context, context
+    bind branches, branches
+    bind index, add(index, 1)
+    bind otherwise, otherwise
+    bind result-type, result-type
+  context.wat-lines.push('    end')
+  context.bytecode.octets.push(11)
+  save context.block-depth, subtract(context.block-depth, 1)
+
+# ---- Statement emission ----
+
+task lookup-loop-target, mark private
+  take context, like wasm-function-context
+  take label, like text
+  like maybe wasm-loop-target
+
+  flex index, subtract(context.loops.length, 1)
+
+  walk case, is-minimum(index, 0)
+    firm entry, context.loops.get(index)
+
+    case
+      or
+        is-absent(label)
+        is-equal(entry.label, label)
+
+      back make some, bind value, entry
+
+    save index, subtract(index, 1)
+
+  back make none
+
+task emit-if-chain, mark private
+  take context, like wasm-function-context
+  take branches, like list statement-branch
+  take index, like number
+  take otherwise, like maybe, like list statement
+
+  case is-minimum(index, branches.length)
+    sift otherwise
+      case some
+        take fallback-body
+
+        emit-statement-list(context, fallback-body)
+      case none
+        flex idle, 0
+
+    back
+
+  firm branch, branches.get(index)
+
+  emit-expression(context, branch.cond)
+  context.wat-lines.push('    if')
+  context.bytecode.octets.push(4)
+  context.bytecode.octets.push(64)
+  save context.block-depth, add(context.block-depth, 1)
+
+  emit-statement-list(context, branch.body)
+
+  firm has-more, is-below(add(index, 1), branches.length)
+  flex has-else, false
+
+  sift otherwise
+    case some
+      save has-else, true
+    case none
+      save has-else, false
+
+  case or(has-more, has-else)
+    context.wat-lines.push('    else')
+    context.bytecode.octets.push(5)
+    emit-if-chain
+      bind context, context
+      bind branches, branches
+      bind index, add(index, 1)
+      bind otherwise, otherwise
+
+  context.wat-lines.push('    end')
+  context.bytecode.octets.push(11)
+  save context.block-depth, subtract(context.block-depth, 1)
+
+task emit-match-arms, mark private
+  take context, like wasm-function-context
+  take subject-slot, like wasm-local-slot
+  take tag-slot, like wasm-local-slot
+  take cases, like list match-case
+  take index, like number
+  take otherwise, like maybe, like list statement
+
+  case is-minimum(index, cases.length)
+    sift otherwise
+      case some
+        take fallback-body
+
+        emit-statement-list(context, fallback-body)
+      case none
+        flex idle, 0
+
+    back
+
+  firm arm, cases.get(index)
+  flex expected-tag, index
+  flex variant-fields, like list wasm-field-layout
+    make list
+
+  case context.module-state.variants.has(arm.label)
+    firm variant, context.module-state.variants.get(arm.label)
+
+    save expected-tag, variant.tag
+    save variant-fields, variant.fields
+
+  emit-local-get(context, tag-slot)
+  emit-i32-const(context, expected-tag)
+  context.wat-lines.push('    i32.eq')
+  context.bytecode.octets.push(70)
+  context.wat-lines.push('    if')
+  context.bytecode.octets.push(4)
+  context.bytecode.octets.push(64)
+  save context.block-depth, add(context.block-depth, 1)
+
+  flex field-index, 0
+
+  walk variant-fields
+    take field-layout
+
+    flex bind-name, field-layout.name
+    flex matched-named-field, false
+
+    case is-above(arm.bind-fields.length, 0)
+      flex bind-position, 0
+
+      walk arm.bind-fields
+        take declared-field
+
+        case
+          and
+            is-equal(declared-field, field-layout.name)
+            is-below(bind-position, arm.binds.length)
+
+          save bind-name, arm.binds.get(bind-position)
+          save matched-named-field, true
+          halt
+
+        save bind-position, add(bind-position, 1)
+
+    case and(not(matched-named-field), is-below(field-index, arm.binds.length))
+      save bind-name, arm.binds.get(field-index)
+
+    firm bound-slot
+      allocate-local
+        bind context, context
+        bind name, bind-name
+        bind value-type, field-layout.value-type
+        bind semantic-kind, field-layout.semantic-kind
+
+    emit-local-get(context, subject-slot)
+    emit-load
+      bind context, context
+      bind value-type, field-layout.value-type
+      bind offset, field-layout.offset
+    emit-local-set(context, bound-slot)
+    save field-index, add(field-index, 1)
+
+  emit-statement-list(context, arm.body)
+
+  firm has-more, is-below(add(index, 1), cases.length)
+  flex has-else, false
+
+  sift otherwise
+    case some
+      save has-else, true
+    case none
+      save has-else, false
+
+  case or(has-more, has-else)
+    context.wat-lines.push('    else')
+    context.bytecode.octets.push(5)
+    emit-match-arms
+      bind context, context
+      bind subject-slot, subject-slot
+      bind tag-slot, tag-slot
+      bind cases, cases
+      bind index, add(index, 1)
+      bind otherwise, otherwise
+
+  context.wat-lines.push('    end')
+  context.bytecode.octets.push(11)
+  save context.block-depth, subtract(context.block-depth, 1)
+
+task emit-statement, mark private
+  take context, like wasm-function-context
+  take current, like statement
+
+  sift current
+    case let
+      firm inferred-type, infer-expression-value-type(init, context)
+      firm inferred-kind, infer-expression-semantic-kind(init, context)
+      flex local-type, inferred-type
+      flex local-kind, inferred-kind
+
+      sift type
+        case some
+          save local-type, lower-value-type(type, context.module-state)
+          save local-kind, classify-semantic-type(type, context.module-state)
+        case none
+          save local-type, inferred-type
+
+      firm slot
+        allocate-local
+          bind context, context
+          bind name, name
+          bind value-type, local-type
+          bind semantic-kind, local-kind
+
+      emit-expression(context, init)
+      emit-local-set(context, slot)
+
+    case assign
+      sift target
+        case variable
+          take name, name target-name
+
+          fork
+            case context.locals.has(target-name)
+              firm slot, context.locals.get(target-name)
+
+              sift op
+                case set
+                  emit-expression(context, value)
+                case add
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  emit-binary-opcode
+                    bind context, context
+                    bind operator, make plus
+                    bind operand-type, slot.value-type
+                case subtract
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  emit-binary-opcode
+                    bind context, context
+                    bind operator, make minus
+                    bind operand-type, slot.value-type
+                case multiply
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  emit-binary-opcode
+                    bind context, context
+                    bind operator, make times
+                    bind operand-type, slot.value-type
+                case divide
+                  emit-local-get(context, slot)
+                  emit-expression(context, value)
+                  emit-binary-opcode
+                    bind context, context
+                    bind operator, make divide
+                    bind operand-type, slot.value-type
+
+              emit-local-set(context, slot)
+            miss
+              record-wasm-gap
+                bind state, context.module-state
+                bind construct, 'assign external "{target-name}"'
+                bind at, span
+        miss
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'assign non-variable target'
+            bind at, span
+
+    case expression
+      firm expression-result-type, infer-expression-value-type(expr, context)
+
+      emit-expression(context, expr)
+
+      case not(is-void-value-type(expression-result-type))
+        context.wat-lines.push('    drop')
+        context.bytecode.octets.push(26)
+
+    case if
+      emit-if-chain
+        bind context, context
+        bind branches, branches
+        bind index, 0
+        bind otherwise, otherwise
+
+    case while
+      firm break-depth, add(context.block-depth, 1)
+      firm continue-depth, add(context.block-depth, 2)
+
+      context.loops.push
+        make wasm-loop-target
+          bind label, label
+          bind break-depth, break-depth
+          bind continue-depth, continue-depth
+      context.wat-lines.push('    block')
+      context.bytecode.octets.push(2)
+      context.bytecode.octets.push(64)
+      context.wat-lines.push('    loop')
+      context.bytecode.octets.push(3)
+      context.bytecode.octets.push(64)
+      save context.block-depth, continue-depth
+
+      emit-expression(context, cond)
+      context.wat-lines.push('    i32.eqz')
+      context.bytecode.octets.push(69)
+      context.wat-lines.push('    br_if 1')
+      context.bytecode.octets.push(13)
+      push-unsigned-leb128(context.bytecode, 1)
+      emit-statement-list(context, body)
+      context.wat-lines.push('    br 0')
+      context.bytecode.octets.push(12)
+      push-unsigned-leb128(context.bytecode, 0)
+      context.wat-lines.push('    end')
+      context.bytecode.octets.push(11)
+      context.wat-lines.push('    end')
+      context.bytecode.octets.push(11)
+      save context.block-depth, subtract(context.block-depth, 2)
+      context.loops.pop()
+
+    case break
+      sift lookup-loop-target(context, label)
+        case some
+          take loop-target
+
+          firm relative, subtract(context.block-depth, loop-target.break-depth)
+
+          context.wat-lines.push('    br {relative}')
+          context.bytecode.octets.push(12)
+          push-unsigned-leb128(context.bytecode, relative)
+        case none
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'break outside loop'
+            bind at, span
+
+    case continue
+      sift lookup-loop-target(context, label)
+        case some
+          take loop-target
+
+          firm relative, subtract(context.block-depth, loop-target.continue-depth)
+
+          context.wat-lines.push('    br {relative}')
+          context.bytecode.octets.push(12)
+          push-unsigned-leb128(context.bytecode, relative)
+        case none
+          record-wasm-gap
+            bind state, context.module-state
+            bind construct, 'continue outside loop'
+            bind at, span
+
+    case match
+      save context.module-state.uses-memory, true
+      firm subject-slot
+        allocate-scratch-local
+          bind context, context
+          bind prefix, 'match_subject'
+          bind value-type, make i32-type
+      firm tag-slot
+        allocate-scratch-local
+          bind context, context
+          bind prefix, 'match_tag'
+          bind value-type, make i32-type
+
+      emit-expression(context, subject)
+      emit-local-set(context, subject-slot)
+      emit-local-get(context, subject-slot)
+      emit-load
+        bind context, context
+        bind value-type, make i32-type
+        bind offset, 0
+      emit-local-set(context, tag-slot)
+      emit-match-arms
+        bind context, context
+        bind subject-slot, subject-slot
+        bind tag-slot, tag-slot
+        bind cases, cases
+        bind index, 0
+        bind otherwise, otherwise
+
+    case return
+      sift value
+        case some
+          take returned
+
+          emit-expression(context, returned)
+        case none
+          case not(is-void-value-type(context.result-type))
+            emit-default-value(context, context.result-type)
+
+      context.wat-lines.push('    return')
+      context.bytecode.octets.push(15)
+
+    case hold
+      flex idle, 0
+    miss
+      firm at, statement-span(current)
+
+      record-wasm-gap
+        bind state, context.module-state
+        bind construct, current.form
+        bind at, at
+
+task emit-statement-list, mark private
+  take context, like wasm-function-context
+  take statements, like list statement
+
+  walk statements
+    take current
+
+    emit-statement(context, current)
+
+# ---- Module compilation (shared by WAT and binary emitters) ----
+
+form compiled-wasm-module
+  link state, like wasm-module-state
+  link functions, like list compiled-wasm-function
+
+task initial-wasm-module-state, mark private
+  take gaps, like list fragment-gap
+  like wasm-module-state
+
+  back
+    make wasm-module-state
+      bind gaps, gaps
+      bind unsupported, make list
+      bind records, make hash
+      bind variants, make hash
+      bind functions, make hash
+      bind function-order, make list
+      bind data-segments, make list
+      bind interned-strings, make hash
+      bind next-data-offset, 1024
+      bind uses-memory, false
+      bind uses-alloc, false
+      bind uses-cabi-realloc, false
+      bind has-any-string, false
+      bind uses-any-equality, false
+      bind has-array-i64, false
+      bind has-array-f64, false
+      bind has-array-i32, false
+      bind uses-any-array-get, false
+      bind uses-any-array-push, false
+      bind uses-str-eq, false
+      bind uses-str-concat, false
+      bind uses-str-rune-count, false
+      bind uses-i64-to-str, false
+      bind uses-make-bytes, false
+      bind uses-bytes-at, false
+      bind uses-bytes-at-or, false
+      bind uses-bytes-set, false
+      bind uses-array-get-i64, false
+      bind uses-array-get-f64, false
+      bind uses-array-get-i32, false
+      bind uses-array-slice, false
+      bind uses-array-push-i64, false
+      bind uses-array-push-f64, false
+      bind uses-array-push-i32, false
+      bind alloc-function-index, 0
+      bind cabi-realloc-index, 0
+      bind str-eq-index, 0
+      bind str-concat-index, 0
+      bind str-rune-count-index, 0
+      bind i64-to-str-index, 0
+      bind make-bytes-index, 0
+      bind bytes-at-index, 0
+      bind bytes-at-or-index, 0
+      bind bytes-set-index, 0
+      bind array-get-i64-index, 0
+      bind array-get-f64-index, 0
+      bind array-get-i32-index, 0
+      bind array-slice-index, 0
+      bind array-push-i64-index, 0
+      bind array-push-f64-index, 0
+      bind array-push-i32-index, 0
+
+task emit-wasm-op, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+
+task emit-wasm-op-u, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+  take immediate, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  push-unsigned-leb128(bytecode, immediate)
+
+task emit-wasm-op-s, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+  take immediate, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  push-signed-leb128(bytecode, immediate)
+
+task emit-wasm-op-mem, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+  take alignment, like number
+  take offset, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  push-unsigned-leb128(bytecode, alignment)
+  push-unsigned-leb128(bytecode, offset)
+
+task emit-wasm-op-block, mark private
+  take wat-lines, like list, like text
+  take bytecode, like octet-buffer
+  take instruction, like text
+  take opcode, like number
+
+  wat-lines.push('    {instruction}')
+  write-octet(bytecode, opcode)
+  write-octet(bytecode, 64)
+
+task build-i64-to-str-function, mark private
+  take function-index, like number
+  take alloc-index, like number
+  like compiled-wasm-function
+
+  flex parameter-names, like list, like text
+    make list
+  parameter-names.push('val')
+  flex parameter-types, like list, like wasm-value-type
+    make list
+  parameter-types.push(make i64-type)
+  flex parameter-kinds, like list, like wasm-semantic-kind
+    make list
+  parameter-kinds.push(make scalar-kind)
+
+  firm signature
+    make wasm-function-signature
+      bind name, '__term_i64_to_str'
+      bind index, function-index
+      bind type-index, function-index
+      bind parameter-names, parameter-names
+      bind parameter-types, parameter-types
+      bind parameter-kinds, parameter-kinds
+      bind result-type, make i32-type
+      bind result-kind, make string-kind
+      bind exported, false
+
+  flex extra-locals, like list, like wasm-local-slot
+    make list
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'buf'
+      bind index, 1
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'cursor'
+      bind index, 2
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'cur'
+      bind index, 3
+      bind value-type, make i64-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'neg'
+      bind index, 4
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'digit'
+      bind index, 5
+      bind value-type, make i64-type
+      bind semantic-kind, make scalar-kind
+  extra-locals.push
+    make wasm-local-slot
+      bind name, 'header'
+      bind index, 6
+      bind value-type, make i32-type
+      bind semantic-kind, make scalar-kind
+
+  flex wat-lines, like list, like text
+    make list
+  firm bytecode, new-octet-buffer()
+
+  # buf = __alloc(32); cursor = buf + 32
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 32'
+    bind opcode, 65
+    bind immediate, 32
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'call $__alloc'
+    bind opcode, 16
+    bind immediate, alloc-index
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $buf'
+    bind opcode, 33
+    bind immediate, 1
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $buf'
+    bind opcode, 32
+    bind immediate, 1
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 32'
+    bind opcode, 65
+    bind immediate, 32
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.add'
+    bind opcode, 106
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cursor'
+    bind opcode, 33
+    bind immediate, 2
+
+  # cur = val; neg = val < 0
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $val'
+    bind opcode, 32
+    bind immediate, 0
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cur'
+    bind opcode, 33
+    bind immediate, 3
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $val'
+    bind opcode, 32
+    bind immediate, 0
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.lt_s'
+    bind opcode, 83
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $neg'
+    bind opcode, 33
+    bind immediate, 4
+
+  # loop formatting decimal digits right-to-left
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'block'
+    bind opcode, 2
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'loop'
+    bind opcode, 3
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cur'
+    bind opcode, 32
+    bind immediate, 3
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 10'
+    bind opcode, 66
+    bind immediate, 10
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.rem_s'
+    bind opcode, 129
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $digit'
+    bind opcode, 33
+    bind immediate, 5
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $digit'
+    bind opcode, 32
+    bind immediate, 5
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.lt_s'
+    bind opcode, 83
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'if'
+    bind opcode, 4
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $digit'
+    bind opcode, 32
+    bind immediate, 5
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.sub'
+    bind opcode, 125
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $digit'
+    bind opcode, 33
+    bind immediate, 5
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 1'
+    bind opcode, 65
+    bind immediate, 1
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.sub'
+    bind opcode, 107
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cursor'
+    bind opcode, 33
+    bind immediate, 2
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $digit'
+    bind opcode, 32
+    bind immediate, 5
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.wrap_i64'
+    bind opcode, 167
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 48'
+    bind opcode, 65
+    bind immediate, 48
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.add'
+    bind opcode, 106
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.store8'
+    bind opcode, 58
+    bind alignment, 0
+    bind offset, 0
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cur'
+    bind opcode, 32
+    bind immediate, 3
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 10'
+    bind opcode, 66
+    bind immediate, 10
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.div_s'
+    bind opcode, 127
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cur'
+    bind opcode, 33
+    bind immediate, 3
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cur'
+    bind opcode, 32
+    bind immediate, 3
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.const 0'
+    bind opcode, 66
+    bind immediate, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i64.ne'
+    bind opcode, 82
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'br_if 0'
+    bind opcode, 13
+    bind immediate, 0
+
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+
+  # prepend '-' when negative
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $neg'
+    bind opcode, 32
+    bind immediate, 4
+  emit-wasm-op-block
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'if'
+    bind opcode, 4
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 1'
+    bind opcode, 65
+    bind immediate, 1
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.sub'
+    bind opcode, 107
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $cursor'
+    bind opcode, 33
+    bind immediate, 2
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 45'
+    bind opcode, 65
+    bind immediate, 45
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.store8'
+    bind opcode, 58
+    bind alignment, 0
+    bind offset, 0
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'end'
+    bind opcode, 11
+
+  # allocate 8-byte string header (ptr, byte_len)
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 8'
+    bind opcode, 65
+    bind immediate, 8
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'call $__alloc'
+    bind opcode, 16
+    bind immediate, alloc-index
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.set $header'
+    bind opcode, 33
+    bind immediate, 6
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $header'
+    bind opcode, 32
+    bind immediate, 6
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, '(i32.store offset=0)'
+    bind opcode, 54
+    bind alignment, 2
+    bind offset, 0
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $header'
+    bind opcode, 32
+    bind immediate, 6
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $buf'
+    bind opcode, 32
+    bind immediate, 1
+  emit-wasm-op-s
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.const 32'
+    bind opcode, 65
+    bind immediate, 32
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.add'
+    bind opcode, 106
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $cursor'
+    bind opcode, 32
+    bind immediate, 2
+  emit-wasm-op
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'i32.sub'
+    bind opcode, 107
+  emit-wasm-op-mem
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, '(i32.store offset=4)'
+    bind opcode, 54
+    bind alignment, 2
+    bind offset, 4
+
+  emit-wasm-op-u
+    bind wat-lines, wat-lines
+    bind bytecode, bytecode
+    bind instruction, 'local.get $header'
+    bind opcode, 32
+    bind immediate, 6
+  write-octet(bytecode, 11)
+
+  back
+    make compiled-wasm-function
+      bind signature, signature
+      bind extra-locals, extra-locals
+      bind wat-lines, wat-lines
+      bind bytecode, bytecode.octets
+
+task append-runtime-helpers, mark private
+  take state, like wasm-module-state
+  take compiled-functions, like list compiled-wasm-function
+
+  case state.uses-alloc
+    compiled-functions.push(build-alloc-function(state.alloc-function-index))
+
+  case state.uses-cabi-realloc
+    compiled-functions.push
+      build-cabi-realloc-function(state.cabi-realloc-index, state.alloc-function-index)
+
+  case state.uses-str-eq
+    compiled-functions.push(build-str-eq-function(state.str-eq-index))
+
+  case state.uses-str-concat
+    compiled-functions.push
+      build-str-concat-function(state.str-concat-index, state.alloc-function-index)
+
+  case state.uses-str-rune-count
+    compiled-functions.push(build-str-rune-count-function(state.str-rune-count-index))
+
+  case state.uses-i64-to-str
+    compiled-functions.push
+      build-i64-to-str-function(state.i64-to-str-index, state.alloc-function-index)
+
+  case state.uses-make-bytes
+    compiled-functions.push
+      build-make-bytes-function(state.make-bytes-index, state.alloc-function-index)
+
+  case state.uses-bytes-at
+    compiled-functions.push(build-bytes-at-function(state.bytes-at-index))
+
+  case state.uses-bytes-at-or
+    compiled-functions.push(build-bytes-at-or-function(state.bytes-at-or-index))
+
+  case state.uses-bytes-set
+    compiled-functions.push(build-bytes-set-function(state.bytes-set-index))
+
+  case state.uses-array-get-i64
+    compiled-functions.push
+      build-array-get-function
+        bind function-index, state.array-get-i64-index
+        bind element-type, make i64-type
+        bind helper-name, '__term_array_get_i64'
+
+  case state.uses-array-get-f64
+    compiled-functions.push
+      build-array-get-function
+        bind function-index, state.array-get-f64-index
+        bind element-type, make f64-type
+        bind helper-name, '__term_array_get_f64'
+
+  case state.uses-array-get-i32
+    compiled-functions.push
+      build-array-get-function
+        bind function-index, state.array-get-i32-index
+        bind element-type, make i32-type
+        bind helper-name, '__term_array_get_i32'
+
+  case state.uses-array-slice
+    compiled-functions.push
+      build-array-slice-function(state.array-slice-index, state.alloc-function-index)
+
+  case state.uses-array-push-i64
+    compiled-functions.push
+      build-array-push-function
+        bind function-index, state.array-push-i64-index
+        bind alloc-index, state.alloc-function-index
+        bind element-type, make i64-type
+        bind helper-name, '__term_array_push_i64'
+
+  case state.uses-array-push-f64
+    compiled-functions.push
+      build-array-push-function
+        bind function-index, state.array-push-f64-index
+        bind alloc-index, state.alloc-function-index
+        bind element-type, make f64-type
+        bind helper-name, '__term_array_push_f64'
+
+  case state.uses-array-push-i32
+    compiled-functions.push
+      build-array-push-function
+        bind function-index, state.array-push-i32-index
+        bind alloc-index, state.alloc-function-index
+        bind element-type, make i32-type
+        bind helper-name, '__term_array_push_i32'
+
+task compile-wasm-module, mark private
+  take input, like list statement
+  take gaps, like list fragment-gap
+  like compiled-wasm-module
+
+  firm program, desugar-lace-program(monomorphize(input))
+  firm state, initial-wasm-module-state(gaps)
+
+  register-record-layouts(program, state)
+  register-function-signatures(program, state)
+  prescan-program-memory-features(program, state)
+
+  flex compiled-functions, like list compiled-wasm-function
+    make list
+
+  walk program
+    take current
+
+    sift current
+      case function
+        case not(async)
+          firm signature, state.functions.get(name)
+          flex locals, like hash text wasm-local-slot
+            make hash
+          flex local-index, 0
+
+          walk signature.parameter-names
+            take parameter-name
+
+            firm parameter-type, signature.parameter-types.get(local-index)
+            firm parameter-kind, signature.parameter-kinds.get(local-index)
+            firm slot
+              make wasm-local-slot
+                bind name, parameter-name
+                bind index, local-index
+                bind value-type, parameter-type
+                bind semantic-kind, parameter-kind
+
+            locals.set(parameter-name, slot)
+            save local-index, add(local-index, 1)
+
+          firm context
+            make wasm-function-context
+              bind module-state, state
+              bind current-name, name
+              bind result-type, signature.result-type
+              bind locals, locals
+              bind extra-locals, make list
+              bind next-local-index, local-index
+              bind wat-lines, make list
+              bind bytecode, new-octet-buffer()
+              bind block-depth, 0
+              bind loops, make list
+              bind scratch-counter, 0
+
+          emit-statement-list(context, body)
+
+          case not(is-void-value-type(signature.result-type))
+            emit-default-value(context, signature.result-type)
+
+          context.bytecode.octets.push(11)
+          compiled-functions.push
+            make compiled-wasm-function
+              bind signature, signature
+              bind extra-locals, context.extra-locals
+              bind wat-lines, context.wat-lines
+              bind bytecode, context.bytecode.octets
+
+      case record-type
+        turn next
+      case mask
+        turn next
+      case instance
+        turn next
+      case view
+        turn next
+      miss
+        firm at, statement-span(current)
+
+        record-wasm-gap
+          bind state, state
+          bind construct, current.form
+          bind at, at
+
+  append-runtime-helpers(state, compiled-functions)
+
+  back
+    make compiled-wasm-module
+      bind state, state
+      bind functions, compiled-functions
+
+task initial-memory-pages, mark private
+  take heap-base, like number
+  like number
+
+  firm pages, unsigned-shift-right(add(heap-base, 65535), 16)
+
+  case is-below(pages, 1)
+    back 1
+
+  back pages
+
+# Emit clean WebAssembly Text (WAT) for `input`.
+task emit-wasm-wat
+  take input, like list statement
+  take gaps, like list fragment-gap
+    fall make list
+  like text
+
+  firm compiled, compile-wasm-module(input, gaps)
+  firm banner, experimental-banner('wasm', ';;')
+  flex header, ''
+
+  case is-above(compiled.state.unsupported.length, 0)
+    firm listed, join(compiled.state.unsupported, ', ')
+
+    save header
+      ';; SEED-UNSUPPORTED on WebAssembly (outside the supported fragment): {listed}\n'
+
+  firm heap-base, compiled.state.next-data-offset
+  firm memory-pages, initial-memory-pages(heap-base)
+  flex lines, like list text
+    make list
+
+  lines.push
+    '(module'
+    '  (memory (export "memory") {memory-pages} 4096)'
+    '  (global $__heap (mut i32) (i32.const {heap-base}))'
+
+  walk compiled.state.data-segments
+    take segment
+
+    lines.push(format-wat-data-segment(segment))
+
+  walk compiled.functions
+    take item
+
+    firm signature, item.signature
+    flex header-parts, like list text
+      make list
+
+    header-parts.push('  (func ${wasm-identifier(signature.name)}')
+
+    case signature.exported
+      header-parts.push('(export "{wasm-identifier(signature.name)}")')
+
+    flex parameter-index, 0
+
+    walk signature.parameter-names
+      take parameter-name
+
+      firm parameter-type, signature.parameter-types.get(parameter-index)
+
+      header-parts.push
+        '(param ${wasm-identifier(parameter-name)} {value-type-name(parameter-type)})'
+      save parameter-index, add(parameter-index, 1)
+
+    case not(is-void-value-type(signature.result-type))
+      header-parts.push('(result {value-type-name(signature.result-type)})')
+
+    lines.push(join(header-parts, ' '))
+
+    walk item.extra-locals
+      take local-slot
+
+      lines.push
+        '    (local ${wasm-identifier(local-slot.name)} {value-type-name(local-slot.value-type)})'
+
+    walk item.wat-lines
+      take instruction-line
+
+      lines.push(instruction-line)
+
+    lines.push('  )')
+
+  lines.push(')')
+
+  firm body, join(lines, '\n')
+
+  back '{banner}{header}{body}\n'
+
+# Emit executable WebAssembly binary octets
+# (`0x00 0x61 0x73 0x6d 0x01 0x00 0x00 0x00 ...`).
+task emit-wasm-octets
+  take input, like list statement
+  take gaps, like list fragment-gap
+    fall make list
+  like list number
+
+  firm compiled, compile-wasm-module(input, gaps)
+  firm output, new-octet-buffer()
+  firm heap-base, compiled.state.next-data-offset
+  firm memory-pages, initial-memory-pages(heap-base)
+
+  # Magic `\0asm` and version 1.
+  output.octets.push
+    0
+    97
+    115
+    109
+    1
+    0
+    0
+    0
+
+  # Section 1: Type section.
+  firm type-section, new-octet-buffer()
+
+  push-unsigned-leb128(type-section, compiled.functions.length)
+
+  walk compiled.functions
+    take item
+
+    firm signature, item.signature
+
+    write-octet(type-section, 96)
+    push-unsigned-leb128(type-section, signature.parameter-types.length)
+
+    walk signature.parameter-types
+      take parameter-type
+
+      write-octet(type-section, value-type-opcode(parameter-type))
+
+    fork
+      case is-void-value-type(signature.result-type)
+        push-unsigned-leb128(type-section, 0)
+      miss
+        push-unsigned-leb128(type-section, 1)
+        write-octet(type-section, value-type-opcode(signature.result-type))
+
+  case is-above(compiled.functions.length, 0)
+    push-section
+      bind buffer, output
+      bind section-id, 1
+      bind payload, type-section
+
+  # Section 3: Function section.
+  firm function-section, new-octet-buffer()
+
+  push-unsigned-leb128(function-section, compiled.functions.length)
+
+  walk compiled.functions
+    take item
+
+    push-unsigned-leb128(function-section, item.signature.type-index)
+
+  case is-above(compiled.functions.length, 0)
+    push-section
+      bind buffer, output
+      bind section-id, 3
+      bind payload, function-section
+
+  # Section 5: Memory section (minimum pages covering static data,
+  # max 4096 pages = 256 MiB).
+  firm memory-section, new-octet-buffer()
+
+  push-unsigned-leb128(memory-section, 1)
+  write-octet(memory-section, 1)
+  push-unsigned-leb128(memory-section, memory-pages)
+  push-unsigned-leb128(memory-section, 4096)
+  push-section
+    bind buffer, output
+    bind section-id, 5
+    bind payload, memory-section
+
+  # Section 6: Global section (mutable i32 `$__heap` initialized
+  # after static Data Section).
+  firm global-section, new-octet-buffer()
+
+  push-unsigned-leb128(global-section, 1)
+  write-octet(global-section, 127)
+  write-octet(global-section, 1)
+  write-octet(global-section, 65)
+  push-signed-leb128(global-section, heap-base)
+  write-octet(global-section, 11)
+  push-section
+    bind buffer, output
+    bind section-id, 6
+    bind payload, global-section
+
+  # Section 7: Export section (`memory` plus every non-private
+  # function and `cabi_realloc` when memory is used).
+  flex export-count, 1
+
+  walk compiled.functions
+    take item
+
+    case item.signature.exported
+      save export-count, add(export-count, 1)
+
+  firm export-section, new-octet-buffer()
+
+  push-unsigned-leb128(export-section, export-count)
+  push-utf8-name(export-section, 'memory')
+  write-octet(export-section, 2)
+  push-unsigned-leb128(export-section, 0)
+
+  walk compiled.functions
+    take item
+
+    case item.signature.exported
+      push-utf8-name(export-section, wasm-identifier(item.signature.name))
+      write-octet(export-section, 0)
+      push-unsigned-leb128(export-section, item.signature.index)
+
+  push-section
+    bind buffer, output
+    bind section-id, 7
+    bind payload, export-section
+
+  # Section 10: Code section.
+  firm code-section, new-octet-buffer()
+
+  push-unsigned-leb128(code-section, compiled.functions.length)
+
+  walk compiled.functions
+    take item
+
+    firm body-bytes, new-octet-buffer()
+
+    push-unsigned-leb128(body-bytes, item.extra-locals.length)
+
+    walk item.extra-locals
+      take local-slot
+
+      push-unsigned-leb128(body-bytes, 1)
+      write-octet(body-bytes, value-type-opcode(local-slot.value-type))
+
+    walk item.bytecode
+      take octet
+
+      write-octet(body-bytes, octet)
+
+    push-unsigned-leb128(code-section, body-bytes.octets.length)
+
+    walk body-bytes.octets
+      take octet
+
+      write-octet(code-section, octet)
+
+  case is-above(compiled.functions.length, 0)
+    push-section
+      bind buffer, output
+      bind section-id, 10
+      bind payload, code-section
+
+  # Section 11: Active Data section (interned UTF-8 string
+  # headers and payloads placed before `$__heap`).
+  case is-above(compiled.state.data-segments.length, 0)
+    push-section
+      bind buffer, output
+      bind section-id, 11
+      bind payload, encode-data-section(compiled.state.data-segments)
+
+  back output.octets
+
+# Emit executable WebAssembly binary `bytes` directly loadable
+# by `WebAssembly.instantiate`.
+task emit-wasm-binary
+  take input, like list statement
+  take gaps, like list fragment-gap
+    fall make list
+  like bytes
+
+  firm octets, emit-wasm-octets(input, gaps)
+
+  back from-hex(octets-to-hex-text(octets))

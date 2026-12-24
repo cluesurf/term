@@ -1,0 +1,1986 @@
+# `term work --target compose|compose-android` (live-reload): a
+# Compose app rebuilt and relaunched on every `.term` edit,
+# opening on the screen it was on, with the same screens behind it
+# for back. Ported from deck/command/code/compose-work.ts.
+#
+# A native build is compiled ahead of time and carries no
+# interpreter, so a change to a view is a new program: the loop
+# builds it while the running app stays up, and only a build
+# that succeeds replaces it. The app's NAVIGATION HISTORY
+# crosses the relaunch through a dev address
+# (deck/application/code/view/native/toolkit/address.term): the
+# navigation contract writes its history there on every move,
+# and the next run starts from it.
+#
+# compose kotlinc into a jar, run on this machine's JVM with
+# TERM_DEV_ADDRESS set compose-android an APK, installed over
+# the running one and started with the address as an Intent
+# extra
+#
+# The loop is `start-compose-work`, which a test drives
+# directly; `work-compose` is the command around it.
+#
+# THE LOOP'S STATE IS ONE `work-session` RECORD. The original's
+# watcher callback, settle timer, build promise and the running
+# app's stop closed over the loop's locals; here each is a task
+# over the session, and the host callbacks are inline tasks
+# closing over it. A session per call, so two loops in one
+# process stay apart.
+load @fate/base/maybe
+  find maybe
+  find some
+  find none
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find starts-with
+  find ends-with
+  find trim
+  find rune-count
+  find rune-at
+  find substring
+
+load @fate/base/bytes
+  find to-text, name bytes-to-text
+
+load @fate/base/float
+  find to-number, name float-to-number
+
+load @fate/base/json
+  find make-object, name json-make-object
+  find set-field, name json-set-field
+  find from-text, name json-from-text
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find array-item, name json-array-item
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/clock/timer
+  find timer
+  find set-timer
+  find set-repeat
+  find cancel-timer
+
+load @fate/base/task
+  find handle
+
+load @fate/base/channel
+  find channel
+  find make-channel
+
+load @fate/base/atomic
+  find atomic
+  find make-atomic
+
+load @fate/command/work/cask/host-value
+  find is-truthy
+  find value-or
+  find now-ms
+  find record-entries
+  find host-entry
+  find text-or-empty
+  find raise-error
+
+load @fate/command/work/cask/toolchain
+  find android-tools
+
+load @fate/command/work/cask/android
+  find android-device
+  find launch-on-android
+  find android-launch-ask
+
+load ./desktop
+  find build-compose
+  find compose-ask
+  find compose-built
+
+load ./android
+  find empty-record
+  find build-compose-android
+  find compose-android-ask
+  find compose-android-built
+
+load ./packaging
+  find compose-identity-of
+
+load @fate/command/work/workers/kotlin-compiler
+  find kotlin-session
+  find start-kotlin-worker
+
+load @fate/command/work/boot/entry-finding
+  find find-entry
+
+load @fate/command/work/output/printer-input
+  find close-run
+  find follow-child
+  find open-run
+  find report
+
+# a caught failure as the loop reports it: what the raise says
+load @fate/command/work/output/printer
+  find raised-message
+
+# THE BUILD'S OWN ENGINE: one build graph and the machine store
+# for the loop's life. The store is
+# work/cache/compile-store.term's project-cache, the Term port
+# call/code/cache-store.ts faces, so the CLI bundle carries no
+# cache-store.ts
+load @fate/command/work/build/graph
+  find make-build-graph
+
+load @fate/command/work/cache/compile-store
+  find project-cache
+
+# node's path module, over `/` on every backend
+load @fate/base/path
+  find join, name base-join
+  find resolve-path
+  find relative-path
+
+# process.cwd(), the folder path.resolve reads a relative root
+# against
+load @fate/base/environment
+  find directory, name current-directory
+
+# existsSync, readFileSync and statSync on node
+load @fate/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+  find stat, name base-stat
+
+# mkdirSync with recursive on node
+load @fate/base/file/create
+  find make-folder, name base-make-folder
+
+# rmSync with recursive and force on node
+load @fate/base/file/remove
+  find remove-all, name base-remove-all
+
+load @fate/base/file/watch
+  find watch, name watch-path
+  find next, name next-event
+  find close, name close-watch
+  find watcher
+
+load @fate/base/process
+  find child, name base-child
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/process/child
+  find start, name start-child
+  find read-any-line
+  find close, name close-child-input
+  find stop, name stop-child
+  find wait, name wait-child
+  find read-state, name read-child-state
+
+# process.exit and SIGINT handling on every backend
+load @fate/base/process/current
+  find exit, name exit-process
+  find listen, name listen-signal
+  find stop-listening
+
+load @fate/base/exception
+  find failure
+
+# what the loop is started with: the app folder, the target, the
+# entry `--entry` names, what the desktop app's environment adds
+# (a test runs it headless with TERM_WINDOW_AWAY=1), and the
+# callback told every event. The entry and the environment are
+# maybes, none when not given (serve-verbs.term hands the option's
+# maybe)
+form work-ask
+  link root, like text
+  link target, like text
+  link entry, like maybe, like text
+  link env, like maybe, like dynamic
+  link on-event, like dynamic
+
+# the entry the line named, or `fallback` when it named none
+# (`entry ?? fallback`: an empty entry stays empty). The some arm
+# first
+task work-entry-or, mark private
+  take given, like maybe, like text
+  take fallback, like text
+  like text
+
+  sift given
+    case some
+      take entry
+      back entry
+    case none
+      back fallback
+
+# what the desktop app's environment adds: the record given, else
+# an empty one (`env ?? {}`). The some arm first
+task work-env-of, mark private
+  take given, like maybe, like dynamic
+  like dynamic
+
+  sift given
+    case some
+      take env
+      back env
+    case none
+      back empty-record()
+
+# build tasks passed into the session actor as immutable values
+# so the actor stays free of module-level state crossing task
+# boundaries
+form compose-runner
+  link build-desktop
+    like task
+      take ask, like compose-ask
+      like compose-built
+      halt failure
+  link build-android
+    like task
+      take ask, like compose-android-ask
+      like compose-android-built
+      halt failure
+
+# immutable configuration handed once into the session actor
+# when the loop starts
+form work-configuration
+  link root, like text
+  link target, like text
+  link entry, like text
+  link out, like text
+  link identifier, like text
+  link address, like text
+  link env, like dynamic
+  link on-event, like dynamic
+  link kotlin, like kotlin-session
+  link graph, like dynamic
+  link store, like dynamic
+  link runner, like compose-runner
+
+# commands delivered over the session channel to the single
+# owner loop
+form session-command
+  case file-changed
+    link file, like text
+  case settle-fired
+    link token, like number
+  case ask-idle
+    link reply, like channel, like boolean
+  case check-idle
+  case stop-session-command
+
+# the loop as it runs: owned exclusively by the session actor
+# task, holding what it keeps warm between builds (one Kotlin
+# compiler, the build graph and machine store), the build count,
+# the running app, the settle timer and token, and any callers
+# awaiting idle
+form work-session, mark shared
+  link root, like text
+  link target, like text
+  link entry, like text
+  link out, like text
+  link identifier, like text
+  link address, like text
+  link env, like dynamic
+  link on-event, like dynamic
+  link kotlin, like kotlin-session
+  # one build graph over the machine store: its parse and walk
+  # memos serve every rebuild and the scope check, and its store's
+  # mill entries are term make's
+  link graph, like dynamic
+  link store, like dynamic
+  link runner, like compose-runner
+  link commands, like channel, like session-command
+  link stopped-flag, like atomic
+  link generation, like number
+  # when the last build began reading its files (milliseconds),
+  # 0 before the first
+  link read-at, like number
+  link running, like maybe, like running-face
+  link timer, like maybe, like timer
+  link settle-token, like number
+  link scheduled, like boolean
+  link idle-waiters, like list, like channel, like boolean
+
+# the loop as a caller holds it: `idle` resolves once no build
+# is running or waiting, `stop` stops the running app and closes
+# the watcher
+form work-face
+  link idle
+    like task
+      mark async
+      like void
+  link stop
+    like task
+      mark async
+      like void
+
+# the app as the loop holds it while it runs
+form running-face
+  link stop
+    like task
+      mark async
+      like void
+
+# a launched app: how to stop it, and the child whose standard
+# output is the app's own lines
+form launched
+  link running, like running-face
+  link child, like dynamic
+
+# what the loop did, in order
+form built-event
+  link kind, like text
+  link generation, like number
+  link duration, like number
+  link stages, like list, like dynamic
+
+form failed-event
+  link kind, like text
+  link generation, like number
+  link stage, like text
+  link reason, like text
+
+form launch-event
+  link kind, like text
+  link generation, like number
+  link child, like dynamic
+
+form exit-event
+  link kind, like text
+  link generation, like number
+
+# an Android app's run: its logcat poll, and whether it has
+# ended
+form android-run, mark shared
+  link poll, like maybe, like timer
+  link ended, like boolean
+
+form signal-holder, mark shared
+  link id, like number
+
+form work-scope
+  link root, like text
+  link memo, like dynamic
+
+form work-open
+  link verb, like text
+  link root, like text
+  link facts, like list, like text
+
+form work-start-item
+  link glyph, like text
+  link kind, like text
+  link verb, like text
+  link subject, like text
+  link message, like list, like text
+
+form work-built-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link duration, like number
+  link facts, like list, like text
+
+form work-failed-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link message, like list, like text
+
+form work-launch-item
+  link glyph, like text
+  link kind, like text
+  link verb, like text
+  link subject, like text
+
+form work-close
+  link verdict, like text
+  link failure, like text
+  link uptime, like boolean
+
+# one buffered stream of a bridged child process, so
+# `follow-child` and `compose-work` receive lines over
+# `@fate/base/process/child`
+form bridge-stream-state, mark shared
+  link data-listeners
+    like list
+      like task
+        take value, like dynamic
+        like void
+  link end-listeners
+    like list
+      like task
+        take value, like dynamic
+        like void
+  link buffered, like list, like text
+  link ended, like boolean
+
+form bridge-stream
+  link on
+    like task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+form bridge-child-state, mark shared
+  link out, like bridge-stream-state
+  link err, like bridge-stream-state
+  link close-listeners
+    like list
+      like task
+        take value, like dynamic
+        like void
+  link closed, like boolean
+
+form bridge-child
+  link stdout, like bridge-stream
+  link stderr, like bridge-stream
+  link on
+    like task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+form bridge-message
+  case subscribe-out
+    link name, like text
+    link handler
+      like task
+        take value, like dynamic
+        like void
+  case subscribe-err
+    link name, like text
+    link handler
+      like task
+        take value, like dynamic
+        like void
+  case subscribe-close
+    link name, like text
+    link handler
+      like task
+        take value, like dynamic
+        like void
+  case out-line
+    link chunk, like text
+  case err-line
+    link chunk, like text
+  case child-done
+  case close-bridge
+
+# ---- cross-backend helpers ----
+task make-stream-state, mark private
+  like bridge-stream-state
+
+  back
+    make bridge-stream-state
+      bind data-listeners, make list
+      bind end-listeners, make list
+      bind buffered, make list
+      bind ended, false
+
+task make-bridge-state, mark private
+  like bridge-child-state
+
+  back
+    make bridge-child-state
+      bind out, make-stream-state()
+      bind err, make-stream-state()
+      bind close-listeners, make list
+      bind closed, false
+
+task send-bridge-message
+  mark async
+  mark private
+  take inbox, like channel, like bridge-message
+  take message, like bridge-message
+  like void
+
+  fork
+    mark unsafe
+    inbox.send(message)
+
+  halt take
+    take problem
+    firm dropped, problem
+
+task attach-stream-listener, mark private
+  take state, like bridge-stream-state
+  take name, like text
+  take handler
+    like task
+      take value, like dynamic
+      like void
+  like void
+
+  case is-equal(name, 'data')
+    firm pending, state.buffered
+    save state.buffered, make list
+
+    walk pending
+      take chunk, like text
+      handler(chunk)
+
+    state.data-listeners.push(handler)
+    back
+
+  case is-equal(name, 'end')
+    fork
+      case state.ended
+        handler(0)
+      miss
+        state.end-listeners.push(handler)
+
+task attach-close-listener, mark private
+  take state, like bridge-child-state
+  take name, like text
+  take handler
+    like task
+      take value, like dynamic
+      like void
+  like void
+
+  case
+    or
+      is-equal(name, 'close')
+      is-equal(name, 'exit')
+
+    fork
+      case state.closed
+        handler(0)
+      miss
+        state.close-listeners.push(handler)
+
+task stream-face, mark private
+  take inbox, like channel, like bridge-message
+  take is-error, like boolean
+  like bridge-stream
+
+  firm subscribe
+    task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+      fork
+        case is-error
+          tick
+            send-bridge-message inbox
+              make subscribe-err
+                bind name, name
+                bind handler, handler
+        miss
+          tick
+            send-bridge-message inbox
+              make subscribe-out
+                bind name, name
+                bind handler, handler
+
+  back make bridge-stream, bind on, subscribe
+
+task emit-stream-line, mark private
+  take state, like bridge-stream-state
+  take chunk, like text
+  like void
+
+  case is-equal(state.data-listeners.length, 0)
+    state.buffered.push(chunk)
+    back
+
+  walk state.data-listeners
+    take handler
+    handler(chunk)
+
+task finish-stream, mark private
+  take state, like bridge-stream-state
+  like void
+
+  save state.ended, true
+
+  walk state.end-listeners
+    take handler
+    handler(0)
+
+  save state.end-listeners, make list
+
+task make-bridge-child, mark private
+  take inbox, like channel, like bridge-message
+  like bridge-child
+
+  firm subscribe
+    task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+      tick
+        send-bridge-message inbox
+          make subscribe-close
+            bind name, name
+            bind handler, handler
+
+  back
+    make bridge-child
+      bind stdout, stream-face(inbox, false)
+      bind stderr, stream-face(inbox, true)
+      bind on, subscribe
+
+task finish-bridge-child, mark private
+  take state, like bridge-child-state
+  like void
+
+  save state.closed, true
+
+  walk state.close-listeners
+    take handler
+    handler(0)
+
+  save state.close-listeners, make list
+
+task event-callback-of, mark private
+  take value, like dynamic
+  like task
+    take event, like dynamic
+    like void
+
+  back value
+
+task emit-event, mark private
+  take on-event, like dynamic
+  take event, like dynamic
+  like void
+
+  firm callback, event-callback-of(on-event)
+
+  callback(event)
+
+task pump-child-lines
+  mark async
+  mark private
+  take child, like base-child
+  take inbox, like channel, like bridge-message
+  like void
+
+  fork
+    mark unsafe
+    flex reading, true
+    walk case, reading
+      firm got, read-any-line(child)
+
+      fork
+        case got.ended
+          save reading, false
+        miss
+          fork
+            case is-equal(got.kind, 'error')
+              inbox.send make err-line, bind chunk, '{got.line}\n'
+            miss
+              inbox.send make out-line, bind chunk, '{got.line}\n'
+    firm waited, wait-child(child)
+    inbox.send(make child-done)
+
+  halt take
+    take problem
+
+    fork
+      mark unsafe
+      inbox.send(make child-done)
+
+    halt take
+      take send-problem
+      firm dropped, send-problem
+
+task drive-bridge-actor
+  mark async
+  mark private
+  take inbox, like channel, like bridge-message
+  take finished, like channel, like boolean
+  take on-event, like dynamic
+  take generation, like number
+  take notify-exit, like boolean
+  like void
+
+  firm state, make-bridge-state()
+  flex going, true
+
+  walk case, going
+    fork
+      mark unsafe
+      firm message, inbox.receive()
+      sift message
+        case subscribe-out
+          take name
+          take handler
+          attach-stream-listener(state.out, name, handler)
+        case subscribe-err
+          take name
+          take handler
+          attach-stream-listener(state.err, name, handler)
+        case subscribe-close
+          take name
+          take handler
+          attach-close-listener(state, name, handler)
+        case out-line
+          take chunk
+          emit-stream-line(state.out, chunk)
+        case err-line
+          take chunk
+          emit-stream-line(state.err, chunk)
+
+        case child-done
+          finish-stream(state.out)
+          finish-stream(state.err)
+          finish-bridge-child(state)
+
+          case notify-exit
+            emit-event on-event
+              make exit-event
+                bind kind, 'exit'
+                bind generation, generation
+
+          finished.send(true)
+
+        case close-bridge
+          save going, false
+
+    halt take
+      take problem
+      save going, false
+
+task wait-finished
+  mark async
+  mark private
+  take finished, like channel, like boolean
+  like void
+
+  fork
+    mark unsafe
+    firm done, finished.receive()
+
+  halt take
+    take problem
+    firm dropped, problem
+
+# the desktop app's environment additions over this process's
+# inherited variables: what the caller adds, and the dev address
+task desktop-env-map, mark private
+  take env, like dynamic
+  take address, like text
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  walk record-entries(env)
+    take entry, like host-entry
+    firm key, entry.key
+    save out.{key}, text-or-empty(entry.value)
+
+  firm address-key, 'TERM_DEV_ADDRESS'
+  save out.{address-key}, address
+
+  back out
+
+# the launch Intent's extras: the dev address, by the name the
+# app reads it under
+task dev-address-extras, mark private
+  take address, like text
+  like dynamic
+
+  firm out, json-make-object()
+
+  json-set-field(out, 'TERM_DEV_ADDRESS', json-from-text(address))
+  back out
+
+# the first whitespace-delimited word of text, or the empty text
+task first-word-of, mark private
+  take text, like text
+  like text
+
+  firm clean, trim(text)
+  firm total, rune-count(clean)
+  flex at, 0
+
+  walk case, is-below(at, total)
+    firm ch, rune-at(clean, at)
+
+    case
+      or
+        is-equal(ch, ' ')
+        is-equal(ch, '\t')
+        is-equal(ch, '\n')
+        is-equal(ch, '\r')
+
+      back substring(clean, 0, at)
+
+    save at, add(at, 1)
+
+  back clean
+
+# one stage's time as the build item shows it: `term 1.2s`
+task stage-fact, mark private
+  take entry, like dynamic
+  like text
+
+  firm stage, json-as-text(json-array-item(entry, 0))
+  flex ms, float-to-number(json-as-number(json-array-item(entry, 1)))
+
+  case is-below(ms, 0)
+    save ms, 0
+
+  firm tenths, divide(add(ms, 50), 100)
+  firm whole, divide(tenths, 10)
+  firm frac, modulo(tenths, 10)
+
+  back '{stage} {whole}.{frac}s'
+
+# the build folder a generation writes, `String(generation % 2)`
+task turn-folder, mark private
+  take generation, like number
+  like text
+
+  firm slot, modulo(generation, 2)
+  back '{slot}'
+
+task wait-interrupted
+  mark async
+  mark private
+  like void
+
+  firm gate, like channel, like boolean
+    make-channel()
+  firm holder, make signal-holder, bind id, 0
+  firm id
+    listen-signal 'interrupt'
+      task
+        like void
+
+        fork
+          mark unsafe
+          stop-listening(holder.id)
+          tick gate.send(true)
+
+        halt take
+          take problem
+          firm dropped, problem
+  save holder.id, id
+  firm done, gate.receive()
+
+task clear-session-timer, mark private
+  take session, like work-session
+  like void
+
+  sift session.timer
+    case some
+      take pending
+      cancel-timer(pending)
+
+      save session.timer, make none
+    case none
+      firm dropped, 0
+
+task cancel-android-poll, mark private
+  take run, like android-run
+  like void
+
+  sift run.poll
+    case some
+      take pending
+      cancel-timer(pending)
+
+      save run.poll, make none
+    case none
+      firm dropped, 0
+
+task make-compose-runner, mark private
+  like compose-runner
+
+  firm desktop-task
+    task
+      take ask, like compose-ask
+      like compose-built
+
+      halt failure
+
+      fork
+        mark unsafe
+        back build-compose(ask)
+
+      halt take
+        take problem
+
+        halt failure
+          bind thing, raised-message(problem)
+  firm android-task
+    task
+      take ask, like compose-android-ask
+      like compose-android-built
+
+      halt failure
+
+      fork
+        mark unsafe
+        back build-compose-android(ask)
+
+      halt take
+        take problem
+
+        halt failure
+          bind thing, raised-message(problem)
+
+  back
+    make compose-runner
+      bind build-desktop, desktop-task
+      bind build-android, android-task
+
+task send-session-command
+  mark async
+  mark private
+  take commands, like channel, like session-command
+  take command, like session-command
+  like void
+
+  fork
+    mark unsafe
+    commands.send(command)
+
+  halt take
+    take problem
+    firm dropped, problem
+
+task send-watch-stop
+  mark async
+  mark private
+  take stop-watch, like channel, like boolean
+  like void
+
+  fork
+    mark unsafe
+    stop-watch.send(true)
+
+  halt take
+    take problem
+    firm dropped, problem
+
+task close-compose-watch-on-stop
+  mark async
+  mark private
+  take stop-watch, like channel, like boolean
+  take eye, like watcher
+  like void
+
+  fork
+    mark unsafe
+    firm signal, stop-watch.receive()
+    close-watch(eye)
+
+  halt take
+    take problem
+    firm dropped, problem
+
+task notify-idle-waiters
+  mark async
+  mark private
+  take session, like work-session
+  like void
+
+  firm waiting, session.idle-waiters
+  save session.idle-waiters, make list
+
+  walk waiting
+    take reply, like channel, like boolean
+
+    fork
+      mark unsafe
+      reply.send(true)
+
+    halt take
+      take problem
+      firm dropped, problem
+
+# ---- the loop ----
+# the file the desktop's history is written to, and the name of
+# the one in an Android app's external files directory
+task address-name
+  like text
+
+  back 'dev-address'
+
+# a burst of saves (an editor writing a file twice, a formatter
+# after it) is one change
+task settle-ms
+  like number
+
+  back 80
+
+task report-event
+  take session, like work-session
+  take event, like dynamic
+  like void
+
+  emit-event(session.on-event, event)
+
+task report-failed
+  take session, like work-session
+  take generation, like number
+  take stage, like text
+  take reason, like text
+  like void
+
+  report-event session
+    make failed-event
+      bind kind, 'failed'
+      bind generation, generation
+      bind stage, stage
+      bind reason, reason
+
+# one guarded build-and-launch turn inside the session actor
+task run-one-build
+  mark async
+  mark private
+  take session, like work-session
+  like void
+
+  fork
+    mark unsafe
+    build-and-launch(session)
+
+  halt take
+    take problem
+
+    # a launch that could not happen (no device online, a JVM
+    # that would not start) is reported and the loop goes on:
+    # the next edit tries again
+    report-failed session, session.generation, 'launch', raised-message(problem)
+
+# one build, and the app relaunched when it built
+task build-and-launch, mark async
+  take session, like work-session
+  like void
+
+  save session.generation, add(session.generation, 1)
+  firm current, session.generation
+
+  # two folders in turn: the build never writes over the jar the
+  # running app was loaded from
+  firm dir, base-join(base-join(session.out, 'work'), turn-folder(current))
+
+  base-remove-all(dir)
+  base-make-folder(dir)
+
+  firm started, now-ms()
+
+  save session.read-at, started
+  flex text, ''
+
+  case base-exists(session.entry)
+    save text, base-read(session.entry)
+
+  firm scope
+    make work-scope
+      bind root, session.root
+      bind memo, session.graph.session.parsed
+  firm compiler, session.kotlin.compile
+
+  fork
+    case is-equal(session.target, 'compose')
+      firm build-desktop-task, session.runner.build-desktop
+      firm desktop
+        build-desktop-task
+          make compose-ask
+            bind root, session.root
+            bind dir, dir
+            bind name, 'app'
+            bind text, text
+            bind file, session.entry
+            bind compiler, compiler
+            bind graph, session.graph
+            bind store, session.store
+            bind scope, scope
+      firm duration, subtract(now-ms(), started)
+
+      sift desktop
+        case skipped
+          take skip-reason
+
+          # the running app is kept: an edit that does not build
+          # changes nothing a person can see but the report
+          report-failed(session, current, 'skipped', skip-reason)
+        case failed
+          take stage, name failed-stage
+          take reason, name failed-reason
+          report-failed(session, current, failed-stage, failed-reason)
+
+        case built
+          take jar, name built-jar
+          take classpath, name built-classpath
+          take main, name built-main
+          take runtime-jars, name built-runtime-jars
+          take stages, name built-stages
+          report-event session
+            make built-event
+              bind kind, 'built'
+              bind generation, current
+              bind duration, duration
+              bind stages, built-stages
+
+          case is-equal(session.stopped-flag.load(), 0)
+            stop-running(session)
+
+            firm app
+              launch-desktop(session, built-jar, built-classpath, built-main, current)
+            save session.running, make some, app.running
+
+            report-event session
+              make launch-event
+                bind kind, 'launch'
+                bind generation, current
+                bind child, app.child
+    miss
+      firm build-android-task, session.runner.build-android
+      firm android
+        build-android-task
+          make compose-android-ask
+            bind root, session.root
+            bind dir, dir
+            bind name, 'app'
+            bind text, text
+            bind identifier, session.identifier
+            bind file, session.entry
+            bind compiler, compiler
+            bind graph, session.graph
+            bind store, session.store
+            bind scope, scope
+      firm duration, subtract(now-ms(), started)
+
+      sift android
+        case skipped
+          take skip-reason
+          report-failed(session, current, 'skipped', skip-reason)
+        case failed
+          take stage, name failed-stage
+          take reason, name failed-reason
+          report-failed(session, current, failed-stage, failed-reason)
+
+        case built
+          take apk, name built-apk
+          take stages, name built-stages
+          report-event session
+            make built-event
+              bind kind, 'built'
+              bind generation, current
+              bind duration, duration
+              bind stages, built-stages
+
+          case is-equal(session.stopped-flag.load(), 0)
+            stop-running(session)
+
+            firm app, launch-android(session, built-apk, current)
+            save session.running, make some, app.running
+
+            report-event session
+              make launch-event
+                bind kind, 'launch'
+                bind generation, current
+                bind child, app.child
+
+# the running app asked to stop, when there is one
+task stop-running, mark async
+  take session, like work-session
+  like void
+
+  sift session.running
+    case some
+      take active
+      firm stop-fn, active.stop
+
+      stop-fn()
+    case none
+      firm dropped, 0
+
+# the history of an earlier session thrown away: the desktop's
+# file, or the one in the Android app's files
+task forget-address
+  take target, like text
+  take address, like text
+  take identifier, like text
+  like void
+
+  case is-equal(target, 'compose')
+    base-remove-all(address)
+    back
+
+  firm found, android-device()
+
+  case not(is-absent(found.serial))
+    flex args, make list
+
+    args.push('-s')
+    args.push(found.serial)
+    args.push('shell')
+    args.push('rm')
+    args.push('-f')
+    args.push('/sdcard/Android/data/{identifier}/files/{address-name()}')
+
+    fork
+      mark unsafe
+      firm ignored, run-wait(android-tools().adb, args)
+
+    halt take
+      take problem
+      firm dropped, problem
+
+# the app on this machine's JVM, its history at the session's
+# address, started IN the app's folder (`root`, named by path):
+# a JVM cannot start in a folder that no longer exists, and
+# inheriting the loop's own let a folder deleted under the loop
+# stop every relaunch after it. Stopping asks it to end and,
+# after three seconds, makes it
+task launch-desktop, mark async
+  take session, like work-session
+  take jar, like text
+  take classpath, like text
+  take main, like text
+  take generation, like number
+  like launched
+
+  flex args, make list
+
+  args.push('--enable-native-access=ALL-UNNAMED')
+  args.push('-classpath')
+  args.push('{jar}:{classpath}')
+  args.push(main)
+
+  firm child
+    start-child 'java'
+      args
+      bind(directory, session.root)
+      bind(environment, desktop-env-map(session.env, session.address))
+
+  close-child-input(child)
+
+  firm on-event, session.on-event
+  firm inbox, like channel, like bridge-message
+    make-channel()
+  firm finished, like channel, like boolean
+    make-channel()
+  firm bridge, make-bridge-child(inbox)
+
+  tick drive-bridge-actor(inbox, finished, on-event, generation, true)
+  tick pump-child-lines(child, inbox)
+
+  firm ended, tick wait-finished(finished)
+  firm stop
+    task
+      mark async
+      like void
+
+      fork
+        mark unsafe
+        stop-desktop(child, ended, inbox)
+
+      halt take
+        take problem
+        firm dropped, problem
+
+  back
+    make launched
+      bind running, make running-face, bind stop, stop
+      bind child, bridge
+
+# a desktop app stopped: asked to end, made to after three
+# seconds, and waited for
+task stop-desktop, mark async
+  take child, like base-child
+  take ended, like handle, like void
+  take inbox, like channel, like bridge-message
+  like void
+
+  case read-child-state(child).ended
+    ended.wait()
+
+    fork
+      mark unsafe
+      inbox.send(make close-bridge)
+
+    halt take
+      take problem
+      firm dropped, problem
+
+    back
+
+  stop-child(child, 'gentle')
+
+  firm kill
+    task
+      like void
+
+      fork
+        mark unsafe
+        stop-child(child, 'hard')
+
+      halt take
+        take problem
+        firm dropped, problem
+  firm late, set-timer(3000, kill)
+
+  ended.wait()
+  cancel-timer(late)
+
+  fork
+    mark unsafe
+    inbox.send(make close-bridge)
+
+  halt take
+    take problem
+    firm dropped, problem
+
+# the process id an Android app runs as, or the empty text
+task android-pid
+  take adb, like text
+  take serial, like text
+  take identifier, like text
+  like text
+
+  flex args, make list
+
+  args.push('-s')
+  args.push(serial)
+  args.push('shell')
+  args.push('pidof')
+  args.push(identifier)
+
+  fork
+    mark unsafe
+    firm ran, run-wait(adb, args)
+    back first-word-of(bytes-to-text(ran.output))
+
+  halt take
+    take problem
+    back ''
+
+# the app installed over the running one and started with its
+# address; its lines are its own process's `native-dom` log,
+# read while it runs. It has ended when its process is gone
+task launch-android, mark async
+  take session, like work-session
+  take apk, like text
+  take generation, like number
+  like launched
+
+  firm found, android-device()
+
+  case is-absent(found.serial)
+    raise-error('{found.missing}')
+
+  firm serial, '{found.serial}'
+  firm adb, android-tools().adb
+  firm identifier, session.identifier
+
+  launch-on-android
+    make android-launch-ask
+      bind serial, serial
+      bind apk, apk
+      bind identifier, identifier
+      bind extras, dev-address-extras(address-name())
+
+  # the process the Activity starts in, looked for over five
+  # seconds
+  flex pid, ''
+  flex tries, 0
+
+  walk case, and(is-below(tries, 50), is-absent(pid))
+    save pid, android-pid(adb, serial, identifier)
+
+    case is-absent(pid)
+      sleep(100)
+
+    save tries, add(tries, 1)
+
+  flex args, make list
+
+  args.push('-s')
+  args.push(serial)
+  args.push('logcat')
+  args.push('-v')
+  args.push('raw')
+  args.push('--pid={pid}')
+  args.push('-s')
+  args.push('native-dom:I')
+
+  firm child, start-child(adb, args)
+
+  close-child-input(child)
+
+  firm on-event, session.on-event
+  firm inbox, like channel, like bridge-message
+    make-channel()
+  firm finished, like channel, like boolean
+    make-channel()
+  firm bridge, make-bridge-child(inbox)
+
+  tick drive-bridge-actor(inbox, finished, on-event, generation, false)
+  tick pump-child-lines(child, inbox)
+
+  firm run
+    make android-run
+      bind poll, make none
+      bind ended, false
+  firm on-exit
+    task
+      like void
+
+      emit-event on-event
+        make exit-event
+          bind kind, 'exit'
+          bind generation, generation
+  firm check
+    task
+      like void
+
+      fork
+        mark unsafe
+        case not(is-equal(android-pid(adb, serial, identifier), pid))
+          cancel-android-poll(run)
+
+          save run.ended, true
+
+          stop-child(child, 'gentle')
+          on-exit()
+
+      halt take
+        take problem
+        firm dropped, problem
+  firm poll-timer, set-repeat(500, check)
+  save run.poll, make some, poll-timer
+  firm stop
+    task
+      mark async
+      like void
+
+      fork
+        mark unsafe
+        cancel-android-poll(run)
+
+      halt take
+        take problem
+        firm dropped, problem
+
+      fork
+        mark unsafe
+        stop-child(child, 'gentle')
+
+      halt take
+        take problem
+        firm dropped, problem
+
+      fork
+        mark unsafe
+        inbox.send(make close-bridge)
+
+      halt take
+        take problem
+        firm dropped, problem
+
+      case not(run.ended)
+        flex stop-args, make list
+
+        stop-args.push('-s')
+        stop-args.push(serial)
+        stop-args.push('shell')
+        stop-args.push('am')
+        stop-args.push('force-stop')
+        stop-args.push(identifier)
+
+        fork
+          mark unsafe
+          firm ignored, run-wait(adb, stop-args)
+
+        halt take
+          take problem
+          firm dropped, problem
+
+        save run.ended, true
+
+        on-exit()
+
+  back
+    make launched
+      bind running, make running-face, bind stop, stop
+      bind child, bridge
+
+# the loop stopped inside the session actor: cancel any pending
+# settle, stop the running app, close the warm compiler, and
+# release any idle waiters
+task finish-session
+  mark async
+  mark private
+  take session, like work-session
+  like void
+
+  fork
+    mark unsafe
+    clear-session-timer(session)
+    save session.scheduled, false
+    stop-running(session)
+
+  halt take
+    take problem
+    firm dropped, problem
+
+  firm close-kotlin, session.kotlin.close
+
+  fork
+    mark unsafe
+    close-kotlin()
+
+  halt take
+    take problem
+    firm dropped, problem
+
+  notify-idle-waiters(session)
+
+# one change the watcher saw: a `.term` file under the root,
+# never the build's own output, built once the burst of saves
+# settles
+task on-change
+  take session, like work-session
+  take file, like text
+  like void
+
+  firm inside, relative-path(session.root, base-join(session.root, file))
+
+  case
+    or
+      not(or(ends-with(file, '.term'), ends-with(file, '.tree')))
+      starts-with(inside, 'host/')
+      starts-with(inside, 'node_modules/')
+
+    back
+
+  # A write the last build already read changes nothing. The
+  # watcher hears writes made before it started, and writes made
+  # before a build began, seconds late when the file event
+  # daemon is behind: on a loaded machine the app's own files,
+  # written just before the loop started, came in after the
+  # first build and built and relaunched the same program again,
+  # a relaunch a test could take for the next edit's
+  # (compose-work drew `notes v1` after `notes v2`)
+  case read-by-last-build(session, base-join(session.root, file))
+    back
+
+  clear-session-timer(session)
+
+  save session.settle-token, add(session.settle-token, 1)
+  firm token, session.settle-token
+  firm commands, session.commands
+  save session.scheduled, true
+  firm settled
+    task
+      like void
+
+      tick
+        send-session-command commands, make settle-fired, bind token, token
+  firm pending, set-timer(settle-ms(), settled)
+  save session.timer, make some, pending
+
+# whether a file as it stands was written before the last build
+# began reading, so that build read it. A file that is gone, or
+# a loop that has built nothing, answers false: its event
+# rebuilds
+task read-by-last-build
+  take session, like work-session
+  take file, like text
+  like boolean
+
+  case is-equal(session.read-at, 0)
+    back false
+
+  fork
+    mark unsafe
+    firm stat, base-stat(file)
+    back is-below(stat.changed, session.read-at)
+
+  halt take
+    take problem
+    back false
+
+task watch-compose-files
+  mark async
+  mark private
+  take root, like text
+  take stop-watch, like channel, like boolean
+  take commands, like channel, like session-command
+  take stopped-flag, like atomic
+  like void
+
+  fork
+    mark unsafe
+    firm eye, watch-path(root, true)
+    case is-equal(stopped-flag.load(), 1)
+      close-watch(eye)
+      back
+    tick close-compose-watch-on-stop(stop-watch, eye)
+    flex going, true
+    walk case, going
+      firm event, next-event(eye)
+
+      fork
+        case is-absent(event.kind)
+          save going, false
+        miss
+          firm file, relative-path(root, event.path)
+
+          commands.send make file-changed, bind file, file
+
+  halt take
+    take problem
+    firm dropped, problem
+
+# single owner of work-session: executes the initial build, then
+# processes file edits, settle ticks, idle queries, and shutdown
+# sequentially from `commands`
+task run-session-actor
+  mark async
+  mark private
+  take configuration, like work-configuration
+  take commands, like channel, like session-command
+  take stopped-flag, like atomic
+  like void
+
+  fork
+    mark unsafe
+    firm session
+      make work-session
+        bind root, configuration.root
+        bind target, configuration.target
+        bind entry, configuration.entry
+        bind out, configuration.out
+        bind identifier, configuration.identifier
+        bind address, configuration.address
+        bind env, configuration.env
+        bind on-event, configuration.on-event
+        bind kotlin, configuration.kotlin
+        bind graph, configuration.graph
+        bind store, configuration.store
+        bind runner, configuration.runner
+        bind commands, commands
+        bind stopped-flag, stopped-flag
+        bind generation, 0
+        bind read-at, 0
+        bind running, make none
+        bind timer, make none
+        bind settle-token, 0
+        bind scheduled, false
+        bind idle-waiters, make list
+    case is-equal(stopped-flag.load(), 0)
+      run-one-build(session)
+    flex going, true
+    walk case, going
+      fork
+        mark unsafe
+        firm command, commands.receive()
+        sift command
+          case file-changed
+            take file
+
+            case is-equal(stopped-flag.load(), 0)
+              on-change(session, file)
+
+          case settle-fired
+            take token
+
+            case
+              and
+                is-equal(stopped-flag.load(), 0)
+                session.scheduled
+                is-equal(token, session.settle-token)
+
+              clear-session-timer(session)
+
+              save session.scheduled, false
+
+              run-one-build(session)
+
+              case is-above(session.idle-waiters.length, 0)
+                commands.send(make check-idle)
+
+          case ask-idle
+            take reply
+
+            fork
+              case
+                or
+                  is-equal(stopped-flag.load(), 1)
+                  not(session.scheduled)
+
+                reply.send(true)
+              miss
+                session.idle-waiters.push(reply)
+
+          case check-idle
+            case
+              or
+                is-equal(stopped-flag.load(), 1)
+                not(session.scheduled)
+
+              notify-idle-waiters(session)
+
+          case stop-session-command
+            finish-session(session)
+
+            save going, false
+
+      halt take
+        take problem
+        finish-session(session)
+
+        save going, false
+
+  halt take
+    take problem
+    firm dropped, problem
+
+# the loop started: the app built and launched at once, and
+# again on every `.term` edit under its root
+task start-compose-work
+  take ask, like work-ask
+  like work-face
+
+  firm root, resolve-path(current-directory(), ask.root)
+
+  # the file `--entry` names, else the manifest's `boot` line,
+  # else the older `app.term` (packaging.term `make-compose`)
+  # find-entry reads a given entry as its text and none as the
+  # empty text, as it read undefined
+  flex default-app, 'app.term'
+
+  case
+    and
+      not(base-exists(base-join(root, 'app.term')))
+      base-exists(base-join(root, 'app.tree'))
+
+    save default-app, 'app.tree'
+
+  firm named, work-entry-or(ask.entry, default-app)
+  firm entry
+    '{value-or(find-entry(root, work-entry-or(ask.entry, '')), base-join(root, named))}'
+  firm out, base-join(base-join(root, 'host'), ask.target)
+  firm identifier, compose-identity-of(root).identifier
+  firm address, base-join(out, address-name())
+
+  base-make-folder(out)
+
+  # what the session keeps warm between builds: one Kotlin
+  # compiler, so a rebuild pays for the code and not for
+  # starting a JVM, and the Term compiler's parsed modules, so
+  # an edit reparses only the files that changed
+  firm kotlin, start-kotlin-worker(base-join(out, 'kotlin'))
+
+  # and one build graph over the machine store: each rebuild asks
+  # it for the entry as one program, its parse and walk memos and
+  # the store's mill entries kept, its session turned once a build
+  # (one turn per edit), and the scope check walks the same parses
+  firm graph, make-build-graph(root)
+  firm store, project-cache(root)
+
+  # a session starts at the app's first screen: the history of
+  # an earlier session is not this one's
+  forget-address(ask.target, address, identifier)
+
+  firm runner, make-compose-runner()
+  firm configuration
+    make work-configuration
+      bind root, root
+      bind target, ask.target
+      bind entry, entry
+      bind out, out
+      bind identifier, identifier
+      bind address, address
+      bind env, work-env-of(ask.env)
+      bind on-event, ask.on-event
+      bind kotlin, kotlin
+      bind graph, graph
+      bind store, store
+      bind runner, runner
+  firm commands, like channel, like session-command
+    make-channel()
+  firm stop-watch, like channel, like boolean
+    make-channel()
+  firm stopped-flag, make-atomic(0)
+
+  # the source files: every `.term` under the root, never the
+  # build's own output
+  tick watch-compose-files(root, stop-watch, commands, stopped-flag)
+
+  firm actor-handle, tick run-session-actor(configuration, commands, stopped-flag)
+  firm idle
+    task
+      mark async
+      like void
+
+      fork
+        mark unsafe
+        case is-equal(stopped-flag.load(), 1)
+          actor-handle.wait()
+          back
+        firm reply, like channel, like boolean
+          make-channel()
+        commands.send make ask-idle, bind reply, reply
+        firm done, reply.receive()
+
+      halt take
+        take problem
+        firm dropped, problem
+  firm stop
+    task
+      mark async
+      like void
+
+      fork
+        mark unsafe
+        firm prior, stopped-flag.load()
+        stopped-flag.store(1)
+        send-watch-stop(stop-watch)
+        case is-equal(prior, 0)
+          commands.send(make stop-session-command)
+        actor-handle.wait()
+
+      halt take
+        take problem
+        firm dropped, problem
+
+  back
+    make work-face
+      bind idle, idle
+      bind stop, stop
+
+# `term work --target compose|compose-android`: the loop, each
+# build and launch an item, the app's lines followed under its
+# name, until Ctrl-C
+task work-compose, mark async
+  take ask, like work-ask
+  like void
+
+  firm root, resolve-path(current-directory(), ask.root)
+  firm name, compose-identity-of(root).name
+  firm target, ask.target
+  flex facts, make list
+
+  facts.push('--target {target}')
+  open-run
+    make work-open
+      bind verb, 'work'
+      bind root, root
+      bind facts, facts
+
+  flex message, make list
+
+  message.push 'Edit a .term file and the app is rebuilt and relaunched on the screen it was on. Ctrl-C stops.'
+  report
+    make work-start-item
+      bind glyph, 'info'
+      bind kind, 'lifecycle'
+      bind verb, 'start'
+      bind subject, name
+      bind message, message
+
+  firm on-event
+    task
+      take event, like dynamic
+      like void
+
+      show-event(event, target, name)
+  firm work
+    start-compose-work
+      make work-ask
+        bind root, root
+        bind target, target
+        bind entry, ask.entry
+        bind env, ask.env
+        bind on-event, on-event
+
+  wait-interrupted()
+
+  firm stop-fn, work.stop
+
+  stop-fn()
+  exit-process
+    close-run(make work-close, bind(verdict, 'Stopped'), bind(failure, 'interrupted'), bind uptime, true)
+
+# one event of the loop as an item: a build with where its time
+# went stage by stage, a failure with the running app kept, and
+# a launch with the app's lines followed under its name
+task show-event
+  take event, like dynamic
+  take target, like text
+  take name, like text
+  like void
+
+  sift event
+    case built-event
+      flex facts, make list
+      walk event.stages
+        take entry, like dynamic
+        facts.push(stage-fact(entry))
+
+      report
+        make work-built-item
+          bind glyph, 'done'
+          bind verb, 'build'
+          bind subject, target
+          bind duration, event.duration
+          bind facts, facts
+
+      back
+
+    case failed-event
+      flex verb, 'build'
+
+      case is-equal(event.stage, 'launch')
+        save verb, 'start'
+
+      flex message, make list
+
+      message.push(event.reason)
+      message.push('The running app is kept.')
+      report
+        make work-failed-item
+          bind glyph, 'failed'
+          bind verb, verb
+          bind subject, target
+          bind message, message
+
+      back
+
+    case launch-event
+      report
+        make work-launch-item
+          bind glyph, 'info'
+          bind kind, 'lifecycle'
+          bind verb, 'start'
+          bind subject, '{name} #{event.generation}'
+      follow-child(event.child, name)
+
+    miss firm dropped, 0

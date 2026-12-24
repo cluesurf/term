@@ -1,6 +1,6 @@
 // Kotlin Multicast DNS (RFC 6762) transport runtime using
 // `java.net.MulticastSocket` on 224.0.0.251:5353. Reached only through
-// `@term/base/network/mdns`.
+// `@fate/base/network/mdns`.
 object networkMdns {
     suspend fun query(packet: ByteArray, timeoutMilliseconds: Long): MutableList<ByteArray> {
         val timeoutMs = if (timeoutMilliseconds < 50L) 50 else timeoutMilliseconds.toInt()

@@ -1,0 +1,4903 @@
+# A program rewritten, every statement and expression in it, by
+# a RULE: compile/node-walk's other half. node-walk gathers what
+# a pass reads; this hands back what a pass changes, so a pass
+# that rewrites the program is a rule here and not a walk of its
+# own. Term hands a task no closure, so a rule is a case of
+# `rewrite-rule`, and the walk asks it of every expression after
+# the expressions inside it, and of every statement after its
+# blocks.
+#
+# Each node is changed where it stands, by a write to the case
+# its arm matched, and every step hands back what it wrote, so
+# the answer is the program (D1). On TypeScript a write lands in
+# the object it is written to, so a pass that must leave its
+# input alone (an emitter's, handed the program every backend
+# shares) rewrites `copy-program` of it. A `need false` list is
+# written back only when it holds something, so a field left out
+# stays out.
+#
+# Written for self-hosting, 2026-10-05, with
+# compile/dock-apart.tree its first rule.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/hash
+  find hash
+  find get-or
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find ends-with
+  find last-index-of
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/parser/member-path
+  find last-member-separator
+
+load @fate/compiler/compile/import-scope
+  find file-scope
+  find file-set
+  find gather-exported
+  find holds-file
+  find new-file-set
+  find scope-of
+  find targets-of
+
+load ./reach
+  find reach-expression
+  find reach-statements
+
+load ./rebuild
+  find place-expression
+  find place-statement
+  find place-row-of-expression
+  find place-row-of-statement
+
+load ./base
+  find binding
+  find catch-clause
+  find closure-param
+  find declared-param
+  find declared-signature
+  find dock-call
+  find dock-component
+  find dock-route
+  find dock-take
+  find function-param
+  find expression
+  find expression-type
+  find with-type
+  find field-value
+  find form-extend
+  find match-case
+  find proof
+  find statement
+  find type
+  find view-node
+
+load @fate/compiler/compile/surface
+  find is-language-word
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+# a trait method, and a trait declaring it, in the order the
+# traits and their methods are declared (ir/dictionary.tree)
+form method-mask
+  link method, like text
+  link mask, like text
+
+# a bounded generic's dictionary parameter: the generic, the
+# trait bounding it, and the parameter's name
+form dictionary-param
+  link generic, like text
+  link mask, like text
+  link name, like text
+
+# one bound of a task bounded by a trait
+form dictionary-bound
+  link task, like text
+  link generic, like text
+  link mask, like text
+
+# a bounded task's parameter types as written, before its
+# dictionary parameters were added
+form task-param-types
+  link task, like text
+  link types, like list, like maybe, like type
+
+# the instance dictionaries the call sites name,
+# `<mask>:<target>`, each once, in the order first named
+form dictionary-needs, mark shared
+  link keys, like list, like text
+
+# the specializations made so far, each by its mangled name, in
+# the order made
+form specializations, mark shared
+  link names, like list, like text
+  link tasks, like list, like statement
+
+# what a rewrite changes
+form rewrite-rule
+  # a task named like a docked module, renamed with `suffix`
+  # (compile/dock-apart.tree): the task's definition, a call's
+  # callee, and a reference the checker bound to the task
+  case rename-tasks
+    link names, like list, like text
+    link suffix, like text
+  # inside a task bounded by a trait: a call of a trait method
+  # on a value of a bounded generic goes through that generic's
+  # dictionary parameter (ir/dictionary.tree)
+  case trait-calls
+    link method-masks, like list, like method-mask
+    link params, like list, like dictionary-param
+  # every call of a bounded task passes one dictionary per
+  # bound: the enclosing task's own parameter where the type
+  # argument is still its bounded generic, the instance's
+  # constant where it is a form with an instance, a hole else
+  case dictionary-arguments
+    link bounds, like list, like dictionary-bound
+    link originals, like list, like task-param-types
+    link enclosing, like text
+    link params, like list, like dictionary-param
+    link instances, like list, like text
+    link needed, like dictionary-needs
+  # a call of a generic task becomes a call of its
+  # specialization at the argument types, made the first time it
+  # is needed, before the call's arguments are visited
+  # (ir/monomorphize.tree)
+  case specialize-calls
+    link generics, like list, like statement
+    link made, like specializations
+  # every expression's type, its generic names replaced by what
+  # they were bound to
+  case substitute-types
+    link names, like list, like text
+    link types, like list, like type
+  # a trait-method call on a concrete receiver becomes a call of
+  # the instance's task, by `<form>:<method>`
+  case resolve-trait-calls
+    link mask-methods, like list, like text
+    link keys, like list, like text
+    link tasks, like list, like text
+  # an inlined body's locals renamed and its parameters
+  # substituted (ir/inline-statements.tree): every `let` takes
+  # its new name, every arm binds its fields by theirs, a
+  # reference to a renamed local reads the new name, and one to
+  # a substituted parameter is a copy of the argument. A task, a
+  # builtin or a deferred name keeps its own
+  case rename-locals
+    link renamed
+      like hash
+        like text
+        like text
+    link substituted-names, like list, like text
+    link substituted, like list, like expression
+    link fields-of
+      like hash
+        like text
+        like list, like text
+  # inside one task, a task literal handed to a slot that takes
+  # an async task, or pushed onto a list handed to a slot of
+  # async tasks, made async with its type, and the list's own
+  # types with it (check/async-slots.tree). By task name, each
+  # parameter's slot: `slots` an async task, `item-slots` a list
+  # of them. `lists` are the task's list locals both pushed a
+  # literal and handed to such a slot
+  case async-slots
+    link slots
+      like hash
+        like text
+        like list, like boolean
+    link item-slots
+      like hash
+        like text
+        like list, like boolean
+    link lists, like list, like text
+  # module scope (check/scope): a form named like some form's
+  # case takes a name of its own, and so does every named type,
+  # raise and construction that means it, and every arm of a
+  # match over a caught exception that names it
+  case separate-case
+    link apart, like case-apart
+  # a language word's named type in a file that reaches no real
+  # form of it, back to what the word means, and a native shape
+  # in a file that reaches a real `list`, `hash` or `task`, to
+  # that form (check/scope.tree `settle-words`). What a word
+  # means is handed in: compile/surface.tree holds a form with a
+  # case `none`, and loaded here it stood in every closure of
+  # this module as a second owner of `make none`
+  case settle-words
+    link real, like list, like text
+    link meaning
+      like task
+        take word, like text
+        like maybe, like type
+  # module scope: every named type, raise and construction of a
+  # form two files define bound by what its file imported, and
+  # the alias it was written with dropped
+  case bind-forms
+    link binding, like form-binding
+  # module scope: a construction of a case two modules' forms
+  # share, told its owner where its file says which
+  case shared-cases
+    link sharing, like case-sharing
+  # every free reference to the local `from`, read or written,
+  # renamed `to` (compile/minting-reads.tree `rename-local`). A
+  # closure or a task whose parameter is `from`, a walk binding
+  # it as its item or index, a match arm binding it and a
+  # handler catching it start a scope where `from` is that
+  # binding, and the walk stops there (the scope guard)
+  case rename-local
+    link from, like text
+    link to, like text
+  # every reference written with an alias of the file's
+  # (`find x, name y`, mapped alias to target): a variable, a
+  # construction and a named type take the imported name and
+  # keep the alias, and a lean call whose label is an alias
+  # notes the target in `lean-aliases`, its label left as
+  # written (compile/minting-reads.tree `apply-aliases`)
+  case apply-aliases
+    link aliases
+      like hash
+        like text
+        like text
+  # a local named like an alias's target, whose scope reads an
+  # alias of that target, takes a fresh name `<name>__<n>` with
+  # every use of it: a `let` with the statements after it in its
+  # block, a closure's parameter and a walk's item or index with
+  # their body (compile/minting-reads.tree
+  # `free-alias-targets`). Asked before the walk enters a
+  # statement, a closure or the rest of a block, in the order a
+  # reflective walk meets them, so the names number alike
+  case free-alias-targets
+    link aliases
+      like hash
+        like text
+        like text
+    link targets
+      like hash
+        like text
+        like boolean
+    link fresh, like fresh-count
+  # ONE NAME, TWO KINDS, on the kernel's own copy of the program
+  # (check/elaborate.ts `kindsApart`, decision 055): a form
+  # named in `forms` takes `<name>__form` wherever it stands as
+  # a form (a named type, a construction, a raise, its
+  # definition, a method's owner), and a task named in `tasks`
+  # takes `<name>__task` at its definition (a task that is no
+  # method) and at every call whose callee is a variable of the
+  # name. A task passed as a value keeps its name
+  case kinds-apart
+    link forms, like list, like text
+    link tasks, like list, like text
+
+# the fresh names a rewrite has made so far, shared by every
+# step of one walk
+form fresh-count, mark shared
+  link count, like number
+
+# ---- module scope's data (check/scope) ----
+# a form whose case is named `name`: its file, its name and the
+# case's fields
+form case-owner
+  link file, like text
+  link form, like text
+  link fields, like list, like text
+
+form case-apart, mark shared
+  link name, like text
+  link renamed, like text
+  # the file of the statement being rewritten, `<>` for none
+  link file, like text
+  link scopes, like list, like file-scope
+  link owners, like list, like case-owner
+  link form-files, like list, like text
+  link form-fields, like list, like text
+  # the names the guards around this point bind their caught
+  # exception to, innermost last: a match over one of them is
+  # over a caught exception, and its arms name raised forms
+  link caught, like list, like text
+
+form renamed-file
+  link file, like text
+  link renamed, like text
+
+# a form name two or more files define: the files in sorted
+# order (the split spellings' order, and the binding's for a
+# reference no import or several imports reach, decision 091),
+# and each file's own name for it
+form form-group
+  link name, like text
+  link files, like list, like text
+  link renamed, like list, like renamed-file
+
+form form-binding, mark shared
+  link groups, like list, like form-group
+  # the file of the statement being rewritten, `<>` for none
+  link file, like text
+  # the type parameters of the statement being rewritten, which
+  # shadow a form of the same name
+  link shadowed, like list, like text
+  link scopes, like list, like file-scope
+  # every task's and method's name in the program: a lean call
+  # to one is a call, never a construction
+  link tasks, like list, like text
+  # local value bindings in scope (take parameters, closure
+  # parameters, let/firm/flex, for-each, match, catch): a lean
+  # call to one invokes the local value, never a split form
+  link local-shadowed, like list, like text
+    fall make list
+
+form shared-case
+  link name, like text
+  link owners, like list, like case-owner
+
+form case-sharing
+  link shared, like list, like shared-case
+  link file, like text
+  link scopes, like list, like file-scope
+
+# a whole program the caller may write without touching the one
+# it was handed. Natively a value is already a copy, so only a
+# host of shared references runs this, and what it reads (a
+# prototype, a Map, a Set, a cycle) has no Term type, so it is
+# host text. The answer `structuredClone` gives at a third of
+# its time (item 0757): an array, a plain object, a Map and a
+# Set are copied with their keys in order and an absent field
+# kept, a primitive is itself, a node met twice (a shared type)
+# is one copy met twice, cycles included, and anything else goes
+# to `structuredClone`: a Date or a class instance as it copies
+# them, a function or a symbol as the error it raises. A
+# generic, so the program keeps its type at
+# get(copy-program(one), 0) (T-0757).
+# test/check/program-copy.tree holds the two equal
+bind copy-program
+  take value, like list, like statement
+  like list, like statement
+
+  case node
+    role typescript
+      (function <T>(given: T): T {
+        const copies = new Map();
+        const copy = function (value: any): any {
+          if (typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? structuredClone(value) : value;
+          if (value === null) return null;
+          const known = copies.get(value);
+          if (known !== undefined) return known;
+          if (Array.isArray(value)) {
+            const out: any[] = new Array(value.length);
+            copies.set(value, out);
+            for (let at = 0; at < value.length; at++) out[at] = copy(value[at]);
+            return out
+          }
+          const shape = Object.getPrototypeOf(value);
+          if (shape === Object.prototype) {
+            const out: any = {};
+            copies.set(value, out);
+            for (const key of Object.keys(value)) {
+              const field = copy(value[key]);
+              if (key === '__proto__') Object.defineProperty(out, key, { value: field, enumerable: true, writable: true, configurable: true });
+              else out[key] = field
+            }
+            return out
+          }
+          if (shape === Map.prototype) {
+            const out = new Map();
+            copies.set(value, out);
+            for (const [key, field] of value) out.set(copy(key), copy(field));
+            return out
+          }
+          if (shape === Set.prototype) {
+            const out = new Set();
+            copies.set(value, out);
+            for (const member of value) out.add(copy(member));
+            return out
+          }
+          const out = structuredClone(value);
+          copies.set(value, out);
+          return out
+        };
+        return copy(given)
+      })({value})
+  case browser
+    role typescript
+      (function <T>(given: T): T {
+        const copies = new Map();
+        const copy = function (value: any): any {
+          if (typeof value !== 'object') return typeof value === 'function' || typeof value === 'symbol' ? structuredClone(value) : value;
+          if (value === null) return null;
+          const known = copies.get(value);
+          if (known !== undefined) return known;
+          if (Array.isArray(value)) {
+            const out: any[] = new Array(value.length);
+            copies.set(value, out);
+            for (let at = 0; at < value.length; at++) out[at] = copy(value[at]);
+            return out
+          }
+          const shape = Object.getPrototypeOf(value);
+          if (shape === Object.prototype) {
+            const out: any = {};
+            copies.set(value, out);
+            for (const key of Object.keys(value)) {
+              const field = copy(value[key]);
+              if (key === '__proto__') Object.defineProperty(out, key, { value: field, enumerable: true, writable: true, configurable: true });
+              else out[key] = field
+            }
+            return out
+          }
+          if (shape === Map.prototype) {
+            const out = new Map();
+            copies.set(value, out);
+            for (const [key, field] of value) out.set(copy(key), copy(field));
+            return out
+          }
+          if (shape === Set.prototype) {
+            const out = new Set();
+            copies.set(value, out);
+            for (const member of value) out.add(copy(member));
+            return out
+          }
+          const out = structuredClone(value);
+          copies.set(value, out);
+          return out
+        };
+        return copy(given)
+      })({value})
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+# every statement of a program, rewritten
+task rewrite-program
+  take program, like list, like statement
+  take rule, like rewrite-rule
+  like list, like statement
+
+  back rewrite-block(program, rule)
+
+task rewrite-block
+  take block, like list, like statement
+  take rule, like rewrite-rule
+  like list, like statement
+  mark private
+
+  case steps-blocks(rule)
+    back rewrite-stepped(block, rule)
+
+  flex out, like list, like statement
+    make list
+  flex added-shadows, 0
+
+  walk block
+    take one
+    firm rewritten, rewrite-statement(one, rule)
+
+    out.push(rewritten)
+
+    sift rewritten
+      case let
+        save added-shadows, add(added-shadows, enter-local-shadow(rule, name))
+      miss
+        firm ignored, 0
+
+  leave-local-shadows(rule, added-shadows)
+  back out
+
+# whether a rule is asked of the rest of a block before each
+# statement in it
+task steps-blocks
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case free-alias-targets
+      back true
+    miss back false
+
+# a block whose rule is asked, before each statement, of that
+# statement and every one after it (`step-block`), and then
+# rewrites the statement as handed back
+task rewrite-stepped
+  take block, like list, like statement
+  take rule, like rewrite-rule
+  like list, like statement
+  mark private
+
+  flex rest, make list
+  walk block
+    take one
+    rest.push(one)
+
+  flex out, make list
+  flex at, 0
+
+  walk case, is-below(at, rest.length)
+    save rest, step-block(rest, at, rule)
+
+    out.push(rewrite-statement(get(rest, at), rule))
+
+    save at, add(at, 1)
+
+  back out
+
+# what a rule does to a block from the statement at `at` on,
+# before that statement is rewritten
+task step-block
+  take block, like list, like statement
+  take at, like number
+  take rule, like rewrite-rule
+  like list, like statement
+  mark private
+
+  sift rule
+    case free-alias-targets
+      back freed-block(block, at, aliases, targets, fresh)
+    miss back block
+
+task rewrite-maybe-block
+  take block, like maybe, like list, like statement
+  take rule, like rewrite-rule
+  like maybe, like list, like statement
+  mark private
+
+  sift block
+    case some
+      take body
+      flex written, rewrite-block(body, rule)
+
+      back make some, written
+    case none
+      back make none
+
+task rewrite-list
+  take values, like list, like expression
+  take rule, like rewrite-rule
+  like list, like expression
+  mark private
+
+  flex out, make list
+  walk values
+    take one
+    out.push(rewrite-expression(one, rule))
+
+  back out
+
+task rewrite-maybe
+  take value, like maybe, like expression
+  take rule, like rewrite-rule
+  like maybe, like expression
+  mark private
+
+  sift value
+    case some
+      take given
+      flex written, rewrite-expression(given, rule)
+
+      back make some, written
+    case none
+      back make none
+
+task rewrite-fields
+  take fields, like list, like field-value
+  take rule, like rewrite-rule
+  like list, like field-value
+  mark private
+
+  flex out, make list
+
+  walk fields
+    take field
+    save field.value, rewrite-expression(field.value, rule)
+
+    out.push(field)
+
+  back out
+
+task rewrite-expression
+  take value, like expression
+  take rule, like rewrite-rule
+  like expression
+
+  case stops-at-expression(value, rule)
+    back value
+
+  flex given, rule-before(value, rule)
+
+  sift given
+    case template
+      flex parts-out, make list
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            save part.value, rewrite-expression(inner, rule)
+
+            parts-out.push(part)
+          miss parts-out.push(part)
+
+      save given.parts, parts-out
+
+    case binary
+      save given.left, rewrite-expression(left, rule)
+      save given.right, rewrite-expression(right, rule)
+    case unary
+      save given.operand, rewrite-expression(operand, rule)
+
+    case call
+      save given.callee, rewrite-expression(callee, rule)
+      save given.args, rewrite-list(args, rule)
+
+      sift lace-into
+        case some
+          take target-writer
+          firm written-writer, rewrite-expression(target-writer, rule)
+          save given.lace-into, make some, written-writer
+        case none
+          firm ignored-writer, 0
+
+      case rewrites-types(rule)
+        sift into
+          case some
+            take target-type
+            flex written-into, rewrite-type(target-type, rule)
+            save given.into, make some, written-into
+          case none
+            flex nothing, 0
+
+    case array
+      save given.items, rewrite-list(items, rule)
+
+    case map
+      flex entries-out, make list
+
+      walk entries
+        take entry
+        save entry.key, rewrite-expression(entry.key, rule)
+        save entry.value, rewrite-expression(entry.value, rule)
+
+        entries-out.push(entry)
+
+      save given.entries, entries-out
+
+    case record
+      save given.fields, rewrite-fields(fields, rule)
+
+      case is-above(positional.length, 0)
+        flex positional-out, make list
+        walk positional
+          take one
+          positional-out.push(rewrite-expression(one, rule))
+
+        save given.positional, positional-out
+
+      sift base
+        case some
+          take base-expression
+          firm written-base, rewrite-expression(base-expression, rule)
+          save given.base, make some, written-base
+        case none
+          firm ignored-base, 0
+
+    case member
+      save given.target, rewrite-expression(target, rule)
+
+      sift index
+        case some
+          take at
+          flex written-index, rewrite-expression(at, rule)
+          save given.index, make some, written-index
+        case none
+          flex nothing, 0
+
+    case await
+      save given.expr, rewrite-expression(expr, rule)
+
+    case closure
+      flex closure-shadows, 0
+
+      walk params
+        take param
+        save closure-shadows, add(closure-shadows, enter-local-shadow(rule, param.name))
+
+      save given.body, rewrite-block(body, rule)
+      leave-local-shadows(rule, closure-shadows)
+
+      case rewrites-types(rule)
+        save given.params, rewrite-closure-params(params, rule)
+
+        sift result
+          case some
+            take result-type
+            flex written-result, rewrite-type(result-type, rule)
+            save given.result, make some, written-result
+          case none
+            flex nothing, 0
+
+    case conditional
+      flex branches-out, make list
+
+      walk branches
+        take branch
+        save branch.cond, rewrite-expression(branch.cond, rule)
+        save branch.value, rewrite-expression(branch.value, rule)
+
+        branches-out.push(branch)
+
+      save given.branches, branches-out
+
+      sift otherwise
+        case some
+          take other
+          flex written-other, rewrite-expression(other, rule)
+          save given.otherwise, make some, written-other
+        case none
+          flex nothing, 0
+
+    miss flex nothing, 0
+
+  case and(rewrites-types(rule), enters-type-key(rule))
+    save given, rewrite-own-type(given, rule)
+
+  back rule-expression(given, rule)
+
+task rewrite-statement
+  take one, like statement
+  take rule, like rewrite-rule
+  like statement
+
+  case stops-at-statement(one, rule)
+    back one
+
+  save one, rule-statement-before(one, rule)
+
+  sift one
+    case let
+      save one.init, rewrite-expression(init, rule)
+    case assign
+      save one.target, rewrite-expression(target, rule)
+      save one.value, rewrite-expression(value, rule)
+    case expression
+      save one.expr, rewrite-expression(expr, rule)
+
+    case if
+      flex branches-out, make list
+
+      walk branches
+        take branch
+        save branch.cond, rewrite-expression(branch.cond, rule)
+        save branch.body, rewrite-block(branch.body, rule)
+
+        branches-out.push(branch)
+
+      save one.branches, branches-out
+
+      sift otherwise
+        case some
+          save one.otherwise, rewrite-maybe-block(otherwise, rule)
+        case none
+          flex nothing, 0
+
+    case while
+      save one.cond, rewrite-expression(cond, rule)
+      save one.body, rewrite-block(body, rule)
+
+      case is-above(read(must).length, 0)
+        flex must-out, make list
+        walk
+          read must
+          take one-value
+          must-out.push(rewrite-expression(one-value, rule))
+
+        save one.must, must-out
+
+      sift down
+        case some
+          save one.down, rewrite-maybe(down, rule)
+        case none
+          flex nothing, 0
+
+    case match
+      save one.subject, rewrite-expression(subject, rule)
+      flex cases-out, like list, like match-case
+        make list
+
+      walk cases
+        take arm
+
+        case not(stops-at-arm(arm, rule))
+          flex arm-shadows, 0
+
+          walk arm.binds
+            take bound-name
+            save arm-shadows, add(arm-shadows, enter-local-shadow(rule, bound-name))
+
+          save arm.body, rewrite-block(arm.body, rule)
+          leave-local-shadows(rule, arm-shadows)
+
+          case enters-arm-types(rule)
+            sift arm.type
+              case some
+                take arm-type
+                flex written-arm, rewrite-type(arm-type, rule)
+                save arm.type, make some, written-arm
+              case none
+                flex nothing, 0
+
+        cases-out.push(arm)
+
+      save one.cases, cases-out
+
+      sift otherwise
+        case some
+          save one.otherwise, rewrite-maybe-block(otherwise, rule)
+        case none
+          flex nothing, 0
+
+    case for-each
+      save one.iterable, rewrite-expression(iterable, rule)
+
+      flex loop-shadows, 0
+      save loop-shadows, add(loop-shadows, enter-local-shadow(rule, item))
+      save loop-shadows, add(loop-shadows, enter-local-shadow(rule, index))
+
+      save one.body, rewrite-block(body, rule)
+
+      case is-above(read(must).length, 0)
+        flex must-out, like list, like expression
+          make list
+
+        walk
+          read must
+          take one-value
+          must-out.push(rewrite-expression(one-value, rule))
+
+        save one.must, must-out
+
+      leave-local-shadows(rule, loop-shadows)
+
+    case return
+      sift value
+        case some
+          take handed
+          flex written-value, rewrite-expression(handed, rule)
+          save one.value, make some, written-value
+        case none
+          flex nothing, 0
+
+    case throw
+      save one.value, rewrite-expression(value, rule)
+
+    case guard
+      save one.body, rewrite-block(body, rule)
+      flex catches-out, like list, like catch-clause
+        make list
+
+      walk catches
+        take clause
+
+        case enters-arm-types(rule)
+          sift clause.type
+            case some
+              take catch-type
+              flex written-catch-type, rewrite-type(catch-type, rule)
+              save clause.type, make some, written-catch-type
+            case none
+              flex nothing, 0
+
+        fork
+          case is-absent(clause.name)
+            save clause.body, rewrite-block(clause.body, rule)
+          miss
+            case not(stops-at-catch(clause.name, rule))
+              enter-catch(rule, clause.name)
+
+              save clause.body, rewrite-block(clause.body, rule)
+
+              leave-catch(rule)
+
+        catches-out.push(clause)
+
+      save one.catches, catches-out
+
+      sift finally
+        case some
+          save one.finally, rewrite-maybe-block(finally, rule)
+        case none
+          flex nothing, 0
+
+    case hold
+      save one.expr, rewrite-expression(expr, rule)
+
+      case is-above(proof.length, 0)
+        flex steps-out, make list
+        walk proof
+          take step
+          steps-out.push(rewrite-proof(step, rule))
+
+        save one.proof, steps-out
+
+    case function
+      flex params-out, like list, like function-param
+        make list
+
+      walk params
+        take param
+
+        sift param.fallback
+          case some
+            save param.fallback, rewrite-maybe(param.fallback, rule)
+          case none
+            flex nothing, 0
+
+        params-out.push(param)
+
+      save one.params, params-out
+
+      flex param-shadows, 0
+
+      walk params-out
+        take param
+        save param-shadows, add(param-shadows, enter-local-shadow(rule, param.name))
+
+      save one.body, rewrite-block(body, rule)
+      leave-local-shadows(rule, param-shadows)
+
+      case is-above(universals.length, 0)
+        flex universals-out, make list
+
+        walk universals
+          take universal
+          save universal.expr, rewrite-expression(universal.expr, rule)
+
+          universals-out.push(universal)
+
+        save one.universals, universals-out
+
+      case is-above(read(have).length, 0)
+        flex have-out, make list
+        walk
+          read have
+          take one-value
+          have-out.push(rewrite-expression(one-value, rule))
+
+        save one.have, have-out
+
+      case is-above(read(must).length, 0)
+        flex must-out, make list
+        walk
+          read must
+          take one-value
+          must-out.push(rewrite-expression(one-value, rule))
+
+        save one.must, must-out
+
+      sift down
+        case some
+          save one.down, rewrite-maybe(down, rule)
+        case none
+          flex nothing, 0
+
+      sift stub-shape
+        case some
+          take shape
+          flex written-shape, rewrite-statement(shape, rule)
+          save one.stub-shape, make some, written-shape
+        case none
+          flex nothing, 0
+
+    case record-type
+      flex fields-out, make list
+
+      walk fields
+        take field
+
+        sift field.fallback
+          case some
+            save field.fallback, rewrite-maybe(field.fallback, rule)
+          case none
+            flex nothing, 0
+
+        fields-out.push(field)
+
+      save one.fields, fields-out
+      flex variants-out, make list
+
+      walk variants
+        take variant
+
+        case is-above(variant.index-values.length, 0)
+          flex index-out, make list
+          walk variant.index-values
+            take one-value
+            index-out.push(rewrite-expression(one-value, rule))
+
+          save variant.index-values, index-out
+
+        variants-out.push(variant)
+
+      save one.variants, variants-out
+
+      sift extend
+        case some
+          take extended
+          flex written-extend, rewrite-extend(extended, rule)
+          save one.extend, make some, written-extend
+        case none
+          flex nothing, 0
+
+      case is-above(pins.length, 0)
+        flex pins-out, make list
+
+        walk pins
+          take pin
+          save pin.value, rewrite-expression(pin.value, rule)
+
+          pins-out.push(pin)
+
+        save one.pins, pins-out
+
+    case view
+      save one.body, rewrite-views(body, rule)
+    case dock
+      save one.route, rewrite-route(route, rule)
+    miss flex nothing, 0
+
+  case rewrites-types(rule)
+    save one, rewrite-statement-types(one, rule)
+
+  back rule-statement(one, rule)
+
+task rewrite-extend
+  take extended, like form-extend
+  take rule, like rewrite-rule
+  like form-extend
+  mark private
+
+  flex links-out, make list
+
+  walk extended.links
+    take link-one
+
+    sift link-one.fallback
+      case some
+        save link-one.fallback, rewrite-maybe(link-one.fallback, rule)
+      case none
+        flex nothing, 0
+
+    links-out.push(link-one)
+
+  save extended.links, links-out
+  save extended.pins, rewrite-fields(extended.pins, rule)
+
+  back extended
+
+task rewrite-views
+  take nodes, like list, like view-node
+  take rule, like rewrite-rule
+  like list, like view-node
+  mark private
+
+  flex out, make list
+
+  walk nodes
+    take one
+
+    sift one
+      case element
+        flex attributes-out, make list
+
+        walk attributes
+          take attribute
+          save attribute.value, rewrite-expression(attribute.value, rule)
+
+          attributes-out.push(attribute)
+
+        save one.attributes, attributes-out
+        save one.props, rewrite-fields(props, rule)
+        save one.children, rewrite-views(children, rule)
+
+      case read
+        save one.value, rewrite-expression(value, rule)
+
+      case fork
+        flex branches-out, make list
+
+        walk branches
+          take branch
+          save branch.cond, rewrite-expression(branch.cond, rule)
+          save branch.body, rewrite-views(branch.body, rule)
+
+          branches-out.push(branch)
+
+        save one.branches, branches-out
+
+        case is-above(otherwise.length, 0)
+          flex otherwise-out, make list
+          walk otherwise
+            take other
+            otherwise-out.push(other)
+
+          save one.otherwise, rewrite-views(otherwise-out, rule)
+
+      case walk
+        save one.iterable, rewrite-expression(iterable, rule)
+        save one.body, rewrite-views(body, rule)
+      case save
+        save one.value, rewrite-expression(value, rule)
+      case call
+        save one.value, rewrite-expression(value, rule)
+      miss flex nothing, 0
+
+    out.push(one)
+
+  back out
+
+task rewrite-calls
+  take calls, like list, like dock-call
+  take rule, like rewrite-rule
+  like list, like dock-call
+  mark private
+
+  flex out, make list
+
+  walk calls
+    take one-call
+    flex arguments-out, make list
+
+    walk one-call.args
+      take argument
+      save argument.value, rewrite-expression(argument.value, rule)
+
+      arguments-out.push(argument)
+
+    save one-call.args, arguments-out
+
+    out.push(one-call)
+
+  back out
+
+task rewrite-route
+  take route, like dock-route
+  take rule, like rewrite-rule
+  like dock-route
+  mark private
+
+  flex methods-out, make list
+
+  walk route.methods
+    take method
+    save method.calls, rewrite-calls(method.calls, rule)
+    flex sends-out, make list
+
+    walk method.sends
+      take send
+
+      sift send.value
+        case some
+          save send.value, rewrite-maybe(send.value, rule)
+        case none
+          flex nothing, 0
+
+      sends-out.push(send)
+
+    save method.sends, sends-out
+
+    methods-out.push(method)
+
+  save route.methods, methods-out
+  save route.calls, rewrite-calls(route.calls, rule)
+
+  sift route.component
+    case some
+      take component
+      flex props-out, make list
+
+      walk component.props
+        take prop
+        save prop.value, rewrite-expression(prop.value, rule)
+
+        props-out.push(prop)
+
+      save component.props, props-out
+      save route.component, make some, component
+
+    case none
+      flex nothing, 0
+
+  flex directives-out, make list
+
+  walk route.directives
+    take send
+
+    sift send.value
+      case some
+        save send.value, rewrite-maybe(send.value, rule)
+      case none
+        flex nothing, 0
+
+    directives-out.push(send)
+
+  save route.directives, directives-out
+  flex sends-out, make list
+
+  walk route.sends
+    take send
+
+    sift send.value
+      case some
+        save send.value, rewrite-maybe(send.value, rule)
+      case none
+        flex nothing, 0
+
+    sends-out.push(send)
+
+  save route.sends, sends-out
+  flex hooks-out, make list
+
+  walk route.hooks
+    take hook
+    save hook.calls, rewrite-calls(hook.calls, rule)
+
+    hooks-out.push(hook)
+
+  save route.hooks, hooks-out
+  flex children-out, make list
+  walk route.children
+    take child
+    children-out.push(rewrite-route(child, rule))
+
+  save route.children, children-out
+  back route
+
+# ---- types, for a rule that rewrites them ----
+# whether a rule enters every type and every field a reflective
+# walk would: module scope's rules rename names inside types,
+# and their originals walked every key but `span`, a separate
+# build's `stubBody` included. Every other rule walks as before,
+# so it pays nothing for the types it never reads and writes no
+# field it was not asked to
+task rewrites-types
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case separate-case
+      back true
+    case settle-words
+      back true
+    case bind-forms
+      back true
+    case shared-cases
+      back true
+
+    # mint-bridge.ts's renameLocal walked every key but `span`,
+    # `type` and `binding`, and applyAliases every key
+    case rename-local
+      back true
+    case apply-aliases
+      back true
+
+    # elaborate.ts's kindsApart walked every key but `span`
+    case kinds-apart
+      back true
+    miss back false
+
+# whether a rule enters a field named `type`: check/scope.ts's
+# `bindSharedCases` walked every key but `span` and `type`, its
+# other two walks every key but `span`, and mint-bridge.ts's
+# renameLocal every key but `span`, `type` and `binding`
+task enters-type-key
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case shared-cases
+      back false
+    case rename-local
+      back false
+    miss back true
+
+# whether a rule enters the type a match arm tests for:
+# mint-bridge.ts's applyAliases and elaborate.ts's kindsApart
+# walked every key, and the two rules that rename a form must
+# reach it, or the arm names no form at all (item 0830)
+task enters-arm-types
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case apply-aliases
+      back true
+    case kinds-apart
+      back true
+    case settle-words
+      back true
+    case separate-case
+      back true
+    case bind-forms
+      back true
+    miss back false
+
+# ---- the scope guard ----
+# whether the walk stops at this expression, handing it back as
+# it was with nothing inside it rewritten: a closure whose
+# parameter is the name a `rename-local` renames binds that name
+# anew, so nothing under it is the local
+task stops-at-expression
+  take given, like expression
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case rename-local
+      sift given
+        case closure
+          walk params
+            take param
+
+            case is-equal(param.name, from)
+              back true
+
+          back false
+
+        miss back false
+
+    miss back false
+
+# whether the walk stops at this statement, handing it back as
+# it was: a task whose parameter is the renamed name, and a walk
+# binding it as its item or index (its iterable too, as
+# mint-bridge.ts's renameLocal left it)
+task stops-at-statement
+  take one, like statement
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case rename-local
+      sift one
+        case function
+          walk params
+            take param
+
+            case is-equal(param.name, from)
+              back true
+
+          back false
+
+        case for-each
+          case is-equal(item, from)
+            back true
+          case is-equal(index, from)
+            back true
+
+          back false
+
+        miss back false
+
+    miss back false
+
+# whether the walk leaves a match arm as it was: an arm whose
+# `link` names bind the renamed name
+task stops-at-arm
+  take arm, like match-case
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case rename-local
+      walk arm.binds
+        take bound-name
+
+        case is-equal(bound-name, from)
+          back true
+
+      back false
+
+    miss back false
+
+# whether the walk leaves a handler as it was: one catching its
+# exception by the renamed name
+task stops-at-catch
+  take name, like text
+  take rule, like rewrite-rule
+  like boolean
+  mark private
+
+  sift rule
+    case rename-local
+      back is-equal(name, from)
+    miss back false
+
+# ---- what a rule does before the walk enters ----
+# what a rule does to one statement BEFORE its blocks and
+# expressions: a walk's item or index named like an alias's
+# target, whose body reads an alias of it, takes a fresh name
+# there and in the body
+task rule-statement-before
+  take one, like statement
+  take rule, like rewrite-rule
+  like statement
+  mark private
+
+  sift rule
+    case free-alias-targets
+      sift one
+        case for-each
+          case targets.has(item)
+            case
+              reads-alias reach-statements(body, reach-skip()).expressions
+                aliases
+                item
+
+              flex to, fresh-name(item, fresh)
+              save one.body, rename-in-block(body, item, to)
+              save one.item, to
+
+          sift one
+            case for-each
+              case targets.has(index)
+                case
+                  reads-alias reach-statements(body, reach-skip()).expressions
+                    aliases
+                    index
+
+                  flex index-to, fresh-name(index, fresh)
+                  save one.body, rename-in-block(body, index, index-to)
+                  save one.index, index-to
+
+            miss flex nothing, 0
+
+          back one
+
+        miss back one
+
+    miss back one
+
+# a closure's parameter named like an alias's target, whose body
+# reads an alias of it, takes a fresh name there and in the
+# body, each parameter in order
+task freed-closure
+  take given, like expression
+  take aliases
+    like hash
+      like text
+      like text
+  take targets
+    like hash
+      like text
+      like boolean
+  take fresh, like fresh-count
+  like expression
+  mark private
+
+  sift given
+    case closure
+      flex written-body, body
+      flex params-out, make list
+
+      walk params
+        take param
+
+        case targets.has(param.name)
+          case
+            reads-alias reach-statements(written-body, reach-skip()).expressions
+              aliases
+              param.name
+
+            flex to, fresh-name(param.name, fresh)
+            save written-body, rename-in-block(written-body, param.name, to)
+            save param.name, to
+
+        params-out.push(param)
+
+      save given.params, params-out
+      save given.body, written-body
+
+      back given
+
+    miss back given
+
+# the `let` at `at` named like an alias's target, whose value or
+# the statements after it read an alias of that target, takes a
+# fresh name, and so does every use of it in the statements
+# after it
+task freed-block
+  take block, like list, like statement
+  take at, like number
+  take aliases
+    like hash
+      like text
+      like text
+  take targets
+    like hash
+      like text
+      like boolean
+  take fresh, like fresh-count
+  like list, like statement
+  mark private
+
+  flex one, get(block, at)
+
+  sift one
+    case let
+      case not(targets.has(name))
+        back block
+
+      flex rest, make list
+
+      walk block
+        take later
+        take place
+
+        case is-above(place, at)
+          rest.push(later)
+
+      flex reads
+        reads-alias(reach-expression(init, reach-skip()).expressions, aliases, name)
+
+      case not(reads)
+        save reads
+          reads-alias(reach-statements(rest, reach-skip()).expressions, aliases, name)
+
+      # an alias read BEFORE the local in its own block too:
+      # TypeScript declares a `const` for its whole block, so
+      # `save body, choice-read(file)` then `save read, ...`
+      # emitted `const body = read(file)` inside the scope of
+      # `const read`, a TDZ ReferenceError a fork swallowed
+      # (T-1732, item term-self-host-001-2027)
+      case not(reads)
+        flex before, make list
+
+        walk block
+          take earlier
+          take place
+
+          case is-below(place, at)
+            before.push(earlier)
+
+        save reads
+          reads-alias reach-statements(before, reach-skip()).expressions
+            aliases
+            name
+
+      case not(reads)
+        back block
+
+      flex to, fresh-name(name, fresh)
+      flex renamed, rename-in-block(rest, name, to)
+      save one.name, to
+      flex out, make list
+
+      walk block
+        take earlier
+        take place
+
+        case is-below(place, at)
+          out.push(earlier)
+
+      out.push(one)
+
+      walk renamed
+        take later
+        out.push(later)
+
+      back out
+
+    miss back block
+
+# every free use of the local `from` in a block, `to`
+task rename-in-block
+  take block, like list, like statement
+  take from, like text
+  take to, like text
+  like list, like statement
+  mark private
+
+  flex rule
+    make rename-local
+      bind from, from
+      bind to, to
+
+  back rewrite-block(block, rule)
+
+# a name taken fresh: `<name>__<n>`, counting on from every one
+# made before it
+task fresh-name
+  take name, like text
+  take fresh, like fresh-count
+  like text
+  mark private
+
+  save fresh.count, add(fresh.count, 1)
+  back '{name}__{fresh.count}'
+
+# the fields a reflective walk of mint-bridge.ts's never
+# descends into
+task reach-skip
+  like list, like text
+  mark private
+
+  flex skip, make list
+
+  skip.push('span')
+  skip.push('type')
+
+  back skip
+
+# do these expressions read a variable written with an alias of
+# `target`, or hold a lean call with a label written with one. A
+# call-shaped argument of a lean call, `parse(read-file(path))`,
+# is milled as the label `read-file` over an array, and
+# check/lean-nest.tree makes it a call of the import after
+# apply-aliases: it reads the target as surely as a variable
+# does. Missed, a local `read` kept its name and `save read,
+# parse(read-file(path))` emitted
+# `const read = parse(read(path))`, a TDZ ReferenceError
+# (term-self-host-001-1299)
+task reads-alias
+  take reached, like list, like expression
+  take aliases
+    like hash
+      like text
+      like text
+  take target, like text
+  like boolean
+  mark private
+
+  walk reached
+    take one
+
+    sift one
+      case variable
+        case aliases.has(name)
+          case is-equal(get-or(aliases, name, ''), target)
+            back true
+
+      case call
+        case lean
+          walk names
+            take label
+
+            case and(is-present(label), aliases.has(label))
+              case is-equal(get-or(aliases, label, ''), target)
+                back true
+
+      miss flex nothing, 0
+
+  back false
+
+task enter-local-shadow
+  take rule, like rewrite-rule
+  take name, like text
+  like number
+  mark private
+
+  case is-absent(name)
+    back 0
+
+  sift rule
+    case bind-forms
+      binding.local-shadowed.push(name)
+      back 1
+    miss back 0
+
+task leave-local-shadows
+  take rule, like rewrite-rule
+  take count, like number
+  mark private
+
+  case is-maximum(count, 0)
+    back
+
+  sift rule
+    case bind-forms
+      flex remaining, count
+
+      walk case, is-above(remaining, 0)
+        binding.local-shadowed.pop()
+        save remaining, subtract(remaining, 1)
+    miss back
+
+# a guard's handler binds its caught exception to `name` for the
+# handler's body
+task enter-catch
+  take rule, like rewrite-rule
+  take name, like text
+  mark private
+
+  sift rule
+    case separate-case
+      apart.caught.push(name)
+    case bind-forms
+      binding.local-shadowed.push(name)
+    miss back
+
+task leave-catch
+  take rule, like rewrite-rule
+  mark private
+
+  sift rule
+    case separate-case
+      apart.caught.pop()
+    case bind-forms
+      binding.local-shadowed.pop()
+    miss back
+
+# a type and every type and expression inside it, rewritten
+task rewrite-type
+  take given, like type
+  take rule, like rewrite-rule
+  like type
+  mark private
+
+  flex one, rule-type(given, rule)
+
+  sift one
+    case array
+      save one.element, rewrite-type(element, rule)
+    case map
+      save one.key, rewrite-type(key, rule)
+      save one.value, rewrite-type(value, rule)
+
+    case named
+      case is-above(args.length, 0)
+        flex args-out, make list
+        walk args
+          take arg
+          args-out.push(rewrite-type(arg, rule))
+
+        save one.args, args-out
+
+      case is-above(value-args.length, 0)
+        flex values-out, make list
+        walk value-args
+          take arg
+          values-out.push(rewrite-expression(arg, rule))
+
+        save one.value-args, values-out
+
+    case function
+      flex params-out, make list
+      walk params
+        take param
+        params-out.push(rewrite-type(param, rule))
+
+      save one.params, params-out
+      save one.result, rewrite-type(result, rule)
+
+    miss flex nothing, 0
+
+  back one
+
+# a type held under a field named `type`, which one rule does
+# not enter
+task rewrite-typed
+  take given, like type
+  take rule, like rewrite-rule
+  like type
+  mark private
+
+  case enters-type-key(rule)
+    back rewrite-type(given, rule)
+
+  back given
+
+task rewrite-own-type
+  take given, like expression
+  take rule, like rewrite-rule
+  like expression
+  mark private
+
+  sift expression-type(given)
+    case some
+      take own
+      back with-type(given, rewrite-type(own, rule))
+    case none
+      back given
+
+task rewrite-closure-params
+  take params, like list, like closure-param
+  take rule, like rewrite-rule
+  like list, like closure-param
+  mark private
+
+  flex out, make list
+
+  walk params
+    take param
+
+    sift param.type
+      case some
+        take param-type
+        flex written, rewrite-typed(param-type, rule)
+        save param.type, make some, written
+      case none
+        flex nothing, 0
+
+    out.push(param)
+
+  back out
+
+task rewrite-declared-params
+  take params, like list, like declared-param
+  take rule, like rewrite-rule
+  like list, like declared-param
+  mark private
+
+  flex out, make list
+
+  walk params
+    take param
+
+    sift param.type
+      case some
+        take param-type
+        flex written, rewrite-typed(param-type, rule)
+        save param.type, make some, written
+      case none
+        flex nothing, 0
+
+    out.push(param)
+
+  back out
+
+task rewrite-signature
+  take signature, like declared-signature
+  take rule, like rewrite-rule
+  like declared-signature
+  mark private
+
+  save signature.params, rewrite-declared-params(signature.params, rule)
+
+  sift signature.result
+    case some
+      take result-type
+      flex written, rewrite-type(result-type, rule)
+      save signature.result, make some, written
+    case none
+      flex nothing, 0
+
+  back signature
+
+task rewrite-takes
+  take takes, like list, like dock-take
+  take rule, like rewrite-rule
+  like list, like dock-take
+  mark private
+
+  flex out, make list
+
+  walk takes
+    take one-take
+
+    sift one-take.type
+      case some
+        take take-type
+        flex written, rewrite-typed(take-type, rule)
+        save one-take.type, make some, written
+      case none
+        flex nothing, 0
+
+    out.push(one-take)
+
+  back out
+
+task rewrite-route-types
+  take route, like dock-route
+  take rule, like rewrite-rule
+  like dock-route
+  mark private
+
+  save route.takes, rewrite-takes(route.takes, rule)
+  flex methods-out, make list
+
+  walk route.methods
+    take method
+    save method.takes, rewrite-takes(method.takes, rule)
+
+    methods-out.push(method)
+
+  save route.methods, methods-out
+  flex children-out, make list
+  walk route.children
+    take child
+    children-out.push(rewrite-route-types(child, rule))
+
+  save route.children, children-out
+  back route
+
+# every type a statement holds outside its expressions, and a
+# separate build's `stubBody`, for a rule that rewrites types. A
+# `need false` list is written back only when it holds
+# something, and a maybe only when it is there, so a field left
+# out stays out
+task rewrite-statement-types
+  take one, like statement
+  take rule, like rewrite-rule
+  like statement
+  mark private
+
+  sift one
+    case let
+      sift type
+        case some
+          take let-type
+          flex written, rewrite-typed(let-type, rule)
+          save one.type, make some, written
+        case none
+          flex nothing, 0
+
+    case function
+      flex params-out, make list
+
+      walk params
+        take param
+
+        sift param.type
+          case some
+            take param-type
+            flex written, rewrite-typed(param-type, rule)
+            save param.type, make some, written
+          case none
+            flex nothing, 0
+
+        params-out.push(param)
+
+      save one.params, params-out
+
+      sift result
+        case some
+          take result-type
+          flex written-result, rewrite-type(result-type, rule)
+          save one.result, make some, written-result
+        case none
+          flex nothing, 0
+
+      # `need false` lists, walked where they are read: one
+      # handed to a call is written `??= []` into the program
+      case is-above(stub-body.length, 0)
+        flex stub-out, make list
+        walk stub-body
+          take inner
+          stub-out.push(rewrite-statement(inner, rule))
+
+        save one.stub-body, stub-out
+
+      case is-above(universals.length, 0)
+        flex universals-out, make list
+
+        walk universals
+          take universal
+
+          case is-above(universal.types.length, 0)
+            flex types-out, make list
+
+            walk universal.types
+              take param
+
+              sift param.type
+                case some
+                  take param-type
+                  flex written-param, rewrite-typed(param-type, rule)
+                  save param.type, make some, written-param
+                case none
+                  flex nothing, 0
+
+              types-out.push(param)
+
+            save universal.types, types-out
+
+          universals-out.push(universal)
+
+        save one.universals, universals-out
+
+      sift declared
+        case some
+          take signature
+          flex written-signature, rewrite-signature(signature, rule)
+          save one.declared, make some, written-signature
+        case none
+          flex nothing, 0
+
+    case record-type
+      case is-above(indices.length, 0)
+        flex indices-out, make list
+
+        walk indices
+          take index
+          save index.type, rewrite-typed(index.type, rule)
+
+          indices-out.push(index)
+
+        save one.indices, indices-out
+
+      flex fields-out, make list
+
+      walk fields
+        take field
+        save field.type, rewrite-typed(field.type, rule)
+
+        fields-out.push(field)
+
+      save one.fields, fields-out
+      flex variants-out, make list
+
+      walk variants
+        take variant
+        flex variant-fields, make list
+
+        walk variant.fields
+          take field
+          save field.type, rewrite-typed(field.type, rule)
+
+          variant-fields.push(field)
+
+        save variant.fields, variant-fields
+
+        variants-out.push(variant)
+
+      save one.variants, variants-out
+
+      sift alias
+        case some
+          take alias-type
+          flex written-alias, rewrite-type(alias-type, rule)
+          save one.alias, make some, written-alias
+        case none
+          flex nothing, 0
+
+      sift extend
+        case some
+          take extended
+          save extended.base, rewrite-type(extended.base, rule)
+          flex heads-out, make list
+
+          walk extended.heads
+            take head
+
+            sift head.type
+              case some
+                take head-type
+                flex written-head, rewrite-typed(head-type, rule)
+                save head.type, make some, written-head
+              case none
+                flex nothing, 0
+
+            case is-above(head.links.length, 0)
+              flex head-links, make list
+
+              walk head.links
+                take head-link
+                save head-link.type, rewrite-typed(head-link.type, rule)
+
+                head-links.push(head-link)
+
+              save head.links, head-links
+
+            heads-out.push(head)
+
+          save extended.heads, heads-out
+          flex links-out, make list
+
+          walk extended.links
+            take link-one
+            save link-one.type, rewrite-typed(link-one.type, rule)
+
+            links-out.push(link-one)
+
+          save extended.links, links-out
+          save one.extend, make some, extended
+
+        case none
+          flex nothing, 0
+
+    case mask
+      case is-above(tasks.length, 0)
+        flex tasks-out, make list
+
+        walk tasks
+          take mask-task
+          save mask-task.signature, rewrite-signature(mask-task.signature, rule)
+
+          tasks-out.push(mask-task)
+
+        save one.tasks, tasks-out
+
+    case
+      bind
+      flex bind-params, make list
+
+      walk params
+        take param
+
+        sift param.type
+          case some
+            take param-type
+            flex written, rewrite-typed(param-type, rule)
+            save param.type, make some, written
+          case none
+            flex nothing, 0
+
+        bind-params.push(param)
+
+      save one.params, bind-params
+
+      sift result
+        case some
+          take result-type
+          flex written-result, rewrite-type(result-type, rule)
+          save one.result, make some, written-result
+        case none
+          flex nothing, 0
+
+    case view
+      save one.params, rewrite-closure-params(params, rule)
+    case dock
+      save one.route, rewrite-route-types(route, rule)
+    miss flex nothing, 0
+
+  back one
+
+# what a rule does to one type, before the types inside it are
+# rewritten
+task rule-type
+  take given, like type
+  take rule, like rewrite-rule
+  like type
+  mark private
+
+  sift rule
+    case separate-case
+      back apart-type(given, apart)
+    case settle-words
+      back settled-type(given, real, meaning)
+    case bind-forms
+      back bind-type(given, binding)
+    case apply-aliases
+      back aliased-type(given, aliases)
+    case kinds-apart
+      back kinds-apart-type(given, forms)
+    miss back given
+
+# ---- the rules ----
+# what a rule does to one expression, once the expressions
+# inside it are rewritten
+task rule-expression
+  take given, like expression
+  take rule, like rewrite-rule
+  like expression
+  mark private
+
+  sift rule
+    case rename-tasks
+      flex renamed, names
+      back rename-in-expression(given, renamed, suffix)
+    case trait-calls
+      back trait-call(given, method-masks, params)
+    case dictionary-arguments
+      back with-dictionaries(given, rule)
+    case substitute-types
+      back substituted-expression(given, names, types)
+    case resolve-trait-calls
+      back resolved-trait-call(given, mask-methods, keys, tasks)
+    case rename-locals
+      back renamed-local(given, rule)
+    case async-slots
+      back async-slot-expression(given, slots, item-slots, lists)
+    case separate-case
+      back apart-expression(given, apart)
+    case bind-forms
+      back bind-expression(given, binding)
+    case shared-cases
+      back share-expression(given, sharing)
+    case rename-local
+      back renamed-variable(given, from, to)
+    case apply-aliases
+      back aliased-expression(given, aliases)
+    case kinds-apart
+      back kinds-apart-expression(given, forms, tasks)
+    miss back given
+
+# what a rule does to one expression BEFORE the expressions
+# inside it
+task rule-before
+  take given, like expression
+  take rule, like rewrite-rule
+  like expression
+  mark private
+
+  sift rule
+    case specialize-calls
+      back specialized-call(given, rule)
+    case free-alias-targets
+      back freed-closure(given, aliases, targets, fresh)
+    miss back given
+
+# ---- a local renamed, and the file's aliases (compile/minting-reads.tree) ----
+# a read or write of the local `from`, `to`
+task renamed-variable
+  take given, like expression
+  take from, like text
+  take to, like text
+  like expression
+  mark private
+
+  sift given
+    case variable
+      case is-equal(name, from)
+        save given.name, to
+
+      back given
+    miss back given
+
+# a reference written with an alias takes the imported name, the
+# alias kept so binding sends it to the import even where the
+# file defines the imported name itself: a variable, and a
+# construction (form binding sends `make chart-element` to the
+# file its `find` named). A lean call's label that is an alias
+# may be a nested call of the import: the targets are noted
+# beside the labels, `<>` for a label that is no alias and for
+# no label, the labels left as written
+task aliased-expression
+  take given, like expression
+  take aliases
+    like hash
+      like text
+      like text
+  like expression
+  mark private
+
+  sift given
+    case variable
+      case aliases.has(name)
+        save given.alias, name
+        save given.name, get-or(aliases, name, name)
+
+      back given
+
+    case record
+      case aliases.has(name)
+        save given.alias, make some, name
+        save given.name, get-or(aliases, name, name)
+
+      case and(is-present(owner), aliases.has(owner))
+        save given.owner, get-or(aliases, owner, owner)
+
+      case lean
+        flex hits, false
+        flex mapped, make list
+
+        walk fields
+          take field
+
+          case aliases.has(field.name)
+            save hits, true
+
+          mapped.push(get-or(aliases, field.name, ''))
+
+        case hits
+          save given.lean-aliases, mapped
+
+      back given
+
+    case call
+      case lean
+        flex hits, false
+        flex mapped, make list
+
+        walk names
+          take label
+
+          fork
+            case is-absent(label)
+              mapped.push('')
+            miss
+              case aliases.has(label)
+                save hits, true
+
+              mapped.push(get-or(aliases, label, ''))
+
+        case hits
+          save given.lean-aliases, mapped
+
+      back given
+
+    miss back given
+
+# `like chart-element` written with an alias, kept for form
+# binding the same way
+task aliased-type
+  take given, like type
+  take aliases
+    like hash
+      like text
+      like text
+  like type
+  mark private
+
+  sift given
+    case named
+      case aliases.has(name)
+        save given.alias, make some, name
+        save given.name, get-or(aliases, name, name)
+
+      back given
+
+    miss back given
+
+task apply-aliases-to-dock-route, mark private
+  take route, like dock-route
+  take aliases
+    like hash
+      like text
+      like text
+  mark roam
+
+  sift route.component
+    case some
+      take comp
+
+      case aliases.has(comp.name)
+        save comp.name
+          get-or
+            bind map, aliases
+            bind key, comp.name
+            bind fallback, comp.name
+    case none
+      flex nothing, 0
+
+  walk route.children
+    take child
+    apply-aliases-to-dock-route(child, aliases)
+
+task apply-aliases-to-view-nodes, mark private
+  take nodes, like list, like view-node
+  take aliases
+    like hash
+      like text
+      like text
+  mark roam
+
+  walk nodes
+    take one
+
+    sift one
+      case element
+        case aliases.has(name)
+          save one.name
+            get-or
+              bind map, aliases
+              bind key, name
+              bind fallback, name
+
+        apply-aliases-to-view-nodes(children, aliases)
+      case fork
+        walk branches
+          take branch
+          apply-aliases-to-view-nodes(branch.body, aliases)
+
+        apply-aliases-to-view-nodes(otherwise, aliases)
+      case walk
+        apply-aliases-to-view-nodes(body, aliases)
+      miss flex nothing, 0
+
+# what a rule does to one statement, once its blocks are
+# rewritten
+task rule-statement
+  take one, like statement
+  take rule, like rewrite-rule
+  like statement
+  mark private
+
+  sift rule
+    case apply-aliases
+      sift one
+        case dock
+          apply-aliases-to-dock-route(route, aliases)
+        case view
+          apply-aliases-to-view-nodes(body, aliases)
+        miss flex nothing, 0
+
+      back one
+
+    case rename-tasks
+      sift one
+        case function
+          case has-text(names, name)
+            save one.name, '{name}{suffix}'
+        miss back one
+
+      back one
+
+    case rename-locals
+      back renamed-statement(one, rule)
+    case async-slots
+      back async-slot-statement(one, lists)
+    case separate-case
+      back apart-statement(one, apart)
+    case bind-forms
+      back bind-statement(one, binding)
+    case kinds-apart
+      back kinds-apart-statement(one, forms, tasks)
+    miss back one
+
+task rewrite-proof
+  take step, like proof
+  take rule, like rewrite-rule
+  like proof
+  mark private
+
+  sift step.expr
+    case some
+      take inner
+      flex rewritten, rewrite-expression(inner, rule)
+      save step.expr, make some, rewritten
+    case none
+      flex nothing, 0
+
+  case is-above(step.args.length, 0)
+    flex args-out, make list
+
+    walk step.args
+      take a
+      flex rew-a, rewrite-expression(a, rule)
+
+      args-out.push(rew-a)
+
+    save step.args, args-out
+
+  case is-above(step.children.length, 0)
+    flex children-out, make list
+
+    walk step.children
+      take child
+      flex rew-child, rewrite-proof(child, rule)
+
+      children-out.push(rew-child)
+
+    save step.children, children-out
+
+  back step
+
+# ---- one name, two kinds (check/elaborate.ts `kindsApart`) ----
+# a named type of a form in `forms`
+task kinds-apart-type
+  take given, like type
+  take forms, like list, like text
+  like type
+  mark private
+
+  sift given
+    case named
+      case has-text(forms, name)
+        save given.name, '{name}__form'
+    miss flex nothing, 0
+
+  back given
+
+# a construction of a form in `forms`, and a call whose callee
+# is a variable naming a task in `tasks`
+task kinds-apart-expression
+  take given, like expression
+  take forms, like list, like text
+  take tasks, like list, like text
+  like expression
+  mark private
+
+  sift given
+    case record
+      case has-text(forms, name)
+        save given.name, '{name}__form'
+
+      case and(is-present(owner), has-text(forms, owner))
+        save given.owner, '{owner}__form'
+
+    case call
+      flex target, callee
+
+      sift target
+        case variable
+          case has-text(tasks, name)
+            save target.name, '{name}__task'
+            save given.callee, target
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  back given
+
+# a raise of a form in `forms`, its definition and a method's
+# owner, and the definition of a task in `tasks` that is no
+# method
+task kinds-apart-statement
+  take one, like statement
+  take forms, like list, like text
+  take tasks, like list, like text
+  like statement
+  mark private
+
+  sift one
+    case throw
+      case has-text(forms, raise)
+        save one.raise, '{raise}__form'
+    case record-type
+      case has-text(forms, name)
+        save one.name, '{name}__form'
+
+    case function
+      sift method
+        case some
+          take owner
+
+          case has-text(forms, owner.form)
+            save owner.form, '{owner.form}__form'
+            save one.method, make some, owner
+
+        case none
+          case has-text(tasks, name)
+            save one.name, '{name}__task'
+
+    miss flex nothing, 0
+
+  back one
+
+# a reference the checker bound to a renamed task, and a call's
+# callee of that name: a dock is reached only through a member
+# (`log/write-warn`), never called itself, and a callee does not
+# always carry its binding
+task rename-in-expression
+  take given, like expression
+  # not `names`: a call's own field of that name would hide it
+  # inside the call's arm
+  take renamed, like list, like text
+  take suffix, like text
+  like expression
+  mark private
+
+  sift given
+    case variable
+      case and(has-text(renamed, name), binds-task(binding))
+        save given.name, '{name}{suffix}'
+
+      back given
+
+    case call
+      flex target, callee
+
+      sift target
+        case variable
+          case has-text(renamed, name)
+            save target.name, '{name}{suffix}'
+            save given.callee, target
+        miss back given
+
+      back given
+
+    miss back given
+
+task binds-task
+  take binding, like maybe, like binding
+  like boolean
+  mark private
+
+  sift binding
+    case some
+      take bound
+
+      sift bound
+        case function
+          back true
+        miss back false
+
+    case none
+      back false
+
+# a trait-method call on a value of a bounded generic, through
+# the generic's dictionary parameter: `m(x, ...)` becomes
+# `<dictionary>/m(x, ...)`, at the callee's own place
+task trait-call
+  take given, like expression
+  take method-masks, like list, like method-mask
+  take dictionaries, like list, like dictionary-param
+  like expression
+  mark private
+
+  sift given
+    case call
+      flex target, callee
+      flex called, ''
+      flex callee-span, span
+
+      # `x/size` written as a method call on the value: the same
+      # call as `size(x)`, its receiver the first argument. Left
+      # a member call, it reached a `size` the value does not
+      # carry (`x.size is not a function`, term-compiler-0018)
+      flex values, args
+
+      sift target
+        case variable
+          save called, name
+          save callee-span, span
+
+        case member
+          sift index
+            case some
+              back given
+            case none
+              flex nothing, 0
+
+          # named arguments line up one name per argument, and a
+          # receiver put in front would shift them
+          case is-above(names.length, 0)
+            back given
+
+          save called, name
+          save callee-span, span
+          save values, make list
+
+          values.push(target)
+
+          walk args
+            take one
+            values.push(one)
+
+        miss back given
+
+      case is-equal(values.length, 0)
+        back given
+
+      flex receiver, expression-type(get(values, 0))
+      flex generic, ''
+
+      sift receiver
+        case some
+          take received
+
+          sift received
+            case named
+              save generic, name
+            miss back given
+
+        case none
+          back given
+
+      # the first trait declaring the method, in declaration
+      # order, that bounds this generic
+      flex dictionary, ''
+
+      walk method-masks
+        take pair
+
+        case
+          and
+            is-absent(dictionary)
+            is-equal(pair.method, called)
+
+          walk dictionaries
+            take one
+
+            case
+              and
+                is-absent(dictionary)
+                and is-equal(one.generic, generic), is-equal(one.mask, pair.mask)
+
+              save dictionary, one.name
+
+      case is-absent(dictionary)
+        back given
+
+      flex holder
+        make expression.variable
+          bind name, dictionary
+          bind span, callee-span
+      flex through
+        make expression.member
+          bind target, holder
+          bind name, called
+          bind span, callee-span
+      save given.callee, through
+      save given.args, values
+
+      back given
+
+    miss back given
+
+# the generic names a declared type binds against a concrete
+# one, the first binding of each kept (the shape rule the
+# monomorphizer uses)
+form type-bindings, mark shared
+  link names, like list, like text
+  link types, like list, like type
+
+task match-type
+  take declared, like maybe, like type
+  take actual, like maybe, like type
+  take generics, like list, like text
+  take found, like type-bindings
+  like void
+  mark private
+
+  sift declared
+    case some
+      take written
+
+      sift actual
+        case some
+          take given
+          match-known(written, given, generics, found)
+        case none
+          back
+
+    case none
+      back
+
+task match-known
+  take written, like type
+  take given, like type
+  take generics, like list, like text
+  take found, like type-bindings
+  like void
+  mark private
+
+  sift written
+    case named
+      flex written-name, name
+      flex written-args, args
+
+      fork
+        case has-text(generics, written-name)
+          case not(has-text(found.names, written-name))
+            found.names.push(written-name)
+            found.types.push(given)
+        miss
+          case is-above(written-args.length, 0)
+            sift given
+              case named
+                case is-equal(written-name, name)
+                  walk written-args
+                    take arg
+                    take at
+
+                    case is-below(at, args.length)
+                      match-known(arg, get(args, at), generics, found)
+
+              miss back
+
+    case array
+      flex written-element, element
+
+      sift given
+        case array
+          match-known(written-element, element, generics, found)
+        miss back
+
+    case map
+      flex written-key, key
+      flex written-value, value
+
+      sift given
+        case map
+          match-known(written-key, key, generics, found)
+          match-known(written-value, value, generics, found)
+        miss back
+
+    case function
+      flex written-params, params
+      flex written-result, result
+
+      sift given
+        case function
+          walk written-params
+            take param
+            take at
+
+            case is-below(at, params.length)
+              match-known(param, get(params, at), generics, found)
+
+          match-known(written-result, result, generics, found)
+
+        miss back
+
+    miss back
+
+# a call of a bounded task, given one dictionary per bound
+task with-dictionaries
+  take given, like expression
+  take rule, like rewrite-rule
+  like expression
+  mark private
+
+  sift rule
+    case dictionary-arguments
+      sift given
+        case call
+          flex called, ''
+
+          sift callee
+            case variable
+              save called, name
+            miss back given
+
+          flex task-bounds, make list
+          flex generic-names, make list
+
+          walk bounds
+            take bound
+
+            case is-equal(bound.task, called)
+              task-bounds.push(bound)
+              generic-names.push(bound.generic)
+
+          case is-equal(task-bounds.length, 0)
+            back given
+
+          flex found
+            make type-bindings
+              bind names, make list
+              bind types, make list
+
+          walk originals
+            take original
+
+            case is-equal(original.task, called)
+              walk original.types
+                take declared
+                take at
+
+                case is-below(at, args.length)
+                  match-type declared
+                    expression-type(get(args, at))
+                    generic-names
+                    found
+
+          flex handed, make list
+          walk args
+            take arg
+            handed.push(arg)
+
+          walk task-bounds
+            take bound
+            flex concrete, make none
+
+            walk found.names
+              take bound-name
+              take at
+
+              case is-equal(bound-name, bound.generic)
+                flex chosen, get(found.types, at)
+                save concrete, make some, chosen
+
+            handed.push(dictionary-argument(bound.mask, concrete, rule, span))
+
+          save given.args, handed
+          back given
+
+        miss back given
+
+    miss back given
+
+# the dictionary a call passes for one bound: the enclosing
+# task's own parameter when the type argument is still one of
+# its bounded generics (forwarding through a generic call
+# chain), the instance's constant when it is a form with an
+# instance, and a hole otherwise, so the gap shows rather than
+# an argument going missing
+task dictionary-argument
+  take mask, like text
+  take concrete, like maybe, like type
+  take rule, like rewrite-rule
+  take at, like span
+  like expression
+  mark private
+
+  flex missing
+    make expression.hole
+      bind name, 'trait-{mask}'
+      bind span, at
+
+  sift rule
+    case dictionary-arguments
+      sift concrete
+        case some
+          take given
+
+          sift given
+            case named
+              flex target, name
+
+              walk params
+                take param
+
+                case
+                  and
+                    is-equal(param.generic, target)
+                    is-equal(param.mask, mask)
+
+                  back
+                    make expression.variable
+                      bind name, param.name
+                      bind span, at
+
+              flex key, '{mask}:{target}'
+
+              case has-text(instances, key)
+                case not(has-text(needed.keys, key))
+                  needed.keys.push(key)
+
+                back
+                  make expression.variable
+                    bind name, 'trait-dict-{mask}-{target}'
+                    bind span, at
+
+              back missing
+
+            miss back missing
+
+        case none
+          back missing
+
+    miss back missing
+
+# ---- monomorphization (ir/monomorphize.tree) ----
+# the generic names a declared type binds against a concrete
+# one, the LAST binding of each kept, as monomorphize's own
+# matcher overwrote them
+task bind-generics
+  take written, like type
+  take given, like type
+  take generics, like list, like text
+  take found, like type-bindings
+  like void
+  mark private
+
+  sift written
+    case named
+      flex written-name, name
+      flex written-args, args
+
+      fork
+        case has-text(generics, written-name)
+          flex at, -1
+
+          walk found.names
+            take one
+            take index
+
+            case is-equal(one, written-name)
+              save at, index
+
+          fork
+            case is-below(at, 0)
+              found.names.push(written-name)
+              found.types.push(given)
+            miss
+              save found.types.{at}, given
+        miss
+          case is-above(written-args.length, 0)
+            sift given
+              case named
+                case is-equal(written-name, name)
+                  walk written-args
+                    take arg
+                    take at
+
+                    case is-below(at, args.length)
+                      bind-generics(arg, get(args, at), generics, found)
+
+              miss back
+
+    case array
+      flex written-element, element
+
+      sift given
+        case array
+          bind-generics(written-element, element, generics, found)
+        miss back
+
+    case map
+      flex written-key, key
+      flex written-value, value
+
+      sift given
+        case map
+          bind-generics(written-key, key, generics, found)
+          bind-generics(written-value, value, generics, found)
+        miss back
+
+    case function
+      flex written-params, params
+      flex written-result, result
+
+      sift given
+        case function
+          walk written-params
+            take param
+            take at
+
+            case is-below(at, params.length)
+              bind-generics(param, get(params, at), generics, found)
+
+          bind-generics(written-result, result, generics, found)
+
+        miss back
+
+    miss back
+
+# a type with its generic names replaced
+task substitute-type
+  take one, like type
+  take names, like list, like text
+  take types, like list, like type
+  like type
+
+  sift one
+    case named
+      walk names
+        take bound
+        take at
+
+        case is-equal(bound, name)
+          back get(types, at)
+
+      case is-above(args.length, 0)
+        flex args-out, make list
+        walk args
+          take arg
+          args-out.push(substitute-type(arg, names, types))
+
+        flex has-values, is-above(value-args.length, 0)
+
+        sift alias
+          case some
+            take imported-alias
+
+            case has-values
+              back
+                make type.named
+                  bind name, name
+                  bind args, args-out
+                  bind value-args, value-args
+                  bind alias, make some, imported-alias
+
+            back
+              make type.named
+                bind name, name
+                bind args, args-out
+                bind alias, make some, imported-alias
+
+          case none
+            case has-values
+              back
+                make type.named
+                  bind name, name
+                  bind args, args-out
+                  bind value-args, value-args
+
+            back
+              make type.named
+                bind name, name
+                bind args, args-out
+
+      back one
+
+    case array
+      flex element-out, substitute-type(element, names, types)
+      back make type.array, bind element, element-out
+
+    case map
+      flex key-out, substitute-type(key, names, types)
+      flex value-out, substitute-type(value, names, types)
+
+      back
+        make type.map
+          bind key, key-out
+          bind value, value-out
+
+    case function
+      flex params-out, make list
+      walk params
+        take param
+        params-out.push(substitute-type(param, names, types))
+
+      flex result-out, substitute-type(result, names, types)
+      flex effects-out, make list
+      walk effects
+        take effect
+        effects-out.push(effect)
+
+      flex names-out, make list
+      walk param-names
+        take param-name
+        names-out.push(param-name)
+
+      back
+        make type.function
+          bind params, params-out
+          bind result, result-out
+          bind effects, effects-out
+          bind param-names, names-out
+          bind rest, rest
+
+    miss back one
+
+task substitute-maybe-type
+  take given, like maybe, like type
+  take names, like list, like text
+  take types, like list, like type
+  like maybe, like type
+
+  sift given
+    case some
+      take one
+      flex out, substitute-type(one, names, types)
+
+      back make some, out
+    case none
+      back make none
+
+task substituted-expression
+  take given, like expression
+  take names, like list, like text
+  take types, like list, like type
+  like expression
+  mark private
+
+  sift expression-type(given)
+    case some
+      take one
+      back with-type(given, substitute-type(one, names, types))
+    case none
+      back given
+
+# a type's part of a specialization's name
+task type-key
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take one
+      back known-type-key(one)
+    case none
+      back 'unknown'
+
+task known-type-key
+  take one, like type
+  like text
+  mark private
+
+  sift one
+    case named
+      case is-above(args.length, 0)
+        flex arg-keys, make list
+        walk args
+          take arg
+          arg-keys.push(known-type-key(arg))
+
+        flex joined-args, join(arg-keys, '_')
+        back '{name}_of_{joined-args}_end'
+
+      back name
+
+    case array
+      flex inner, known-type-key(element)
+      back 'array_{inner}'
+    case map
+      flex key-part, known-type-key(key)
+      flex value-part, known-type-key(value)
+
+      back 'map_{key-part}_{value-part}'
+
+    case function
+      flex parts, make list
+      walk params
+        take param
+        parts.push(known-type-key(param))
+
+      flex joined, join(parts, '_')
+      flex result-part, known-type-key(result)
+
+      back 'fn_{joined}_to_{result-part}'
+
+    miss back one.kind
+
+# a whole task the caller may write without touching the one it
+# was handed, standing at no place yet: its `place-row` is 0
+# (decision 011 rule 6, a copy made to stand at a second place
+# clears the stamp). Written only when the input carried a row,
+# so a copy of an unstamped node stays as it was (decision 034
+# section 2: absent is 0)
+task copy-statement
+  take value, like statement
+  like statement
+
+  flex made, clone-statement(value)
+
+  case is-above(place-row-of-statement(made), 0)
+    back place-statement(made, 0)
+
+  back made
+
+# a statement, deep-copied. Natively a value is already a copy
+bind clone-statement
+  take value, like statement
+  like statement
+
+  case node
+    role typescript
+      structuredClone({value})
+  case browser
+    role typescript
+      structuredClone({value})
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+# a call of a generic task, the callee renamed to the
+# specialization at its argument types, which is made, its own
+# calls specialized in turn, the first time it is named
+task specialized-call
+  take given, like expression
+  take rule, like rewrite-rule
+  like expression
+  mark private
+
+  sift rule
+    case specialize-calls
+      sift given
+        case call
+          flex target, callee
+          flex called, ''
+
+          sift target
+            case variable
+              save called, name
+            miss back given
+
+          flex found, -1
+
+          walk generics
+            take one
+            take at
+
+            sift one
+              case function
+                case is-equal(name, called)
+                  save found, at
+
+                  halt
+              miss turn next
+
+          case is-below(found, 0)
+            back given
+
+          flex generic-task, get(generics, found)
+          flex generic-names, make list
+          flex param-types, make list
+          flex declared-result, make none
+
+          sift generic-task
+            case function
+              walk generics
+                take generic
+                generic-names.push(generic.name)
+
+              walk params
+                take param
+                param-types.push(param.type)
+
+              save declared-result, result
+
+            miss back given
+
+          flex bound
+            make type-bindings
+              bind names, make list
+              bind types, make list
+
+          walk param-types
+            take declared
+            take at
+
+            case is-below(at, args.length)
+              sift declared
+                case some
+                  take written
+
+                  sift expression-type(get(args, at))
+                    case some
+                      take actual
+                      bind-generics(written, actual, generic-names, bound)
+                    case none
+                      turn next
+
+                case none
+                  turn next
+
+          sift declared-result
+            case some
+              take written-result
+
+              sift expression-type(given)
+                case some
+                  take actual-result
+                  bind-generics(written-result, actual-result, generic-names, bound)
+                case none
+                  flex nothing, 0
+
+            case none
+              flex nothing, 0
+
+          flex keys, make list
+
+          walk generic-names
+            take generic
+            flex chosen, make none
+
+            walk bound.names
+              take bound-name
+              take at
+
+              case is-equal(bound-name, generic)
+                flex picked, get(bound.types, at)
+                save chosen, make some, picked
+
+            keys.push(type-key(chosen))
+
+          flex suffix, join(keys, '__')
+          flex mangled, '{called}__{suffix}'
+
+          case not(has-text(made.names, mangled))
+            make-specialization(generic-task, mangled, bound, rule)
+
+          sift target
+            case variable
+              save target.name, mangled
+              save given.callee, target
+            miss back given
+
+          back given
+
+        miss back given
+
+    miss back given
+
+task make-specialization
+  take generic-task, like statement
+  take mangled, like text
+  take bound, like type-bindings
+  take rule, like rewrite-rule
+  like void
+  mark private
+
+  sift rule
+    case specialize-calls
+      flex spec, copy-statement(generic-task)
+
+      sift spec
+        case function
+          save spec.name, mangled
+          flex no-generics, make list
+          save spec.generics, no-generics
+          flex params-out, make list
+
+          walk params
+            take param
+
+            sift param.type
+              case some
+                take written
+                flex concrete, substitute-type(written, bound.names, bound.types)
+                save param.type, make some, concrete
+              case none
+                flex nothing, 0
+
+            params-out.push(param)
+
+          save spec.params, params-out
+
+          sift result
+            case some
+              take written
+              flex concrete-result, substitute-type(written, bound.names, bound.types)
+              save spec.result, make some, concrete-result
+            case none
+              flex nothing, 0
+
+          # the body's expression types concrete too, so a
+          # trait-method call inside the spec sees the
+          # receiver's real type and resolves to its instance
+          # function
+          flex types-rule
+            make substitute-types
+              bind names, bound.names
+              bind types, bound.types
+          save spec.body, rewrite-program(body, types-rule)
+
+          made.names.push(mangled)
+          made.tasks.push(spec)
+
+          flex at, subtract(made.names.length, 1)
+
+          # a spec may call other generics
+          save spec.body, rewrite-program(spec.body, rule)
+          save made.tasks.{at}, spec
+
+        miss back
+
+    miss back
+
+# a trait-method call on a concrete receiver: a fresh callee
+# naming the instance's task, never the callee renamed in place,
+# since an inlined body can share one callee object across
+# several call sites
+task resolved-trait-call
+  take given, like expression
+  take mask-methods, like list, like text
+  take keys, like list, like text
+  take tasks, like list, like text
+  like expression
+  mark private
+
+  sift given
+    case call
+      flex target, callee
+      flex called, ''
+      flex callee-span, span
+      flex values, args
+      flex rewritten-member, false
+
+      sift target
+        case variable
+          save called, name
+          save callee-span, span
+
+        case member
+          sift index
+            case some
+              back given
+            case none
+              flex nothing, 0
+
+          case is-above(names.length, 0)
+            back given
+
+          save called, name
+          save callee-span, span
+          save values, make list
+
+          values.push(target)
+
+          walk args
+            take one
+            values.push(one)
+
+          save rewritten-member, true
+
+        miss back given
+
+      case
+        or
+          not(has-text(mask-methods, called))
+          is-equal(values.length, 0)
+
+        back given
+
+      sift expression-type(get(values, 0))
+        case some
+          take received
+
+          sift received
+            case named
+              flex key, '{name}:{called}'
+              flex implemented, ''
+
+              walk keys
+                take one
+                take at
+
+                case is-equal(one, key)
+                  save implemented, get(tasks, at)
+
+                  halt
+
+              case is-absent(implemented)
+                back given
+
+              flex fresh
+                make expression.variable
+                  bind name, implemented
+                  bind span, callee-span
+              save given.callee, fresh
+
+              case rewritten-member
+                save given.args, values
+
+              back given
+
+            miss back given
+
+        case none
+          back given
+
+    miss back given
+
+# ---- an inlined body's locals (ir/inline-statements.tree) ----
+# an expression the caller may write without touching the one it
+# was handed, standing at no place yet: its `place-row` is 0
+# (decision 011 rule 6), written only when the input carried a
+# row
+task copy-expression
+  take value, like expression
+  like expression
+
+  flex made, clone-expression(value)
+
+  case is-above(place-row-of-expression(made), 0)
+    back place-expression(made, 0)
+
+  back made
+
+# an expression, deep-copied. Natively a value is already a copy
+bind clone-expression
+  take value, like expression
+  like expression
+
+  case node
+    role typescript
+      structuredClone({value})
+  case browser
+    role typescript
+      structuredClone({value})
+  case rust
+    role rust
+      {value}
+  case swift
+    role swift
+      {value}
+  case kotlin
+    role kotlin
+      {value}
+
+# a name bound outside every task's body: a task, a builtin, or
+# one deferred to run time
+task binds-global
+  take binding, like maybe, like binding
+  like boolean
+  mark private
+
+  sift binding
+    case some
+      take bound
+
+      sift bound
+        case function
+          back true
+        case builtin
+          back true
+        case deferred
+          back true
+        miss back false
+
+    case none
+      back false
+
+task renamed-local
+  take given, like expression
+  take rule, like rewrite-rule
+  like expression
+  mark private
+
+  sift rule
+    case rename-locals
+      sift given
+        case variable
+          case binds-global(binding)
+            back given
+
+          walk substituted-names
+            take one
+            take at
+
+            case is-equal(one, name)
+              back copy-expression(get(substituted, at))
+
+          case renamed.has(name)
+            flex local-name, get-or(renamed, name, name)
+            save given.name, local-name
+            flex bound, make binding.local
+            save given.binding, make some, bound
+
+          back given
+
+        miss back given
+
+    miss back given
+
+task renamed-statement
+  take one, like statement
+  take rule, like rewrite-rule
+  like statement
+  mark private
+
+  sift rule
+    case rename-locals
+      sift one
+        case let
+          case renamed.has(name)
+            flex local-name, get-or(renamed, name, name)
+            save one.name, local-name
+
+          back one
+
+        case match
+          flex cases-out, make list
+
+          walk cases
+            take arm
+            flex fields, arm-fields(fields-of, subject, arm.label)
+
+            # copied where it is read, so an arm with none is
+            # not written `binds: []` before the rule decides
+            flex given-binds, make list
+            walk arm.binds
+              take bound-name
+              given-binds.push(bound-name)
+
+            flex given-fields, make list
+            walk arm.bind-fields
+              take field-name
+              given-fields.push(field-name)
+
+            # the names the arm binds: its own, else every field
+            # by its name, in order; preserve declared field
+            # names in `arm.bind-fields` so alpha renaming never
+            # loses field identity under strict
+            # `arm-locals-mapped`
+            flex chosen, fields
+            flex chosen-fields, fields
+
+            case is-above(given-binds.length, 0)
+              save chosen, given-binds
+              flex single-shorthand, false
+
+              case
+                and
+                  is-maximum(fields.length, 1)
+                  is-equal(given-binds.length, 1)
+
+                fork
+                  case is-equal(given-fields.length, 0)
+                    save single-shorthand, true
+                  miss
+                    case is-equal(given-fields.length, 1)
+                      flex declared-single, get(given-fields, 0)
+                      flex bound-single, get(given-binds, 0)
+
+                      case
+                        or
+                          is-equal(declared-single, bound-single)
+                          and is-equal(fields.length, 1), is-equal(declared-single, get(fields, 0))
+
+                        save single-shorthand, true
+
+              fork
+                case single-shorthand
+                  save chosen-fields, fields
+                miss
+                  fork
+                    case is-equal(given-fields.length, given-binds.length)
+                      save chosen-fields, given-fields
+                    miss
+                      save chosen-fields, given-binds
+
+            flex mapped, make list
+            walk chosen
+              take bound-name
+              mapped.push(get-or(renamed, bound-name, bound-name))
+
+            save arm.binds, mapped
+            save arm.bind-fields, chosen-fields
+
+            cases-out.push(arm)
+
+          save one.cases, cases-out
+          back one
+
+        miss back one
+
+    miss back one
+
+# ---- async slots (check/async-slots.tree) ----
+# a call handing a task literal to a slot of an async task made
+# async, a list of literals handed to a slot of async tasks with
+# its literals made async and its type with them, a push onto
+# one of the task's lists with its literals made async, and a
+# read of such a list with its type
+task async-slot-expression
+  take given, like expression
+  take slots
+    like hash
+      like text
+      like list, like boolean
+  take item-slots
+    like hash
+      like text
+      like list, like boolean
+  take lists, like list, like text
+  like expression
+  mark private
+
+  sift given
+    case variable
+      case has-text(lists, name)
+        back with-items-async(given)
+
+      back given
+
+    case call
+      flex pushed-onto, push-target(given)
+
+      case has-text(lists, pushed-onto)
+        flex is-member, is-equal(callee.form, 'member')
+        flex args-out, make list
+
+        walk args
+          take arg
+          take at
+
+          fork
+            case or(is-member, is-above(at, 0))
+              args-out.push(made-async(arg))
+            miss
+              args-out.push(arg)
+
+        save given.args, args-out
+        back given
+
+      flex callee-name, ''
+
+      sift callee
+        case variable
+          save callee-name, name
+        miss back given
+
+      case not(slots.has(callee-name))
+        back given
+
+      flex slot-flags, slots.get(callee-name)
+      flex item-flags, item-slots.get(callee-name)
+      flex args-out, make list
+
+      walk args
+        take arg
+        take at
+        flex written, arg
+
+        case
+          and
+            flag-at(slot-flags, at)
+            is-equal(arg.form, 'closure')
+
+          save written, made-async(written)
+
+        case flag-at(item-flags, at)
+          save written, items-made-async(written, lists)
+
+        args-out.push(written)
+
+      save given.args, args-out
+      back given
+
+    # a task literal bound to a record field that is an async
+    # task, keyed `<form>/<field>` in `slots`
+    # (check/async-slots.tree, term/compiler decision 006)
+    case record
+      flex fields-out, make list
+
+      walk fields
+        take field
+        flex field-key, '{name}/{field.name}'
+        case
+          and
+            slots.has(field-key)
+            is-equal(field.value.form, 'closure')
+
+          save field.value, made-async(field.value)
+
+        fields-out.push(field)
+
+      save given.fields, fields-out
+      back given
+
+    miss back given
+
+task flag-at
+  take values, like list, like boolean
+  take at, like number
+  like boolean
+  mark private
+
+  case is-below(at, values.length)
+    back get(values, at)
+
+  back false
+
+# the list a call pushes onto: `works/push(task ...)`, or the
+# method lowered to a call with the list first; `<>` for any
+# other call
+task push-target
+  take call, like expression
+  like text
+  mark private
+
+  sift call
+    case call
+      sift callee
+        case member
+          case is-equal(name, 'push')
+            sift target
+              case variable
+                take name, name list-name
+                back list-name
+              miss back ''
+
+          back ''
+
+        case variable
+          case
+            or
+              is-equal(name, 'push')
+              or(ends-with(name, '-push'), ends-with(name, '_push'))
+
+            walk args
+              take first
+
+              sift first
+                case variable
+                  take name, name list-name
+                  back list-name
+                miss back ''
+
+          back ''
+
+        miss back ''
+
+    miss back ''
+
+# an argument handed to a slot of async tasks: a list of
+# literals has its literals made async, and a list of them its
+# type, a list local of the task's its type
+task items-made-async
+  take arg, like expression
+  take lists, like list, like text
+  like expression
+  mark private
+
+  sift arg
+    case array
+      flex items-out, make list
+      walk items
+        take item
+        items-out.push(made-async(item))
+
+      save arg.items, items-out
+      back with-items-async(arg)
+
+    case variable
+      case has-text(lists, name)
+        back with-items-async(arg)
+
+      back arg
+    miss back arg
+
+# a task literal made async, its own type with it; anything else
+# as it was
+task made-async
+  take given, like expression
+  like expression
+  mark private
+
+  sift given
+    case closure
+      save given.async, true
+
+      sift type
+        case some
+          take known
+          flex made-type, async-function-type(known)
+          save given.type, make some, made-type
+        miss back given
+
+      back given
+
+    miss back given
+
+# an expression whose type is a list of tasks, its items made
+# async
+task with-items-async
+  take given, like expression
+  like expression
+  mark private
+
+  flex known, expression-type(given)
+
+  sift known
+    case some
+      take list-type
+      back with-type(given, items-async-type(list-type))
+    miss back given
+
+# a let of one of the task's lists, its declared type and its
+# value's type with their items made async
+task async-slot-statement
+  take one, like statement
+  take lists, like list, like text
+  like statement
+  mark private
+
+  sift one
+    case let
+      case not(has-text(lists, name))
+        back one
+
+      sift type
+        case some
+          take declared
+          flex made-type, items-async-type(declared)
+          save one.type, make some, made-type
+        miss flex nothing, 0
+
+      save one.init, with-items-async(init)
+      back one
+
+    miss back one
+
+# a list type whose items are tasks, its items made async
+# (`like list, like task ...`)
+task items-async-type
+  take given, like type
+  like type
+  mark private
+
+  sift given
+    case array
+      flex element-out, async-function-type(element)
+      back make type.array, bind element, element-out
+
+    case named
+      case
+        and
+          is-equal(name, 'list')
+          is-above(args.length, 0)
+
+        flex args-out, make list
+
+        walk args
+          take arg
+          take at
+
+          fork
+            case is-equal(at, 0)
+              args-out.push(async-function-type(arg))
+            miss
+              args-out.push(arg)
+
+        save given.args, args-out
+
+      back given
+
+    miss back given
+
+# a function type made async; any other type as it was
+task async-function-type
+  take given, like type
+  like type
+  mark private
+
+  sift given
+    case function
+      flex written, make list
+      flex has-async, false
+
+      walk effects
+        take effect
+        written.push(effect)
+
+        case is-equal(effect, 'async')
+          save has-async, true
+
+      case has-async
+        back given
+
+      written.push('async')
+
+      save given.effects, written
+      back given
+
+    miss back given
+
+# The fields of an arm of a match over `subject`: the case of
+# the subject's own form, keyed `<form>/<case>`, as the emitter
+# reads them, else the case of that name declared last. Two
+# forms may name a case alike (node.tree's `type` and
+# `expression` both have a `variable`), and by the name alone an
+# inlined `sift t / case variable / back id` over a type bound
+# `name1` for the expression's `name`, which the emitter read as
+# a rename of `id` (2026-10-05)
+task arm-fields
+  take fields-of
+    like hash
+      like text
+      like list, like text
+  take subject, like expression
+  take label, like text
+  like list, like text
+
+  flex none-yet, make list
+  flex subject-type, expression-type(subject)
+
+  sift subject-type
+    case some
+      take known
+
+      sift known
+        case named
+          flex owned, '{name}/{label}'
+
+          case fields-of.has(owned)
+            back get-or(fields-of, owned, none-yet)
+        miss back get-or(fields-of, label, none-yet)
+
+    miss back get-or(fields-of, label, none-yet)
+
+  back get-or(fields-of, label, none-yet)
+
+task all-in
+  take values, like list, like text
+  take within, like list, like text
+  like boolean
+  mark private
+
+  walk values
+    take one
+
+    case not(has-text(within, one))
+      back false
+
+  back true
+
+# ---- module scope (check/scope.tree) ----
+# the files a reference in `file` reaches through its finds of
+# `name`, and every file those re-export: none for a reference
+# in no file, or in one with no scope or no such find
+task reached-files
+  take scopes, like list, like file-scope
+  take file, like text
+  take name, like text
+  like file-set
+  mark private
+
+  flex reach, new-file-set()
+
+  case is-absent(file)
+    back reach
+
+  sift scope-of(scopes, file)
+    case some
+      take own
+
+      sift targets-of(own.finds, name)
+        case some
+          take targets
+
+          walk targets
+            take target
+            gather-exported(scopes, target, reach)
+        case none
+          flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  back reach
+
+task any-held
+  take reach, like file-set
+  take files, like list, like text
+  like boolean
+  mark private
+
+  walk files
+    take one
+
+    case holds-file(reach, one)
+      back true
+
+  back false
+
+# whether a construction in the rewritten statement's file,
+# naming `fields`, means the form and not the case
+task means-form
+  take apart, like case-apart
+  take fields, like list, like text
+  like boolean
+  mark private
+
+  flex case-files, make list
+  flex case-forms, make list
+
+  walk apart.owners
+    take owner
+    case-files.push(owner.file)
+    case-forms.push(owner.form)
+
+  flex file, apart.file
+
+  case is-present(file)
+    case has-text(case-files, file)
+      back false
+    case has-text(apart.form-files, file)
+      back true
+
+  # a find of the form by its written name is the nearer
+  # binding, so it wins over a union import that brings a case
+  # of the name (decision 049, term-self-host-001-0332)
+  case any-held(reached-files(apart.scopes, file, apart.name), apart.form-files)
+    back true
+
+  walk case-forms
+    take case-form
+
+    case any-held(reached-files(apart.scopes, file, case-form), case-files)
+      back false
+
+  flex case-fit, false
+
+  walk apart.owners
+    take owner
+
+    case all-in(fields, owner.fields)
+      save case-fit, true
+
+  back
+    and
+      all-in(fields, apart.form-fields)
+      not(case-fit)
+
+task apart-type
+  take given, like type
+  take apart, like case-apart
+  like type
+  mark private
+
+  sift given
+    case named
+      case is-equal(name, apart.name)
+        save given.name, apart.renamed
+    miss flex nothing, 0
+
+  back given
+
+task apart-expression
+  take given, like expression
+  take apart, like case-apart
+  like expression
+  mark private
+
+  sift given
+    case record
+      case is-equal(owner, apart.name)
+        save given.owner, apart.renamed
+
+      case is-equal(name, apart.name)
+        flex field-names, make list
+        walk fields
+          take field
+          field-names.push(field.name)
+
+        case means-form(apart, field-names)
+          save given.name, apart.renamed
+
+    miss flex nothing, 0
+
+  back given
+
+# a raise of the form, and an arm of a match over a caught
+# exception naming it: the names the guards around bind it to
+task apart-statement
+  take one, like statement
+  take apart, like case-apart
+  like statement
+  mark private
+
+  sift one
+    case throw
+      case is-equal(raise, apart.name)
+        save one.raise, apart.renamed
+
+    case match
+      sift subject
+        case variable
+          take name, name subject-name
+
+          case has-text(apart.caught, subject-name)
+            flex arms, make list
+
+            walk cases
+              take arm
+
+              case is-equal(arm.label, apart.name)
+                save arm.label, apart.renamed
+
+              arms.push(arm)
+
+            save one.cases, arms
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  back one
+
+task renamed-in
+  take group, like form-group
+  take file, like text
+  like text
+  mark private
+
+  walk group.renamed
+    take one
+
+    case is-equal(one.file, file)
+      back one.renamed
+
+  back ''
+
+# the name a reference to `group` in the rewritten statement's
+# file binds to. A reference written through an alias reaches
+# the files ITS find named, and a bare one the plain finds only,
+# each falling back to every find of the name. Exactly one
+# reached is that one; none is the last definer by file name;
+# several the last of them by file name, never the order the
+# walk merged them in, which a unit's key cannot see (decision
+# 091). A find names the form as WRITTEN, and the group's name
+# may be `<name>__form` by now (a case of its name in the
+# closure): looked up by that, item/event.tree's find of
+# item/layout.tree's `span` matched nothing once
+# compile/feed-compile.tree was loaded, and its `make span` took
+# the last definer, parser/diagnostic.tree's
+# (term-self-host-001-0975, as T-0079 for shared cases)
+task bind-group
+  take binding, like form-binding
+  take group, like form-group
+  take alias, like maybe, like text
+  like text
+  mark private
+
+  flex found-as, written-form(group.name)
+  flex file, binding.file
+  flex aliased, false
+  flex alias-text, ''
+
+  sift alias
+    case some
+      take written
+      save aliased, true
+      save alias-text, written
+    case none
+      flex nothing, 0
+
+  case
+    and
+      is-present(file)
+      and has-text(group.files, file), not(aliased)
+
+    back renamed-in(group, file)
+
+  flex reach, new-file-set()
+
+  case is-present(file)
+    sift scope-of(binding.scopes, file)
+      case some
+        take own
+        flex targets, make list
+        flex chosen, make none
+
+        # each `need false` list copied where it is read:
+        # handed to a call, it was written into the scope
+        # (`[]`)
+        flex finds-read, make list
+
+        fork
+          case aliased
+            walk own.aliases
+              take one-find
+              finds-read.push(one-find)
+
+            save chosen, targets-of(finds-read, alias-text)
+          miss
+            walk own.plain
+              take one-find
+              finds-read.push(one-find)
+
+            save chosen, targets-of(finds-read, found-as)
+
+        sift chosen
+          case some
+            take these
+            save targets, these
+
+          case none
+            sift targets-of(own.finds, found-as)
+              case some
+                take these
+                save targets, these
+              case none
+                flex nothing, 0
+
+        walk targets
+          take target
+          gather-exported(binding.scopes, target, reach)
+
+      case none
+        flex nothing, 0
+
+  flex hits, make list
+
+  walk group.files
+    take one
+
+    case holds-file(reach, one)
+      hits.push(one)
+
+  case is-equal(hits.length, 1)
+    back renamed-in(group, get(hits, 0))
+
+  case is-equal(hits.length, 0)
+    # a language word no import of this file reaches a real
+    # form of is the language's own (decision 110): never the
+    # last definer, or a `host x, text <a>` in a module that
+    # never named the form is typed as a DOM `Text`. The real
+    # form always takes a split name (rule 3), so the bare
+    # word left here is the primitive
+    case is-language-word(group.name)
+      back group.name
+
+    back renamed-in(group, get(group.files, subtract(group.files.length, 1)))
+
+  back renamed-in(group, get(hits, subtract(hits.length, 1)))
+
+# the name a reference to `name` binds to, where it names a form
+# two files define and no type parameter hides it.
+# check/scope.tree binds a method's form and an instance's mask
+# and target by it too
+task rebind-form
+  take binding, like form-binding
+  take name, like text
+  take alias, like maybe, like text
+  like maybe, like text
+
+  case has-text(binding.shadowed, name)
+    back make none
+
+  walk binding.groups
+    take group
+
+    case is-equal(group.name, name)
+      flex bound, bind-group(binding, group, alias)
+      back make some, bound
+
+  back make none
+
+# one type of a file, by the words that file reaches a real form
+# of (decision 110 rule 2)
+task settled-type
+  take given, like type
+  take real, like list, like text
+  take meaning
+    like task
+      take word, like text
+      like maybe, like type
+  like type
+  mark private
+
+  sift given
+    case named
+      flex written-alias, alias
+      flex is-bare
+        and
+          is-equal(args.length, 0)
+          is-equal(value-args.length, 0)
+      flex is-reached, has-text(real, name)
+
+      sift written-alias
+        case some
+          take written
+
+          # the mint's own mark (minting-reads.tree
+          # `word-type`). A `find x, name
+          # y`'s alias is never the name itself
+          case is-unequal(written, name)
+            back given
+
+          case is-reached
+            save given.alias, make none
+            back given
+
+          case is-bare
+            sift meaning(name)
+              case some
+                take meant
+                back meant
+              case none
+                flex nothing, 0
+
+          save given.alias, make none
+          back given
+
+        case none
+          back given
+
+    case array
+      case has-text(real, 'list')
+        flex parts, make list
+
+        case not(is-free-slot(element))
+          parts.push(element)
+
+        back real-form-type('list', parts)
+
+      back given
+
+    case map
+      case has-text(real, 'hash')
+        flex parts, make list
+
+        case not(and(is-free-slot(key), is-free-slot(value)))
+          parts.push(key)
+          parts.push(value)
+
+        back real-form-type('hash', parts)
+
+      back given
+
+    case function
+      case
+        and
+          has-text(real, 'task')
+          and is-equal(params.length, 0), is-unit-type(result)
+
+        back real-form-type('task', make list)
+
+      back given
+
+    miss back given
+
+task real-form-type
+  take name, like text
+  take parts, like list, like type
+  like type
+  mark private
+
+  back
+    make named
+      bind name, name
+      bind args, parts
+
+# the part a bare `like list` or `like hash` left to inference
+task is-free-slot
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case unknown
+      case read free
+        back true
+
+      back false
+    miss back false
+
+task is-unit-type
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case unit
+      back true
+    miss back false
+
+task bind-type
+  take given, like type
+  take binding, like form-binding
+  like type
+  mark private
+
+  sift given
+    case named
+      # the alias the `like` was written with is read here, then
+      # dropped
+      flex written-alias, alias
+
+      sift written-alias
+        case some
+          save given.alias, make none
+        case none
+          flex nothing, 0
+
+      sift rebind-form(binding, name, written-alias)
+        case some
+          take bound
+          save given.name, bound
+        case none
+          flex nothing, 0
+
+    miss flex nothing, 0
+
+  back given
+
+task bind-expression
+  take given, like expression
+  take binding, like form-binding
+  like expression
+  mark private
+
+  sift given
+    case record
+      flex written-alias, alias
+
+      sift written-alias
+        case some
+          save given.alias, make none
+        case none
+          flex nothing, 0
+
+      save given.name, rebind-construction(binding, name, written-alias)
+
+      case is-present(owner)
+        sift rebind-form(binding, owner, make none)
+          case some
+            take bound-owner
+            save given.owner, bound-owner
+          case none
+            flex nothing, 0
+
+    # A LEAN BARE HEAD THAT NAMES A FORM is a construction of it
+    # (`pair feature(<a>), value <b>`), and is still a `call`
+    # here: the checker makes it a `record` only later. So its
+    # callee is rebound as a `make` is, or a form split by file
+    # (a grammar's `pair` beside @fate/base/pair's) left no form
+    # of the written name. A task or method of the name keeps
+    # it: a bare call to a name that is both means the task
+    # (check/scope.ts `rewrite`, 2026-10-13)
+    case call
+      case lean
+        flex written, callee-name(callee)
+        firm should-rebind
+          and
+            is-present(written)
+            not(has-text(binding.tasks, written))
+            not(has-text(binding.local-shadowed, written))
+            file-names-form(binding, written)
+
+        case should-rebind
+          sift rebind-form(binding, written, make none)
+            case some
+              take bound
+              save given.callee, callee-renamed(callee, bound)
+            case none
+              flex nothing, 0
+
+    miss flex nothing, 0
+
+  back given
+
+# the name a call's callee is written as, when it is a bare
+# variable, else `<>` (which no group or task has)
+task callee-name
+  take target, like expression
+  like text
+  mark private
+
+  sift target
+    case variable
+      back name
+    miss back ''
+
+task callee-renamed
+  take target, like expression
+  take to, like text
+  like expression
+  mark private
+
+  sift target
+    case variable
+      save target.name, to
+      back target
+    miss back target
+
+# A QUALIFIED CONSTRUCTION NAMES ITS FORM BEFORE THE SLASH.
+# `make resolution/file` builds the case `file` of the form
+# `resolution`, so where that form is split by file
+# (`resolution__in0_1`) the owner follows the rename and the
+# case keeps its name, or the checker read an owner no form has:
+# 'expected resolution__in0_1, found resolution/file'
+# (term-compiler-0074, test/compile/split-form-qualified.ts). A
+# bare name is rebound whole
+task rebind-construction
+  take binding, like form-binding
+  take name, like text
+  take alias, like maybe, like text
+  like text
+  mark private
+
+  flex separator, last-member-separator(name)
+
+  case is-above(separator, 0)
+    sift rebind-form(binding, substring(name, 0, separator), alias)
+      case some
+        take bound
+        back '{bound}{substring(name, separator)}'
+      case none
+        back name
+
+  sift rebind-form(binding, name, alias)
+    case some
+      take bound
+      back bound
+    case none
+      back name
+
+task bind-statement
+  take one, like statement
+  take binding, like form-binding
+  like statement
+  mark private
+
+  sift one
+    case throw
+      sift rebind-form(binding, raise, make none)
+        case some
+          take bound
+          save one.raise, bound
+        case none
+          flex nothing, 0
+
+    case match
+      flex arms, make list
+
+      walk cases
+        take arm
+
+        sift bound-arm-label(binding, arm.label)
+          case some
+            take bound
+            save arm.label, bound
+          case none
+            flex nothing, 0
+
+        arms.push(arm)
+
+      save one.cases, arms
+
+    miss flex nothing, 0
+
+  back one
+
+# AN ARM THAT NAMES A FORM BY ITS LABEL (`case point` over an
+# unknown, or a record's own name) names it as a `like` does, so
+# a form two files define takes the split name its file means.
+# Only where the file defines or finds the form: a label means
+# the case of a union first, and a union's case named like a
+# form is a name of its own by now (`separate-case`). The six
+# words an arm over an unknown tests by the label keep their
+# meaning (item 0830)
+task bound-arm-label
+  take binding, like form-binding
+  take label, like text
+  like maybe, like text
+  mark private
+
+  case
+    has-text
+      make list
+        'number'
+        'float'
+        'text'
+        'boolean'
+        'list'
+        'hash'
+      label
+
+    back make none
+  case not(file-names-form(binding, label))
+    back make none
+
+  back rebind-form(binding, label, make none)
+
+# whether the file of the statement being rewritten defines a
+# form two files define, or finds it
+task file-names-form
+  take binding, like form-binding
+  take name, like text
+  like boolean
+  mark private
+
+  walk binding.groups
+    take group
+
+    case
+      and
+        is-equal(group.name, name)
+        has-text(group.files, binding.file)
+
+      back true
+
+  sift scope-of(binding.scopes, binding.file)
+    case some
+      take own
+
+      sift targets-of(own.finds, written-form(name))
+        case some
+          back true
+        case none
+          back false
+
+    case none
+      back false
+
+# the owner of a case two modules' forms share, ONLY where
+# nothing else could be meant, a fact of the file (decision
+# 101): the one owner that reaches it, its own or the one its
+# finds import. Two or more reaching, or none, it is left to the
+# position, and one no position types is refused at the final
+# zonk (check/inferring-holes.tree `refuse-unsettled`)
+task owner-for
+  take sharing, like case-sharing
+  take name, like text
+  like maybe, like text
+  mark private
+
+  flex file, sharing.file
+
+  case is-absent(file)
+    back make none
+
+  flex owners, make list
+
+  walk sharing.shared
+    take one
+
+    case is-equal(one.name, name)
+      save owners, one.owners
+
+  flex own, make list
+
+  walk owners
+    take owner
+
+    case is-equal(owner.file, file)
+      own.push(owner)
+
+  flex reach, make list
+  walk own
+    take owner
+    reach.push(owner)
+
+  sift scope-of(sharing.scopes, file)
+    case some
+      take scope
+
+      walk owners
+        take owner
+
+        case is-unequal(owner.file, file)
+          sift targets-of(scope.finds, written-form(owner.form))
+            case some
+              reach.push(owner)
+            case none
+              flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  case is-equal(reach.length, 1)
+    flex only, get(reach, 0)
+    back make some, only.form
+
+  back make none
+
+# A FORM IS IMPORTED BY THE NAME IT WAS WRITTEN WITH. By the
+# time shared cases are bound, a form named like some case is
+# `<name>__form` and one split by file `<name>__in0_<k>`, while
+# a file's finds name it as written: compile/view-document
+# imports node.tree's `statement`, which analyzer.tree's closure
+# had renamed `statement__form`, so its `make view` read as
+# importing no other owner and was told its own `view-body`
+# (traps.md T-0079, term-self-host-001-0310)
+task written-form
+  take name, like text
+  like text
+  mark private
+
+  flex written, name
+  flex split, last-index-of(written, '__in')
+
+  case is-above(split, 0)
+    save written, substring(written, 0, split)
+
+  case ends-with(written, '__form')
+    save written, substring(written, 0, subtract(written.length, 6))
+
+  back written
+
+task shares-case
+  take sharing, like case-sharing
+  take name, like text
+  like boolean
+  mark private
+
+  walk sharing.shared
+    take one
+
+    case is-equal(one.name, name)
+      back true
+
+  back false
+
+task share-expression
+  take given, like expression
+  take sharing, like case-sharing
+  like expression
+  mark private
+
+  sift given
+    case record
+      case
+        and
+          shares-case(sharing, name)
+          is-absent(owner)
+
+        sift owner-for(sharing, name)
+          case some
+            take found
+            save given.owner, found
+          case none
+            flex nothing, 0
+
+    miss flex nothing, 0
+
+  back given

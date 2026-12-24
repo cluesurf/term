@@ -1,0 +1,319 @@
+# Probabilistic sketches: Bloom filter, HyperLogLog cardinality
+# estimator, and Count-Min frequency sketch. Uses pure-Term
+# deterministic 32-bit mixing hashes across every backend.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find shift-left
+  find unsigned-shift-right
+  find multiply-32
+
+load @fate/base/float
+  find to-decimal
+  find natural-logarithm
+  find power, name float-power
+  find round
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find set, name list-set
+  find push, name list-push
+
+load @fate/base/text
+  find rune-count
+  find rune-code-at
+
+# Deterministic 32-bit seeded hash returning an unsigned 31-bit
+# positive integer for portable modulo indexing.
+task sketch-hash-32, mark private
+  take item, like text
+  take seed, like number
+  like number
+
+  firm total, rune-count(item)
+  flex state, bitwise-exclusive-or(2166136261, multiply-32(seed, 2654435761))
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(item, index)
+    save state, bitwise-exclusive-or(state, code)
+    save state, multiply-32(state, 16777619)
+    save index, add(index, 1)
+
+  # Final avalanche mix (Murmur3 fmix32)
+  save state, bitwise-exclusive-or(state, unsigned-shift-right(state, 16))
+  save state, multiply-32(state, 2246822507)
+  save state, bitwise-exclusive-or(state, unsigned-shift-right(state, 13))
+  save state, multiply-32(state, 3266489909)
+  save state, bitwise-exclusive-or(state, unsigned-shift-right(state, 16))
+
+  back bitwise-and(state, 2147483647)
+
+# ---- Bloom filter ----
+
+# Space-efficient probabilistic membership filter.
+form bloom-filter
+  link bit-count, like number
+  link hash-count, like number
+  link bits, like list, like boolean
+
+# Create an empty Bloom filter with `bit-count` bits and `hash-count` probes.
+task make-bloom-filter
+  take bit-count, like number
+  take hash-count, like number
+  like bloom-filter
+
+  flex clamped-bits, bit-count
+  flex clamped-hashes, hash-count
+
+  case is-below(clamped-bits, 8)
+    save clamped-bits, 8
+
+  case is-below(clamped-hashes, 1)
+    save clamped-hashes, 1
+
+  flex bits, make list
+  flex index, 0
+
+  walk case, is-below(index, clamped-bits)
+    list-push(bits, false)
+    save index, add(index, 1)
+
+  back
+    make bloom-filter
+      bind bit-count, clamped-bits
+      bind hash-count, clamped-hashes
+      bind bits, bits
+
+# Insert `item` into `filter` using Kirsch-Mitzenmacher double hashing.
+task bloom-add
+  take filter, like bloom-filter
+  take item, like text
+  like bloom-filter
+
+  firm hash-one, sketch-hash-32(item, 17)
+  firm hash-two, add(sketch-hash-32(item, 31337), 1)
+  flex probe, 0
+
+  walk case, is-below(probe, filter.hash-count)
+    firm combined, bitwise-and(add(hash-one, multiply(probe, hash-two)), 2147483647)
+    firm slot, modulo(combined, filter.bit-count)
+    list-set(filter.bits, slot, true)
+    save probe, add(probe, 1)
+
+  back filter
+
+# Return false when `item` is definitely absent, true when possibly present.
+task bloom-might-contain
+  take filter, like bloom-filter
+  take item, like text
+  like boolean
+
+  firm hash-one, sketch-hash-32(item, 17)
+  firm hash-two, add(sketch-hash-32(item, 31337), 1)
+  flex probe, 0
+
+  walk case, is-below(probe, filter.hash-count)
+    firm combined, bitwise-and(add(hash-one, multiply(probe, hash-two)), 2147483647)
+    firm slot, modulo(combined, filter.bit-count)
+
+    case not(list-get(filter.bits, slot))
+      back false
+
+    save probe, add(probe, 1)
+
+  back true
+
+# ---- HyperLogLog ----
+
+# HyperLogLog cardinality sketch with `2^precision` registers.
+form hyper-log-log
+  link precision, like number
+  link register-count, like number
+  link registers, like list, like number
+
+# Create an empty HyperLogLog sketch (`precision` clamped to 4..14).
+task make-hyper-log-log
+  take precision, like number
+  like hyper-log-log
+
+  flex clamped, precision
+
+  case is-below(clamped, 4)
+    save clamped, 4
+
+  case is-above(clamped, 14)
+    save clamped, 14
+
+  firm count, shift-left(1, clamped)
+  flex registers, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    list-push(registers, 0)
+    save index, add(index, 1)
+
+  back
+    make hyper-log-log
+      bind precision, clamped
+      bind register-count, count
+      bind registers, registers
+
+# Count leading zeros + 1 inside a `width`-bit positive value.
+task leading-zero-rank, mark private
+  take value, like number
+  take width, like number
+  like number
+
+  flex rank, 1
+  flex bit-position, subtract(width, 1)
+
+  walk case, is-minimum(bit-position, 0)
+    firm mask, shift-left(1, bit-position)
+
+    case is-unequal(bitwise-and(value, mask), 0)
+      back rank
+
+    save rank, add(rank, 1)
+    save bit-position, subtract(bit-position, 1)
+
+  back rank
+
+# Observe `item` in a HyperLogLog sketch.
+task hll-add
+  take sketch, like hyper-log-log
+  take item, like text
+  like hyper-log-log
+
+  firm hash-one, sketch-hash-32(item, 424242)
+  firm hash-two, sketch-hash-32(item, 991991)
+  firm bucket-mask, subtract(sketch.register-count, 1)
+  firm register-index, bitwise-and(hash-one, bucket-mask)
+  firm rank, leading-zero-rank(hash-two, 31)
+  firm existing, list-get(sketch.registers, register-index)
+
+  case is-above(rank, existing)
+    list-set(sketch.registers, register-index, rank)
+
+  back sketch
+
+# Estimate the number of distinct elements seen by `sketch`.
+task hll-estimate
+  take sketch, like hyper-log-log
+  like float
+
+  firm m-float, to-decimal(sketch.register-count)
+  flex alpha, 0.7213
+
+  fork
+    case is-equal(sketch.register-count, 16)
+      save alpha, 0.673
+    case is-equal(sketch.register-count, 32)
+      save alpha, 0.697
+    case is-equal(sketch.register-count, 64)
+      save alpha, 0.709
+    miss
+      save alpha, divide(0.7213, add(1.0, divide(1.079, m-float)))
+
+  flex sum, 0.0
+  flex zero-registers, 0
+  flex index, 0
+
+  walk case, is-below(index, sketch.register-count)
+    firm rank, list-get(sketch.registers, index)
+
+    case is-equal(rank, 0)
+      save zero-registers, add(zero-registers, 1)
+
+    save sum, add(sum, float-power(2.0, multiply(-1.0, to-decimal(rank))))
+    save index, add(index, 1)
+
+  firm raw-estimate, divide(multiply(alpha, multiply(m-float, m-float)), sum)
+
+  # Small-range linear counting correction when registers are mostly empty.
+  case and(is-maximum(raw-estimate, multiply(2.5, m-float)), is-above(zero-registers, 0))
+    firm linear, multiply(m-float, natural-logarithm(divide(m-float, to-decimal(zero-registers))))
+    back round(linear)
+
+  back round(raw-estimate)
+
+# ---- Count-Min Sketch ----
+
+# Sub-linear frequency estimation table with `depth` rows of `width` counters.
+form count-min-sketch
+  link width, like number
+  link depth, like number
+  link table, like list, like number
+
+# Create an empty Count-Min Sketch.
+task make-count-min-sketch
+  take width, like number
+  take depth, like number
+  like count-min-sketch
+
+  flex clamped-width, width
+  flex clamped-depth, depth
+
+  case is-below(clamped-width, 4)
+    save clamped-width, 4
+
+  case is-below(clamped-depth, 1)
+    save clamped-depth, 1
+
+  firm total-cells, multiply(clamped-width, clamped-depth)
+  flex table, make list
+  flex index, 0
+
+  walk case, is-below(index, total-cells)
+    list-push(table, 0)
+    save index, add(index, 1)
+
+  back
+    make count-min-sketch
+      bind width, clamped-width
+      bind depth, clamped-depth
+      bind table, table
+
+# Increment the frequency estimate of `item` by `delta`.
+task cms-increment
+  take sketch, like count-min-sketch
+  take item, like text
+  take delta, like number
+  like count-min-sketch
+
+  flex row, 0
+
+  walk case, is-below(row, sketch.depth)
+    firm seed, add(multiply(row, 1000003), 7919)
+    firm column, modulo(sketch-hash-32(item, seed), sketch.width)
+    firm cell-index, add(multiply(row, sketch.width), column)
+    firm current, list-get(sketch.table, cell-index)
+    list-set(sketch.table, cell-index, add(current, delta))
+    save row, add(row, 1)
+
+  back sketch
+
+# Return the point-query frequency estimate (minimum across rows).
+task cms-estimate
+  take sketch, like count-min-sketch
+  take item, like text
+  like number
+
+  flex minimum-count, 0
+  flex row, 0
+
+  walk case, is-below(row, sketch.depth)
+    firm seed, add(multiply(row, 1000003), 7919)
+    firm column, modulo(sketch-hash-32(item, seed), sketch.width)
+    firm cell-index, add(multiply(row, sketch.width), column)
+    firm current, list-get(sketch.table, cell-index)
+
+    case or(is-equal(row, 0), is-below(current, minimum-count))
+      save minimum-count, current
+
+    save row, add(row, 1)
+
+  back minimum-count

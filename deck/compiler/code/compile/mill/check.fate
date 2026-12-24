@@ -1,0 +1,947 @@
+# The `mill` role: a file that DEFINES a dialect
+# (`deck/grammar/code/<dialect>/{base,mine,mint}.tree`), read as
+# one.
+#
+# A mill definition is not a program. Its heads are `mill`,
+# `mine` and `mint`, its `load` lines bring in other grammar
+# files and the stdlib forms a `mint ..., like <form>` builds,
+# and nothing executes it: the toolchain reads it with
+# `readMineGrammar` / `readMintGrammar` (compile/mill-load.ts,
+# compile/mill-run.ts) when a role's grammar is assembled or
+# baked. Milled as CODE, every `mine` and `mint` reads as a call
+# to an undefined task and every grammar file it loads is
+# compiled as code too, which is how one open `fork/mine.tree`
+# showed over a thousand errors in the editor.
+#
+# So this is what a mill definition owes, and the whole of it.
+# Nothing here is a second grammar of the dialect: the file must
+# PARSE (the one parser), every `load` must RESOLVE (the
+# caller's resolver, the build's own), every `find` must name
+# something its target declares at the top level, and every
+# `mint <x>, like <form>` must name a form a load of the file
+# brings in. test/compile/mill-grammar.ts holds every file under
+# deck/grammar/code to the same four checks through this, so the
+# editor and the gate cannot disagree about a grammar file.
+#
+# Decision 003 of note/project/term/module-scope adds two. Rule
+# 2: a form the grammar hands to Term (`mint N, like F`,
+# `hook make / make F`) is reached by a `find F` under a load of
+# its module, exactly as a Term file's reference is, and that IS
+# the unimported-name refusal for grammar files. It needs the
+# form's definers, which only a caller with a program or an
+# index knows (`mill-context`). Rule 3: grammar vocabulary
+# resolves in the grammar, so every `mine K` is a matcher kind
+# the mine reader accepts, and a `mine form, like R` or
+# `case X, mint Y` names a rule of the role's load closure (the
+# caller's `closure`). The census (task/term/scope-census.ts)
+# reads a grammar file's references from `mill-form-references`
+# here, never by milling it as Term.
+#
+# Ported from compile/mill-check.ts (self-hosting, 2026-10-06,
+# decision 003's additions term-module-scope-0015). Resolving is
+# the caller's IO: `mill-load-targets` names what each `load`
+# asks for, in order, the caller resolves each (the empty target
+# to nothing, a resolver that throws to nothing, as the original
+# did) and hands the answers back to `check-mill-definition`.
+# The decisions:
+#
+# - a closure's rule names are lists of text, where the original took sets:
+# membership is the same answer
+#
+# - a matcher kind is asked of the mine reader each time (compile/mill-running.tree
+# read-mine-grammar), where the original kept the answers in a
+# module table: the answer is the same, and a probe grammar is
+# one line
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find node
+  find parse
+  find root-node
+
+load @fate/compiler/parser/words
+  find span-of-whole
+
+load ./running
+  find read-mine-grammar
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+# the heads whose second word a mill definition DECLARES, so a
+# `find` of it resolves
+task declaring-heads, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('form')
+  out.push('task')
+  out.push('mine')
+  out.push('mint')
+  out.push('mill')
+  out.push('bind')
+  out.push('mask')
+  out.push('host')
+  out.push('tree')
+
+  back out
+
+# the heads that declare a Term FORM, the thing a
+# `mint ..., like F` or a `hook make / make F` hands to Term
+# (note/project/term/module-scope/decision/003-grammar-files-reference-only-forms.md,
+# rule 2)
+task form-declaring-heads, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('form')
+  out.push('mask')
+
+  back out
+
+# built-in primitive types accepted in `mint <rule>, like <primitive>`
+# without requiring an explicit `load`/`find`
+task is-mill-primitive-type, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'text'
+      back true
+    case 'number'
+      back true
+    case 'integer'
+      back true
+    case 'float'
+      back true
+    case 'boolean'
+      back true
+    case 'bytes'
+      back true
+    case 'void'
+      back true
+    miss back false
+
+# a name's chunks as written (an interpolation reads as
+# nothing), a group's head's, else the empty text
+task word-text, mark private
+  take one, like node
+  like text
+
+  sift one
+    case name
+      flex out, ''
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take text, name written
+            save out, '{out}{written}'
+          miss firm nothing, 0
+
+      back out
+
+    case group
+      case is-equal(nodes.length, 0)
+        back ''
+
+      back word-text(get(nodes, 0))
+    miss back ''
+
+# the word of the node at a place among `nodes`, the empty text
+# past their end
+task word-at, mark private
+  take nodes, like list, like node
+  take at, like number
+  like text
+
+  case is-below(at, nodes.length)
+    back word-text(get(nodes, at))
+
+  back ''
+
+task top-nodes, mark private
+  take tree, like root-node
+  like list, like node
+
+  sift tree
+    case root
+      back nodes
+
+# whether a node is a group whose head is `word`
+task is-headed, mark private
+  take one, like node
+  take word, like text
+  like boolean
+
+  sift one
+    case group
+      back is-equal(word-at(nodes, 0), word)
+    miss back false
+
+# the first group among `nodes` from `from` on whose head is
+# `word`, none when there is none
+task headed-child, mark private
+  take nodes, like list, like node
+  take from, like number
+  take word, like text
+  like maybe, like node
+
+  walk nodes
+    take child
+    take at
+
+    case is-below(at, from)
+      turn next
+    case is-headed(child, word)
+      back make some, child
+
+  back make none
+
+# the names a source declares at its top level under one of
+# `heads`, each once, in order
+task declared-by, mark private
+  take source, like token-source
+  take heads, like list, like text
+  like list, like text
+
+  flex names, make list
+  firm parsed, parse(source)
+
+  case not(parsed.ok)
+    back names
+
+  firm tops, top-nodes(parsed.tree)
+
+  walk tops
+    take one
+
+    sift one
+      case group
+        case has-text(heads, word-at(nodes, 0))
+          firm declared, word-at(nodes, 1)
+
+          case not(has-text(names, declared))
+            names.push(declared)
+
+      miss firm nothing, 0
+
+  back names
+
+# the names a source declares at its top level, each once
+task mill-declared
+  take source, like token-source
+  like list, like text
+
+  back declared-by(source, declaring-heads())
+
+# the FORMS a source declares at its top level (`form`, `mask`),
+# each once, in order: what a grammar's form reference must
+# find. A gate builds its index of form definers from this, so
+# it reads a definition exactly as this file does
+task mill-declared-forms
+  take source, like token-source
+  like list, like text
+
+  back declared-by(source, form-declaring-heads())
+
+# what each top-level `load` asks for, in order, the empty text
+# for one that names nothing. None for a source that does not
+# parse
+task mill-load-targets
+  take source, like token-source
+  like list, like text
+
+  flex out, make list
+  firm parsed, parse(source)
+
+  case not(parsed.ok)
+    back out
+
+  firm tops, top-nodes(parsed.tree)
+
+  walk tops
+    take one
+
+    sift one
+      case group
+        case is-equal(word-at(nodes, 0), 'load')
+          out.push(word-at(nodes, 1))
+      miss firm nothing, 0
+
+  back out
+
+# one `load`'s answer: what it asked for, and the source the
+# caller's resolver found, none where it found nothing
+form mill-load
+  link target, like text
+  link found, like maybe, like token-source
+    need false
+
+# A Term name a grammar hands to Term (decision 003 rule 2): the
+# form of `mint N, like F` (`how` is `like`), and the form of
+# `hook make / make F` (`how` is `make`), the minted record's
+# tag. `found` is whether a `find F` under a `load` of a module
+# that DECLARES F as a form reaches it, which is the only thing
+# that binds it: a `load` alone, or a `find` of a grammar rule
+# that happens to share the name (`load .../bind/mint` / `find
+# bind` reaches the mint rule, never the form), does not.
+# `loads` are the targets this file already loads that declare F
+# as a form, so a diagnostic can name the find to add
+form mill-form-reference
+  link name, like text
+  link how, like text
+  link span, like span
+  link found, like boolean
+  link loads, like list, like text
+
+# The rule names one role's grammar defines, its load closure
+# merged (compile/mill-load.ts loadRoleGrammar): what a
+# `mine form, like R` and a `case X, mint Y` must name (decision
+# 003 rule 3). A caller passes the closure of every role whose
+# grammar holds the file, intersected, since a rule another role
+# lacks dangles there
+form mill-closure
+  link mine, like list, like text
+  link mint, like list, like text
+
+# what a gate knows beyond the file: the definers of a form, by
+# the name the diagnostic shows (a name no module defines is a
+# mint-bridge tag, not a Term name, and is no reference), and
+# the closure of the roles the file is in
+form mill-context
+  link form-definers
+    like maybe
+      like task
+        take name, like text
+        like list, like text
+    need false
+  link closure, like maybe, like mill-closure
+    need false
+
+form mill-problem
+  link what, like text
+  link span, like span
+  link hint, like maybe, like text
+    need false
+
+form mill-checked
+  link parsed, like boolean
+  link problems, like list, like mill-problem
+  link diagnostics, like list, like diagnostic
+
+task problem, mark private
+  take what, like text
+  take at, like span
+  like mill-problem
+
+  back
+    make mill-problem
+      bind what, what
+      bind span, at
+      bind hint, make none
+
+task hinted-problem, mark private
+  take what, like text
+  take at, like span
+  take hint, like text
+  like mill-problem
+
+  back
+    make mill-problem
+      bind what, what
+      bind span, at
+      bind hint, make some, hint
+
+task mill-form-references
+  take source, like token-source
+  take resolved, like list, like mill-load
+  like list, like mill-form-reference
+
+  firm parsed, parse(source)
+
+  case not(parsed.ok)
+    flex none-found, make list
+    back none-found
+
+  back form-references-of(top-nodes(parsed.tree), resolved)
+
+# the targets among the parallel `names` / `targets` that
+# declare `name`, in load order
+task targets-declaring, mark private
+  take names, like list, like text
+  take targets, like list, like text
+  take name, like text
+  like list, like text
+
+  flex out, make list
+
+  walk names
+    take one
+    take at
+
+    case is-equal(one, name)
+      out.push(get(targets, at))
+
+  back out
+
+task form-references-of, mark private
+  take tops, like list, like node
+  take resolved, like list, like mill-load
+  like list, like mill-form-reference
+
+  # the forms a find reaches, and each declared form beside the
+  # load that declares it
+  flex found, make list
+  flex declared-names, make list
+  flex declared-targets, make list
+  flex load-at, 0
+
+  walk tops
+    take group
+
+    sift group
+      case group
+        case is-unequal(word-at(nodes, 0), 'load')
+          turn next
+
+        firm target, word-at(nodes, 1)
+        firm at-load, load-at
+        save load-at, add(load-at, 1)
+
+        case not(is-below(at-load, resolved.length))
+          turn next
+
+        firm answer, get(resolved, at-load)
+
+        sift answer.found
+          case none
+            firm nothing, 0
+
+          case some
+            take source
+            firm forms, mill-declared-forms(source)
+
+            walk forms
+              take form-name
+              declared-names.push(form-name)
+              declared-targets.push(target)
+
+            walk nodes
+              take child
+              take at
+
+              case is-below(at, 2)
+                turn next
+
+              sift child
+                case group
+                  firm name, word-at(nodes, 1)
+
+                  case and(is-equal(word-at(nodes, 0), 'find'), has-text(forms, name))
+                    case not(has-text(found, name))
+                      found.push(name)
+
+                miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  flex out, make list
+
+  walk tops
+    take group
+
+    sift group
+      case group
+        case is-unequal(word-at(nodes, 0), 'mint')
+          turn next
+
+        walk nodes
+          take child
+          take at
+
+          case is-below(at, 2)
+            turn next
+
+          sift child
+            case group
+              firm head, word-at(nodes, 0)
+              firm like-name, word-at(nodes, 1)
+
+              # a mint NAMED `like` reads as an empty
+              # like-group: only a like clause with an argument
+              # names the built form (built-in primitive types are
+              # always in scope under `role mill`)
+              case
+                and
+                  is-equal(head, 'like')
+                  is-present(like-name)
+                  not(is-mill-primitive-type(like-name))
+
+                out.push
+                  form-reference(like-name, 'like', child, found, targets-declaring(declared-names, declared-targets, like-name))
+
+              # `hook make`: the hook's own `make` word is a
+              # bare marker, the construction is the make group
+              # WITH content (compile/mill-running.tree
+              # read-mint-grammar)
+              case and(is-equal(head, 'hook'), is-equal(like-name, 'make'))
+                walk nodes
+                  take inner
+                  take inner-at
+
+                  case is-below(inner-at, 1)
+                    turn next
+
+                  sift inner
+                    case group
+                      firm made, word-at(nodes, 1)
+
+                      case
+                        and
+                          is-equal(word-at(nodes, 0), 'make')
+                          is-above(nodes.length, 1)
+                          is-present(made)
+
+                        out.push
+                          form-reference(made, 'make', inner, found, targets-declaring(declared-names, declared-targets, made))
+
+                    miss firm nothing, 0
+
+            miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  back out
+
+task form-reference, mark private
+  take name, like text
+  take how, like text
+  take at, like node
+  take found, like list, like text
+  take loads, like list, like text
+  like mill-form-reference
+
+  back
+    make mill-form-reference
+      bind name, name
+      bind how, how
+      bind span, span-of-whole(at)
+      bind found, has-text(found, name)
+      bind loads, loads
+
+# a matcher kind's spelling: a lowercase letter, then lowercase
+# letters, digits and hyphens
+task is-kind-name, mark private
+  take kind, like text
+  like boolean
+
+  firm runes, to-runes(kind)
+
+  case is-equal(runes.length, 0)
+    back false
+
+  walk runes
+    take code
+    take at
+    firm lower, and(is-minimum(code, 97), is-maximum(code, 122))
+
+    case is-equal(at, 0)
+      case not(lower)
+        back false
+
+      turn next
+
+    case
+      not
+        or
+          lower
+          and is-minimum(code, 48), is-maximum(code, 57)
+          is-equal(code, 45)
+
+      back false
+
+  back true
+
+# A matcher kind is what the mine reader itself accepts. Asked
+# of it, never copied: a one-rule probe grammar written with the
+# kind is read by read-mine-grammar (compile/mill-running.tree
+# read-mine-rule), which drops an unknown kind
+task is-matcher-kind
+  take kind, like text
+  like boolean
+
+  case not(is-kind-name(kind))
+    back false
+
+  firm probe-source
+    make token-source
+      bind file, 'matcher-kind-probe.tree'
+      bind text, 'mine probe\n  mine {kind}, like probe\n'
+  firm probe, parse(probe-source)
+
+  case not(probe.ok)
+    back false
+
+  firm grammar, read-mine-grammar(probe.tree)
+
+  case not(grammar.has('probe'))
+    back false
+
+  back is-equal(grammar.get('probe').length, 1)
+
+# rule 3, for one matcher a `mine` rule nests and every matcher
+# under it: a known kind, and a `mine form` names a rule of the
+# closure
+task matcher-problems, mark private
+  take group, like node
+  take closure, like mill-closure
+  like list, like mill-problem
+
+  flex out, make list
+
+  sift group
+    case group
+      firm kind, word-at(nodes, 1)
+
+      fork
+        case not(is-matcher-kind(kind))
+          out.push
+            problem('matches with "mine {kind}", which is no matcher kind', span-of-whole(group))
+        miss
+          case is-equal(kind, 'form')
+            flex rule, ''
+
+            sift headed-child(nodes, 2, 'like')
+              case some
+                take like
+
+                sift like
+                  case group
+                    save rule, word-at(nodes, 1)
+                  miss firm nothing, 0
+
+              case none
+                firm nothing, 0
+
+            fork
+              case is-absent(rule)
+                out.push
+                  problem('matches "mine form" with no "like <rule>"', span-of-whole(group))
+              miss
+                case not(has-text(closure.mine, rule))
+                  out.push
+                    problem('matches "mine form, like {rule}", which its grammar defines no mine rule for', span-of-whole(group))
+
+      walk nodes
+        take child
+        take at
+
+        case is-below(at, 2)
+          turn next
+
+        case is-headed(child, 'mine')
+          walk matcher-problems(child, closure)
+            take one
+            out.push(one)
+
+    miss firm nothing, 0
+
+  back out
+
+# rule 3: every matcher a `mine` rule nests is a known kind, a
+# `mine form` names a rule of the closure, and every
+# `case X, mint Y` of a `mint` names a mint rule of the closure
+task rule-problems-of, mark private
+  take tops, like list, like node
+  take closure, like mill-closure
+  like list, like mill-problem
+
+  flex out, make list
+
+  walk tops
+    take group
+
+    sift group
+      case group
+        firm head, word-at(nodes, 0)
+
+        case is-equal(head, 'mine')
+          walk nodes
+            take child
+            take at
+
+            case is-below(at, 2)
+              turn next
+
+            case is-headed(child, 'mine')
+              walk matcher-problems(child, closure)
+                take one
+                out.push(one)
+
+        case is-equal(head, 'mint')
+          walk nodes
+            take child
+            take at
+
+            case is-below(at, 2)
+              turn next
+            case not(is-headed(child, 'case'))
+              turn next
+
+            sift child
+              case group
+                # read-mint-grammar: the `mint` group after
+                # the case's head and name
+                sift headed-child(nodes, 2, 'mint')
+                  case some
+                    take mint
+                    flex rule, ''
+
+                    sift mint
+                      case group
+                        save rule, word-at(nodes, 1)
+                      miss firm nothing, 0
+
+                    case and(is-present(rule), not(has-text(closure.mint, rule)))
+                      out.push
+                        problem('mints a case through "mint {rule}", which its grammar defines no mint rule for', span-of-whole(mint))
+
+                  case none
+                    firm nothing, 0
+
+              miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  back out
+
+task no-context, mark private
+  like mill-context
+
+  back
+    make mill-context
+      bind form-definers, make none
+      bind closure, make none
+
+# The checks, as problems. A caller that cannot resolve
+# (`resolving` false) skips the ones that need it, and says
+# nothing it cannot know. `resolved` answers
+# `mill-load-targets`, one per target, in its order. A `context`
+# with form definers adds rule 2 (every form reference found),
+# one with a closure rule 3 (matcher kinds, and every rule a
+# grammar names defined in its closure), both of decision 003
+task check-mill-definition
+  take source, like token-source
+  take resolving, like boolean
+  take resolved, like list, like mill-load
+  take context, like mill-context, fall no-context()
+  like mill-checked
+
+  firm tree, parse(source)
+  flex problems, make list
+
+  case not(tree.ok)
+    back
+      make mill-checked
+        bind parsed, false
+        bind problems, problems
+        bind diagnostics, tree.diagnostics
+
+  firm tops, top-nodes(tree.tree)
+
+  case resolving
+    # the forms the file's loads bring in, for the `like`
+    # checks
+    flex known, make list
+    flex load-at, 0
+
+    walk tops
+      take group
+
+      sift group
+        case group
+          case is-unequal(word-at(nodes, 0), 'load')
+            turn next
+
+          firm target, word-at(nodes, 1)
+          firm answer, get(resolved, load-at)
+          save load-at, add(load-at, 1)
+
+          sift answer.found
+            case none
+              problems.push
+                problem('loads "{target}", which does not exist', span-of-whole(group))
+
+            case some
+              take found
+              firm names, mill-declared(found)
+
+              walk nodes
+                take child
+                take at
+
+                case is-below(at, 2)
+                  turn next
+
+                sift child
+                  case group
+                    case is-unequal(word-at(nodes, 0), 'find')
+                      turn next
+
+                    firm name, word-at(nodes, 1)
+
+                    fork
+                      case not(has-text(names, name))
+                        problems.push
+                          problem('finds "{name}" in "{target}", which declares no such thing', span-of-whole(child))
+                      miss
+                        case not(has-text(known, name))
+                          known.push(name)
+
+                  miss firm nothing, 0
+
+        miss firm nothing, 0
+
+    walk tops
+      take group
+
+      sift group
+        case group
+          case is-unequal(word-at(nodes, 0), 'mint')
+            turn next
+
+          # a mint NAMED `like` (the type-annotation head's
+          # own mint) reads as an empty like-group here; only
+          # a like clause with an argument names the built
+          # form
+          walk nodes
+            take child
+
+            sift child
+              case group
+                case is-equal(word-at(nodes, 0), 'like')
+                  firm like-name, word-at(nodes, 1)
+
+                  case
+                    and
+                      is-present(like-name)
+                      not(is-mill-primitive-type(like-name))
+                      not(has-text(known, like-name))
+
+                    problems.push
+                      problem('mints "like {like-name}", which no load of this file brings in', span-of-whole(child))
+
+                  halt
+
+              miss firm nothing, 0
+
+        miss firm nothing, 0
+
+    # rule 2: a form the grammar hands to Term is reached by a
+    # `find` of it under a load of its module, exactly as in a
+    # Term file. A name no module defines is a mint-bridge tag
+    # and no reference
+    sift context.form-definers
+      case some
+        take definers-of
+
+        walk form-references-of(tops, resolved)
+          take ref
+
+          # a `like` no load brings in at all is reported
+          # above, once
+          case
+            or
+              ref.found
+              and is-equal(ref.how, 'like'), not(has-text(known, ref.name))
+
+            turn next
+
+          firm definers, definers-of(ref.name)
+
+          case is-equal(definers.length, 0)
+            turn next
+
+          flex where, definers
+
+          case is-above(ref.loads.length, 0)
+            save where, ref.loads
+
+          firm shown, join(definers, ', ')
+
+          problems.push
+            hinted-problem('{ref.how}s "{ref.name}", a form of {shown} that no find of this file reaches', ref.span, 'import it as a Term file would: load {get(where, 0)} / find {ref.name}')
+
+      case none
+        firm nothing, 0
+
+  # rule 3 runs for a caller that knows the closure: held to
+  # zero by the gate once the grammar files meet it, before the
+  # editor and the build see it (module-scope-0006)
+  sift context.closure
+    case some
+      take closure
+
+      walk rule-problems-of(tops, closure)
+        take one
+        problems.push(one)
+    case none
+      firm nothing, 0
+
+  flex diagnostics, make list
+
+  walk problems
+    take one
+    firm placed
+      make span
+        bind start, one.span.start
+        bind end, one.span.end
+        bind file, make some, source.file
+    flex hint
+      'a mill definition loads grammar files and the stdlib forms its mints build: name one that exists'
+
+    sift one.hint
+      case some
+        take given
+        save hint, given
+      case none
+        firm nothing, 0
+
+    firm input
+      make diagnostic-input
+        bind file, source.file
+        bind span, placed
+        bind message, make some, 'this mill definition {one.what}'
+        bind hint, make some, hint
+    firm kind, make unknown-name
+
+    diagnostics.push(diagnose(kind, input))
+
+  back
+    make mill-checked
+      bind parsed, true
+      bind problems, problems
+      bind diagnostics, diagnostics

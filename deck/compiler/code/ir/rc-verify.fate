@@ -1,0 +1,996 @@
+# Independent Perceus+ reference-count balance verifier.
+#
+# Mechanically checks an RC instruction plan along every
+# straight-line and structured control-flow path (`branch`,
+# `match-arms`, `loop-while`, `loop-for-each`), verifying four
+# ownership invariants:
+#
+# - Zero use-after-drop: every read, dup, or return sees live ownership >= 1.
+# - Zero leaks: every owned binding reaches ownership 0 on return or function exit.
+# - Branch agreement: every falling-through branch or match arm exits with the
+#   exact same ownership balance for every outer variable.
+# - Safe dying-aggregate reuse: a `reuse-target` cell must have exact live
+#   ownership balance 1, must never have been reused already, and must not be read
+#   after its cell is consumed.
+load @fate/base/list
+  find list
+  find contains
+  find get
+
+load @fate/base/hash
+  find hash
+
+form rc-violation-kind, mark text
+  case use-after-drop
+    text 'use-after-drop'
+  case leaked-value
+    text 'leaked-value'
+  case branch-mismatch
+    text 'branch-mismatch'
+  case invalid-reuse
+    text 'invalid-reuse'
+  case double-drop
+    text 'double-drop'
+  case loop-balance-mismatch
+    text 'loop-balance-mismatch'
+  case exception-leak
+    text 'exception-leak'
+  case suspension-reuse-hazard
+    text 'suspension-reuse-hazard'
+
+form rc-violation
+  link kind, like rc-violation-kind
+  link variable, like text
+  link instruction-index, like number
+  link message, like text
+
+form rc-verification-result
+  link ok, like boolean
+  link violations, like list, like rc-violation
+
+form rc-violation-log, mark shared
+  link items, like list, like rc-violation
+
+# Independent instruction representation verified by
+# `verify-rc-plan`.
+form rc-step
+  case allocate
+    link binding, like text
+    link reads, like list, like text
+    link reuse-target, like text
+  case duplicate
+    link variable, like text
+  case drop
+    link variable, like text
+  case return-value
+    link variable, like text
+  case branch
+    link then-steps, like list, like rc-step
+    link else-steps, like list, like rc-step
+  case match-arms
+    link arms, like list, like list, like rc-step
+  case loop-while
+    link body-steps, like list, like rc-step
+  case loop-for-each
+    link item, like text
+    link iterable, like text
+    link body-steps, like list, like rc-step
+  case throw-value
+    link variable, like text
+  case suspend-point
+    link live-variables, like list, like text
+  case guarded-block
+    link try-steps, like list, like rc-step
+    link catch-variable, like text
+    link catch-steps, like list, like rc-step
+
+# Outcome of gating destructive cell reuse on independent RC
+# verification.
+form rc-reuse-gate-result
+  link verified, like boolean
+  link fell-back-to-safe-rc, like boolean
+  link steps, like list, like rc-step
+  link verification, like rc-verification-result
+
+form block-verification-state
+  link balances
+    like hash
+      like text
+      like number
+  link reused
+    like hash
+      like text
+      like boolean
+  link terminated, like boolean
+
+task copy-balances, mark private
+  take source
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex copied, make hash
+
+  walk source.keys()
+    take key
+    copied.set(key, source.get(key))
+
+  back copied
+
+task copy-flags, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  like hash
+    like text
+    like boolean
+
+  flex copied, make hash
+
+  walk source.keys()
+    take key
+    copied.set(key, source.get(key))
+
+  back copied
+
+task is-tracked-variable, mark private
+  take variable-name, like text
+  take heap-names, like list, like text
+  take track-every, like boolean
+  like boolean
+
+  case is-absent(variable-name)
+    back false
+
+  back
+    or
+      track-every
+      contains(heap-names, variable-name)
+
+task balance-of, mark private
+  take balances
+    like hash
+      like text
+      like number
+  take variable-name, like text
+  like number
+
+  case balances.has(variable-name)
+    back balances.get(variable-name)
+
+  back 0
+
+task record-violation, mark private
+  take log, like rc-violation-log
+  take kind, like rc-violation-kind
+  take variable-name, like text
+  take instruction-index, like number
+  take message, like text
+
+  log.items.push
+    make rc-violation
+      bind kind, kind
+      bind variable, variable-name
+      bind instruction-index, instruction-index
+      bind message, message
+
+task collect-union-keys, mark private
+  take left
+    like hash
+      like text
+      like number
+  take right
+    like hash
+      like text
+      like number
+  like list, like text
+
+  flex keys, make list
+  walk left.keys()
+    take key
+    keys.push(key)
+
+  walk right.keys()
+    take key
+
+    case not(left.has(key))
+      keys.push(key)
+
+  back keys
+
+task check-no-leaks, mark private
+  take balances
+    like hash
+      like text
+      like number
+  take instruction-index, like number
+  take context-label, like text
+  take log, like rc-violation-log
+
+  walk balances.keys()
+    take variable-name
+    firm remaining, balances.get(variable-name)
+    case is-above(remaining, 0)
+      record-violation log
+        make leaked-value
+        variable-name
+        instruction-index
+        'leaked variable "{variable-name}" with ownership balance {remaining} at {context-label}'
+
+task compare-arm-balances, mark private
+  take baseline
+    like hash
+      like text
+      like number
+  take candidate
+    like hash
+      like text
+      like number
+  take instruction-index, like number
+  take log, like rc-violation-log
+
+  walk collect-union-keys(baseline, candidate)
+    take variable-name
+    firm expected-balance, balance-of(baseline, variable-name)
+    firm actual-balance, balance-of(candidate, variable-name)
+
+    case is-unequal(expected-balance, actual-balance)
+      record-violation log
+        make branch-mismatch
+        variable-name
+        instruction-index
+        'branch exit ownership mismatch for "{variable-name}": expected {expected-balance}, found {actual-balance}'
+
+task verify-block, mark private
+  take steps, like list, like rc-step
+  take initial-balances
+    like hash
+      like text
+      like number
+  take initial-reused
+    like hash
+      like text
+      like boolean
+  take heap-names, like list, like text
+  take track-every, like boolean
+  take log, like rc-violation-log
+  like block-verification-state
+
+  flex balances, copy-balances(initial-balances)
+  flex reused, copy-flags(initial-reused)
+  flex terminated, false
+  flex index, 0
+
+  walk steps
+    take current
+
+    case terminated
+      save index, add(index, 1)
+      turn next
+
+    sift current
+      case duplicate
+        take variable
+
+        case is-tracked-variable(variable, heap-names, track-every)
+          firm live, balance-of(balances, variable)
+
+          fork
+            case is-below(live, 1)
+              record-violation log
+                make use-after-drop
+                variable
+                index
+                'cannot duplicate variable "{variable}" with ownership balance {live}'
+            miss
+              balances.set(variable, add(live, 1))
+
+      case drop
+        take variable
+
+        case is-tracked-variable(variable, heap-names, track-every)
+          firm live, balance-of(balances, variable)
+
+          fork
+            case is-below(live, 1)
+              record-violation log
+                make double-drop
+                variable
+                index
+                'cannot drop variable "{variable}" with ownership balance {live}'
+            miss
+              balances.set(variable, subtract(live, 1))
+
+      case return-value
+        take variable
+
+        case is-tracked-variable(variable, heap-names, track-every)
+          firm live, balance-of(balances, variable)
+
+          fork
+            case is-below(live, 1)
+              record-violation log
+                make use-after-drop
+                variable
+                index
+                'cannot return variable "{variable}" with ownership balance {live}'
+            miss
+              balances.set(variable, subtract(live, 1))
+
+        check-no-leaks(balances, index, 'return', log)
+
+        save terminated, true
+
+      case allocate
+        take binding
+        take reads
+        take reuse-target
+
+        # 1. Verify dying-aggregate reuse token before reading inputs or binding output.
+        case is-present(reuse-target)
+          case is-tracked-variable(reuse-target, heap-names, track-every)
+            firm reuse-balance, balance-of(balances, reuse-target)
+
+            fork
+              case reused.has(reuse-target)
+                record-violation log
+                  make invalid-reuse
+                  reuse-target
+                  index
+                  'double reuse of cell "{reuse-target}"'
+              miss
+                fork
+                  case is-equal(reuse-balance, 1)
+                    balances.set(reuse-target, 0)
+                    reused.set(reuse-target, true)
+                  miss
+                    record-violation log
+                      make invalid-reuse
+                      reuse-target
+                      index
+                      'cannot reuse cell "{reuse-target}" with ownership balance {reuse-balance} (requires exact balance 1)'
+
+        # 2. Verify and consume every input read.
+        walk reads
+          take variable-name
+
+          case is-tracked-variable(variable-name, heap-names, track-every)
+            firm live, balance-of(balances, variable-name)
+
+            fork
+              case is-below(live, 1)
+                fork
+                  case reused.has(variable-name)
+                    record-violation log
+                      make invalid-reuse
+                      variable-name
+                      index
+                      'read of cell "{variable-name}" after in-place reuse'
+                  miss
+                    record-violation log
+                      make use-after-drop
+                      variable-name
+                      index
+                      'use-after-drop reading variable "{variable-name}" with ownership balance {live}'
+              miss
+                balances.set(variable-name, subtract(live, 1))
+
+        # 3. Bind freshly allocated output (overwriting a live owned value leaks it).
+        case is-tracked-variable(binding, heap-names, track-every)
+          firm previous-balance, balance-of(balances, binding)
+
+          case is-above(previous-balance, 0)
+            record-violation log
+              make leaked-value
+              binding
+              index
+              'redefining variable "{binding}" leaks previous ownership balance {previous-balance}'
+
+          balances.set(binding, 1)
+
+          flex cleaned-reused, make hash
+
+          walk reused.keys()
+            take reused-name
+
+            case
+              and
+                is-unequal(reused-name, binding)
+                reused.get(reused-name)
+
+              cleaned-reused.set(reused-name, true)
+
+          save reused, cleaned-reused
+
+      case branch
+        take then-steps
+        take else-steps
+        firm then-result
+          verify-block(then-steps, balances, reused, heap-names, track-every, log)
+        firm else-result
+          verify-block(else-steps, balances, reused, heap-names, track-every, log)
+
+        fork
+          case
+            and
+              not(then-result.terminated)
+              not(else-result.terminated)
+
+            compare-arm-balances(then-result.balances, else-result.balances, index, log)
+
+            save balances, then-result.balances
+            save reused, then-result.reused
+          miss
+            fork
+              case
+                and
+                  then-result.terminated
+                  else-result.terminated
+
+                save terminated, true
+              miss
+                fork
+                  case then-result.terminated
+                    save balances, else-result.balances
+                    save reused, else-result.reused
+                  miss
+                    save balances, then-result.balances
+                    save reused, then-result.reused
+
+      case match-arms
+        take arms
+        flex first-live-found, false
+        flex baseline-balances, balances
+        flex baseline-reused, reused
+        flex all-terminated, is-above(arms.length, 0)
+
+        walk arms
+          take arm-steps
+          firm arm-result
+            verify-block(arm-steps, balances, reused, heap-names, track-every, log)
+
+          case not(arm-result.terminated)
+            save all-terminated, false
+
+            fork
+              case not(first-live-found)
+                save first-live-found, true
+                save baseline-balances, arm-result.balances
+                save baseline-reused, arm-result.reused
+              miss
+                compare-arm-balances baseline-balances
+                  arm-result.balances
+                  index
+                  log
+
+        fork
+          case all-terminated
+            save terminated, true
+          miss
+            case first-live-found
+              save balances, baseline-balances
+              save reused, baseline-reused
+
+      case loop-while
+        take body-steps
+        firm header-balances, copy-balances(balances)
+        firm body-result
+          verify-block body-steps, header-balances, reused, heap-names, track-every, log
+
+        case not(body-result.terminated)
+          walk collect-union-keys(header-balances, body-result.balances)
+            take variable-name
+            firm header-count, balance-of(header-balances, variable-name)
+            firm exit-count, balance-of(body-result.balances, variable-name)
+
+            case is-unequal(header-count, exit-count)
+              record-violation log
+                make loop-balance-mismatch
+                variable-name
+                index
+                'while loop back-edge ownership mismatch for "{variable-name}": header {header-count}, exit {exit-count}'
+
+      case loop-for-each
+        take item
+        take iterable
+        take body-steps
+
+        case is-tracked-variable(iterable, heap-names, track-every)
+          firm iterable-live, balance-of(balances, iterable)
+
+          case is-below(iterable-live, 1)
+            record-violation log
+              make use-after-drop
+              iterable
+              index
+              'for-each iterable "{iterable}" is not live (ownership balance {iterable-live})'
+
+        firm header-balances, copy-balances(balances)
+        firm body-entry-balances, copy-balances(balances)
+
+        case is-tracked-variable(item, heap-names, track-every)
+          body-entry-balances.set(item, 1)
+
+        firm body-result
+          verify-block body-steps
+            body-entry-balances
+            reused
+            heap-names
+            track-every
+            log
+
+        case not(body-result.terminated)
+          case is-tracked-variable(item, heap-names, track-every)
+            firm item-remaining, balance-of(body-result.balances, item)
+
+            case is-above(item-remaining, 0)
+              record-violation log
+                make leaked-value
+                item
+                index
+                'for-each item "{item}" leaked at end of iteration with ownership balance {item-remaining}'
+
+          walk collect-union-keys(header-balances, body-result.balances)
+            take variable-name
+
+            case is-unequal(variable-name, item)
+              firm header-count, balance-of(header-balances, variable-name)
+              firm exit-count, balance-of(body-result.balances, variable-name)
+
+              case is-unequal(header-count, exit-count)
+                record-violation log
+                  make loop-balance-mismatch
+                  variable-name
+                  index
+                  'for-each back-edge ownership mismatch for "{variable-name}": header {header-count}, exit {exit-count}'
+
+      case throw-value
+        take variable
+
+        case is-tracked-variable(variable, heap-names, track-every)
+          firm live, balance-of(balances, variable)
+
+          fork
+            case is-below(live, 1)
+              record-violation log
+                make use-after-drop
+                variable
+                index
+                'cannot throw variable "{variable}" with ownership balance {live}'
+            miss
+              balances.set(variable, subtract(live, 1))
+
+        walk balances.keys()
+          take remaining-variable
+          firm remaining, balances.get(remaining-variable)
+          case is-above(remaining, 0)
+            record-violation log
+              make exception-leak
+              remaining-variable
+              index
+              'leaked variable "{remaining-variable}" with ownership balance {remaining} on throw exit'
+
+        save terminated, true
+
+      case suspend-point
+        take live-variables
+
+        walk live-variables
+          take live-name
+
+          case is-tracked-variable(live-name, heap-names, track-every)
+            fork
+              case reused.has(live-name)
+                record-violation log
+                  make suspension-reuse-hazard
+                  live-name
+                  index
+                  'variable "{live-name}" was destructively reused across an await suspension point'
+              miss
+                firm live, balance-of(balances, live-name)
+
+                case is-below(live, 1)
+                  record-violation log
+                    make use-after-drop
+                    live-name
+                    index
+                    'variable "{live-name}" live across await has ownership balance {live}'
+
+      case guarded-block
+        take try-steps
+        take catch-variable
+        take catch-steps
+        firm try-result
+          verify-block(try-steps, balances, reused, heap-names, track-every, log)
+        firm catch-entry, copy-balances(balances)
+
+        case is-tracked-variable(catch-variable, heap-names, track-every)
+          catch-entry.set(catch-variable, 1)
+
+        firm catch-result
+          verify-block(catch-steps, catch-entry, reused, heap-names, track-every, log)
+
+        fork
+          case
+            and
+              not(try-result.terminated)
+              not(catch-result.terminated)
+
+            compare-arm-balances(try-result.balances, catch-result.balances, index, log)
+
+            save balances, try-result.balances
+            save reused, try-result.reused
+          miss
+            fork
+              case
+                and
+                  try-result.terminated
+                  catch-result.terminated
+
+                save terminated, true
+              miss
+                fork
+                  case try-result.terminated
+                    save balances, catch-result.balances
+                    save reused, catch-result.reused
+                  miss
+                    save balances, try-result.balances
+                    save reused, try-result.reused
+
+    save index, add(index, 1)
+
+  back
+    make block-verification-state
+      bind balances, balances
+      bind reused, reused
+      bind terminated, terminated
+
+task run-verification, mark private
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+  take heap-names, like list, like text
+  take track-every, like boolean
+  like rc-verification-result
+
+  flex initial-balances, make hash
+  flex initial-reused, make hash
+
+  walk parameters
+    take parameter
+
+    case is-tracked-variable(parameter, heap-names, track-every)
+      initial-balances.set(parameter, 1)
+
+  firm log, make rc-violation-log, bind items, make list
+  firm final-state
+    verify-block(steps, initial-balances, initial-reused, heap-names, track-every, log)
+
+  case not(final-state.terminated)
+    check-no-leaks(final-state.balances, steps.length, 'function exit', log)
+
+  back
+    make rc-verification-result
+      bind ok, is-equal(log.items.length, 0)
+      bind violations, log.items
+
+# Verify an RC plan assuming every parameter and binding is
+# reference-counted.
+task verify-rc-plan
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+  like rc-verification-result
+
+  flex empty-heap, make list
+  back run-verification(parameters, steps, empty-heap, true)
+
+# Verify an RC plan tracking only the reference-counted names in
+# `heap-names`.
+task verify-rc-plan-heap
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+  take heap-names, like list, like text
+  like rc-verification-result
+
+  back run-verification(parameters, steps, heap-names, false)
+
+# Recursively strip every destructive `reuse-target` cell from
+# `steps`, returning a conservative fresh-allocation RC plan
+# used for fail-closed per-function fallback.
+task strip-reuse-targets, mark roam
+  take steps, like list, like rc-step
+  like list, like rc-step
+
+  flex cleaned, like list, like rc-step
+    make list
+
+  walk steps
+    take step
+
+    sift step
+      case allocate
+        take binding
+        take reads
+        cleaned.push
+          make allocate
+            bind binding, binding
+            bind reads, reads
+            bind reuse-target, ''
+
+      case branch
+        take then-steps
+        take else-steps
+        cleaned.push
+          make branch
+            bind then-steps, strip-reuse-targets(then-steps)
+            bind else-steps, strip-reuse-targets(else-steps)
+
+      case match-arms
+        take arms
+        flex next-arms, like list, like list, like rc-step
+          make list
+
+        walk arms
+          take arm
+          next-arms.push(strip-reuse-targets(arm))
+
+        cleaned.push make match-arms, bind arms, next-arms
+
+      case loop-while
+        take body-steps
+        cleaned.push make loop-while, bind body-steps, strip-reuse-targets(body-steps)
+
+      case loop-for-each
+        take item
+        take iterable
+        take body-steps
+        cleaned.push
+          make loop-for-each
+            bind item, item
+            bind iterable, iterable
+            bind body-steps, strip-reuse-targets(body-steps)
+
+      case guarded-block
+        take try-steps
+        take catch-variable
+        take catch-steps
+        cleaned.push
+          make guarded-block
+            bind try-steps, strip-reuse-targets(try-steps)
+            bind catch-variable, catch-variable
+            bind catch-steps, strip-reuse-targets(catch-steps)
+
+      miss cleaned.push(step)
+
+  back cleaned
+
+task check-blocked-reuse
+  mark private
+  mark roam
+  take steps, like list, like rc-step
+  take reuse-blocked, like list, like text
+  take log, like rc-violation-log
+
+  flex index, 0
+
+  walk steps
+    take step
+
+    sift step
+      case allocate
+        take reuse-target
+
+        case
+          and
+            is-present(reuse-target)
+            reuse-blocked.contains(reuse-target)
+
+          record-violation log
+            make suspension-reuse-hazard
+            reuse-target
+            index
+            'destructive reuse of "{reuse-target}" is forbidden across loop backedge, exception, suspension, or capture'
+
+      case branch
+        take then-steps
+        take else-steps
+        check-blocked-reuse(then-steps, reuse-blocked, log)
+        check-blocked-reuse(else-steps, reuse-blocked, log)
+      case match-arms
+        take arms
+
+        walk arms
+          take arm
+          check-blocked-reuse(arm, reuse-blocked, log)
+      case loop-while
+        take body-steps
+        check-blocked-reuse(body-steps, reuse-blocked, log)
+      case loop-for-each
+        take body-steps
+        check-blocked-reuse(body-steps, reuse-blocked, log)
+      case guarded-block
+        take try-steps
+        take catch-steps
+        check-blocked-reuse(try-steps, reuse-blocked, log)
+        check-blocked-reuse(catch-steps, reuse-blocked, log)
+      miss save index, index
+
+    save index, add(index, 1)
+
+# Require independent RC verification after reuse scheduling and
+# fall back to reuse-stripped safe RC for this function on any
+# violation or blocked reuse.
+task verify-and-gate-reuse, mark roam
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+  take heap-names, like list, like text
+  take reuse-blocked, like list, like text
+  take track-every, like boolean
+  like rc-reuse-gate-result
+
+  firm blocked-log, make rc-violation-log, bind items, make list
+
+  check-blocked-reuse(steps, reuse-blocked, blocked-log)
+
+  firm balance-result, run-verification(parameters, steps, heap-names, track-every)
+  flex combined, like list, like rc-violation
+    make list
+
+  walk blocked-log.items
+    take item
+    combined.push(item)
+
+  walk balance-result.violations
+    take item
+    combined.push(item)
+
+  firm merged-verification
+    make rc-verification-result
+      bind ok, is-equal(combined.length, 0)
+      bind violations, combined
+
+  case merged-verification.ok
+    back
+      make rc-reuse-gate-result
+        bind verified, true
+        bind fell-back-to-safe-rc, false
+        bind steps, steps
+        bind verification, merged-verification
+
+  back
+    make rc-reuse-gate-result
+      bind verified, false
+      bind fell-back-to-safe-rc, true
+      bind steps, strip-reuse-targets(steps)
+      bind verification, merged-verification
+
+# ---- Layer 3: Borrowed-Parameter and Cross-ADT FBIP Verification ----
+
+form borrowed-rc-verification-result
+  link ok, like boolean
+  link violations, like list, like rc-violation
+  link borrowed-violation-count, like number
+  link balance-violation-count, like number
+
+task check-borrowed-safety
+  mark private
+  mark roam
+  take steps, like list, like rc-step
+  take borrowed-parameters, like list, like text
+  take log, like rc-violation-log
+
+  flex index, 0
+
+  walk steps
+    take step
+
+    sift step
+      case drop
+        take variable
+
+        case contains(borrowed-parameters, variable)
+          record-violation log
+            make double-drop
+            variable
+            index
+            'cannot drop borrowed parameter "{variable}"'
+
+      case allocate
+        take reuse-target
+
+        case and(is-present(reuse-target), contains(borrowed-parameters, reuse-target))
+          record-violation log
+            make invalid-reuse
+            reuse-target
+            index
+            'cannot destructively reuse borrowed parameter "{reuse-target}"'
+
+      case return-value
+        take variable
+
+        case contains(borrowed-parameters, variable)
+          record-violation log
+            make use-after-drop
+            variable
+            index
+            'cannot return borrowed parameter "{variable}" without explicit ownership transfer'
+
+      case branch
+        take then-steps
+        take else-steps
+        check-borrowed-safety(then-steps, borrowed-parameters, log)
+        check-borrowed-safety(else-steps, borrowed-parameters, log)
+
+      case match-arms
+        take arms
+
+        walk arms
+          take arm
+          check-borrowed-safety(arm, borrowed-parameters, log)
+
+      case loop-while
+        take body-steps
+        check-borrowed-safety(body-steps, borrowed-parameters, log)
+
+      case loop-for-each
+        take body-steps
+        check-borrowed-safety(body-steps, borrowed-parameters, log)
+
+      case guarded-block
+        take try-steps
+        take catch-steps
+        check-borrowed-safety(try-steps, borrowed-parameters, log)
+        check-borrowed-safety(catch-steps, borrowed-parameters, log)
+
+      miss save index, index
+
+    save index, add(index, 1)
+
+# Independently verify borrowed-parameter safety AND owned-heap RC balance
+# (including generalized FBIP reuse cells).
+task verify-borrowed-and-fbip-plan
+  mark roam
+  take owned-parameters, like list, like text
+  take borrowed-parameters, like list, like text
+  take steps, like list, like rc-step
+  take heap-names, like list, like text
+  take track-every, like boolean
+  like borrowed-rc-verification-result
+
+  firm borrowed-log, make rc-violation-log, bind items, make list
+  check-borrowed-safety(steps, borrowed-parameters, borrowed-log)
+
+  # Exclude borrowed parameters from owned heap tracking so read-only borrows
+  # do not trigger false use-after-drop errors while owned bindings stay verified.
+  flex owned-heap, like list, like text
+    make list
+
+  walk heap-names
+    take name
+
+    case not(contains(borrowed-parameters, name))
+      owned-heap.push(name)
+
+  firm balance-result
+    run-verification(owned-parameters, steps, owned-heap, and(track-every, is-equal(borrowed-parameters.length, 0)))
+
+  flex combined, like list, like rc-violation
+    make list
+
+  walk borrowed-log.items
+    take item
+    combined.push(item)
+
+  walk balance-result.violations
+    take item
+    combined.push(item)
+
+  back
+    make borrowed-rc-verification-result
+      bind ok, is-equal(combined.length, 0)
+      bind violations, combined
+      bind borrowed-violation-count, borrowed-log.items.length
+      bind balance-violation-count, balance-result.violations.length

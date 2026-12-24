@@ -1,0 +1,660 @@
+# Pure-Term WebGPU WGSL compute shader emitter.
+#
+# Lowers the shared `gpu-kernel` IR directly into valid WebGPU WGSL
+# source text via declarative streaming `lace` blocks with zero
+# imperative text-sink boilerplate or string concatenation loops.
+
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/text/number
+  find plain-decimal
+
+load @fate/machine/isa/gpu/kernel
+  find gpu-access
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-compile-error
+  find gpu-expr
+  find gpu-kernel
+  find gpu-stmt
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-unary-op
+  find kernel-uses-global-id
+  find kernel-uses-local-id
+  find kernel-uses-workgroup-id
+  find validate-gpu-kernel
+
+# ---- Internal view forms for declarative `lace` WGSL emission ----
+
+form wgsl-buffer-view, mark hide
+  link name, like text
+  link binding-text, like text
+  link access-name, like text
+  link element-type-name, like text
+
+form wgsl-shader-header, mark hide
+  link name, like text
+  link workgroup-size, like text
+  link uses-global-id, like boolean
+  link uses-local-id, like boolean
+  link uses-workgroup-id, like boolean
+  link has-builtins, like boolean
+
+form wgsl-expression-part, mark hide
+  case wgsl-text-part
+    link content, like text
+  case wgsl-integer-part
+    link value, like number
+    link suffix, like text
+  case wgsl-boolean-part
+    link value, like boolean
+
+form wgsl-statement-view, mark hide
+  case wgsl-let-statement
+    link name, like text
+    link type-name, like text
+    link value-text, like text
+  case wgsl-var-statement
+    link name, like text
+    link type-name, like text
+    link value-text, like text
+  case wgsl-assign-statement
+    link name, like text
+    link value-text, like text
+  case wgsl-store-statement
+    link buffer-name, like text
+    link index-text, like text
+    link value-text, like text
+  case wgsl-if-statement
+    link condition-text, like text
+    link then-text, like text
+    link has-else, like boolean
+    link else-text, like text
+  case wgsl-for-range-statement
+    link index-name, like text
+    link start-text, like text
+    link end-text, like text
+    link body-text, like text
+  case wgsl-barrier-statement
+  case wgsl-return-statement
+
+# ---- Declarative streaming `lace` WGSL templates ----
+
+# Stream a lowered WGSL expression token sequence directly into the active sink.
+lace write-wgsl-expression, mark private
+  take parts, like list, like wgsl-expression-part
+
+  walk parts
+    take part
+
+    sift part
+      case wgsl-text-part
+        take content
+        '{content}'
+      case wgsl-integer-part
+        take value
+        take suffix
+        '{value}{suffix}'
+      case wgsl-boolean-part
+        take value
+
+        fork
+          case value
+            'true'
+          miss
+            'false'
+
+# Stream a lowered block of WGSL statements at the active indentation level.
+lace write-wgsl-statements, mark private
+  mark braces, 2
+  take statements, like list, like wgsl-statement-view
+
+  walk statements
+    take statement
+
+    sift statement
+      case wgsl-let-statement
+        take name
+        take type-name
+        take value-text
+        line
+        'let {{name}}: {{type-name}} = {{value-text}};'
+      case wgsl-var-statement
+        take name
+        take type-name
+        take value-text
+        line
+        'var {{name}}: {{type-name}} = {{value-text}};'
+      case wgsl-assign-statement
+        take name
+        take value-text
+        line
+        '{{name}} = {{value-text}};'
+      case wgsl-store-statement
+        take buffer-name
+        take index-text
+        take value-text
+        line
+        '{{buffer-name}}[{{index-text}}] = {{value-text}};'
+      case wgsl-if-statement
+        take condition-text
+        take then-text
+        take has-else
+        take else-text
+        line
+        'if ({{condition-text}}) \{'
+        indent
+          '{{then-text}}'
+        case has-else
+          line
+          '\} else \{'
+          indent
+            '{{else-text}}'
+        line
+        '\}'
+      case wgsl-for-range-statement
+        take index-name
+        take start-text
+        take end-text
+        take body-text
+        line
+        'for (var {{index-name}}: u32 = {{start-text}}; {{index-name}} < {{end-text}}; {{index-name}} = {{index-name}} + 1u) \{'
+        indent
+          '{{body-text}}'
+        line
+        '\}'
+      case wgsl-barrier-statement
+        line
+        'workgroupBarrier();'
+      case wgsl-return-statement
+        line
+        'return;'
+
+# Stream WGSL storage buffer declarations and function signature prefix.
+lace render-wgsl-prefix, mark private
+  mark braces, 2
+  take header, like wgsl-shader-header
+  take buffers, like list, like wgsl-buffer-view
+
+  walk buffers
+    take buffer
+    join
+      line
+    '@group(0) @binding({{buffer.binding-text}}) var<storage, {{buffer.access-name}}> {{buffer.name}}: array<{{buffer.element-type-name}}>;'
+
+  case is-above(buffers.length, 0)
+    line
+    line
+
+  '@compute @workgroup_size({{header.workgroup-size}})'
+  line
+  'fn {{header.name}}('
+
+  case header.has-builtins
+    indent
+      case header.uses-global-id
+        line
+        '@builtin(global_invocation_id) gid: vec3<u32>,'
+      case header.uses-local-id
+        line
+        '@builtin(local_invocation_id) lid: vec3<u32>,'
+      case header.uses-workgroup-id
+        line
+        '@builtin(workgroup_id) wid: vec3<u32>,'
+    line
+
+# Stream a complete WebGPU WGSL compute shader module.
+lace render-wgsl-shader, mark private
+  mark braces, 2
+  take prefix, like text
+  take statements, like list, like wgsl-statement-view
+
+  '{{prefix}}) \{'
+  indent
+    lace write-wgsl-statements(statements)
+  line
+  '\}'
+  line
+
+# ---- Pure WGSL spelling and IR lowering helpers ----
+
+# Map `gpu-type` to its canonical WGSL type spelling.
+task wgsl-type-name, mark private
+  take value-type, like gpu-type
+  like text
+
+  sift value-type
+    case f32
+      back 'f32'
+    case i32
+      back 'i32'
+    case u32
+      back 'u32'
+    case vec4f
+      back 'vec4<f32>'
+    case bool
+      back 'bool'
+
+# Map `gpu-access` to its WGSL storage access qualifier.
+task wgsl-access-name, mark private
+  take access, like gpu-access
+  like text
+
+  sift access
+    case read-only
+      back 'read'
+    case read-write
+      back 'read_write'
+
+# Map vector lane index `0..3` to its WGSL swizzle suffix.
+task wgsl-lane-name, mark private
+  take lane, like number
+  like text
+
+  case is-equal(lane, 0)
+    back 'x'
+  case is-equal(lane, 1)
+    back 'y'
+  case is-equal(lane, 2)
+    back 'z'
+  case is-equal(lane, 3)
+    back 'w'
+
+  halt gpu-compile-error
+    bind detail, 'vector lane index out of range 0..3: {lane}'
+
+# Map a `gpu-builtin` to its WGSL parameter component expression.
+task wgsl-builtin-expression, mark private
+  take kind, like gpu-builtin
+  like text
+
+  sift kind
+    case global-id-x
+      back 'gid.x'
+    case global-id-y
+      back 'gid.y'
+    case global-id-z
+      back 'gid.z'
+    case local-id-x
+      back 'lid.x'
+    case local-id-y
+      back 'lid.y'
+    case local-id-z
+      back 'lid.z'
+    case workgroup-id-x
+      back 'wid.x'
+    case workgroup-id-y
+      back 'wid.y'
+    case workgroup-id-z
+      back 'wid.z'
+
+# Map call-form unary operators to WGSL builtin or cast names.
+task wgsl-unary-call-name, mark private
+  take operator, like gpu-unary-op
+  like text
+
+  sift operator
+    case sin
+      back 'sin'
+    case cos
+      back 'cos'
+    case sqrt
+      back 'sqrt'
+    case exp
+      back 'exp'
+    case floor
+      back 'floor'
+    case abs
+      back 'abs'
+    case u32-to-f32
+      back 'f32'
+    case i32-to-f32
+      back 'f32'
+    case f32-to-u32
+      back 'u32'
+    case f32-to-i32
+      back 'i32'
+    case u32-to-i32
+      back 'i32'
+    case i32-to-u32
+      back 'u32'
+    case neg
+      back ''
+    case not-bool
+      back ''
+
+# Map binary infix operators to WGSL tokens (empty string for call-form operators).
+task wgsl-binary-symbol, mark private
+  take operator, like gpu-binary-op
+  like text
+
+  sift operator
+    case add
+      back '+'
+    case sub
+      back '-'
+    case mul
+      back '*'
+    case div
+      back '/'
+    case rem
+      back '%'
+    case eq
+      back '=='
+    case ne
+      back '!='
+    case lt
+      back '<'
+    case le
+      back '<='
+    case gt
+      back '>'
+    case ge
+      back '>='
+    case bit-and
+      back '&'
+    case bit-or
+      back '|'
+    case shl
+      back '<<'
+    case shr
+      back '>>'
+    case logic-and
+      back '&&'
+    case logic-or
+      back '||'
+    miss
+      back ''
+
+# Map non-infix binary operators to WGSL builtin call names.
+task wgsl-binary-call-name, mark private
+  take operator, like gpu-binary-op
+  like text
+
+  sift operator
+    case min
+      back 'min'
+    case max
+      back 'max'
+    miss
+      halt gpu-compile-error
+        bind detail, 'unsupported binary op in WGSL emitter'
+
+task push-wgsl-text, mark private
+  take parts, like list, like wgsl-expression-part
+  take content, like text
+
+  parts.push
+    make wgsl-expression-part.wgsl-text-part
+      bind content, content
+
+# Collect a `gpu-expr` tree into a flat sequence of `wgsl-expression-part` tokens.
+task collect-wgsl-expression-parts, mark private
+  take parts, like list, like wgsl-expression-part
+  take expression, like gpu-expr
+
+  sift expression
+    case f32-lit
+      take value
+      push-wgsl-text(parts, plain-decimal('{value}'))
+    case i32-lit
+      take value
+      parts.push
+        make wgsl-expression-part.wgsl-integer-part
+          bind value, value
+          bind suffix, 'i'
+    case u32-lit
+      take value
+      parts.push
+        make wgsl-expression-part.wgsl-integer-part
+          bind value, value
+          bind suffix, 'u'
+    case bool-lit
+      take value
+      parts.push
+        make wgsl-expression-part.wgsl-boolean-part
+          bind value, value
+    case vec4f-lit
+      take x
+      take y
+      take z
+      take w
+      push-wgsl-text(parts, 'vec4<f32>(')
+      collect-wgsl-expression-parts(parts, x)
+      push-wgsl-text(parts, ', ')
+      collect-wgsl-expression-parts(parts, y)
+      push-wgsl-text(parts, ', ')
+      collect-wgsl-expression-parts(parts, z)
+      push-wgsl-text(parts, ', ')
+      collect-wgsl-expression-parts(parts, w)
+      push-wgsl-text(parts, ')')
+    case vec-lane
+      take vector
+      take lane
+      push-wgsl-text(parts, '(')
+      collect-wgsl-expression-parts(parts, vector)
+      push-wgsl-text(parts, ').{wgsl-lane-name(lane)}')
+    case local-ref
+      take name
+      push-wgsl-text(parts, name)
+    case builtin
+      take kind
+      push-wgsl-text(parts, wgsl-builtin-expression(kind))
+    case buffer-load
+      take buffer
+      take index
+      push-wgsl-text(parts, '{buffer}[')
+      collect-wgsl-expression-parts(parts, index)
+      push-wgsl-text(parts, ']')
+    case unary
+      take op, name operator
+      take operand
+
+      sift operator
+        case neg
+          push-wgsl-text(parts, '(-(')
+          collect-wgsl-expression-parts(parts, operand)
+          push-wgsl-text(parts, '))')
+        case not-bool
+          push-wgsl-text(parts, '(!(')
+          collect-wgsl-expression-parts(parts, operand)
+          push-wgsl-text(parts, '))')
+        miss
+          push-wgsl-text(parts, '{wgsl-unary-call-name(operator)}(')
+          collect-wgsl-expression-parts(parts, operand)
+          push-wgsl-text(parts, ')')
+    case binary
+      take op, name operator
+      take left
+      take right
+      firm symbol, wgsl-binary-symbol(operator)
+
+      fork
+        case is-present(symbol)
+          push-wgsl-text(parts, '(')
+          collect-wgsl-expression-parts(parts, left)
+          push-wgsl-text(parts, ' {symbol} ')
+          collect-wgsl-expression-parts(parts, right)
+          push-wgsl-text(parts, ')')
+        miss
+          firm call-name, wgsl-binary-call-name(operator)
+          push-wgsl-text(parts, '{call-name}(')
+          collect-wgsl-expression-parts(parts, left)
+          push-wgsl-text(parts, ', ')
+          collect-wgsl-expression-parts(parts, right)
+          push-wgsl-text(parts, ')')
+    case ternary
+      take op, name operator
+      take first
+      take second
+      take third
+
+      sift operator
+        case fma
+          push-wgsl-text(parts, 'fma(')
+          collect-wgsl-expression-parts(parts, first)
+          push-wgsl-text(parts, ', ')
+          collect-wgsl-expression-parts(parts, second)
+          push-wgsl-text(parts, ', ')
+          collect-wgsl-expression-parts(parts, third)
+          push-wgsl-text(parts, ')')
+        case clamp
+          push-wgsl-text(parts, 'clamp(')
+          collect-wgsl-expression-parts(parts, first)
+          push-wgsl-text(parts, ', ')
+          collect-wgsl-expression-parts(parts, second)
+          push-wgsl-text(parts, ', ')
+          collect-wgsl-expression-parts(parts, third)
+          push-wgsl-text(parts, ')')
+        case select
+          # WGSL `select(falseValue, trueValue, cond)` places false first.
+          push-wgsl-text(parts, 'select(')
+          collect-wgsl-expression-parts(parts, third)
+          push-wgsl-text(parts, ', ')
+          collect-wgsl-expression-parts(parts, second)
+          push-wgsl-text(parts, ', ')
+          collect-wgsl-expression-parts(parts, first)
+          push-wgsl-text(parts, ')')
+
+task lower-wgsl-expression, mark private
+  take expression, like gpu-expr
+  like text
+
+  flex parts, like list, like wgsl-expression-part
+    make list
+
+  collect-wgsl-expression-parts(parts, expression)
+  back lace write-wgsl-expression(parts)
+
+task lower-wgsl-buffers, mark private
+  take buffers, like list, like gpu-buffer
+  like list, like wgsl-buffer-view
+
+  flex lowered, like list, like wgsl-buffer-view
+    make list
+
+  walk buffers
+    take buffer
+
+    lowered.push
+      make wgsl-buffer-view
+        bind name, buffer.name
+        bind binding-text, '{buffer.binding}'
+        bind access-name, wgsl-access-name(buffer.access)
+        bind element-type-name, wgsl-type-name(buffer.element-type)
+
+  back lowered
+
+task lower-wgsl-statements, mark private
+  take statements, like list, like gpu-stmt
+  like list, like wgsl-statement-view
+
+  flex lowered, like list, like wgsl-statement-view
+    make list
+
+  walk statements
+    take statement
+
+    sift statement
+      case let-local
+        take name
+        take value-type
+        take value
+        lowered.push
+          make wgsl-statement-view.wgsl-let-statement
+            bind name, name
+            bind type-name, wgsl-type-name(value-type)
+            bind value-text, lower-wgsl-expression(value)
+      case var-local
+        take name
+        take value-type
+        take value
+        lowered.push
+          make wgsl-statement-view.wgsl-var-statement
+            bind name, name
+            bind type-name, wgsl-type-name(value-type)
+            bind value-text, lower-wgsl-expression(value)
+      case assign-local
+        take name
+        take value
+        lowered.push
+          make wgsl-statement-view.wgsl-assign-statement
+            bind name, name
+            bind value-text, lower-wgsl-expression(value)
+      case buffer-store
+        take buffer
+        take index
+        take value
+        lowered.push
+          make wgsl-statement-view.wgsl-store-statement
+            bind buffer-name, buffer
+            bind index-text, lower-wgsl-expression(index)
+            bind value-text, lower-wgsl-expression(value)
+      case if-stmt
+        take condition
+        take then-body
+        take else-body
+        firm lowered-then, lower-wgsl-statements(then-body)
+        firm then-text, lace write-wgsl-statements(lowered-then)
+        firm has-else, is-above(else-body.length, 0)
+        flex else-text, ''
+
+        case has-else
+          firm lowered-else, lower-wgsl-statements(else-body)
+          save else-text, lace write-wgsl-statements(lowered-else)
+
+        lowered.push
+          make wgsl-statement-view.wgsl-if-statement
+            bind condition-text, lower-wgsl-expression(condition)
+            bind then-text, then-text
+            bind has-else, has-else
+            bind else-text, else-text
+      case for-range
+        take index-name
+        take start
+        take end
+        take body
+        firm lowered-body, lower-wgsl-statements(body)
+        firm body-text, lace write-wgsl-statements(lowered-body)
+        lowered.push
+          make wgsl-statement-view.wgsl-for-range-statement
+            bind index-name, index-name
+            bind start-text, lower-wgsl-expression(start)
+            bind end-text, lower-wgsl-expression(end)
+            bind body-text, body-text
+      case barrier
+        lowered.push(make wgsl-statement-view.wgsl-barrier-statement)
+      case return-stmt
+        lowered.push(make wgsl-statement-view.wgsl-return-statement)
+
+  back lowered
+
+# Compile `kernel` to complete WebGPU WGSL compute shader source text.
+task emit-wgsl
+  take kernel, like gpu-kernel
+  like text
+
+  validate-gpu-kernel(kernel)
+
+  firm uses-global-id, kernel-uses-global-id(kernel)
+  firm uses-local-id, kernel-uses-local-id(kernel)
+  firm uses-workgroup-id, kernel-uses-workgroup-id(kernel)
+  firm header
+    make wgsl-shader-header
+      bind name, kernel.name
+      bind workgroup-size, '{kernel.workgroup-x}, {kernel.workgroup-y}, {kernel.workgroup-z}'
+      bind uses-global-id, uses-global-id
+      bind uses-local-id, uses-local-id
+      bind uses-workgroup-id, uses-workgroup-id
+      bind has-builtins, or(uses-global-id, uses-local-id, uses-workgroup-id)
+
+  firm buffers, lower-wgsl-buffers(kernel.buffers)
+  firm statements, lower-wgsl-statements(kernel.body)
+  firm prefix, lace render-wgsl-prefix(header, buffers)
+
+  back lace render-wgsl-shader(prefix, statements)

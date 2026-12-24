@@ -1,0 +1,433 @@
+# L077 (`no-inline-role-code`): forbids inline host-language
+# `role <lang>` blocks (`typescript`, `javascript`, `rust`,
+# `swift`, `kotlin`, `c`) outside leaf native FFI paths
+# (`deck/base/code/native/`, `/code/native/`), and flags
+# multi-line `role <lang>` blocks carrying `{param}` template
+# interpolation anywhere.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find split
+  find starts-with
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/parser/tree
+  find node
+  find root-node
+
+load @fate/compiler/parser/words
+  find span-of-whole
+
+firm actionable-hint
+  'Move host code into a real typed .rs/.ts/.swift/.kt runtime file and link it via bind <alias>, name \'<spec>\' instead of embedding raw code strings.'
+
+form inline-role-finding
+  link message, like text
+  link span, like span
+
+form inline-role-collector, mark shared
+  link out, like list, like inline-role-finding
+
+form extracted-role-body
+  link content, like text
+  link has-ast-interpolation, like boolean
+
+task is-inline-host-role-language, mark private
+  take language, like text
+  like boolean
+
+  sift language
+    case 'typescript'
+      back true
+    case 'javascript'
+      back true
+    case 'rust'
+      back true
+    case 'swift'
+      back true
+    case 'kotlin'
+      back true
+    case 'c'
+      back true
+    miss back false
+
+task is-allowed-native-ffi-path, mark private
+  take file, like text
+  like boolean
+
+  back
+    or
+      contains(file, '/code/native/')
+      starts-with(file, 'code/native/')
+      starts-with(file, 'native/')
+      contains(file, '\\code\\native\\')
+      starts-with(file, 'code\\native\\')
+      starts-with(file, 'native\\')
+
+task plain-name-text, mark private
+  take item, like node
+  like text
+
+  sift item
+    case name
+      take parts
+
+      case is-unequal(parts.length, 1)
+        back ''
+
+      firm first, parts.get(0)
+
+      sift first
+        case chunk
+          take text, name word-text
+          back word-text
+        miss back ''
+
+    miss back ''
+
+task plain-word-text, mark private
+  take item, like node
+  like text
+
+  firm direct, plain-name-text(item)
+
+  case is-present(direct)
+    back direct
+
+  sift item
+    case group
+      take nodes
+
+      case is-equal(nodes.length, 1)
+        back plain-name-text(nodes.get(0))
+
+      back ''
+
+    miss back ''
+
+task role-block-language, mark private
+  take role-group, like node
+  like text
+
+  sift role-group
+    case group
+      take nodes
+
+      case is-above(nodes.length, 1)
+        firm target-node, nodes.get(1)
+        firm bare, plain-word-text(target-node)
+
+        case is-present(bare)
+          back bare
+
+        sift target-node
+          case group
+            take nodes, name inner-nodes
+
+            case is-above(inner-nodes.length, 0)
+              back plain-word-text(inner-nodes.get(0))
+
+            back ''
+
+          miss back ''
+
+      back ''
+
+    miss back ''
+
+task is-text-node, mark private
+  take item, like node
+  like boolean
+
+  sift item
+    case text
+      back true
+    miss back false
+
+task find-role-text-node, mark private
+  take role-group, like node
+  like maybe, like node
+
+  sift role-group
+    case group
+      take nodes
+
+      walk nodes
+        take child
+
+        case is-text-node(child)
+          back make some, bind value, child
+
+      case is-above(nodes.length, 1)
+        sift nodes.get(1)
+          case group
+            take nodes, name inner-nodes
+
+            walk inner-nodes
+              take inner
+
+              case is-text-node(inner)
+                back make some, bind value, inner
+
+          miss void
+
+      back make none
+
+    miss back make none
+
+task extract-role-body, mark private
+  take text-node, like node
+  like extracted-role-body
+
+  sift text-node
+    case text
+      take parts
+      take raw
+
+      sift raw
+        case some
+          take value, name raw-text
+
+          back
+            make extracted-role-body
+              bind content, raw-text
+              bind has-ast-interpolation, false
+
+        case none
+          flex pieces, like list, like text
+            make list
+
+          flex saw-interpolation, false
+
+          walk parts
+            take part
+
+            sift part
+              case chunk
+                take text, name chunk-text
+                pieces.push(chunk-text)
+
+              case interpolation
+                save saw-interpolation, true
+
+                pieces.push('\{slot\}')
+
+              miss void
+
+          back
+            make extracted-role-body
+              bind content, pieces.join('')
+              bind has-ast-interpolation, saw-interpolation
+
+    miss
+      back
+        make extracted-role-body
+          bind content, ''
+          bind has-ast-interpolation, false
+
+task count-non-empty-lines, mark private
+  take content, like text
+  like number
+
+  flex count, 0
+
+  walk split(content, '\n')
+    take line-text
+
+    case is-unequal(line-text.trim(), '')
+      save count, add(count, 1)
+
+  back count
+
+task is-template-ident-start, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      and
+        is-minimum(code-point, 65)
+        is-maximum(code-point, 90)
+      and
+        is-minimum(code-point, 97)
+        is-maximum(code-point, 122)
+
+task is-template-ident-part, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      is-template-ident-start(code-point)
+      and
+        is-minimum(code-point, 48)
+        is-maximum(code-point, 57)
+      is-equal(code-point, 95)
+      is-equal(code-point, 45)
+
+task has-brace-template-interpolation, mark private
+  take content, like text
+  like boolean
+
+  # State machine over Unicode scalar values: 0 = scanning, 1 =
+  # saw `{`, 2 = inside `{identifier`.
+  flex state, 0
+  flex escaped, false
+
+  walk to-runes(content)
+    take code-point
+
+    case escaped
+      save escaped, false
+      save state, 0
+
+      turn next
+
+    # Backslash (`\`) escapes the following brace
+    case is-equal(code-point, 92)
+      save escaped, true
+      save state, 0
+
+      turn next
+
+    sift state
+      case 0
+        case is-equal(code-point, 123)
+          save state, 1
+
+      case 1
+        fork
+          case is-template-ident-start(code-point)
+            save state, 2
+          case is-equal(code-point, 123)
+            save state, 1
+          miss
+            save state, 0
+
+      case 2
+        fork
+          case is-equal(code-point, 125)
+            back true
+          case is-template-ident-part(code-point)
+            void
+          case is-equal(code-point, 123)
+            save state, 1
+          miss
+            save state, 0
+
+      miss save state, 0
+
+  back false
+
+task check-role-node, mark private
+  take current, like node
+  take allowed-ffi, like boolean
+  take collector, like inline-role-collector
+  like void
+
+  sift current
+    case group
+      take nodes
+
+      case is-equal(nodes.length, 0)
+        back
+
+      firm head, plain-word-text(nodes.get(0))
+
+      case is-equal(head, 'role')
+        firm language, role-block-language(current)
+
+        case not(is-inline-host-role-language(language))
+          back
+
+        sift find-role-text-node(current)
+          case some
+            take value, name body-node
+
+            firm extracted, extract-role-body(body-node)
+            firm line-count, count-non-empty-lines(extracted.content)
+            firm is-multiline, is-above(line-count, 1)
+
+            firm has-interpolation
+              or
+                extracted.has-ast-interpolation
+                has-brace-template-interpolation(extracted.content)
+
+            firm report-span, span-of-whole(current)
+
+            fork
+              case and(is-multiline, has-interpolation)
+                firm message
+                  'multi-line inline `role {language}` block ({line-count} lines) embeds template interpolation; {actionable-hint}'
+
+                collector.out.push
+                  make inline-role-finding
+                    bind message, message
+                    bind span, report-span
+              case not(allowed-ffi)
+                firm message
+                  'inline `role {language}` code block is forbidden outside leaf native FFI modules; {actionable-hint}'
+
+                collector.out.push
+                  make inline-role-finding
+                    bind message, message
+                    bind span, report-span
+              miss
+                void
+
+          case none
+            case not(allowed-ffi)
+              firm report-span, span-of-whole(current)
+
+              firm message
+                'inline `role {language}` code block is forbidden outside leaf native FFI modules; {actionable-hint}'
+
+              collector.out.push
+                make inline-role-finding
+                  bind message, message
+                  bind span, report-span
+
+        back
+
+      walk nodes
+        take child
+
+        check-role-node
+          bind current, child
+          bind allowed-ffi, allowed-ffi
+          bind collector, collector
+
+    miss void
+
+task check-inline-role-code
+  take tree, like root-node
+  take file, like text
+  like list, like inline-role-finding
+
+  firm collector, make inline-role-collector, bind out, make list
+  firm allowed-ffi, is-allowed-native-ffi-path(file)
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take top-node
+
+        check-role-node
+          bind current, top-node
+          bind allowed-ffi, allowed-ffi
+          bind collector, collector
+
+  back collector.out

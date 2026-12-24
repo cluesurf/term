@@ -1,7 +1,7 @@
 import Foundation
 
-// Thin Swift exception downcast shim for `@term/base/error`.
-// Label formatting and cycle checks run in pure Term (`@term/base/error/inspect`).
+// Thin Swift exception downcast shim for `@fate/base/error`.
+// Label formatting and cycle checks run in pure Term (`@fate/base/error/inspect`).
 enum error {
     static func readExceptionFlow(_ raised: TermException) -> [String] {
         return raised.flow

@@ -1,0 +1,862 @@
+# The coverage pass (term/decisions-2026-10/coverage, spec.md
+# §3): a `probe` before every executable statement of the files
+# a test run is measured over, keyed by the statement's `.tree`
+# line, so every backend can report the lines that ran by adding
+# the key to one set. Under `term test --cover` only. The
+# decision (D11) and why probes beat source maps are in that
+# project's spec.md §2.
+#
+# It runs AFTER checking (purity, raise sets, async inference
+# and twin admission never see a probe) and BEFORE the
+# simplifier (an inlined body keeps the keys it was written
+# with, as gcov wants `-O0`). It writes into the program's
+# statements where they stand, as compile/node-rewrite.tree
+# does, and hands back the program, since a port cannot write
+# into its argument: the face (ir/cover.ts) writes it back.
+#
+# What gets a probe: one before every statement of a task,
+# closure, arm, loop or guard body, and before each executable
+# top-level statement. A declaration (`function`, `record-type`,
+# `mask`, `instance`, `native`, `bind`, `view`, `dock`, `roll`,
+# `tell`), a `hold` (checked at compile time, nothing runs) and
+# a probe itself get none. A probe before a statement means a
+# line that started counts as run, including one that raised.
+#
+# Which statements: those of a top-level definition whose span
+# names a file the target covers. A nested statement has no file
+# of its own (module-binding stamps the top-level definitions
+# only), so it takes its definition's. A definition with no file
+# is never covered, and a key is never guessed from one.
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find starts-with
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find dock-call
+  find dock-route
+  find expression
+  find field-value
+  find form-extend
+  find statement
+  find statement-branch
+  find statement-span
+  find match-case
+  find catch-clause
+  find view-node
+
+load @fate/compiler/compile/node/query
+  find file-of-statement, name file-of
+
+# what is measured: the files a probe is written in, and what a
+# key's path is relative to
+form cover-target
+  # a file is covered when it is this one or is under this
+  # folder
+  link prefix, like text
+  # the folder keys are relative to, the project's root
+  link root, like text
+
+# the keys written so far, each once, in the order written
+form cover-state, mark shared
+  link keys, like list, like text
+  link seen
+    like hash
+      like text
+      like boolean
+
+# the program with its probes, and every key a probe was written
+# for
+form covered
+  link program, like list, like statement
+  link keys, like list, like text
+
+task is-executable, mark private
+  take one, like statement
+  like boolean
+
+  sift one
+    case let
+      back true
+    case assign
+      back true
+    case expression
+      back true
+    case if
+      back true
+    case while
+      back true
+    case match
+      back true
+    case for-each
+      back true
+    case break
+      back true
+    case continue
+      back true
+    case return
+      back true
+    case exit
+      back true
+    case debug
+      back true
+    case guard
+      back true
+    case throw
+      back true
+    miss back false
+
+# whether a file is one the target measures
+task is-covered, mark private
+  take file, like text
+  take target, like cover-target
+  like boolean
+
+  case is-absent(file)
+    back false
+
+  back or(is-equal(file, target.prefix), starts-with(file, '{target.prefix}/'))
+
+# a path relative to the project's root, itself when it lies
+# outside
+task relative-of, mark private
+  take file, like text
+  take root, like text
+  like text
+
+  case starts-with(file, '{root}/')
+    back substring(file, add(root.length, 1))
+
+  back file
+
+# the probe that goes before a statement of this file, none for
+# one that is not executable or has no line
+task probe-before, mark private
+  take one, like statement
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like maybe, like statement
+
+  case not(is-executable(one))
+    back make none
+
+  firm at, statement-span(one)
+  firm key, '{relative-of(file, target.root)}:{add(at.start.line, 1)}'
+
+  case not(state.seen.has(key))
+    save state.seen.{key}, true
+
+    state.keys.push(key)
+
+  firm made
+    make statement.probe
+      bind key, key
+      bind span, at
+
+  back make some, made
+
+# a block with a probe before each of its statements
+task probed-block, mark private
+  take block, like list, like statement
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like list, like statement
+
+  flex out, make list
+
+  walk block
+    take one
+
+    sift probe-before(one, file, target, state)
+      case some
+        take made
+        out.push(made)
+      case none
+        firm nothing, 0
+
+    out.push(one)
+
+  back out
+
+task cover-block, mark private
+  take block, like list, like statement
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like list, like statement
+
+  firm probed, probed-block(block, file, target, state)
+  flex out, make list
+  walk probed
+    take one
+    out.push(cover-statement(one, file, target, state))
+
+  back out
+
+task cover-maybe-block, mark private
+  take block, like maybe, like list, like statement
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like maybe, like list, like statement
+
+  sift block
+    case some
+      take body
+      firm written, cover-block(body, file, target, state)
+
+      back make some, written
+    case none
+      back make none
+
+task cover-expression-list, mark private
+  take values, like list, like expression
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like list, like expression
+
+  flex out, make list
+  walk values
+    take one
+    out.push(cover-expression(one, file, target, state))
+
+  back out
+
+task cover-maybe-expression, mark private
+  take value, like maybe, like expression
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like maybe, like expression
+
+  sift value
+    case some
+      take inner
+      firm written, cover-expression(inner, file, target, state)
+
+      back make some, written
+    case none
+      back make none
+
+task cover-fields, mark private
+  take fields, like list, like field-value
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like list, like field-value
+
+  flex out, make list
+
+  walk fields
+    take field
+    save field.value, cover-expression(field.value, file, target, state)
+
+    out.push(field)
+
+  back out
+
+# the body a closure holds, probed
+task cover-expression, mark private
+  take one, like expression
+  take file, like text
+  take goal, like cover-target
+  take state, like cover-state
+  like expression
+
+  sift one
+    case template
+      flex parts-out, make list
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            save part.value, cover-expression(inner, file, goal, state)
+
+            parts-out.push(part)
+          miss parts-out.push(part)
+
+      save one.parts, parts-out
+
+    case binary
+      save one.left, cover-expression(left, file, goal, state)
+      save one.right, cover-expression(right, file, goal, state)
+    case unary
+      save one.operand, cover-expression(operand, file, goal, state)
+    case call
+      save one.callee, cover-expression(callee, file, goal, state)
+      save one.args, cover-expression-list(args, file, goal, state)
+    case array
+      save one.items, cover-expression-list(items, file, goal, state)
+
+    case map
+      flex entries-out, make list
+
+      walk entries
+        take entry
+        save entry.key, cover-expression(entry.key, file, goal, state)
+        save entry.value, cover-expression(entry.value, file, goal, state)
+
+        entries-out.push(entry)
+
+      save one.entries, entries-out
+
+    case record
+      save one.fields, cover-fields(fields, file, goal, state)
+
+      case is-above(positional.length, 0)
+        flex positional-out, make list
+        walk positional
+          take item
+          positional-out.push(cover-expression(item, file, goal, state))
+
+        save one.positional, positional-out
+
+    case member
+      save one.target, cover-expression(target, file, goal, state)
+
+      sift index
+        case some
+          take at
+          firm written-index, cover-expression(at, file, goal, state)
+          save one.index, make some, written-index
+        case none
+          firm nothing, 0
+
+    case await
+      save one.expr, cover-expression(expr, file, goal, state)
+    case closure
+      save one.body, cover-block(body, file, goal, state)
+
+    case conditional
+      flex branches-out, make list
+
+      walk branches
+        take branch
+        save branch.cond, cover-expression(branch.cond, file, goal, state)
+        save branch.value, cover-expression(branch.value, file, goal, state)
+
+        branches-out.push(branch)
+
+      save one.branches, branches-out
+
+      sift otherwise
+        case some
+          take other
+          firm written-other, cover-expression(other, file, goal, state)
+          save one.otherwise, make some, written-other
+        case none
+          firm nothing, 0
+
+    miss firm nothing, 0
+
+  back one
+
+# the bodies and nested closures one statement holds, each
+# probed and returned
+task cover-statement, mark private
+  take one, like statement
+  take file, like text
+  take goal, like cover-target
+  take state, like cover-state
+  like statement
+
+  sift one
+    case let
+      save one.init, cover-expression(init, file, goal, state)
+    case assign
+      save one.target, cover-expression(target, file, goal, state)
+      save one.value, cover-expression(value, file, goal, state)
+    case expression
+      save one.expr, cover-expression(expr, file, goal, state)
+
+    case if
+      flex branches-out, make list
+
+      walk branches
+        take branch
+        save branch.cond, cover-expression(branch.cond, file, goal, state)
+        save branch.body, cover-block(branch.body, file, goal, state)
+
+        branches-out.push(branch)
+
+      save one.branches, branches-out
+
+      sift otherwise
+        case some
+          save one.otherwise, cover-maybe-block(otherwise, file, goal, state)
+        case none
+          firm nothing, 0
+
+    case while
+      save one.cond, cover-expression(cond, file, goal, state)
+      save one.body, cover-block(body, file, goal, state)
+
+      case is-above(read(must).length, 0)
+        flex must-out, make list
+        walk
+          read must
+          take item
+          must-out.push(cover-expression(item, file, goal, state))
+
+        save one.must, must-out
+
+      sift down
+        case some
+          save one.down, cover-maybe-expression(down, file, goal, state)
+        case none
+          firm nothing, 0
+
+    case match
+      save one.subject, cover-expression(subject, file, goal, state)
+      flex cases-out, make list
+
+      walk cases
+        take arm
+        save arm.body, cover-block(arm.body, file, goal, state)
+
+        cases-out.push(arm)
+
+      save one.cases, cases-out
+
+      sift otherwise
+        case some
+          save one.otherwise, cover-maybe-block(otherwise, file, goal, state)
+        case none
+          firm nothing, 0
+
+    case for-each
+      save one.iterable, cover-expression(iterable, file, goal, state)
+      save one.body, cover-block(body, file, goal, state)
+
+      case is-above(read(must).length, 0)
+        flex must-out, make list
+        walk
+          read must
+          take item
+          must-out.push(cover-expression(item, file, goal, state))
+
+        save one.must, must-out
+
+    case return
+      sift value
+        case some
+          take handed
+          firm written-value, cover-expression(handed, file, goal, state)
+          save one.value, make some, written-value
+        case none
+          firm nothing, 0
+
+    case throw
+      save one.value, cover-expression(value, file, goal, state)
+
+    case guard
+      save one.body, cover-block(body, file, goal, state)
+
+      flex catches-out, make list
+
+      walk catches
+        take clause
+        save clause.body
+          cover-block
+            bind block, clause.body
+            bind file
+            bind target, goal
+            bind state
+        catches-out.push(clause)
+
+      save one.catches, catches-out
+
+      sift finally
+        case some
+          take final-body
+          firm covered-finally
+            cover-block
+              bind block, final-body
+              bind file
+              bind target, goal
+              bind state
+          save one.finally, make some, covered-finally
+        case none
+          firm nothing, 0
+
+    case hold
+      save one.expr, cover-expression(expr, file, goal, state)
+
+    case function
+      flex params-out, make list
+
+      walk params
+        take param
+
+        sift param.fallback
+          case some
+            save param.fallback
+              cover-maybe-expression(param.fallback, file, goal, state)
+          case none
+            firm nothing, 0
+
+        params-out.push(param)
+
+      save one.params, params-out
+      save one.body, cover-block(body, file, goal, state)
+
+      case is-above(universals.length, 0)
+        flex universals-out, make list
+
+        walk universals
+          take universal
+          save universal.expr, cover-expression(universal.expr, file, goal, state)
+
+          universals-out.push(universal)
+
+        save one.universals, universals-out
+
+      case is-above(read(have).length, 0)
+        flex have-out, make list
+        walk
+          read have
+          take item
+          have-out.push(cover-expression(item, file, goal, state))
+
+        save one.have, have-out
+
+      case is-above(read(must).length, 0)
+        flex must-out, make list
+        walk
+          read must
+          take item
+          must-out.push(cover-expression(item, file, goal, state))
+
+        save one.must, must-out
+
+      sift down
+        case some
+          save one.down, cover-maybe-expression(down, file, goal, state)
+        case none
+          firm nothing, 0
+
+      sift stub-shape
+        case some
+          take shape
+          firm written-shape, cover-statement(shape, file, goal, state)
+          save one.stub-shape, make some, written-shape
+        case none
+          firm nothing, 0
+
+    case record-type
+      flex fields-out, make list
+
+      walk fields
+        take field
+
+        sift field.fallback
+          case some
+            save field.fallback
+              cover-maybe-expression(field.fallback, file, goal, state)
+          case none
+            firm nothing, 0
+
+        fields-out.push(field)
+
+      save one.fields, fields-out
+      flex variants-out, make list
+
+      walk variants
+        take variant
+
+        case is-above(variant.index-values.length, 0)
+          flex index-out, make list
+          walk variant.index-values
+            take item
+            index-out.push(cover-expression(item, file, goal, state))
+
+          save variant.index-values, index-out
+
+        variants-out.push(variant)
+
+      save one.variants, variants-out
+
+      sift extend
+        case some
+          take extended
+          firm written-extend, cover-extend(extended, file, goal, state)
+          save one.extend, make some, written-extend
+        case none
+          firm nothing, 0
+
+      case is-above(pins.length, 0)
+        flex pins-out, make list
+
+        walk pins
+          take pin
+          save pin.value, cover-expression(pin.value, file, goal, state)
+
+          pins-out.push(pin)
+
+        save one.pins, pins-out
+
+    case view
+      save one.body, cover-views(body, file, goal, state)
+    case dock
+      save one.route, cover-route(route, file, goal, state)
+    miss firm nothing, 0
+
+  back one
+
+task cover-extend, mark private
+  take extended, like form-extend
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like form-extend
+
+  flex links-out, make list
+
+  walk extended.links
+    take link-one
+
+    sift link-one.fallback
+      case some
+        save link-one.fallback
+          cover-maybe-expression(link-one.fallback, file, target, state)
+      case none
+        firm nothing, 0
+
+    links-out.push(link-one)
+
+  save extended.links, links-out
+  save extended.pins, cover-fields(extended.pins, file, target, state)
+
+  back extended
+
+task cover-views, mark private
+  take nodes, like list, like view-node
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like list, like view-node
+
+  flex out, make list
+
+  walk nodes
+    take one
+
+    sift one
+      case element
+        flex attributes-out, make list
+
+        walk attributes
+          take attribute
+          save attribute.value, cover-expression(attribute.value, file, target, state)
+
+          attributes-out.push(attribute)
+
+        save one.attributes, attributes-out
+        save one.props, cover-fields(props, file, target, state)
+        save one.children, cover-views(children, file, target, state)
+
+      case read
+        save one.value, cover-expression(value, file, target, state)
+
+      case fork
+        flex branches-out, make list
+
+        walk branches
+          take branch
+          save branch.cond, cover-expression(branch.cond, file, target, state)
+          save branch.body, cover-views(branch.body, file, target, state)
+
+          branches-out.push(branch)
+
+        save one.branches, branches-out
+
+        case is-above(otherwise.length, 0)
+          flex otherwise-out, make list
+          walk otherwise
+            take other
+            otherwise-out.push(other)
+
+          save one.otherwise, cover-views(otherwise-out, file, target, state)
+
+      case walk
+        save one.iterable, cover-expression(iterable, file, target, state)
+        save one.body, cover-views(body, file, target, state)
+      case save
+        save one.value, cover-expression(value, file, target, state)
+      case call
+        save one.value, cover-expression(value, file, target, state)
+      miss firm nothing, 0
+
+    out.push(one)
+
+  back out
+
+task cover-calls, mark private
+  take calls, like list, like dock-call
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like list, like dock-call
+
+  flex out, make list
+
+  walk calls
+    take one-call
+    flex arguments-out, make list
+
+    walk one-call.args
+      take argument
+      save argument.value, cover-expression(argument.value, file, target, state)
+
+      arguments-out.push(argument)
+
+    save one-call.args, arguments-out
+
+    out.push(one-call)
+
+  back out
+
+task cover-route, mark private
+  take route, like dock-route
+  take file, like text
+  take target, like cover-target
+  take state, like cover-state
+  like dock-route
+
+  flex methods-out, make list
+
+  walk route.methods
+    take method
+    save method.calls, cover-calls(method.calls, file, target, state)
+    flex sends-out, make list
+
+    walk method.sends
+      take send
+
+      sift send.value
+        case some
+          save send.value, cover-maybe-expression(send.value, file, target, state)
+        case none
+          firm nothing, 0
+
+      sends-out.push(send)
+
+    save method.sends, sends-out
+
+    methods-out.push(method)
+
+  save route.methods, methods-out
+  save route.calls, cover-calls(route.calls, file, target, state)
+
+  sift route.component
+    case some
+      take component
+      flex props-out, make list
+
+      walk component.props
+        take prop
+        save prop.value, cover-expression(prop.value, file, target, state)
+
+        props-out.push(prop)
+
+      save component.props, props-out
+      save route.component, make some, component
+
+    case none
+      firm nothing, 0
+
+  flex directives-out, make list
+
+  walk route.directives
+    take send
+
+    sift send.value
+      case some
+        save send.value, cover-maybe-expression(send.value, file, target, state)
+      case none
+        firm nothing, 0
+
+    directives-out.push(send)
+
+  save route.directives, directives-out
+  flex sends-out, make list
+
+  walk route.sends
+    take send
+
+    sift send.value
+      case some
+        save send.value, cover-maybe-expression(send.value, file, target, state)
+      case none
+        firm nothing, 0
+
+    sends-out.push(send)
+
+  save route.sends, sends-out
+  flex hooks-out, make list
+
+  walk route.hooks
+    take hook
+    save hook.calls, cover-calls(hook.calls, file, target, state)
+
+    hooks-out.push(hook)
+
+  save route.hooks, hooks-out
+  flex children-out, make list
+  walk route.children
+    take child
+    children-out.push(cover-route(child, file, target, state))
+
+  save route.children, children-out
+  back route
+
+# the program with a probe before every executable statement of
+# the files the target covers
+task cover-program
+  take program, like list, like statement
+  take target, like cover-target
+  like covered
+
+  firm state
+    make cover-state
+      bind keys, make list
+      bind seen, make hash
+  flex out, make list
+
+  walk program
+    take top
+    firm file, file-of(top)
+    case not(is-covered(file, target))
+      out.push(top)
+      turn next
+
+    sift probe-before(top, file, target, state)
+      case some
+        take made
+        out.push(made)
+      case none
+        firm nothing, 0
+
+    out.push(cover-statement(top, file, target, state))
+
+  back
+    make covered
+      bind program, out
+      bind keys, state.keys

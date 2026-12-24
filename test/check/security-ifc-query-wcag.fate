@@ -1,0 +1,551 @@
+# Verification suite for schema-typed `query()` + unforgeable
+# `authorized` witnesses, static IFC taint lattice (explicit +
+# implicit `program-counter` flows + audited `declassify`), and
+# static OKLCH WCAG 2.1 / APCA contrast proofs with minimal
+# lightness-shift repair suggestions.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/minting
+  find mill
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/look/ir
+  find lower-look-ir
+
+load @fate/compiler/check/query-schema
+  find check-query-schema
+  find check-sql-query
+  find database-schema
+  find make-database-schema
+  find make-schema-column
+  find make-schema-table
+  find schema-column
+  find schema-table
+
+load @fate/compiler/check/ifc-taint
+  find check-ifc-taint
+  find confidential-label
+  find default-ifc-policy
+  find internal-label
+  find label-equal
+  find label-flows-to
+  find label-join
+  find label-meet
+  find make-security-label
+  find policy-with-return-ceiling
+  find public-label
+  find secret-label
+
+load @fate/compiler/check/contrast-proof
+  find check-contrast-pairs
+  find check-look-sheet-contrast
+  find contrast-pair
+  find contrast-zero-span
+  find evaluate-oklch-contrast
+  find make-oklch-color
+  find parse-color-text
+  find suggest-oklch-lightness-repair
+
+# ---- shared test helpers ----
+task mill-test-program
+  take source-text, like text
+  take file-name, like text
+  like list, like statement
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    halt 'parse failed for {file-name}'
+
+  firm no-role, make none
+  firm milled, mill(parsed.tree, file-name, no-role, true)
+
+  case is-above(milled.diagnostics.length, 0)
+    halt 'mill failed for {file-name}'
+
+  back milled.program
+
+task has-diagnostic-name
+  take diagnostics, like list, like diagnostic
+  take expected-name, like text
+  like boolean
+
+  walk diagnostics
+    take item
+
+    case is-equal(item.name, expected-name)
+      back true
+
+  back false
+
+task has-diagnostic-message
+  take diagnostics, like list, like diagnostic
+  take fragment, like text
+  like boolean
+
+  walk diagnostics
+    take item
+
+    fork test, text-contains(item.message, fragment)
+      hold back true
+
+  back false
+
+task build-sample-schema
+  like database-schema
+
+  flex invoice-columns, like list, like schema-column
+    make list
+
+  invoice-columns.push(make-schema-column('id', 'integer', false))
+  invoice-columns.push(make-schema-column('workspace_id', 'uuid', false))
+  invoice-columns.push(make-schema-column('customer_id', 'integer', false))
+  invoice-columns.push(make-schema-column('amount_cents', 'integer', false))
+  invoice-columns.push(make-schema-column('memo', 'text', true))
+
+  flex customer-columns, like list, like schema-column
+    make list
+
+  customer-columns.push(make-schema-column('id', 'integer', false))
+  customer-columns.push(make-schema-column('display_name', 'text', false))
+
+  flex tables, like list, like schema-table
+    make list
+
+  tables.push(make-schema-table('invoices', invoice-columns, true, 'workspace_id'))
+  tables.push(make-schema-table('customers', customer-columns, false, 'workspace_id'))
+
+  back make-database-schema(tables)
+
+task test-span-for
+  take file-name, like text
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, make some, file-name
+
+# ---- 1. Schema-typed `query()` & unforgeable `authorized` witness tests ----
+test 'valid parameterized tenant query with LEFT JOIN passes and propagates join nullability'
+  firm schema, build-sample-schema()
+  flex parameters, like list, like text
+    make list
+
+  parameters.push('uuid')
+  parameters.push('integer')
+
+  firm result
+    call check-sql-query
+      bind schema, schema
+      bind sql-text
+        'SELECT i.id, i.amount_cents, c.display_name FROM invoices AS i LEFT JOIN customers AS c ON i.customer_id = c.id WHERE i.workspace_id = $1 AND i.amount_cents >= $2'
+      bind parameter-types, parameters
+      bind has-authorized-witness, true
+      bind file-name, 'billing.term'
+      bind location, test-span-for('billing.term')
+
+  want result.ok
+  want is-equal(result.diagnostics.length, 0)
+  want is-equal(result.result-columns.length, 3)
+
+  firm id-column, result.result-columns.get(0)
+  firm amount-column, result.result-columns.get(1)
+  firm customer-name-column, result.result-columns.get(2)
+
+  want is-equal(id-column.name, 'id')
+  want not(id-column.nullable)
+  want is-equal(amount-column.name, 'amount_cents')
+  want not(amount-column.nullable)
+  want is-equal(customer-name-column.name, 'display_name')
+
+  # `customers.display_name` is NOT NULL in schema, but becomes
+  # nullable across `LEFT JOIN`
+  want customer-name-column.nullable
+
+test 'schema query checker rejects unknown table, unknown column, parameter count, and parameter type mismatches'
+  firm schema, build-sample-schema()
+  flex single-text, like list, like text
+    make list
+
+  single-text.push('text')
+
+  firm unknown-table
+    call check-sql-query
+      bind schema, schema
+      bind sql-text, 'SELECT id FROM nonexistent_table'
+      bind parameter-types, make list
+      bind has-authorized-witness, true
+      bind file-name, 'bad.term'
+      bind location, test-span-for('bad.term')
+
+  want not(unknown-table.ok)
+  want has-diagnostic-name(unknown-table.diagnostics, 'query/unknown-table')
+
+  firm unknown-column
+    call check-sql-query
+      bind schema, schema
+      bind sql-text, 'SELECT ghost_column FROM customers WHERE id = $1'
+      bind parameter-types, single-text
+      bind has-authorized-witness, true
+      bind file-name, 'bad.term'
+      bind location, test-span-for('bad.term')
+
+  want not(unknown-column.ok)
+  want has-diagnostic-name(unknown-column.diagnostics, 'query/unknown-column')
+  want has-diagnostic-name(unknown-column.diagnostics, 'query/parameter-type')
+
+  firm count-mismatch
+    call check-sql-query
+      bind schema, schema
+      bind sql-text, 'SELECT id FROM customers WHERE id = $1 AND display_name = $2'
+      bind parameter-types, single-text
+      bind has-authorized-witness, true
+      bind file-name, 'bad.term'
+      bind location, test-span-for('bad.term')
+
+  want not(count-mismatch.ok)
+  want has-diagnostic-name(count-mismatch.diagnostics, 'query/parameter-count')
+
+test 'tenant-scoped tables reject missing workspace_id predicate, top-level OR bypass, and missing authorized witness'
+  firm schema, build-sample-schema()
+  flex one-integer, like list, like text
+    make list
+
+  one-integer.push('integer')
+
+  firm missing-tenant
+    call check-sql-query
+      bind schema, schema
+      bind sql-text, 'SELECT id, amount_cents FROM invoices WHERE id = $1'
+      bind parameter-types, one-integer
+      bind has-authorized-witness, true
+      bind file-name, 'tenant.term'
+      bind location, test-span-for('tenant.term')
+
+  want not(missing-tenant.ok)
+  want
+    has-diagnostic-name(missing-tenant.diagnostics, 'query/missing-tenant-predicate')
+
+  flex one-uuid, like list, like text
+    make list
+
+  one-uuid.push('uuid')
+
+  firm or-bypass
+    call check-sql-query
+      bind schema, schema
+      bind sql-text, 'SELECT id FROM invoices WHERE workspace_id = $1 OR 1 = 1'
+      bind parameter-types, one-uuid
+      bind has-authorized-witness, true
+      bind file-name, 'tenant.term'
+      bind location, test-span-for('tenant.term')
+
+  want not(or-bypass.ok)
+  want
+    has-diagnostic-name(or-bypass.diagnostics, 'query/missing-tenant-predicate')
+
+  firm missing-witness
+    call check-sql-query
+      bind schema, schema
+      bind sql-text, 'SELECT id FROM invoices WHERE workspace_id = $1'
+      bind parameter-types, one-uuid
+      bind has-authorized-witness, false
+      bind file-name, 'tenant.term'
+      bind location, test-span-for('tenant.term')
+
+  want not(missing-witness.ok)
+  want
+    has-diagnostic-name(missing-witness.diagnostics, 'query/missing-authorized-witness')
+
+test 'whole-program check-query-schema verifies authorized witness, rejects missing witness, dynamic SQL, and forgeable witness form'
+  firm schema, build-sample-schema()
+  firm valid-source
+    role fate
+      form authorized
+        mark hide
+        link workspace-id, like text
+
+      task fetch-workspace-invoices
+        take database, like dynamic
+        take workspace-id, like text
+        take proof, like authorized
+        flex parameters, make list
+        parameters.push(workspace-id)
+        query-all(database, 'SELECT id, amount_cents FROM invoices WHERE workspace_id = $1', parameters)
+  firm valid-program, mill-test-program(valid-source, 'valid-tenant.term')
+  firm valid-diagnostics, check-query-schema(valid-program, schema, 'valid-tenant.term')
+
+  want is-equal(valid-diagnostics.length, 0)
+
+  firm unsafe-source
+    role fate
+      form authorized
+        link workspace-id, like text
+
+      task unguarded-fetch
+        take database, like dynamic
+        take workspace-id, like text
+        flex parameters, make list
+        parameters.push(workspace-id)
+        query-all(database, 'SELECT id FROM invoices WHERE workspace_id = $1', parameters)
+        query-one(database, 'SELECT id FROM invoices WHERE workspace_id = \{workspace-id\}', make list)
+  firm unsafe-program, mill-test-program(unsafe-source, 'unsafe-tenant.term')
+  firm unsafe-diagnostics
+    check-query-schema(unsafe-program, schema, 'unsafe-tenant.term')
+
+  want
+    has-diagnostic-name(unsafe-diagnostics, 'query/forgeable-authorized-witness')
+  want has-diagnostic-name(unsafe-diagnostics, 'query/missing-authorized-witness')
+  want has-diagnostic-name(unsafe-diagnostics, 'query/dynamic-sql')
+
+# ---- 2. Static Information-Flow Control (IFC) taint lattice tests ----
+test 'security lattice enforces confidentiality order, compartments, join, and meet'
+  firm public-floor, public-label()
+  firm internal, internal-label()
+  firm confidential, confidential-label()
+  firm secret, secret-label()
+
+  want label-flows-to(public-floor, internal)
+  want label-flows-to(internal, confidential)
+  want label-flows-to(confidential, secret)
+  want not(label-flows-to(secret, confidential))
+  want not(label-flows-to(internal, public-floor))
+
+  flex pii-only, like list, like text
+    make list
+
+  pii-only.push('pii')
+
+  flex billing-only, like list, like text
+    make list
+
+  billing-only.push('billing')
+
+  firm pii-label, make-security-label('confidential', pii-only)
+  firm billing-label, make-security-label('internal', billing-only)
+
+  want not(label-flows-to(pii-label, billing-label))
+  want not(label-flows-to(billing-label, pii-label))
+
+  firm joined, label-join(pii-label, billing-label)
+
+  want is-equal(joined.level, 2)
+  want label-flows-to(pii-label, joined)
+  want label-flows-to(billing-label, joined)
+
+  firm met, label-meet(pii-label, billing-label)
+
+  want label-equal(met, internal)
+
+test 'IFC rejects explicit secret data leaks to public sinks'
+  firm source-text
+    role fate
+      task leak-explicit
+        take api-key, like text
+        flex copy, api-key
+        log('token is \{copy\}')
+        http-respond(copy)
+  firm program, mill-test-program(source-text, 'ifc-explicit.term')
+  firm result, check-ifc-taint(program, default-ifc-policy(), 'ifc-explicit.term')
+
+  want not(result.ok)
+  want is-equal(result.diagnostics.length, 2)
+  want has-diagnostic-name(result.diagnostics, 'ifc/explicit-flow-leak')
+
+test 'IFC tracks implicit program-counter flows across branches and rejects leaks'
+  firm source-text
+    role fate
+      task leak-implicit
+        take password, like text
+        flex flag, 'no'
+        fork test, is-equal(password, 'open-sesame')
+          hold
+            save flag, 'yes'
+          miss
+            save flag, 'no'
+        log(flag)
+  firm program, mill-test-program(source-text, 'ifc-implicit.term')
+  firm policy
+    policy-with-return-ceiling(default-ifc-policy(), 'leak-implicit', public-label())
+  firm result, check-ifc-taint(program, policy, 'ifc-implicit.term')
+
+  want not(result.ok)
+  want has-diagnostic-name(result.diagnostics, 'ifc/implicit-flow-leak')
+
+test 'IFC allows audited declassify with ledger entry and rejects missing declassify reason'
+  firm audited-source
+    role fate
+      task emit-masked-key
+        take api-key, like text
+        firm safe-tail, declassify(api-key, 'public', 'masked to final four characters')
+        log(safe-tail)
+  firm audited-program, mill-test-program(audited-source, 'ifc-declassify.term')
+  firm audited-result
+    check-ifc-taint(audited-program, default-ifc-policy(), 'ifc-declassify.term')
+
+  want audited-result.ok
+  want is-equal(audited-result.diagnostics.length, 0)
+  want is-equal(audited-result.audit-ledger.length, 1)
+
+  firm entry, audited-result.audit-ledger.get(0)
+
+  want is-equal(entry.task-name, 'emit-masked-key')
+  want is-equal(entry.source-label.level, 3)
+  want is-equal(entry.target-label.level, 0)
+  want is-equal(entry.reason, 'masked to final four characters')
+
+  firm missing-reason-source
+    role fate
+      task sloppy-declassify
+        take api-key, like text
+        firm unsafe-release, declassify(api-key, 'public', '')
+        log(unsafe-release)
+  firm missing-program
+    mill-test-program(missing-reason-source, 'ifc-bad-declassify.term')
+  firm missing-result
+    check-ifc-taint(missing-program, default-ifc-policy(), 'ifc-bad-declassify.term')
+
+  want not(missing-result.ok)
+  want
+    has-diagnostic-name(missing-result.diagnostics, 'ifc/declassify-missing-reason')
+
+# ---- 3. Static OKLCH WCAG 2.1 & APCA contrast proof tests ----
+test 'OKLCH and hex WCAG contrast ratios and APCA polarity scores are computed accurately'
+  sift parse-color-text('#000000')
+    case some
+      take value, name black-color
+
+      sift parse-color-text('#ffffff')
+        case some
+          take value, name white-color
+          firm dark-on-light, evaluate-oklch-contrast(black-color, white-color)
+
+          want is-above(dark-on-light.wcag-ratio, 20.9)
+          want is-below(dark-on-light.wcag-ratio, 21.1)
+          want dark-on-light.passes-aa-normal
+          want dark-on-light.passes-aaa-normal
+          want dark-on-light.passes-apca-body
+          want is-above(dark-on-light.apca-lightness-contrast, 100.0)
+
+          firm light-on-dark, evaluate-oklch-contrast(white-color, black-color)
+
+          want is-above(light-on-dark.wcag-ratio, 20.9)
+          want is-below(light-on-dark.apca-lightness-contrast, -100.0)
+
+        case none
+          want false
+
+    case none
+      want false
+
+  firm high-contrast-foreground, make-oklch-color(0.98, 0.0, 0.0)
+  firm high-contrast-background, make-oklch-color(0.15, 0.0, 0.0)
+  firm evaluated
+    evaluate-oklch-contrast(high-contrast-foreground, high-contrast-background)
+
+  want evaluated.passes-aaa-normal
+  want evaluated.passes-aa-normal
+
+test 'low-contrast OKLCH pair fails AA and receives a verified minimal OKLCH lightness repair'
+  firm muted-ink, make-oklch-color(0.72, 0.02, 250.0)
+  firm bright-canvas, make-oklch-color(0.98, 0.0, 0.0)
+  firm evaluation, evaluate-oklch-contrast(muted-ink, bright-canvas)
+
+  want not(evaluation.passes-aa-normal)
+  want is-below(evaluation.wcag-ratio, 4.5)
+
+  firm repair, suggest-oklch-lightness-repair(muted-ink, bright-canvas, 4.5)
+
+  want repair.found
+  want is-below(repair.delta-lightness, 0.0)
+  want is-minimum(repair.achieved-ratio, 4.5)
+
+  firm repaired-color
+    make-oklch-color(repair.suggested-lightness, muted-ink.chroma, muted-ink.hue)
+  firm rechecked, evaluate-oklch-contrast(repaired-color, bright-canvas)
+
+  want rechecked.passes-aa-normal
+
+  flex pairs, like list, like contrast-pair
+    make list
+
+  pairs.push
+    make contrast-pair
+      bind name, 'muted-body'
+      bind theme, 'light'
+      bind foreground, muted-ink
+      bind background, bright-canvas
+      bind target-level, 'aa'
+      bind text-size, 'normal'
+      bind span, contrast-zero-span('palette.term')
+
+  firm report, check-contrast-pairs(pairs, 'palette.term')
+
+  want not(report.ok)
+  want has-diagnostic-name(report.diagnostics, 'accessibility/low-contrast')
+  want is-equal(report.diagnostics.length, 1)
+
+  firm first-diagnostic, report.diagnostics.get(0)
+
+  want text-contains(first-diagnostic.hint, 'oklch(')
+
+test 'check-look-sheet-contrast verifies both light and dark themes directly over look-ir'
+  firm themed-look-source
+    text
+      host surface, tint oklch, 0.98, 0.0, 0.0
+        case dark, tint oklch, 0.16, 0.0, 0.0
+
+      host ink, tint oklch, 0.22, 0.01, 250.0
+        case dark, tint oklch, 0.28, 0.01, 250.0
+
+      face panel
+        have background, surface
+        have color, ink
+  firm sheet
+    lower-look-ir
+      make token-source
+        bind file, 'panel-look.term'
+        bind text, themed-look-source
+
+  want sheet.ok
+
+  firm report, check-look-sheet-contrast(sheet, 'aa')
+
+  want not(report.ok)
+  want is-equal(report.checked-count, 2)
+  want is-equal(report.diagnostics.length, 1)
+  want has-diagnostic-name(report.diagnostics, 'accessibility/low-contrast')
+  want has-diagnostic-message(report.diagnostics, 'dark theme')

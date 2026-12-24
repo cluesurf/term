@@ -1,0 +1,1399 @@
+# Tarjan Strongly Connected Component (SCC) Mutual Tail-Call
+# Contification for `@fate/machine` Region-SSA TIR.
+#
+# Implements inter-procedural mutual tail-recursion
+# contification based on Tarjan (1972) SCC decomposition and
+# Fluet & Weeks (ICFP 2001) contification:
+#
+# 1. Builds the module direct call graph over `tir-module.functions`.
+# 2. Runs iterative Tarjan SCC decomposition (`find-call-graph-sccs`)
+#    to discover mutual recursion cycles (size >= 2).
+# 3. Applies a fail-closed eligibility gate requiring strict tail
+#    position for every intra-SCC call, matching return types and
+#    calling conventions, no indirect/function-pointer escape, and a
+#    single designated SCC entry function.
+# 4. Merges eligible non-entry SCC members into the entry function as
+#    internal `tir-block`s with remapped block IDs, SSA value IDs, and
+#    block parameters, rewriting mutual tail calls into direct `jump`
+#    terminators and removing unreferenced private helpers.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-function
+  find tir-function-has-call
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-proof-fact
+  find tir-remap-op
+  find tir-switch-arm
+  find tir-terminator
+  find tir-terminator-targets
+  find tir-type
+  find tir-type-equal
+
+# ---- Public result forms ----
+
+form call-graph-scc
+  link members, like list, like text
+  link member-indices, like list, like number
+  link is-mutual, like boolean
+  link has-self-loop, like boolean
+
+form contify-result
+  link module, like tir-module
+  link sccs-found, like number
+  link sccs-contified, like number
+  link functions-merged, like number
+  link tail-calls-eliminated, like number
+
+# ---- Private helper forms ----
+
+form tarjan-frame, mark hide
+  link node-index, like number
+  link neighbor-cursor, like number
+
+form scc-eligibility, mark hide
+  link eligible, like boolean
+  link entry-name, like text
+
+form scc-merge-outcome, mark hide
+  link merged-entry, like tir-function
+  link eliminated-calls, like number
+
+# ---- Shared low-level helpers ----
+
+task smaller-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task larger-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task calling-convention-key, mark private
+  take convention, like tir-calling-convention
+  like text
+
+  sift convention
+    case term-fast
+      back 'term-fast'
+    case c-abi
+      back 'c-abi'
+    case sysv-amd64
+      back 'sysv-amd64'
+    case aapcs64
+      back 'aapcs64'
+    case win64
+      back 'win64'
+    case wasm
+      back 'wasm'
+    case retro-static
+      back 'retro-static'
+
+task is-void-type, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case void
+      back true
+    miss back false
+
+task sort-number-list, mark private
+  take source, like list, like number
+  like list, like number
+
+  flex sorted, like list, like number
+    make list
+
+  walk source
+    take item
+
+    sorted.push(item)
+
+  firm total, sorted.length
+  flex outer, 1
+
+  walk case, is-below(outer, total)
+    firm key, sorted.get(outer)
+    flex inner, subtract(outer, 1)
+
+    walk case, is-minimum(inner, 0)
+      case is-maximum(sorted.get(inner), key)
+        halt
+
+      sorted.set(add(inner, 1), sorted.get(inner))
+
+      save inner, subtract(inner, 1)
+
+    sorted.set(add(inner, 1), key)
+
+    save outer, add(outer, 1)
+
+  back sorted
+
+task list-contains-number, mark private
+  take items, like list, like number
+  take target, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, target)
+      back true
+
+  back false
+
+# ---- Call graph construction and iterative Tarjan SCC ----
+
+task collect-direct-callees, mark private
+  take caller, like tir-function
+  take index-by-name
+    like hash
+      like text
+      like number
+  like list, like number
+
+  flex callees, like list, like number
+    make list
+
+  walk caller.blocks
+    take block
+
+    walk block.instructions
+      take instruction
+
+      sift instruction.op
+        case call
+          take callee
+
+          case index-by-name.has(callee)
+            firm target-index, index-by-name.get-or(callee, subtract(0, 1))
+
+            case not(list-contains-number(callees, target-index))
+              callees.push(target-index)
+
+        case tail-call
+          take callee
+
+          case index-by-name.has(callee)
+            firm target-index, index-by-name.get-or(callee, subtract(0, 1))
+
+            case not(list-contains-number(callees, target-index))
+              callees.push(target-index)
+
+        miss turn next
+
+  back callees
+
+# Compute all strongly connected components of the module direct
+# call graph using iterative Tarjan decomposition.
+task find-call-graph-sccs
+  take module, like tir-module
+  like list, like call-graph-scc
+
+  firm function-count, module.functions.length
+
+  flex index-by-name
+    like hash
+      like text
+      like number
+    make hash
+
+  flex position, 0
+
+  walk case, is-below(position, function-count)
+    firm current, module.functions.get(position)
+
+    index-by-name.set(current.name, position)
+
+    save position, add(position, 1)
+
+  flex adjacency, like list, like list, like number
+    make list
+
+  flex self-loops
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex caller-index, 0
+
+  walk case, is-below(caller-index, function-count)
+    firm caller, module.functions.get(caller-index)
+    firm neighbors, collect-direct-callees(caller, index-by-name)
+
+    adjacency.push(neighbors)
+
+    case list-contains-number(neighbors, caller-index)
+      self-loops.set(caller-index, true)
+
+    save caller-index, add(caller-index, 1)
+
+  flex discovery-index
+    like hash
+      like number
+      like number
+    make hash
+
+  flex lowlink
+    like hash
+      like number
+      like number
+    make hash
+
+  flex on-stack
+    like hash
+      like number
+      like boolean
+    make hash
+
+  flex tarjan-stack, like list, like number
+    make list
+
+  flex work-stack, like list, like tarjan-frame
+    make list
+
+  flex components, like list, like call-graph-scc
+    make list
+
+  flex next-discovery, 0
+  flex start-node, 0
+
+  firm step-limit
+    add(multiply(add(function-count, 1), add(function-count, 2)), 4)
+
+  walk case, is-below(start-node, function-count)
+    case not(discovery-index.has(start-node))
+      discovery-index.set(start-node, next-discovery)
+      lowlink.set(start-node, next-discovery)
+
+      save next-discovery, add(next-discovery, 1)
+
+      tarjan-stack.push(start-node)
+      on-stack.set(start-node, true)
+
+      work-stack.push
+        make tarjan-frame
+          bind node-index, start-node
+          bind neighbor-cursor, 0
+
+      flex dfs-steps, 0
+
+      walk case, is-below(dfs-steps, step-limit)
+        case is-equal(work-stack.length, 0)
+          halt
+
+        save dfs-steps, add(dfs-steps, 1)
+        firm top-index, subtract(work-stack.length, 1)
+        firm frame, work-stack.get(top-index)
+        firm current-node, frame.node-index
+        firm neighbors, adjacency.get(current-node)
+
+        fork
+          case is-below(frame.neighbor-cursor, neighbors.length)
+            firm neighbor, neighbors.get(frame.neighbor-cursor)
+
+            work-stack.set top-index
+              make tarjan-frame
+                bind node-index, current-node
+                bind neighbor-cursor, add(frame.neighbor-cursor, 1)
+
+            fork
+              case discovery-index.has(neighbor)
+                case on-stack.get-or(neighbor, false)
+                  firm current-low, lowlink.get-or(current-node, 0)
+                  firm neighbor-disc, discovery-index.get-or(neighbor, 0)
+
+                  lowlink.set(current-node, smaller-number(current-low, neighbor-disc))
+              miss
+                discovery-index.set(neighbor, next-discovery)
+                lowlink.set(neighbor, next-discovery)
+
+                save next-discovery, add(next-discovery, 1)
+
+                tarjan-stack.push(neighbor)
+                on-stack.set(neighbor, true)
+
+                work-stack.push
+                  make tarjan-frame
+                    bind node-index, neighbor
+                    bind neighbor-cursor, 0
+          miss
+            work-stack.pop()
+
+            firm finished-low, lowlink.get-or(current-node, 0)
+            firm finished-disc, discovery-index.get-or(current-node, 0)
+
+            case is-equal(finished-low, finished-disc)
+              flex raw-indices, like list, like number
+                make list
+
+              flex pop-steps, 0
+
+              walk case, is-below(pop-steps, function-count)
+                case is-equal(tarjan-stack.length, 0)
+                  halt
+
+                firm popped, tarjan-stack.pop()
+
+                on-stack.set(popped, false)
+                raw-indices.push(popped)
+
+                save pop-steps, add(pop-steps, 1)
+
+                case is-equal(popped, current-node)
+                  halt
+
+              firm ordered-indices, sort-number-list(raw-indices)
+
+              flex member-names, like list, like text
+                make list
+
+              walk ordered-indices
+                take member-index
+
+                member-names.push(module.functions.get(member-index).name)
+
+              firm single-self-loop
+                and
+                  is-equal(ordered-indices.length, 1)
+                  self-loops.get-or(ordered-indices.get(0), false)
+
+              components.push
+                make call-graph-scc
+                  bind members, member-names
+                  bind member-indices, ordered-indices
+                  bind is-mutual, is-minimum(ordered-indices.length, 2)
+                  bind has-self-loop, single-self-loop
+
+            case is-above(work-stack.length, 0)
+              firm parent-frame, work-stack.get(subtract(work-stack.length, 1))
+              firm parent-node, parent-frame.node-index
+              firm parent-low, lowlink.get-or(parent-node, 0)
+
+              lowlink.set(parent-node, smaller-number(parent-low, finished-low))
+
+    save start-node, add(start-node, 1)
+
+  back components
+
+# ---- Strict tail-call and eligibility analysis ----
+
+task tail-call-callee-of-block, mark private
+  take block, like tir-block
+  take return-type, like tir-type
+  like maybe, like text
+
+  firm empty-callee, like maybe, like text
+    make none
+
+  case is-equal(block.instructions.length, 0)
+    back empty-callee
+
+  firm last-instruction
+    block.instructions.get(subtract(block.instructions.length, 1))
+
+  firm expects-void, is-void-type(return-type)
+
+  sift block.terminator
+    case ret
+      take has-value
+      take value
+
+      sift last-instruction.op
+        case call
+          take callee
+
+          fork
+            case and(expects-void, not(has-value))
+              back make some, bind value, callee
+            case
+              and
+                not(expects-void)
+                has-value
+                is-equal(value, last-instruction.result)
+
+              back make some, bind value, callee
+
+        case tail-call
+          take callee
+
+          fork
+            case and(expects-void, not(has-value))
+              back make some, bind value, callee
+            case
+              and
+                not(expects-void)
+                has-value
+                is-equal(value, last-instruction.result)
+
+              back make some, bind value, callee
+
+        miss back empty-callee
+
+    miss back empty-callee
+
+  back empty-callee
+
+task tail-call-arguments-of-block, mark private
+  take block, like tir-block
+  like list, like number
+
+  flex empty-arguments, like list, like number
+    make list
+
+  case is-equal(block.instructions.length, 0)
+    back empty-arguments
+
+  firm last-instruction
+    block.instructions.get(subtract(block.instructions.length, 1))
+
+  sift last-instruction.op
+    case call
+      take arguments
+      back arguments
+    case tail-call
+      take arguments
+      back arguments
+    miss back empty-arguments
+
+task reject-scc, mark private
+  like scc-eligibility
+
+  back
+    make scc-eligibility
+      bind eligible, false
+      bind entry-name, ''
+
+task check-scc-eligibility
+  mark private
+  mark roam
+  take module, like tir-module
+  take component, like call-graph-scc
+  take function-by-name
+    like hash
+      like text
+      like tir-function
+  like scc-eligibility
+
+  case is-below(component.members.length, 2)
+    back reject-scc()
+
+  flex member-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk component.members
+    take member-name
+
+    case not(function-by-name.has(member-name))
+      back reject-scc()
+
+    member-set.set(member-name, true)
+
+  # Fail closed if any global or rodata blob references an SCC
+  # member (indirect dispatch table or function-pointer escape).
+  walk module.globals
+    take global-item
+
+    case member-set.has(global-item.name)
+      back reject-scc()
+
+  walk module.rodata
+    take blob
+
+    case
+      or
+        member-set.has(blob.name)
+        member-set.has(blob.text-preview)
+
+      back reject-scc()
+
+  firm first-function, function-by-name.get(component.members.get(0))
+  firm expected-return, first-function.return-type
+
+  firm expected-convention
+    calling-convention-key(first-function.calling-convention)
+
+  walk component.members
+    take member-name
+
+    firm member-function, function-by-name.get(member-name)
+
+    case is-equal(member-function.blocks.length, 0)
+      back reject-scc()
+    case is-above(member-function.blocks.get(0).parameters.length, 0)
+      back reject-scc()
+    case not(tir-type-equal(member-function.return-type, expected-return))
+      back reject-scc()
+
+    case
+      is-unequal calling-convention-key(member-function.calling-convention)
+        expected-convention
+
+      back reject-scc()
+
+    walk member-function.blocks
+      take block
+
+      firm instruction-count, block.instructions.length
+      firm last-index, subtract(instruction-count, 1)
+      flex instruction-index, 0
+
+      walk block.instructions
+        take instruction
+
+        firm current-index, instruction-index
+        save instruction-index, add(instruction-index, 1)
+
+        sift instruction.op
+          case call-indirect
+            back reject-scc()
+          case alloca
+            back reject-scc()
+
+          case call
+            take callee
+            take arguments
+
+            case member-set.has(callee)
+              case is-unequal(current-index, last-index)
+                back reject-scc()
+
+              firm callee-function, function-by-name.get(callee)
+
+              case is-unequal(arguments.length, callee-function.parameters.length)
+                back reject-scc()
+
+              sift tail-call-callee-of-block(block, member-function.return-type)
+                case some
+                  take value, name tail-callee
+
+                  case is-unequal(tail-callee, callee)
+                    back reject-scc()
+
+                case none
+                  back reject-scc()
+
+          case tail-call
+            take callee
+            take arguments
+
+            case member-set.has(callee)
+              case is-unequal(current-index, last-index)
+                back reject-scc()
+
+              firm callee-function, function-by-name.get(callee)
+
+              case is-unequal(arguments.length, callee-function.parameters.length)
+                back reject-scc()
+
+              sift tail-call-callee-of-block(block, member-function.return-type)
+                case some
+                  take value, name tail-callee
+
+                  case is-unequal(tail-callee, callee)
+                    back reject-scc()
+
+                case none
+                  back reject-scc()
+
+          miss turn next
+
+  # Identify all externally reachable SCC entries: exported
+  # members plus any member directly called by a function
+  # outside the SCC.
+  flex entry-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex entry-names, like list, like text
+    make list
+
+  walk component.members
+    take member-name
+
+    firm member-function, function-by-name.get(member-name)
+
+    case member-function.is-exported
+      entry-set.set(member-name, true)
+      entry-names.push(member-name)
+
+  walk module.functions
+    take caller
+
+    case member-set.has(caller.name)
+      turn next
+
+    walk caller.blocks
+      take block
+
+      walk block.instructions
+        take instruction
+
+        sift instruction.op
+          case call
+            take callee
+
+            case
+              and
+                member-set.has(callee)
+                not(entry-set.has(callee))
+
+              entry-set.set(callee, true)
+              entry-names.push(callee)
+
+          case tail-call
+            take callee
+
+            case
+              and
+                member-set.has(callee)
+                not(entry-set.has(callee))
+
+              entry-set.set(callee, true)
+              entry-names.push(callee)
+
+          miss turn next
+
+  # Fail closed if multiple distinct SCC members are externally
+  # reachable (non-entry helpers escape the entry boundary).
+  case is-above(entry-names.length, 1)
+    back reject-scc()
+
+  flex chosen-entry, component.members.get(0)
+
+  case is-equal(entry-names.length, 1)
+    save chosen-entry, entry-names.get(0)
+
+  back
+    make scc-eligibility
+      bind eligible, true
+      bind entry-name, chosen-entry
+
+# ---- Block and SSA value remapping ----
+
+task function-entry-has-predecessor, mark private
+  take function, like tir-function
+  like boolean
+
+  case is-equal(function.blocks.length, 0)
+    back false
+
+  firm entry-block-id, function.blocks.get(0).id
+
+  walk function.blocks
+    take block
+
+    walk tir-terminator-targets(block.terminator)
+      take target-id
+
+      case is-equal(target-id, entry-block-id)
+        back true
+
+  back false
+
+task highest-block-id, mark private
+  take function, like tir-function
+  like number
+
+  flex maximum-id, 0
+
+  walk function.blocks
+    take block
+
+    save maximum-id, larger-number(maximum-id, block.id)
+
+  back maximum-id
+
+task next-safe-value-id, mark private
+  take function, like tir-function
+  like number
+
+  flex next-id, function.next-value-id
+
+  walk function.parameters
+    take parameter
+
+    save next-id, larger-number(next-id, add(parameter.value-id, 1))
+
+  walk function.blocks
+    take block
+
+    walk block.parameters
+      take block-param
+
+      save next-id, larger-number(next-id, add(block-param.value-id, 1))
+
+    walk block.instructions
+      take instruction
+
+      case is-minimum(instruction.result, 0)
+        save next-id, larger-number(next-id, add(instruction.result, 1))
+
+  back next-id
+
+task remap-terminator-with-blocks, mark private
+  take terminator, like tir-terminator
+  take value-map
+    like hash
+      like number
+      like number
+  take block-map
+    like hash
+      like number
+      like number
+  like tir-terminator
+
+  sift terminator
+    case unreachable
+      back terminator
+
+    case ret
+      take has-value
+      take value
+
+      case has-value
+        back
+          make tir-terminator.ret
+            bind has-value, true
+            bind value, value-map.get-or(value, value)
+
+      back terminator
+
+    case jump
+      take target
+      take arguments
+
+      flex mapped-arguments, like list, like number
+        make list
+
+      walk arguments
+        take argument-id
+
+        mapped-arguments.push(value-map.get-or(argument-id, argument-id))
+
+      back
+        make tir-terminator.jump
+          bind target, block-map.get-or(target, target)
+          bind arguments, mapped-arguments
+
+    case branch
+      take condition
+      take then-target
+      take then-arguments
+      take else-target
+      take else-arguments
+
+      flex mapped-then, like list, like number
+        make list
+
+      flex mapped-else, like list, like number
+        make list
+
+      walk then-arguments
+        take argument-id
+
+        mapped-then.push(value-map.get-or(argument-id, argument-id))
+
+      walk else-arguments
+        take argument-id
+
+        mapped-else.push(value-map.get-or(argument-id, argument-id))
+
+      back
+        make tir-terminator.branch
+          bind condition, value-map.get-or(condition, condition)
+          bind then-target, block-map.get-or(then-target, then-target)
+          bind then-arguments, mapped-then
+          bind else-target, block-map.get-or(else-target, else-target)
+          bind else-arguments, mapped-else
+
+    case switch
+      take discriminant
+      take arms
+      take default-target
+      take default-arguments
+
+      flex mapped-arms, like list, like tir-switch-arm
+        make list
+
+      flex mapped-default, like list, like number
+        make list
+
+      walk arms
+        take arm
+
+        flex arm-arguments, like list, like number
+          make list
+
+        walk arm.target-arguments
+          take argument-id
+
+          arm-arguments.push(value-map.get-or(argument-id, argument-id))
+
+        mapped-arms.push
+          make tir-switch-arm
+            bind case-value, arm.case-value
+            bind target-block, block-map.get-or(arm.target-block, arm.target-block)
+            bind target-arguments, arm-arguments
+
+      walk default-arguments
+        take argument-id
+
+        mapped-default.push(value-map.get-or(argument-id, argument-id))
+
+      back
+        make tir-terminator.switch
+          bind discriminant, value-map.get-or(discriminant, discriminant)
+          bind arms, mapped-arms
+          bind default-target, block-map.get-or(default-target, default-target)
+          bind default-arguments, mapped-default
+
+task remap-instruction-full, mark private
+  take instruction, like tir-instruction
+  take value-map
+    like hash
+      like number
+      like number
+  like tir-instruction
+
+  firm lookup
+    task resolve
+      take value-id, like number
+      like number
+
+      back value-map.get-or(value-id, value-id)
+
+  flex mapped-result, instruction.result
+
+  case is-minimum(instruction.result, 0)
+    save mapped-result
+      value-map.get-or(instruction.result, instruction.result)
+
+  back
+    make tir-instruction
+      bind result, mapped-result
+      bind result-type, instruction.result-type
+      bind op, tir-remap-op(instruction.op, lookup)
+      bind proof-proven-safe, instruction.proof-proven-safe
+      bind source-label, instruction.source-label
+
+# ---- SCC contification transform ----
+
+task merge-eligible-scc, mark private
+  take entry-name, like text
+  take component, like call-graph-scc
+  take function-by-name
+    like hash
+      like text
+      like tir-function
+  like scc-merge-outcome
+
+  firm entry-function, function-by-name.get(entry-name)
+
+  flex member-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex ordered-members, like list, like tir-function
+    make list
+
+  ordered-members.push(entry-function)
+  member-set.set(entry-name, true)
+
+  walk component.members
+    take member-name
+
+    case is-unequal(member-name, entry-name)
+      ordered-members.push(function-by-name.get(member-name))
+      member-set.set(member-name, true)
+
+  flex next-block-id, add(highest-block-id(entry-function), 1)
+  flex next-value-id, next-safe-value-id(entry-function)
+
+  firm entry-has-predecessor
+    function-entry-has-predecessor(entry-function)
+
+  flex trampoline-block-id, entry-function.blocks.get(0).id
+
+  case entry-has-predecessor
+    save trampoline-block-id, next-block-id
+    save next-block-id, add(next-block-id, 1)
+
+  flex member-entry-block
+    like hash
+      like text
+      like number
+    make hash
+
+  flex member-needs-preheader
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex member-header-params
+    like hash
+      like text
+      like list, like tir-block-param
+    make hash
+
+  flex member-block-maps
+    like hash
+      like text
+      like hash
+        like number
+        like number
+    make hash
+
+  flex member-value-maps
+    like hash
+      like text
+      like hash
+        like number
+        like number
+    make hash
+
+  # Step 1: assign disjoint block IDs and SSA value IDs for
+  # every member in the SCC.
+  walk ordered-members
+    take member-function
+
+    firm is-entry, is-equal(member-function.name, entry-name)
+    firm needs-preheader, function-entry-has-predecessor(member-function)
+    firm header-block-id, next-block-id
+    save next-block-id, add(next-block-id, 1)
+
+    member-entry-block.set(member-function.name, header-block-id)
+    member-needs-preheader.set(member-function.name, needs-preheader)
+
+    flex value-map
+      like hash
+        like number
+        like number
+      make hash
+
+    flex block-map
+      like hash
+        like number
+        like number
+      make hash
+
+    flex header-params, like list, like tir-block-param
+      make list
+
+    walk member-function.parameters
+      take parameter
+
+      firm fresh-param-id, next-value-id
+      save next-value-id, add(next-value-id, 1)
+
+      value-map.set(parameter.value-id, fresh-param-id)
+
+      header-params.push
+        make tir-block-param
+          bind value-id, fresh-param-id
+          bind param-type, parameter.param-type
+          bind name, 'contify-{member-function.name}-{parameter.name}'
+
+    member-header-params.set(member-function.name, header-params)
+
+    firm member-block-count, member-function.blocks.length
+    flex block-index, 0
+
+    walk case, is-below(block-index, member-block-count)
+      firm block, member-function.blocks.get(block-index)
+
+      fork
+        case
+          and
+            is-equal(block-index, 0)
+            not(needs-preheader)
+
+          block-map.set(block.id, header-block-id)
+        case is-entry
+          block-map.set(block.id, block.id)
+        miss
+          block-map.set(block.id, next-block-id)
+
+          save next-block-id, add(next-block-id, 1)
+
+      case not(is-entry)
+        walk block.parameters
+          take block-param
+
+          value-map.set(block-param.value-id, next-value-id)
+
+          save next-value-id, add(next-value-id, 1)
+
+        walk block.instructions
+          take instruction
+
+          case is-minimum(instruction.result, 0)
+            value-map.set(instruction.result, next-value-id)
+
+            save next-value-id, add(next-value-id, 1)
+
+      save block-index, add(block-index, 1)
+
+    member-block-maps.set(member-function.name, block-map)
+    member-value-maps.set(member-function.name, value-map)
+
+  # Step 2: emit the entry trampoline block followed by all
+  # contified member blocks with intra-SCC tail calls lowered to
+  # direct `jump` terminators.
+  flex merged-blocks, like list, like tir-block
+    make list
+
+  flex trampoline-arguments, like list, like number
+    make list
+
+  walk entry-function.parameters
+    take parameter
+
+    trampoline-arguments.push(parameter.value-id)
+
+  flex empty-params, like list, like tir-block-param
+    make list
+
+  flex empty-instructions, like list, like tir-instruction
+    make list
+
+  merged-blocks.push
+    make tir-block
+      bind id, trampoline-block-id
+      bind label, 'contify-entry'
+      bind parameters, empty-params
+      bind instructions, empty-instructions
+      bind terminator
+        make tir-terminator.jump
+          bind target, member-entry-block.get-or(entry-name, 0)
+          bind arguments, trampoline-arguments
+
+  flex eliminated-calls, 0
+
+  walk ordered-members
+    take member-function
+
+    firm value-map, member-value-maps.get(member-function.name)
+    firm block-map, member-block-maps.get(member-function.name)
+    firm header-params, member-header-params.get(member-function.name)
+
+    firm needs-preheader
+      member-needs-preheader.get-or(member-function.name, false)
+
+    case needs-preheader
+      flex preheader-instructions, like list, like tir-instruction
+        make list
+
+      flex preheader-arguments, like list, like number
+        make list
+
+      firm body-entry-id, member-function.blocks.get(0).id
+
+      merged-blocks.push
+        make tir-block
+          bind id, member-entry-block.get-or(member-function.name, 0)
+          bind label, '{member-function.name}.contify-header'
+          bind parameters, header-params
+          bind instructions, preheader-instructions
+          bind terminator
+            make tir-terminator.jump
+              bind target, block-map.get-or(body-entry-id, body-entry-id)
+              bind arguments, preheader-arguments
+
+    firm member-block-count, member-function.blocks.length
+    flex block-index, 0
+
+    walk case, is-below(block-index, member-block-count)
+      firm block, member-function.blocks.get(block-index)
+      firm target-block-id, block-map.get-or(block.id, block.id)
+
+      flex block-params, like list, like tir-block-param
+        make list
+
+      fork
+        case
+          and
+            is-equal(block-index, 0)
+            not(needs-preheader)
+
+          save block-params, header-params
+        miss
+          walk block.parameters
+            take block-param
+
+            block-params.push
+              make tir-block-param
+                bind value-id
+                  value-map.get-or(block-param.value-id, block-param.value-id)
+                bind param-type, block-param.param-type
+                bind name, block-param.name
+
+      flex is-intra-scc-tail, false
+      flex tail-target-callee, ''
+
+      sift tail-call-callee-of-block(block, member-function.return-type)
+        case some
+          take value, name callee-name
+
+          case member-set.has(callee-name)
+            save is-intra-scc-tail, true
+            save tail-target-callee, callee-name
+
+        case none
+          save is-intra-scc-tail, false
+
+      fork
+        case is-intra-scc-tail
+          flex kept-instructions, like list, like tir-instruction
+            make list
+
+          firm keep-limit, subtract(block.instructions.length, 1)
+          flex instruction-index, 0
+
+          walk case, is-below(instruction-index, keep-limit)
+            firm instruction, block.instructions.get(instruction-index)
+
+            kept-instructions.push(remap-instruction-full(instruction, value-map))
+
+            save instruction-index, add(instruction-index, 1)
+
+          flex jump-arguments, like list, like number
+            make list
+
+          walk tail-call-arguments-of-block(block)
+            take argument-id
+
+            jump-arguments.push(value-map.get-or(argument-id, argument-id))
+
+          save eliminated-calls, add(eliminated-calls, 1)
+
+          merged-blocks.push
+            make tir-block
+              bind id, target-block-id
+              bind label, '{member-function.name}.{block.label}'
+              bind parameters, block-params
+              bind instructions, kept-instructions
+              bind terminator
+                make tir-terminator.jump
+                  bind target, member-entry-block.get-or(tail-target-callee, 0)
+                  bind arguments, jump-arguments
+        miss
+          flex remapped-instructions, like list, like tir-instruction
+            make list
+
+          walk block.instructions
+            take instruction
+
+            remapped-instructions.push
+              remap-instruction-full(instruction, value-map)
+
+          firm remapped-terminator
+            remap-terminator-with-blocks
+              bind terminator, block.terminator
+              bind value-map, value-map
+              bind block-map, block-map
+
+          merged-blocks.push
+            make tir-block
+              bind id, target-block-id
+              bind label, '{member-function.name}.{block.label}'
+              bind parameters, block-params
+              bind instructions, remapped-instructions
+              bind terminator, remapped-terminator
+
+      save block-index, add(block-index, 1)
+
+  flex merged-alloc-zero, true
+
+  walk ordered-members
+    take member-function
+
+    case not(member-function.alloc-zero)
+      save merged-alloc-zero, false
+
+  flex cleared-proof-facts, like list, like tir-proof-fact
+    make list
+
+  firm provisional-entry
+    make tir-function
+      bind name, entry-function.name
+      bind parameters, entry-function.parameters
+      bind return-type, entry-function.return-type
+      bind blocks, merged-blocks
+      bind next-value-id, next-value-id
+      bind alloc-zero, merged-alloc-zero
+      bind leaf, entry-function.leaf
+      bind calling-convention, entry-function.calling-convention
+      bind proof-facts, cleared-proof-facts
+      bind is-exported, entry-function.is-exported
+
+  firm updated-leaf, not(tir-function-has-call(provisional-entry))
+
+  firm final-entry
+    make tir-function
+      bind name, provisional-entry.name
+      bind parameters, provisional-entry.parameters
+      bind return-type, provisional-entry.return-type
+      bind blocks, provisional-entry.blocks
+      bind next-value-id, provisional-entry.next-value-id
+      bind alloc-zero, provisional-entry.alloc-zero
+      bind leaf, updated-leaf
+      bind calling-convention, provisional-entry.calling-convention
+      bind proof-facts, provisional-entry.proof-facts
+      bind is-exported, provisional-entry.is-exported
+
+  back
+    make scc-merge-outcome
+      bind merged-entry, final-entry
+      bind eliminated-calls, eliminated-calls
+
+# ---- Public contification pass entry points ----
+
+# Discover all mutual tail-recursion SCCs in `module` and
+# contify every eligible SCC into its entry function as internal
+# basic blocks.
+task contify-tir-sccs, mark roam
+  take module, like tir-module
+  like contify-result
+
+  firm components, find-call-graph-sccs(module)
+
+  flex function-by-name
+    like hash
+      like text
+      like tir-function
+    make hash
+
+  walk module.functions
+    take item
+
+    function-by-name.set(item.name, item)
+
+  flex mutual-sccs-found, 0
+  flex sccs-contified, 0
+  flex functions-merged, 0
+  flex tail-calls-eliminated, 0
+
+  flex replaced-entries
+    like hash
+      like text
+      like tir-function
+    make hash
+
+  flex removed-helpers
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk components
+    take component
+
+    case component.is-mutual
+      save mutual-sccs-found, add(mutual-sccs-found, 1)
+
+      firm check
+        check-scc-eligibility
+          bind module, module
+          bind component, component
+          bind function-by-name, function-by-name
+
+      case check.eligible
+        firm outcome
+          merge-eligible-scc
+            bind entry-name, check.entry-name
+            bind component, component
+            bind function-by-name, function-by-name
+
+        replaced-entries.set(check.entry-name, outcome.merged-entry)
+
+        save sccs-contified, add(sccs-contified, 1)
+
+        save tail-calls-eliminated
+          add(tail-calls-eliminated, outcome.eliminated-calls)
+
+        walk component.members
+          take member-name
+
+          case is-unequal(member-name, check.entry-name)
+            removed-helpers.set(member-name, true)
+
+            save functions-merged, add(functions-merged, 1)
+
+  flex next-functions, like list, like tir-function
+    make list
+
+  walk module.functions
+    take item
+
+    case removed-helpers.has(item.name)
+      turn next
+
+    fork
+      case replaced-entries.has(item.name)
+        next-functions.push(replaced-entries.get(item.name))
+      miss
+        next-functions.push(item)
+
+  firm next-module
+    make tir-module
+      bind name, module.name
+      bind rodata, module.rodata
+      bind globals, module.globals
+      bind records, module.records
+      bind functions, next-functions
+      bind fragment-gaps, module.fragment-gaps
+      bind elided-checks, module.elided-checks
+
+  back
+    make contify-result
+      bind module, next-module
+      bind sccs-found, mutual-sccs-found
+      bind sccs-contified, sccs-contified
+      bind functions-merged, functions-merged
+      bind tail-calls-eliminated, tail-calls-eliminated
+
+# Contify eligible mutual tail-recursion SCCs, returning only
+# the transformed `tir-module`.
+task contify-tir-module, mark roam
+  take module, like tir-module
+  like tir-module
+
+  firm result, contify-tir-sccs(module)
+  back result.module

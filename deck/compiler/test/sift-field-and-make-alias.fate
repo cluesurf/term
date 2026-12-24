@@ -1,0 +1,301 @@
+# End-to-end Rust codegen and runtime regression tests for:
+#
+# 1. `sift <obj>.<field>` narrowing on `like unknown` fields (both
+#    primitive `number` and non-Copy `text` arms, repeated reads, and
+#    nested `outer.inner.code` paths) compiles cleanly via `--emit rust`
+#    and `rustc` and produces the exact runtime results.
+# 2. `make some, <aliased-fn>(x)` with `load ... / find ..., name <alias>`
+#    passes type-checking and alias rewriting, compiles cleanly via
+#    `--emit rust` and `rustc`, and produces the exact runtime result.
+
+load @fate/compiler/compile/memory-sources
+  find memory-source
+
+load @fate/compiler/compile/program/entry
+  find compile-result
+  find text-request
+  find compile-text
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/base/bytes
+  find to-text
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/file/blocking
+  find write-path
+
+load @fate/base/list
+  find list
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains
+
+task fail-emit, mark private
+  take reason, like text
+  like boolean
+
+  halt failure
+    bind thing, reason
+
+task compile-to-rust, mark private
+  take file-name, like text
+  take source, like text
+  take extra-sources, like list, like memory-source
+  like text
+
+  flex request, text-request(file-name, source)
+
+  case is-above(extra-sources.length, 0)
+    save request.sources, extra-sources
+
+  firm compiled, compile-text(request)
+
+  case not(compiled.ok)
+    flex summary, 'compile failed'
+
+    case is-above(compiled.diagnostics.length, 0)
+      save summary, compiled.diagnostics.get(0).message
+
+    back 'COMPILE_ERROR:{summary}'
+
+  back
+    emit-rust
+      bind handed, compiled.program
+      bind wake, make list
+      bind units, false
+      bind fail, fail-emit
+      bind format-output, false
+
+task compile-and-run-rust, mark private
+  take label, like text
+  take rust-source, like text
+  take driver-tail, like text
+  like text
+
+  firm scratch, temp-folder('sift-alias-{label}-')
+  firm source-path, '{scratch}/probe.rs'
+  firm binary-path, '{scratch}/probe-bin'
+  firm full-source, '{rust-source}\n{driver-tail}\n'
+
+  case not(write-path(source-path, full-source))
+    back 'WRITE_ERROR:{label}'
+
+  flex rustc-arguments, like list, like text
+    make list
+
+  rustc-arguments.push('--edition')
+  rustc-arguments.push('2021')
+  rustc-arguments.push('-A')
+  rustc-arguments.push('warnings')
+  rustc-arguments.push(source-path)
+  rustc-arguments.push('-o')
+  rustc-arguments.push(binary-path)
+
+  firm rustc-outcome, run-wait('rustc', rustc-arguments)
+
+  case is-different(rustc-outcome.code, 0)
+    back 'RUSTC_ERROR:{to-text(rustc-outcome.error)}'
+
+  flex run-arguments, like list, like text
+    make list
+
+  firm run-outcome
+    run-wait
+      bind command, './probe-bin'
+      bind argument-list, run-arguments
+      bind input, ''
+      bind directory, scratch
+
+  case is-different(run-outcome.code, 0)
+    back 'RUN_ERROR:{to-text(run-outcome.error)}'
+
+  back to-text(run-outcome.output).trim()
+
+firm probe-rust-driver
+  text
+    fn main() \{
+      println!("\{\}", probe());
+    \}
+
+test 'sift obj.field narrows unknown member paths for number, text, and nested paths'
+  firm sift-word, 'sift'
+  firm source
+    role fate
+      form payload
+        link code, like unknown
+
+      form envelope
+        link inner, like payload
+
+      task describe-code
+        take item, like payload
+        like text
+
+        {sift-word} item.code
+          case number
+            firm doubled, add(item.code, item.code)
+            back 'num:\{doubled\}'
+          case text
+            firm first, item.code
+            firm second, item.code
+            back 'txt:\{first\}:\{second\}'
+          miss
+            back 'other'
+
+      task describe-nested
+        take wrapper, like envelope
+        like number
+
+        {sift-word} wrapper.inner.code
+          case number
+            back add(wrapper.inner.code, 10)
+          miss
+            back -1
+
+      task probe
+        like text
+
+        firm num-item, make payload, bind code, 21
+        firm txt-item, make payload, bind code, 'ok'
+        firm bool-item, make payload, bind code, true
+        firm nested, make envelope, bind inner, num-item
+        firm a, describe-code(num-item)
+        firm b, describe-code(txt-item)
+        firm c, describe-code(bool-item)
+        firm d, describe-nested(nested)
+        back '\{a\}|\{b\}|\{c\}|\{d\}'
+
+  flex no-sources, like list, like memory-source
+    make list
+
+  firm rust-source
+    compile-to-rust
+      bind file-name, 'sift-field-probe.term'
+      bind source
+      bind extra-sources, no-sources
+
+  want not(contains(rust-source, 'COMPILE_ERROR:'))
+  want contains(rust-source, 'let __narrow')
+
+  firm output
+    compile-and-run-rust
+      bind label, 'sift-field'
+      bind rust-source, rust-source
+      bind driver-tail, probe-rust-driver
+
+  want is-same(output, 'num:42|txt:ok:ok|other|31')
+
+test 'make some with aliased imported call compiles via rustc and runs'
+  firm helper-source
+    role fate
+      task compute-answer
+        take value, like number
+        like number
+
+        back add(value, 5)
+
+  firm main-source
+    role fate
+      load ./helper
+        find compute-answer, name aliased-fn
+
+      form box-maybe
+        case some
+          link value, like number
+        case none
+
+      task wrap-value
+        take seed, like number
+        like box-maybe
+
+        back make some, aliased-fn(seed)
+
+      task probe
+        like number
+
+        firm wrapped, wrap-value(37)
+
+        sift wrapped
+          case some
+            take value
+            back value
+          case none
+            back 0
+
+  flex sources, like list, like memory-source
+    make list
+
+  sources.push
+    make memory-source
+      bind file, './helper'
+      bind text, helper-source
+      bind answer, '/virtual/helper.term'
+
+  firm rust-source
+    compile-to-rust
+      bind file-name, '/virtual/main.term'
+      bind source, main-source
+      bind extra-sources, sources
+
+  want not(contains(rust-source, 'COMPILE_ERROR:'))
+
+  firm output
+    compile-and-run-rust
+      bind label, 'make-alias'
+      bind rust-source
+      bind driver-tail, probe-rust-driver
+
+  want is-same(output, '42')
+
+test 'make with parenthesized named-field shorthand binds fields alongside aliases'
+  firm source
+    role fate
+      form line-start
+        link done, like boolean
+        link exit, like number
+        link words, like list, like text
+
+      task finish-start
+        take exit, like number
+        like line-start
+
+        back make line-start, done(true), exit(exit), words(make list)
+
+      task probe
+        like number
+
+        firm result, finish-start(7)
+
+        case result.done
+          back add(result.exit, result.words.length)
+
+        back 0
+
+  flex no-sources, like list, like memory-source
+    make list
+
+  firm rust-source
+    compile-to-rust
+      bind file-name, '/virtual/record-shorthand.term'
+      bind source
+      bind extra-sources, no-sources
+
+  want not(contains(rust-source, 'COMPILE_ERROR:'))
+
+  firm output
+    compile-and-run-rust
+      bind label, 'make-field-shorthand'
+      bind rust-source
+      bind driver-tail, probe-rust-driver
+
+  want is-same(output, '7')

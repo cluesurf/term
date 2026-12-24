@@ -1,4 +1,4 @@
-// Whether another process is there (@term/base process/probe, item 1780): kill(2) with signal 0 through extern "C", as
+// Whether another process is there (@fate/base process/probe, item 1780): kill(2) with signal 0 through extern "C", as
 // signal-sender.rs declares it, so it builds with a bare rustc and no crate. A refusal with EPERM (1 on macOS and Linux)
 // is a process this one may not signal, which is there. Reached only through the public process/probe API, which hands
 // only an id from 1 to the i32 range.

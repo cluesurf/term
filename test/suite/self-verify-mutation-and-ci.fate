@@ -1,0 +1,571 @@
+# End-to-end verification suite for proof mutation testing,
+# specification coverage and TCB visibility reporting, linear
+# complexity scaling gates, and the unified 7-gate zero-trust CI
+# orchestrator.
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/base/text/unicode
+  find from-runes
+
+load @fate/compiler/check/cert-tcb
+  find verification-verdict
+
+load @fate/compiler/check/prove/coverage
+  find build-spec-coverage-report
+  find build-tcb-visibility-report
+  find format-spec-coverage-json
+  find format-spec-coverage-text
+  find format-tcb-visibility-json
+  find format-tcb-visibility-text
+  find module-source-input
+  find obligation-record
+  find obligation-status
+  find scan-module-specification-coverage
+  find status-from-verdict
+  find tcb-component-entry
+
+load @fate/test/proof-mutation
+  find all-proof-mutation-operators
+  find compute-kill-rate-percent
+  find format-proof-mutation-report
+  find generate-proof-mutants
+  find mutant-evaluation
+  find mutant-verdict
+  find proof-mutant
+  find proof-mutation-operator
+  find run-proof-mutation-suite
+  find summarize-proof-mutations
+
+load ../../task/check/complexity-gates
+  find format-complexity-suite-report
+  find measure-step-kernel
+  find run-default-complexity-gates
+
+load ../../task/check/zero-trust-ci
+  find build-zero-trust-ci-plan
+  find ci-gate-definition
+  find ci-gate-result
+  find ci-gate-status
+  find format-zero-trust-ci-report
+  find run-zero-trust-ci-with-executor
+
+# ---- Shared fixtures ----
+
+task newline-text
+  mark private
+  like text
+
+  back from-runes(make list, 10)
+
+task sample-verified-module
+  mark private
+  like text
+
+  back
+    role fate
+      # Bounds-checked step clamp
+      task bounded-step
+        take value, like number
+        take limit, like number
+        like number
+
+        lead is-minimum(limit, 1)
+        land is-minimum(result, 0)
+        land is-maximum(result, limit)
+
+        case is-below(value, 0)
+          back 0
+
+        firm next, add(value, 1)
+
+        fork
+          case is-equal(next, limit)
+            back limit
+          miss
+            back next
+
+task strong-spec-oracle
+  mark private
+  take mutant, like proof-mutant
+  like mutant-evaluation
+
+  firm catches-mutant
+    or
+      is-equal(mutant.operator-name, 'flip-strict-bound')
+      is-equal(mutant.operator-name, 'off-by-one')
+      is-equal(mutant.operator-name, 'drop-guard')
+      is-equal(mutant.operator-name, 'swap-branch')
+      is-equal(mutant.operator-name, 'weaken-equality')
+
+  fork
+    case catches-mutant
+      back
+        make mutant-evaluation
+          bind mutant, mutant
+          bind verdict, make mutant-verdict.killed
+          bind reason, 'counterexample violates tight postcondition contract'
+    miss
+      back
+        make mutant-evaluation
+          bind mutant, mutant
+          bind verdict, make mutant-verdict.survived
+          bind reason, 'mutant escaped contract'
+
+task weak-vacuous-spec-oracle
+  mark private
+  take mutant, like proof-mutant
+  like mutant-evaluation
+
+  back
+    make mutant-evaluation
+      bind mutant, mutant
+      bind verdict, make mutant-verdict.survived
+      bind reason, 'vacuous land true postcondition accepted mutated behavior'
+
+task quadratic-synthetic-kernel
+  mark private
+  take input-size, like number
+  like number
+
+  back multiply(input-size, input-size)
+
+task linear-synthetic-kernel
+  mark private
+  take input-size, like number
+  like number
+
+  back add(multiply(input-size, 4), 8)
+
+# ---- 1. Proof mutation testing engine ----
+
+test 'proof-mutation generates all 5 operators while preserving contracts and comments'
+  firm source, sample-verified-module()
+  firm operators, all-proof-mutation-operators()
+  firm mutants, generate-proof-mutants(source, operators)
+
+  flex saw-flip, false
+  flex saw-off-by-one, false
+  flex saw-drop-guard, false
+  flex saw-swap-branch, false
+  flex saw-weaken-equality, false
+  flex mutated-contract-line, false
+
+  walk mutants
+    take mutant
+
+    sift mutant.operator
+      case flip-strict-bound
+        save saw-flip, true
+      case off-by-one
+        save saw-off-by-one, true
+      case drop-guard
+        save saw-drop-guard, true
+      case swap-branch
+        save saw-swap-branch, true
+      case weaken-equality
+        save saw-weaken-equality, true
+
+    fork test, or(mutant.original-line.contains('lead '), mutant.original-line.contains('land '))
+      hold
+        save mutated-contract-line, true
+
+  want
+    and
+      is-above(mutants.length, 4)
+      saw-flip
+      saw-off-by-one
+      saw-drop-guard
+      saw-swap-branch
+      saw-weaken-equality
+      not(mutated-contract-line)
+
+test 'proof-mutation passes strong specifications at >= 95% kill rate and fails weak specs'
+  firm source, sample-verified-module()
+  firm operators, all-proof-mutation-operators()
+  firm strong-report
+    run-proof-mutation-suite
+      bind module-name, 'bounded-step'
+      bind source, source
+      bind operators, operators
+      bind threshold-percent, 95
+      bind evaluate-mutant, strong-spec-oracle
+
+  firm weak-report
+    run-proof-mutation-suite
+      bind module-name, 'bounded-step-vacuous'
+      bind source, source
+      bind operators, operators
+      bind threshold-percent, 95
+      bind evaluate-mutant, weak-vacuous-spec-oracle
+
+  firm rendered-weak, format-proof-mutation-report(weak-report)
+
+  want
+    and
+      strong-report.passed
+      is-equal(strong-report.kill-rate-percent, 100)
+      is-equal(strong-report.survived-count, 0)
+      not(weak-report.passed)
+      is-equal(weak-report.kill-rate-percent, 0)
+      is-above(weak-report.survived-count, 0)
+      rendered-weak.contains('FAIL')
+      rendered-weak.contains('Survivors')
+
+test 'proof-mutation enforces exact 95% threshold and fails closed on zero mutants'
+  firm ninety-five, compute-kill-rate-percent(19, 20)
+  firm ninety, compute-kill-rate-percent(18, 20)
+  firm zero-effective, compute-kill-rate-percent(0, 0)
+  flex empty-evaluations, like list, like mutant-evaluation
+    make list
+
+  firm empty-report
+    summarize-proof-mutations
+      bind module-name, 'empty-module'
+      bind evaluations, empty-evaluations
+      bind threshold-percent, 95
+
+  want
+    and
+      is-equal(ninety-five, 95)
+      is-equal(ninety, 90)
+      is-equal(zero-effective, 0)
+      not(empty-report.passed)
+
+# ---- 2. Specification coverage & TCB visibility reporter ----
+
+test 'coverage reporter accurately counts public contracted tasks, obligations, and JSON output'
+  firm module-a-source
+    role fate
+      task helper-internal, mark private
+        like number
+        back 1
+
+      task checked-add
+        take left, like number
+        take right, like number
+        like number
+        lead is-minimum(left, 0)
+        land is-minimum(result, left)
+        back add(left, right)
+
+      task uncontracted-read
+        like number
+        back 42
+
+      # justification: IEEE-754 finite boundary axiom
+      rule finite-bridge
+        mark base
+  firm scanned, scan-module-specification-coverage('deck/base/code/math.term', module-a-source)
+
+  flex sources, like list, like module-source-input
+    make list
+
+  sources.push
+    make module-source-input
+      bind module-path, 'deck/base/code/math.term'
+      bind source-text, module-a-source
+
+  flex clean-obligations, like list, like obligation-record
+    make list
+
+  firm verified-status
+    status-from-verdict
+      bind verdict, make verification-verdict.verified
+      bind is-bounded, false
+      bind is-trusted, false
+
+  firm bounded-status
+    status-from-verdict
+      bind verdict, make verification-verdict.verified
+      bind is-bounded, true
+      bind is-trusted, false
+
+  firm vacuous-status
+    status-from-verdict
+      bind verdict, make verification-verdict.inconsistent-premises
+      bind is-bounded, false
+      bind is-trusted, false
+
+  clean-obligations.push
+    make obligation-record
+      bind module-path, 'deck/base/code/math.term'
+      bind name, 'checked-add-postcondition'
+      bind status, verified-status
+      bind solver-engine, 'kernel'
+
+  clean-obligations.push
+    make obligation-record
+      bind module-path, 'deck/base/code/math.term'
+      bind name, 'bounded-loop-step'
+      bind status, bounded-status
+      bind solver-engine, 'bmc'
+
+  firm clean-report, build-spec-coverage-report(sources, clean-obligations)
+
+  flex dirty-obligations, like list, like obligation-record
+    make list
+
+  dirty-obligations.push
+    make obligation-record
+      bind module-path, 'deck/base/code/math.term'
+      bind name, 'vacuous-check'
+      bind status, vacuous-status
+      bind solver-engine, 'spec-quality'
+
+  firm dirty-report, build-spec-coverage-report(sources, dirty-obligations)
+  firm text-report, format-spec-coverage-text(clean-report)
+  firm json-report, format-spec-coverage-json(clean-report)
+
+  want
+    and
+      is-equal(scanned.public-task-count, 2)
+      is-equal(scanned.contracted-task-count, 1)
+      is-equal(scanned.coverage-percent, 50)
+      is-equal(scanned.lead-count, 1)
+      is-equal(scanned.land-count, 1)
+      is-equal(scanned.rule-count, 1)
+      is-equal(scanned.axiom-count, 1)
+      clean-report.strict-clean
+      is-equal(clean-report.proved-count, 1)
+      is-equal(clean-report.bounded-count, 1)
+      not(dirty-report.strict-clean)
+      is-equal(dirty-report.vacuous-count, 1)
+      text-report.contains('Specification Coverage Report (PASS)')
+      json-report.contains('"task_coverage_percent":50')
+      json-report.contains('"strict_clean":true')
+
+test 'TCB visibility reporter inventories kernel LOC, solver adapters, and axiom justification tags'
+  flex components, like list, like tcb-component-entry
+    make list
+
+  components.push
+    make tcb-component-entry
+      bind name, 'constructive-kernel'
+      bind category, 'kernel'
+      bind module-path, 'deck/compiler/code/check/kernel/checker.term'
+      bind line-count, 620
+      bind trusted-boundary-note, 'type checker and universe constraints'
+
+  components.push
+    make tcb-component-entry
+      bind name, 'smt-alethe-adapter'
+      bind category, 'solver-adapter'
+      bind module-path, 'deck/compiler/code/check/prove/solver-matrix.term'
+      bind line-count, 210
+      bind trusted-boundary-note, 'proof-producing SMT replay boundary'
+
+  flex clean-axiom-lines, like list, like text
+    make list
+
+  clean-axiom-lines.push('# justification: hardware atomic read memory model')
+  clean-axiom-lines.push('rule atomic-read-total')
+  clean-axiom-lines.push('  mark base')
+
+  flex dirty-axiom-lines, like list, like text
+    make list
+
+  dirty-axiom-lines.push('rule sneaky-unjustified-axiom')
+  dirty-axiom-lines.push('  mark base')
+
+  flex clean-sources, like list, like module-source-input
+    make list
+
+  clean-sources.push
+    make module-source-input
+      bind module-path, 'deck/proof/code/hardware.term'
+      bind source-text, join(clean-axiom-lines, newline-text())
+
+  flex dirty-sources, like list, like module-source-input
+    make list
+
+  dirty-sources.push
+    make module-source-input
+      bind module-path, 'deck/proof/code/unjustified.term'
+      bind source-text, join(dirty-axiom-lines, newline-text())
+
+  firm clean-tcb, build-tcb-visibility-report(components, clean-sources)
+  firm dirty-tcb, build-tcb-visibility-report(components, dirty-sources)
+  firm tcb-text, format-tcb-visibility-text(clean-tcb)
+  firm tcb-json, format-tcb-visibility-json(clean-tcb)
+
+  want
+    and
+      is-equal(clean-tcb.total-kernel-lines, 620)
+      is-equal(clean-tcb.total-adapter-lines, 210)
+      is-equal(clean-tcb.total-tcb-lines, 830)
+      is-equal(clean-tcb.axiom-count, 1)
+      is-equal(clean-tcb.unjustified-axiom-count, 0)
+      clean-tcb.tcb-minimal
+      not(dirty-tcb.tcb-minimal)
+      is-equal(dirty-tcb.unjustified-axiom-count, 1)
+      tcb-text.contains('TCB Visibility Report (CLEAN)')
+      tcb-text.contains('hardware atomic read memory model')
+      tcb-json.contains('"total_kernel_lines":620')
+      tcb-json.contains('"tcb_minimal":true')
+
+# ---- 3. Algorithmic complexity & linear-scaling gates ----
+
+test 'complexity gates pass linear kernels and reject synthetic O(N^2) regression'
+  firm linear-report
+    measure-step-kernel
+      bind kernel-name, 'synthetic-linear'
+      bind baseline-size, 16
+      bind run-kernel, linear-synthetic-kernel
+
+  firm quadratic-report
+    measure-step-kernel
+      bind kernel-name, 'synthetic-quadratic'
+      bind baseline-size, 16
+      bind run-kernel, quadratic-synthetic-kernel
+
+  want
+    and
+      linear-report.passed
+      is-maximum(linear-report.growth-four-times, 4.5)
+      is-maximum(linear-report.per-item-ratio-four-times, 1.2)
+      not(quadratic-report.passed)
+      is-minimum(quadratic-report.growth-four-times, 15.9)
+      is-minimum(quadratic-report.growth-eight-times, 63.9)
+      is-minimum(quadratic-report.per-item-ratio-four-times, 3.9)
+
+test 'complexity gates pass all 4 real compiler and parser kernels across N, 2N, 4N, 8N'
+  firm suite, run-default-complexity-gates(8)
+  firm rendered, format-complexity-suite-report(suite)
+
+  want
+    and
+      suite.passed
+      is-equal(suite.total-kernels, 4)
+      is-equal(suite.passed-kernels, 4)
+      is-equal(suite.failed-kernels, 0)
+      rendered.contains('lexer-scan')
+      rendered.contains('term-cursor-slice')
+      rendered.contains('mask-strings-and-comments')
+      rendered.contains('streaming-chunk-feed')
+
+# ---- 4. Unified 7-gate zero-trust CI orchestrator ----
+
+task pass-all-executor
+  mark private
+  take gate, like ci-gate-definition
+  like ci-gate-result
+
+  back
+    make ci-gate-result
+      bind gate-number, gate.gate-number
+      bind identifier, gate.identifier
+      bind title, gate.title
+      bind status, make ci-gate-status.passed
+      bind exit-code, 0
+      bind elapsed-milliseconds, 5
+      bind summary, 'PASS'
+
+task fail-gate-three-executor
+  mark private
+  take gate, like ci-gate-definition
+  like ci-gate-result
+
+  fork
+    case is-equal(gate.gate-number, 3)
+      back
+        make ci-gate-result
+          bind gate-number, gate.gate-number
+          bind identifier, gate.identifier
+          bind title, gate.title
+          bind status, make ci-gate-status.failed
+          bind exit-code, 1
+          bind elapsed-milliseconds, 7
+          bind summary, 'FAIL: certificate tamper detected'
+    miss
+      back
+        make ci-gate-result
+          bind gate-number, gate.gate-number
+          bind identifier, gate.identifier
+          bind title, gate.title
+          bind status, make ci-gate-status.passed
+          bind exit-code, 0
+          bind elapsed-milliseconds, 4
+          bind summary, 'PASS'
+
+test 'zero-trust CI builds all 7 gates and supports dry-run plan inspection'
+  firm gates, build-zero-trust-ci-plan('term')
+  firm plan-report
+    run-zero-trust-ci-with-executor
+      bind gates, gates
+      bind dry-run, true
+      bind fail-fast, false
+      bind execute-gate, pass-all-executor
+
+  firm pass-report
+    run-zero-trust-ci-with-executor
+      bind gates, gates
+      bind dry-run, false
+      bind fail-fast, false
+      bind execute-gate, pass-all-executor
+
+  firm plan-text, format-zero-trust-ci-report(plan-report)
+
+  want
+    and
+      is-equal(gates.length, 7)
+      is-equal(gates.get(0).identifier, 'prove-strict')
+      is-equal(gates.get(6).identifier, 'fixpoint-mutation-and-complexity')
+      plan-report.ok
+      plan-report.dry-run
+      is-equal(plan-report.planned-count, 7)
+      is-equal(plan-report.exit-code, 0)
+      pass-report.ok
+      is-equal(pass-report.passed-count, 7)
+      is-equal(pass-report.failed-count, 0)
+      is-equal(pass-report.exit-code, 0)
+      plan-text.contains('zero-trust-ci: PLAN (7/7 gates ready)')
+
+test 'zero-trust CI fails closed with nonzero exit on any single failing gate'
+  firm gates, build-zero-trust-ci-plan('term')
+  firm fail-fast-report
+    run-zero-trust-ci-with-executor
+      bind gates, gates
+      bind dry-run, false
+      bind fail-fast, true
+      bind execute-gate, fail-gate-three-executor
+
+  firm collect-all-report
+    run-zero-trust-ci-with-executor
+      bind gates, gates
+      bind dry-run, false
+      bind fail-fast, false
+      bind execute-gate, fail-gate-three-executor
+
+  flex first-failed-name, ''
+
+  sift fail-fast-report.first-failed-gate
+    case some
+      save first-failed-name, value
+    case none
+      void
+
+  firm fail-text, format-zero-trust-ci-report(fail-fast-report)
+
+  want
+    and
+      not(fail-fast-report.ok)
+      is-equal(fail-fast-report.exit-code, 1)
+      is-equal(fail-fast-report.results.length, 3)
+      is-equal(fail-fast-report.failed-count, 1)
+      is-equal(first-failed-name, 'dual-kernel-replay')
+      not(collect-all-report.ok)
+      is-equal(collect-all-report.exit-code, 1)
+      is-equal(collect-all-report.results.length, 7)
+      is-equal(collect-all-report.passed-count, 6)
+      is-equal(collect-all-report.failed-count, 1)
+      fail-text.contains('zero-trust-ci: FAIL')
+      fail-text.contains('dual-kernel-replay')

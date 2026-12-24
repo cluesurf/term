@@ -1,0 +1,637 @@
+# Rust P0 Soundness and Performance Verification Suite
+#
+# Covers:
+# - Track N1: zero-clone bytes borrowing and <50 ms 500 KB rustc scan
+# - M-03: sift/match arm bindings using vname (`self` -> `slf`)
+# - M-05: lexically scoped mutated-captures + shadowing closure own-names
+# - M-07: non-finite float literals (`f64::INFINITY`, `f64::NEG_INFINITY`, `f64::NAN`)
+# - M-09: bare() skips quoted strings and Rust char literals without breaking lifetimes
+# - M-11: mark shared and generic mold lazy bind pins
+# - M-12: nested guard blocks preserving outer caught-names
+# - M-13: pascal(`Self`, `foo-Bar`, `data-entry`, runtime names) and loop-name(`_`)
+# - C-01: O(1) cursor-cached term_str_* (<10 ms on 100 KB ASCII and UTF-8 in live rustc)
+# - T-01: zero-allocation list.set (no .splice / vec![] in emitted Rust)
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find emit-text
+
+load ../support/running
+  find run-text
+
+load @fate/base/environment
+  find directory
+
+load @fate/base/maybe
+  find some
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+  find index-of
+  find substring
+  find rune-code-at
+  find rune-count
+  find split
+
+load @fate/base/text/util
+  find join, name text-join
+
+load @fate/base/float-deterministic
+  find positive-infinity
+  find negative-infinity
+  find canonical-nan
+
+load @fate/compiler/compile/rust/names
+  find bare
+  find pascal
+  find loop-name
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/compiler/compile/node/base
+  find statement
+  find expression
+  find type
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+
+task rust-choice, mark private
+  like compile-choice
+
+  back
+    make compile-choice
+      bind env, 'rust'
+      bind project, directory()
+      bind project-env, 'rust'
+
+task parse-whole, mark private
+  take source, like text
+  like number
+
+  firm total, rune-count(source)
+  flex result, 0
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      firm code, rune-code-at(source, index)
+
+      case and(is-minimum(code, 48), is-maximum(code, 57))
+        save result, add(multiply(result, 10), subtract(code, 48))
+
+      save index, add(index, 1)
+
+  back result
+
+# ---- M-03: sift binding `self` ----
+firm m03-sift-self-program
+  role fate
+    form box-item
+      case hold-self
+        link self, like number
+      case hold-value
+        link value, like number
+
+    task read-box
+      take item, like box-item
+      like number
+
+      sift item
+        case hold-self
+          take self
+          back add(self, 10)
+        case hold-value
+          take value, name self
+          back add(self, 20)
+
+    task read-box-twice
+      take item, like box-item
+      like number
+
+      firm first, read-box(item)
+      firm second, read-box(item)
+
+      back add(first, second)
+
+    task run
+      like text
+
+      firm a, make hold-self, bind self, 3
+      firm b, make hold-value, bind value, 4
+      firm r1, read-box(a)
+      firm r2, read-box(b)
+      firm r3, read-box-twice(a)
+      firm r4, read-box-twice(b)
+
+      back '\{r1\}|\{r2\}|\{r3\}|\{r4\}'
+
+# ---- M-05: mutated-captures with later walk/sift/guard + closure own-names ----
+firm m05-captures-program
+  role fate
+    load @fate/base/list
+      find list
+
+    load @fate/base/maybe
+      find maybe
+      find some
+      find none
+
+    task run
+      like text
+
+      flex item, 0
+
+      firm bump
+        task
+          save item, add(item, 1)
+
+      firm shadow
+        task
+          like number
+
+          flex item, 100
+          save item, add(item, 5)
+          back item
+
+      bump()
+      bump()
+      bump()
+
+      flex walk-sum, 0
+      firm values, make list, 10, 20, 30
+
+      walk values
+        take item
+        save walk-sum, add(walk-sum, item)
+
+      firm wrapped, make some, bind value, 42
+      flex arm-val, 0
+
+      sift wrapped
+        case some
+          take value, name item
+          save arm-val, item
+        case none
+          save arm-val, -1
+
+      firm shadowed-result, shadow()
+
+      back '\{item\}|\{walk-sum\}|\{arm-val\}|\{shadowed-result\}'
+
+# ---- M-07: non-finite float literals ----
+firm m07-non-finite-float-program
+  role fate
+    load @fate/base/float-deterministic
+      find positive-infinity
+      find negative-infinity
+      find canonical-nan
+
+    task run
+      like text
+
+      firm pos-inf, positive-infinity()
+      firm neg-inf, negative-infinity()
+      firm not-num, canonical-nan()
+      firm ok-pos, is-equal('\{pos-inf\}', 'Infinity')
+      firm ok-neg, is-equal('\{neg-inf\}', '-Infinity')
+      firm ok-nan, is-equal('\{not-num\}', 'NaN')
+
+      back '\{ok-pos\}|\{ok-neg\}|\{ok-nan\}'
+
+# ---- M-11: mark shared and generic mold lazy bind pins ----
+firm m11-lazy-pins-program
+  role fate
+    form base-config, mark shared
+      link host, like text
+      link port, like number
+      link endpoint, like text
+
+    mold api-config, like base-config
+      mark shared
+      bind endpoint, '\{host\}:\{port\}'
+
+    form base-holder
+      head t
+      link inner, like t
+      link mirror, like t
+
+    mold copy-holder, like base-holder
+      head t
+      bind mirror, inner
+
+    task run
+      like text
+
+      firm cfg
+        make api-config
+          bind host, 'localhost'
+          bind port, 8080
+
+      firm box
+        make copy-holder
+          bind inner, 'hello-generic'
+
+      back '\{cfg.endpoint\}|\{box.mirror\}'
+
+# ---- M-12: nested guard blocks with same catch binder name ----
+firm m12-nested-guard-program
+  role fate
+    task run
+      like text
+
+      flex outer-note, ''
+      flex inner-note, ''
+
+      fork
+        mark unsafe
+        halt 'outer-boom'
+
+      halt take
+        take problem
+
+        fork
+          mark unsafe
+          halt 'inner-boom'
+
+        halt take
+          take problem
+          save inner-note, problem.note
+
+        save outer-note, problem.note
+
+      back '\{outer-note\}|\{inner-note\}'
+
+# ---- M-13: runtime-colliding & hyphenated form names ----
+firm m13-names-program
+  role fate
+    form data-entry
+      link value, like number
+
+    form foo-Bar
+      link label, like text
+
+    task run
+      like text
+
+      firm entry, make data-entry, bind value, 7
+      firm item, make foo-Bar, bind label, 'ok'
+
+      back '\{entry.value\}|\{item.label\}'
+
+# ---- C-01: 100 KB ASCII and UTF-8 text scanning under 10 ms ----
+firm c01-text-speed-program
+  role fate
+    load @fate/base/text
+      find rune-at
+      find rune-code-at
+      find rune-count
+      find substring
+      find index-of
+      find last-index-of
+      find starts-with
+      find ends-with
+      find contains, name text-contains
+      find replace
+      find split
+
+    load @fate/base/text-builder
+      find make-text-builder
+
+    load @fate/base/time
+      find now-instant
+
+    task scan-text
+      take source, like text
+      like number
+
+      firm total, rune-count(source)
+      flex checksum, 0
+      flex index, 0
+
+      walk test
+        hook test, is-below(index, total)
+        hook hold
+          firm code, rune-code-at(source, index)
+          save checksum, add(checksum, code)
+
+          fork test, is-equal(modulo(index, 64), 0)
+            hold
+              firm piece, substring(source, index, add(index, 4))
+              save checksum, add(checksum, rune-count(piece))
+
+          save index, add(index, 1)
+
+      back checksum
+
+    task run
+      like text
+
+      firm ascii-unit, 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-'
+      firm ascii-builder, make-text-builder()
+      flex step, 0
+
+      walk test
+        hook test, is-below(step, 1600)
+        hook hold
+          ascii-builder.append(ascii-unit)
+          save step, add(step, 1)
+
+      firm ascii-big, ascii-builder.finish()
+      firm ascii-start, now-instant()
+      firm ascii-sum, scan-text(ascii-big)
+      firm ascii-ms, now-instant().difference(ascii-start).to-milliseconds()
+
+      firm utf8-unit, 'alpha-世界-🚀-beta-你好-🌍-gamma-éé-delta!'
+      firm utf8-builder, make-text-builder()
+      flex ustep, 0
+
+      walk test
+        hook test, is-below(ustep, 2200)
+        hook hold
+          utf8-builder.append(utf8-unit)
+          save ustep, add(ustep, 1)
+
+      firm utf8-big, utf8-builder.finish()
+      firm utf8-start, now-instant()
+      firm utf8-sum, scan-text(utf8-big)
+      firm utf8-ms, now-instant().difference(utf8-start).to-milliseconds()
+
+      firm p-ok, starts-with(utf8-big, 'alpha-世界')
+      firm e-ok, ends-with(utf8-big, 'delta!')
+      firm c-ok, text-contains(utf8-big, '🚀-beta')
+      firm idx-rocket, index-of(utf8-big, '🚀', 0)
+      firm last-world, last-index-of('a🌍b🌍c', '🌍')
+      firm replaced, replace('hello world world', 'world', 'term')
+      firm split-len, split('a,b,c', ',').length
+
+      back '\{rune-count(ascii-big)\}|\{ascii-sum\}|\{ascii-ms\}|\{rune-count(utf8-big)\}|\{utf8-sum\}|\{utf8-ms\}|\{p-ok\}|\{e-ok\}|\{c-ok\}|\{idx-rocket\}|\{last-world\}|\{replaced\}|\{split-len\}'
+
+# ---- T-01: zero-allocation list.set ----
+firm t01-list-set-program
+  role fate
+    load @fate/base/list
+      find list
+
+    task fill-and-update
+      like number
+
+      flex items, make list
+      flex i, 0
+
+      walk test
+        hook test, is-below(i, 1024)
+        hook hold
+          items.push(0)
+          save i, add(i, 1)
+
+      flex step, 0
+
+      walk test
+        hook test, is-below(step, 50000)
+        hook hold
+          firm slot, modulo(step, 1024)
+          items.set(slot, add(items.get(slot), 1))
+          save step, add(step, 1)
+
+      flex total, 0
+      flex j, 0
+
+      walk test
+        hook test, is-below(j, 1024)
+        hook hold
+          save total, add(total, items.get(j))
+          save j, add(j, 1)
+
+      back total
+
+    task run
+      like text
+
+      back '\{fill-and-update()\}'
+
+test 'M-03: sift binding self emits vname slf and runs cleanly in rustc'
+  firm folder, temp-folder('rust-m03-')
+  firm outcome, run-text(m03-sift-self-program, 'rust', folder, 'm03-sift-self')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, '13|24|26|48')
+
+test 'M-05: mutated-captures keeps outer flex boxed despite later walk/sift and shadows closure own-names'
+  firm folder, temp-folder('rust-m05-')
+  firm outcome, run-text(m05-captures-program, 'rust', folder, 'm05-captures')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, '3|60|42|105')
+
+task never-fail, mark private
+  take reason, like text
+  like boolean
+  halt failure
+
+  case true
+    halt failure, bind thing, reason
+
+  back false
+
+task zero-span, mark private
+  like span
+
+  firm pos
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind start, pos
+      bind end, pos
+
+test 'M-07: non-finite float literals compile cleanly to f64 constants and run in rustc'
+  firm pos-inf, positive-infinity()
+  firm neg-inf, negative-infinity()
+  firm nan-val, canonical-nan()
+  firm sp, zero-span()
+  flex stmts, make list
+
+  stmts.push
+    make statement.let
+      bind name, 'pos-inf'
+      bind init
+        make expression.float
+          bind value, pos-inf
+          bind span, sp
+          bind type, make some, make type.float
+      bind mutable, false
+      bind span, sp
+      bind type, make some, make type.float
+
+  stmts.push
+    make statement.let
+      bind name, 'neg-inf'
+      bind init
+        make expression.float
+          bind value, neg-inf
+          bind span, sp
+          bind type, make some, make type.float
+      bind mutable, false
+      bind span, sp
+      bind type, make some, make type.float
+
+  stmts.push
+    make statement.let
+      bind name, 'nan-val'
+      bind init
+        make expression.float
+          bind value, nan-val
+          bind span, sp
+          bind type, make some, make type.float
+      bind mutable, false
+      bind span, sp
+      bind type, make some, make type.float
+
+  firm emitted-literals, emit-rust(stmts, make list, false, never-fail)
+
+  want, text-contains(emitted-literals, 'f64::INFINITY')
+  want, text-contains(emitted-literals, 'f64::NEG_INFINITY')
+  want, text-contains(emitted-literals, 'f64::NAN')
+  want, not(text-contains(emitted-literals, ' = Infinity;'))
+  want, not(text-contains(emitted-literals, ' = -Infinity;'))
+  want, not(text-contains(emitted-literals, ' = NaN;'))
+
+  firm folder, temp-folder('rust-m07-')
+  firm outcome, run-text(m07-non-finite-float-program, 'rust', folder, 'm07-non-finite')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, 'true|true|true')
+
+test 'M-09: bare() respects string and char literals without breaking Rust lifetimes'
+  want, is-equal(bare('("(" + a) + (b + ")")'), '("(" + a) + (b + ")")')
+  want, is-equal(bare('(a + b)'), 'a + b')
+  want, is-equal(bare('(")" + a)'), '")" + a')
+  want, is-equal(bare('(\'(\' == c) && (c == \')\')'), '(\'(\' == c) && (c == \')\')')
+  want, is-equal(bare('(\'__guard_1: \{ break \'__guard_1 1; \})'), '\'__guard_1: \{ break \'__guard_1 1; \}')
+
+test 'M-11: mark shared and generic mold lazy bind pins emit .0.borrow() and Clone bounds and run in rustc'
+  firm compiled, compile-text(m11-lazy-pins-program, rust-choice())
+
+  want, is-absent(text-join(compiled.messages, ' | '))
+  want, compiled.ok
+
+  firm emitted, emit-text(compiled, 'rust')
+
+  want, text-contains(emitted, '.0.borrow().endpoint()')
+  want, text-contains(emitted, 'impl<T: Clone> CopyHolder<T>')
+
+  firm folder, temp-folder('rust-m11-')
+  firm outcome, run-text(m11-lazy-pins-program, 'rust', folder, 'm11-lazy-pins')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, 'localhost:8080|hello-generic')
+
+test 'M-12: nested guard blocks preserve outer caught-names and compile/run cleanly in rustc'
+  firm folder, temp-folder('rust-m12-')
+  firm outcome, run-text(m12-nested-guard-program, 'rust', folder, 'm12-nested-guard')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, 'outer-boom|inner-boom')
+
+test 'M-13: pascal escapes Self, stray hyphens, and crate-root runtime types; loop-name escapes underscore'
+  want, is-equal(pascal('Self'), 'TermSelf')
+  want, is-equal(pascal('self'), 'TermSelf')
+  want, is-equal(pascal('foo-Bar'), 'FooBar')
+  want, is-equal(pascal('data-entry'), 'TermDataEntry')
+  want, is-equal(pascal('term-map'), 'TermTermMap')
+  want, is-equal(pascal('fx-hasher'), 'TermFxHasher')
+  want, is-equal(pascal('intrusive-drop-queue'), 'TermIntrusiveDropQueue')
+  want, is-equal(loop-name('_'), '\'__')
+
+  firm folder, temp-folder('rust-m13-')
+  firm outcome, run-text(m13-names-program, 'rust', folder, 'm13-names')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, '7|ok')
+
+test 'C-01: live rustc 100 KB ASCII and UTF-8 rune-at/rune-code-at/substring scans finish in under 10 ms'
+  firm compiled, compile-text(c01-text-speed-program, rust-choice())
+
+  want, is-absent(text-join(compiled.messages, ' | '))
+  want, compiled.ok
+
+  firm emitted, emit-text(compiled, 'rust')
+
+  want, text-contains(emitted, 'term_str_rune_code_at(')
+  want, text-contains(emitted, 'term_str_substring(')
+  want, text-contains(emitted, 'term_str_length(')
+
+  firm folder, temp-folder('rust-c01-')
+  firm outcome, run-text(c01-text-speed-program, 'rust', folder, 'c01-text-speed')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+
+  firm parts, split(outcome.output, '|')
+
+  want, is-equal(parts.length, 13)
+  want, is-equal(parts.get(0), '102400')
+  want, is-equal(parts.get(3), '79200')
+  want, is-equal(parts.get(6), 'true')
+  want, is-equal(parts.get(7), 'true')
+  want, is-equal(parts.get(8), 'true')
+  want, is-equal(parts.get(9), '9')
+  want, is-equal(parts.get(10), '3')
+  want, is-equal(parts.get(11), 'hello term world')
+  want, is-equal(parts.get(12), '3')
+
+  firm ascii-ms, parse-whole(parts.get(2))
+  firm utf8-ms, parse-whole(parts.get(5))
+
+  want, is-below(ascii-ms, 10)
+  want, is-below(utf8-ms, 10)
+
+test 'T-01: list.set emits zero .splice or vec![] allocations and runs cleanly in rustc'
+  firm compiled, compile-text(t01-list-set-program, rust-choice())
+
+  want, is-absent(text-join(compiled.messages, ' | '))
+  want, compiled.ok
+
+  firm emitted, emit-text(compiled, 'rust')
+
+  want, not(text-contains(emitted, '.splice('))
+  want, not(text-contains(emitted, 'let __items = vec!['))
+
+  firm folder, temp-folder('rust-t01-')
+  firm outcome, run-text(t01-list-set-program, 'rust', folder, 't01-list-set')
+
+  case is-equal(outcome.state, 'skipped')
+    skip 'no rustc'
+
+  want, is-equal('{outcome.state}:{outcome.reason}', 'ran:')
+  want, is-equal(outcome.output, '50000')

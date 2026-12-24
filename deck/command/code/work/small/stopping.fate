@@ -1,0 +1,1521 @@
+# `term stop`: stop running `term run` / `term boot` servers.
+# Ported from call/code/halt.ts, whole: work/halt.term was an
+# earlier conversion of an older halt (every boot on the machine,
+# no services, no owning boot).
+#
+#   term halt -p <port>   stop the app serving on that port
+# term halt stop this project's term boot, feed and work, or
+# every one on the machine outside a project
+#
+# Term boot servers are easy to find without a registry: each
+# runs `node <project>/.base/@fate/code/boot/<hash>/run.mjs`, a
+# path unique to term boot (`.base/@cluesurf/fate/boot/` for one
+# an older version started). That is matched in the process
+# table, machine-wide, so `term halt` works from anywhere with
+# no shared state to go stale. `term halt -p
+# <port>` asks the operating system who is listening on the port instead.
+#
+# THE PATTERNS ARE WRITTEN OUT BY CHARACTER: a `ps` line is read
+# as the original's `^\s*(\d+)\s+(\d+)\s+(.*)$` reads it, with
+# JavaScript's `\s` (draft-mark.term `is-space`), `.` stopping at
+# the four line ends, and `$` at the end of the text only. Every
+# number is read as JavaScript's `Number` reads it, as the
+# original read it, written in Term (`whole-number-of`, the
+# reading work/halt.term's port-of does for --port).
+#
+# Nothing here is a host call: the programs run through
+# @fate/base's process/run (async, so the handler and every task
+# that runs one is async, under halt's async verb), a process is
+# signalled with process/signal, and files, links, paths, this
+# process and the platform come from @fate/base. Two differences
+# from node's execSync: a run's limit sends TERM and then KILL 2 s
+# later where execSync sent KILL at once, and a program's standard
+# error is captured where execSync passed it on to the terminal.
+load @fate/command/draft-mark
+  find is-space
+
+load @fate/base/text
+  find split
+  find trim
+  find substring
+  find index-of
+  find last-index-of
+  find rune-code-at
+  find rune-count
+  find starts-with, name text-starts-with
+  find ends-with, name text-ends-with
+  find replace, name text-replace
+
+load @fate/base/text/number
+  find parse-integer
+  find parse-float
+
+load @fate/base/float
+  find round-down
+  find is-finite
+  find to-number
+
+load @fate/base/list
+  find get
+  find join
+  find contains
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load ./home-folder
+  find home-posix
+
+# the printer's typed tasks: `term halt` is a native verb, so it
+# reports through no JavaScript value. Its items name no fields,
+# given as the printer's empty list (no-item-fields): the form's
+# own fall, emitted here, would name a type this module's port
+# does not import
+load @fate/command/work/output/printer
+  find count
+  find run-opening
+  find open-typed-run
+  find item-input
+  find no-item-fields
+  find make-typed-item
+  find report-typed
+  find run-closing
+  find close-typed-run
+
+load @fate/base/process/run
+  find run, name run-process
+
+load @fate/base/process/signal
+  find send-signal
+
+load @fate/base/process/current
+  find read, name read-process
+
+load @fate/base/machine
+  find read-platform
+
+# existsSync and realpathSync, each node's own call on node
+load @fate/base/file/blocking
+  find exists, name file-exists
+  find resolve-real
+
+# readlink, the empty text where the path is no link
+load @fate/base/file/link
+  find read, name read-link
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+
+load @fate/command/exception
+  find command-process-failure
+
+form process-row
+  link pid, like number
+  link parent, like number
+  link command, like text
+
+# a term boot program, the process to stop for it, and the
+# project it belongs to
+form boot-row
+  link program, like number
+  link target, like number
+  link project, like text
+
+# a `term feed`, `term work` or browser `term boot`, its verb,
+# and its project when `lsof` could say
+form service-row
+  link pid, like number
+  link verb, like text
+  link project, like maybe, like text
+
+# the markers that identify a term boot server process in the
+# process table: the folder's name now, and the name it had
+# until 2026-10-05, which a server an older `term` started still
+# runs from (home-folder.term)
+task boot-markers
+  like list, like text
+
+  flex out, make list
+
+  out.push('{home-posix()}/boot/')
+  out.push('.base/@fate/code/boot/')
+  out.push('.base/@cluesurf/fate/boot/')
+
+  back out
+
+# The whole number JavaScript's `Number(value)` answers, or 0
+# when it answers none (NaN, an infinity or a fraction). Every
+# caller keeps only a number above 0 or reads digits alone, so 0
+# for "none" loses nothing. White space around the value is
+# passed over, as Number passes over it. The same reading as
+# work/halt.term's port-of, which this module cannot load
+# (halt.term loads this one)
+task whole-number-of, mark private
+  take value, like text
+  like number
+
+  firm entry, trim(value)
+
+  case or(text-starts-with(entry, '0x'), text-starts-with(entry, '0X'))
+    back radix-number(substring(entry, 2), 16)
+  case or(text-starts-with(entry, '0o'), text-starts-with(entry, '0O'))
+    back radix-number(substring(entry, 2), 8)
+  case or(text-starts-with(entry, '0b'), text-starts-with(entry, '0B'))
+    back radix-number(substring(entry, 2), 2)
+
+  back decimal-number(entry)
+
+# the digits after a radix prefix, which JavaScript reads with
+# no sign: anything parse-integer refuses is 0
+task radix-number, mark private
+  take digits, like text
+  take radix, like number
+  like number
+
+  case or(text-starts-with(digits, '+'), text-starts-with(digits, '-'))
+    back 0
+
+  fork
+    mark unsafe
+    back parse-integer(digits, radix)
+
+  halt take
+    take problem
+    back 0
+
+# a decimal entry as JavaScript reads one: an optional sign,
+# digits with an optional point (`80.`, `.5`) and an optional
+# exponent. parse-float reads the same grammar but for a leading
+# `+` and a point with no digits on one side, so those are
+# written its way first. A whole finite answer is the number,
+# anything else 0
+task decimal-number, mark private
+  take entry, like text
+  like number
+
+  flex written, entry
+
+  case text-starts-with(written, '+')
+    save written, substring(written, 1)
+
+  case text-starts-with(written, '.')
+    save written, '0{written}'
+
+  save written, text-replace(written, '.e', 'e')
+  save written, text-replace(written, '.E', 'E')
+
+  case text-ends-with(written, '.')
+    save written, substring(written, 0, subtract(rune-count(written), 1))
+
+  fork
+    mark unsafe
+    firm value, parse-float(written)
+    case and(is-finite(value), is-equal(round-down(value), value))
+      back to-number(value)
+    back 0
+
+  halt take
+    take problem
+    back 0
+
+# A program run to its end, and what it wrote to standard
+# output, as execSync answered it: one that could not start,
+# that its limit (milliseconds, 0 for none) ended, or that
+# exited other than 0 raises, as execSync threw
+task run-output
+  mark async
+  mark private
+  take command, like text
+  take arguments, like list, like text
+  take limit, like number
+  like text
+
+  firm result
+    call run-process
+      bind command, command
+      bind argument-list, arguments
+      bind directory, ''
+      bind environment, make hash
+      bind limit, limit
+
+  case is-unequal(result.code, 0)
+    halt command-process-failure
+      bind command, command
+      bind exit-code, result.code
+      bind reason, '{command} exited with code {result.code}'
+
+  back result.output
+
+# the code unit of one code point, for the class tests
+task point-code, mark private
+  take points, like list, like text
+  take at, like number
+  like number
+
+  back rune-code-at(get(points, at), 0)
+
+task is-digit-code, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+# the code points from `start` up to, not including, `end`, as
+# one text
+task points-text, mark private
+  take points, like list, like text
+  take start, like number
+  take end, like number
+  like text
+
+  flex kept, make list
+  flex at, start
+
+  walk case, is-below(at, end)
+    kept.push(get(points, at))
+
+    save at, add(at, 1)
+
+  back join(kept, '')
+
+# one of the four ends `.` does not cross: line feed, carriage
+# return, and the two Unicode separators
+task is-line-end-code, mark private
+  take code, like number
+  like boolean
+
+  case or(is-equal(code, 10), is-equal(code, 13))
+    back true
+
+  back or(is-equal(code, 8232), is-equal(code, 8233))
+
+# One line of `ps -ax -o pid=,ppid=,command=`, read as
+# `^\s*(\d+)\s+(\d+)\s+(.*)$`: the process id, its parent and
+# the command, or nothing when the line is not one
+task read-process-row
+  take line, like text
+  like maybe, like process-row
+
+  firm points, split(line, '')
+  firm size, points.length
+  flex at, 0
+
+  walk case, and(is-below(at, size), is-space(point-code(points, at)))
+    save at, add(at, 1)
+
+  firm pid-start, at
+
+  walk case, and(is-below(at, size), is-digit-code(point-code(points, at)))
+    save at, add(at, 1)
+
+  case is-equal(at, pid-start)
+    back make none
+
+  firm pid-end, at
+
+  walk case, and(is-below(at, size), is-space(point-code(points, at)))
+    save at, add(at, 1)
+
+  case is-equal(at, pid-end)
+    back make none
+
+  firm parent-start, at
+
+  walk case, and(is-below(at, size), is-digit-code(point-code(points, at)))
+    save at, add(at, 1)
+
+  case is-equal(at, parent-start)
+    back make none
+
+  firm parent-end, at
+
+  walk case, and(is-below(at, size), is-space(point-code(points, at)))
+    save at, add(at, 1)
+
+  case is-equal(at, parent-end)
+    back make none
+
+  # `(.*)$`: the rest, which must hold no line end, since `.`
+  # stops at one and `$` is the end of the text
+  firm command-start, at
+
+  walk case, is-below(at, size)
+    case is-line-end-code(point-code(points, at))
+      back make none
+
+    save at, add(at, 1)
+
+  firm pid, whole-number-of(points-text(points, pid-start, pid-end))
+  firm parent, whole-number-of(points-text(points, parent-start, parent-end))
+  firm command, points-text(points, command-start, size)
+  firm row
+    make process-row
+      bind pid, pid
+      bind parent, parent
+      bind command, command
+
+  back make some, row
+
+# every line of the table that reads as a process, in order
+task read-process-table
+  take text, like text
+  like list, like process-row
+
+  flex out, make list
+
+  walk split(text, '\n')
+    take line
+
+    sift read-process-row(line)
+      case some
+        take row
+        out.push(row)
+      case none
+        firm skipped, 0
+
+  back out
+
+# the process table, or none when the OS query cannot be run.
+# Uses `ps` on POSIX and PowerShell `Get-CimInstance Win32_Process`
+# on Windows (never assumes POSIX `ps -ax` on Windows).
+task process-table, mark async
+  like list, like process-row
+
+  case is-equal(platform-name(), 'win32')
+    flex ps-args, make list
+    ps-args.push('-NoProfile')
+    ps-args.push('-Command')
+    ps-args.push('Get-CimInstance Win32_Process | ForEach-Object \{ "$($_.ProcessId) $($_.ParentProcessId) $($_.CommandLine)" \}')
+
+    fork
+      mark unsafe
+      firm text, run-output('powershell.exe', ps-args, leash())
+      back read-process-table(text)
+
+    halt take
+      take error
+      back make list
+
+  flex args, make list
+
+  args.push('-ax')
+  args.push('-o')
+  args.push('pid=,ppid=,command=')
+
+  fork
+    mark unsafe
+    firm text, run-output('ps', args, 0)
+    back read-process-table(text)
+
+  halt take
+    take error
+    back make list
+
+# whether a code unit is one of `\w`'s: an ASCII letter, a digit
+# or `_`
+task is-word-code, mark private
+  take code, like number
+  like boolean
+
+  case is-digit-code(code)
+    back true
+  case and(is-minimum(code, 65), is-maximum(code, 90))
+    back true
+  case and(is-minimum(code, 97), is-maximum(code, 122))
+    back true
+
+  back is-equal(code, 95)
+
+# whether `word` stands at `at` with a word boundary before it
+# (`\b` then the word)
+task word-starts-at, mark private
+  take points, like list, like text
+  take at, like number
+  take word, like text
+  like boolean
+
+  firm letters, split(word, '')
+
+  case is-above(add(at, letters.length), points.length)
+    back false
+  case is-unequal(points-text(points, at, add(at, letters.length)), word)
+    back false
+  case is-equal(at, 0)
+    back true
+
+  back not(is-word-code(point-code(points, subtract(at, 1))))
+
+# `/\bboot\b/`: the word `boot` somewhere, with a boundary on
+# both sides
+task names-boot-word
+  take command, like text
+  like boolean
+
+  firm points, split(command, '')
+  flex at, 0
+
+  walk case, is-maximum(add(at, 4), points.length)
+    case word-starts-at(points, at, 'boot')
+      firm after, add(at, 4)
+
+      case
+        or
+          is-equal(after, points.length)
+          not(is-word-code(point-code(points, after)))
+
+        back true
+
+    save at, add(at, 1)
+
+  back false
+
+# Every running term boot program, the project it belongs to,
+# and the process to stop for it: the `term boot` that started
+# it when that is its parent, so the boot shuts it down and ends
+# with its own closing item
+task find-boots
+  take table, like list, like process-row
+  like list, like boot-row
+
+  # a pid listed twice is the later line, as a Map made from the
+  # list keeps it
+  flex by-pid, make hash
+
+  walk table
+    take one
+    firm key, '{one.pid}'
+    save by-pid.{key}, one
+
+  flex out, make list
+
+  walk table
+    take one
+    flex marker, ''
+
+    walk boot-markers()
+      take each
+
+      case and(is-absent(marker), one.command.includes(each))
+        save marker, each
+
+    case and(is-present(marker), one.command.includes('run.mjs'))
+      flex at, index-of(one.command, marker)
+      firm start, add(last-index-of(substring(one.command, 0, at), ' '), 1)
+      flex project, substring(one.command, start, at)
+
+      case project.ends-with('/')
+        save project, substring(project, 0, subtract(rune-count(project), 1))
+
+      flex target, one.pid
+      firm parent-key, '{one.parent}'
+
+      case by-pid.has(parent-key)
+        firm parent, by-pid.get(parent-key)
+
+        case
+          and
+            names-boot-word(parent.command)
+            not(parent.command.includes('run.mjs'))
+
+          save target, parent.pid
+
+      out.push
+        make boot-row
+          bind program, one.pid
+          bind target, target
+          bind project, project
+
+  back out
+
+task boots
+  mark async
+  mark private
+  like list, like boot-row
+
+  back find-boots(process-table())
+
+# The verb of a `term feed`, `term work` or browser `term boot`
+# command line, or the empty text: the original's
+# `/(?:line\.js|need\.mjs|\bterm)\s+(feed|work|boot)(?:\s|$)/`,
+# its leftmost match, and a `boot` only with `--env browser`
+task verb-of
+  take command, like text
+  like text
+
+  firm points, split(command, '')
+  firm size, points.length
+  flex at, 0
+
+  walk case, is-maximum(at, size)
+    flex head-end, -1
+
+    case is-equal(points-text(points, at, smaller(add(at, 7), size)), 'line.js')
+      save head-end, add(at, 7)
+
+    case is-equal(points-text(points, at, smaller(add(at, 8), size)), 'need.mjs')
+      save head-end, add(at, 8)
+
+    case word-starts-at(points, at, 'fate')
+      save head-end, add(at, 4)
+
+    case word-starts-at(points, at, 'term')
+      save head-end, add(at, 4)
+
+    case is-minimum(head-end, 0)
+      firm verb, verb-after(points, head-end)
+
+      case is-present(verb)
+        case and(is-equal(verb, 'boot'), not(names-browser-env(command)))
+          back ''
+
+        back verb
+
+    save at, add(at, 1)
+
+  back ''
+
+# `\s+(feed|work|boot)(?:\s|$)` from `at`: the verb, or the
+# empty text when it does not follow
+task verb-after, mark private
+  take points, like list, like text
+  take start, like number
+  like text
+
+  firm size, points.length
+  flex at, start
+
+  walk case, and(is-below(at, size), is-space(point-code(points, at)))
+    save at, add(at, 1)
+
+  case is-equal(at, start)
+    back ''
+
+  firm word, points-text(points, at, smaller(add(at, 4), size))
+
+  case
+    not
+      or
+        is-equal(word, 'feed')
+        is-equal(word, 'work')
+        is-equal(word, 'boot')
+
+    back ''
+
+  firm after, add(at, 4)
+
+  case is-equal(after, size)
+    back word
+  case is-space(point-code(points, after))
+    back word
+
+  back ''
+
+task smaller, mark private
+  take a, like number
+  take b, like number
+  like number
+
+  case is-below(a, b)
+    back a
+
+  back b
+
+# `/--env[= ]browser(?:\s|$)/`
+task names-browser-env, mark private
+  take command, like text
+  like boolean
+
+  firm points, split(command, '')
+  firm size, points.length
+  flex at, 0
+
+  walk case, is-maximum(add(at, 13), size)
+    firm head, points-text(points, at, add(at, 13))
+
+    case or(is-equal(head, '--env=browser'), is-equal(head, '--env browser'))
+      firm after, add(at, 13)
+
+      case or(is-equal(after, size), is-space(point-code(points, after)))
+        back true
+
+    save at, add(at, 1)
+
+  back false
+
+# Every running `term feed` and `term work`, the verb, and the
+# project its working folder is in. They run no `run.mjs`, so
+# bare `halt` did not see them. A service's project is where it
+# was started, which the process table does not say and the
+# kernel does. `here` is the real folder of the project asking,
+# or the empty text outside one, where no project is looked up:
+# only a service working inside `here` can belong to it, so no
+# other folder is ever read
+task services
+  mark async
+  mark private
+  take here, like text
+  like list, like service-row
+
+  flex out, make list
+  firm own, read-process().id
+
+  # the table saved first: a walk straight over an awaited list
+  # does not build on rust (E0277, the shared list is walked as
+  # it came back)
+  firm table, process-table()
+
+  walk table
+    take one
+    firm verb, verb-of(one.command)
+    case and(is-present(verb), is-unequal(one.pid, own))
+      flex project, project-of-cwd(one.pid, here)
+
+      out.push
+        make service-row
+          bind pid, one.pid
+          bind verb, verb
+          bind project, project
+
+  back out
+
+# The project holding a process's working folder, when that
+# folder is `here` or inside it, else nothing. The kernel
+# answers the folder as its real path, so a folder outside
+# `here` has no project that is `here`, and it is not read: a
+# working folder on a network share that stopped answering would
+# hold the walk up to its deck.term in the kernel
+task project-of-cwd
+  mark async
+  mark private
+  take pid, like number
+  take here, like text
+  like maybe, like text
+
+  case is-absent(here)
+    back make none
+
+  firm cwd, cwd-of(pid)
+
+  case is-absent(cwd)
+    back make none
+  case or(is-equal(cwd, here), cwd.starts-with('{here}/'))
+    back project-of(cwd)
+
+  back make none
+
+task platform-name, mark private
+  like text
+
+  back read-platform()
+
+# A process's working folder as the kernel holds it, or the
+# empty text where it cannot say. Never `lsof` first: it stats
+# every mount, and a hard network mount that stopped answering
+# (a NAS share, once) holds it in the kernel, where no signal
+# reaches it. Linux reads the /proc link. macOS asks
+# proc_pidinfo for the folder's path through the system's perl,
+# the one program on every Mac that can make the call
+# (PROC_PIDVNODEPATHINFO, flavor 9, of the proc_info call, 336:
+# the path sits 152 bytes into the answer, after the folder's
+# vnode_info). `lsof` only where neither can run, and on a short
+# leash
+task cwd-of
+  mark async
+  mark private
+  take pid, like number
+  like text
+
+  firm platform, platform-name()
+
+  case is-equal(platform, 'linux')
+    back linux-cwd(pid)
+  case is-equal(platform, 'win32')
+    back ''
+
+  back lsof-cwd(pid)
+
+task linux-cwd
+  mark async
+  mark private
+  take pid, like number
+  like text
+
+  fork
+    mark unsafe
+    flex found, read-link('/proc/{pid}/cwd')
+    back found
+
+  halt take
+    take error
+    back ''
+
+# the short leash `lsof` runs on, in milliseconds: it can block
+# in the kernel on a mount that stopped answering
+task leash, mark private
+  like number
+
+  back 3000
+
+task lsof-cwd
+  mark async
+  mark private
+  take pid, like number
+  like text
+
+  flex args, make list
+
+  args.push('-a')
+  args.push('-p')
+  args.push('{pid}')
+  args.push('-d')
+  args.push('cwd')
+  args.push('-Fn')
+
+  fork
+    mark unsafe
+    firm text, run-output('lsof', args, leash())
+    walk split(text, '\n')
+      take line
+
+      case line.starts-with('n')
+        back substring(line, 1)
+    back ''
+
+  halt take
+    take error
+    back ''
+
+# the folder holding the nearest deck.term, from `from` up, or
+# nothing outside a project
+task project-of
+  take from, like text
+  like maybe, like text
+
+  # node's path.resolve: `from` read from this process's working
+  # folder, normalized
+  flex at, resolve-path(read-process().directory, from)
+
+  walk case, true
+    case
+      or
+        file-exists(path-join(at, 'deck.fate'))
+        file-exists(path-join(at, 'deck.term'))
+        file-exists(path-join(at, 'deck.tree'))
+
+      back make some, at
+
+    firm up, path-directory(at)
+
+    # node's dirname of the root is the root; a platform that
+    # answers the empty text there ends the walk too
+    case or(is-equal(up, at), is-absent(up))
+      back make none
+
+    save at, up
+
+  back make none
+
+# the process ids listening on a TCP port, as `lsof -t` lists
+# them
+task read-port-pids
+  take text, like text
+  like list, like number
+
+  flex out, make list
+
+  walk split(text, '\n')
+    take line
+
+    # `Number(line.trim())` kept when `Number.isInteger` and
+    # above 0: whole-number-of answers 0 for every other
+    firm pid, whole-number-of(line)
+    case is-above(pid, 0)
+      out.push(pid)
+
+  back out
+
+# a line's words, split at spaces
+task words-of, mark private
+  take line, like text
+  like list, like text
+
+  flex out, make list
+
+  walk split(line, ' ')
+    take word
+
+    case is-present(word)
+      out.push(word)
+
+  back out
+
+# the digits a text starts with, or the empty text
+task leading-digits, mark private
+  take value, like text
+  like text
+
+  firm points, split(value, '')
+  flex at, 0
+
+  walk case, and(is-below(at, points.length), is-digit-code(point-code(points, at)))
+    save at, add(at, 1)
+
+  back points-text(points, 0, at)
+
+# the pid of netstat's `process:pid` column (the name may hold
+# spaces, so it is the first word after the state that ends in a
+# colon and digits), or -1
+task netstat-pid, mark private
+  take words, like list, like text
+  like number
+
+  flex at, 6
+
+  walk case, is-below(at, words.length)
+    firm word, get(words, at)
+    firm colon, last-index-of(word, ':')
+
+    case is-minimum(colon, 0)
+      firm digits, substring(word, add(colon, 1))
+
+      case and(is-present(digits), is-equal(leading-digits(digits), digits))
+        back whole-number-of(digits)
+
+    save at, add(at, 1)
+
+  back -1
+
+# The listeners on a port in `netstat -anv -p tcp`: a row whose
+# state is LISTEN and whose local address ends in `.<port>`, by
+# its pid. Nothing when a listening row names no pid (a netstat
+# without the column), so the caller asks elsewhere
+task read-netstat-pids
+  take text, like text
+  take port, like number
+  like maybe, like list, like number
+
+  flex out, make list
+  firm suffix, '.{port}'
+
+  walk split(text, '\n')
+    take line
+    firm words, words-of(line)
+    case is-below(words.length, 7)
+      turn next
+
+    firm proto, get(words, 0)
+    firm local, get(words, 3)
+    firm state, get(words, 5)
+
+    case
+      and
+        proto.starts-with('tcp')
+        is-equal(state, 'LISTEN')
+        local.ends-with(suffix)
+
+      firm pid, netstat-pid(words)
+
+      fork
+        case is-above(pid, 0)
+          push-new(out, pid)
+        miss
+          back make none
+
+  back make some, out
+
+# The listeners on a port in `ss -Hltnp`, by every `pid=` the
+# rows name. Nothing when a row names none (another user's
+# socket, which only root sees), so the caller asks elsewhere
+task read-ss-pids
+  take text, like text
+  like maybe, like list, like number
+
+  flex out, make list
+  flex rows, 0
+
+  walk split(text, '\n')
+    take line
+
+    case is-equal(trim(line), '')
+      turn next
+
+    save rows, add(rows, 1)
+    firm parts, split(line, 'pid=')
+    flex at, 1
+
+    walk case, is-below(at, parts.length)
+      firm digits, leading-digits(get(parts, at))
+
+      case is-present(digits)
+        push-new(out, whole-number-of(digits))
+
+      save at, add(at, 1)
+
+  case and(is-above(rows, 0), is-equal(out.length, 0))
+    back make none
+
+  back make some, out
+
+task netstat-pids
+  mark async
+  mark private
+  take port, like number
+  like maybe, like list, like number
+
+  flex args, make list
+
+  args.push('-anv')
+  args.push('-p')
+  args.push('tcp')
+
+  fork
+    mark unsafe
+    firm text, run-output('netstat', args, 0)
+    # on macOS, an empty netstat output (missing the table
+    # header) means netstat could not read the kernel table;
+    # return none so pids-on-port falls back to lsof on its
+    # short leash
+    case is-equal(trim(text), '')
+      back make none
+    back read-netstat-pids(text, port)
+
+  halt take
+    take error
+    back make none
+
+# `ss -Hltnp sport = :<port>`, its filter as the shell split it:
+# three words
+task ss-pids
+  mark async
+  mark private
+  take port, like number
+  like maybe, like list, like number
+
+  flex args, make list
+
+  args.push('-Hltnp')
+  args.push('sport')
+  args.push('=')
+  args.push(':{port}')
+
+  fork
+    mark unsafe
+    firm text, run-output('ss', args, 0)
+    back read-ss-pids(text)
+
+  halt take
+    take error
+    back make none
+
+task lsof-pids
+  mark async
+  mark private
+  take port, like number
+  like list, like number
+
+  flex args, make list
+
+  args.push('-nP')
+  args.push('-iTCP:{port}')
+  args.push('-sTCP:LISTEN')
+  args.push('-t')
+
+  fork
+    mark unsafe
+    firm text, run-output('lsof', args, leash())
+    back read-port-pids(text)
+
+  halt take
+    # lsof exits non-zero when nothing is listening
+    take error
+    back make list
+
+# whether no process is bound to `port` on loopback or wildcard
+# IPv4/IPv6. Checks all four addresses because
+# std::net::TcpListener::bind sets SO_REUSEADDR on Unix, which
+# on macOS allows binding 0.0.0.0 when 127.0.0.1 is already
+# bound (and vice versa). Drops each listener immediately before
+# the next bind; any AddrInUse, PermissionDenied, or
+# out-of-range port answers false so the caller falls back to
+# netstat/ss/lsof
+bind halt-port-free
+  take port, like number
+  like boolean
+
+  case node
+    text 'false'
+  case browser
+    text 'false'
+  case rust
+    role rust
+      ({port} > 0 && {port} <= 65535 && std::net::TcpListener::bind(("0.0.0.0", {port} as u16)).map(drop).is_ok() && std::net::TcpListener::bind(("127.0.0.1", {port} as u16)).map(drop).is_ok() && match std::net::TcpListener::bind(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, {port} as u16, 0, 0)) { Ok(l) => {
+        drop(l);
+        true
+      }, Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(47) || e.raw_os_error() == Some(97) => true, Err(_) => false } && match std::net::TcpListener::bind(std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, {port} as u16, 0, 0)) { Ok(l) => {
+        drop(l);
+        true
+      }, Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(47) || e.raw_os_error() == Some(97) => true, Err(_) => false })
+  case swift
+    text 'false'
+  case kotlin
+    text 'false'
+
+# The process ids listening on a TCP port, from the kernel's
+# socket table: `netstat -anv` on macOS, `ss` on Linux, neither
+# of which reads a mount. `lsof` stats every mount, and a hard
+# network mount that stopped answering (a NAS share, once) holds
+# it in the kernel past any signal, so it is only the last
+# resort, on a short leash
+task windows-netstat-pids
+  mark async
+  mark private
+  take port, like number
+  like maybe, like list, like number
+
+  flex args, make list
+  args.push('-ano')
+
+  fork
+    mark unsafe
+    firm text, run-output('netstat.exe', args, leash())
+    flex pids, like list, like number
+      make list
+    firm port-suffix, ':{port}'
+
+    walk split(text, '\n')
+      take raw-line
+      firm line, trim(raw-line)
+      case text-starts-with(line, 'TCP')
+        flex cols, like list, like text
+          make list
+        walk split(line, ' ')
+          take tok
+          firm clean, trim(tok)
+          case is-present(clean)
+            cols.push(clean)
+
+        case is-minimum(cols.length, 5)
+          firm local-addr, get(cols, 1)
+          firm state, get(cols, 3)
+          firm pid-text, get(cols, 4)
+
+          case
+            and
+              text-ends-with(local-addr, port-suffix)
+              is-equal(state, 'LISTENING')
+
+            fork
+              mark unsafe
+              firm parsed-pid, parse-integer(pid-text)
+              case
+                and
+                  is-above(parsed-pid, 0)
+                  not(contains(pids, parsed-pid))
+
+                pids.push(parsed-pid)
+            halt take
+              take ignored
+              firm skip, 0
+
+    back make some, pids
+
+  halt take
+    take error
+    back make none
+
+task pids-on-port
+  mark async
+  mark private
+  take port, like number
+  like list, like number
+
+  case halt-port-free(port)
+    back make list
+
+  firm platform, platform-name()
+  flex found, make none
+
+  case is-equal(platform, 'darwin')
+    save found, netstat-pids(port)
+
+  case is-equal(platform, 'linux')
+    save found, ss-pids(port)
+
+  case is-equal(platform, 'win32')
+    save found, windows-netstat-pids(port)
+
+  sift found
+    case some
+      take pids
+      back pids
+    case none
+      firm asked, true
+
+  case is-equal(platform, 'win32')
+    back make list
+
+  back lsof-pids(port)
+
+# SIGTERM a pid, answering false when it is already gone or may
+# not be signalled (process.kill threw for both)
+task stop-pid, mark private
+  take pid, like number
+  like boolean
+
+  back send-signal(pid, 'terminate')
+
+# a folder's real path, or the folder itself when it cannot be
+# resolved
+task real-folder, mark private
+  take folder, like text
+  like text
+
+  fork
+    mark unsafe
+    flex found, resolve-real(folder)
+    back found
+
+  halt take
+    take error
+    back folder
+
+# whether a path is a mount point of the list or inside one
+task is-on-mount, mark private
+  take path, like text
+  take mounts, like list, like text
+  like boolean
+
+  walk mounts
+    take point
+
+    case or(is-equal(path, point), path.starts-with('{point}/'))
+      back true
+
+  back false
+
+# The mount points of network file systems (SMB, NFS, AFP,
+# WebDAV, sshfs) in `mount`'s table, read without asking any of
+# them: a macOS row is `<what> on <point> (<type>, ...)`, a
+# Linux one `<what> on <point> type <type> (...)`
+task read-remote-mounts
+  take text, like text
+  like list, like text
+
+  flex remote, make list
+
+  remote.push('smbfs')
+  remote.push('nfs')
+  remote.push('nfs4')
+  remote.push('afpfs')
+  remote.push('webdav')
+  remote.push('cifs')
+  remote.push('smb3')
+  remote.push('fuse.sshfs')
+  remote.push('osxfuse')
+  remote.push('macfuse')
+
+  flex out, make list
+
+  walk split(text, '\n')
+    take line
+    firm on, index-of(line, ' on ')
+    case is-below(on, 0)
+      turn next
+
+    firm rest, substring(line, add(on, 4))
+    flex point, ''
+    flex kind, ''
+    firm typed, index-of(rest, ' type ')
+
+    fork
+      case is-minimum(typed, 0)
+        save point, substring(rest, 0, typed)
+        save kind, get(words-of(substring(rest, add(typed, 6))), 0)
+      miss
+        firm open, last-index-of(rest, ' (')
+
+        case is-minimum(open, 0)
+          save point, substring(rest, 0, open)
+          firm inner, substring(rest, add(open, 2))
+          firm comma, index-of(inner, ',')
+          save kind, inner
+
+          case is-minimum(comma, 0)
+            save kind, substring(inner, 0, comma)
+
+          case kind.ends-with(')')
+            save kind, substring(kind, 0, subtract(rune-count(kind), 1))
+
+    case and(is-present(point), contains(remote, kind))
+      out.push(point)
+
+  back out
+
+# the network mounts `here` is not on: a folder on one is never
+# read, since a share that stopped answering holds every read of
+# it in the kernel
+task other-remote-mounts
+  mark async
+  mark private
+  take here, like text
+  like list, like text
+
+  flex mounts, make list
+  flex none-given, make list
+
+  fork
+    mark unsafe
+    firm text, run-output('mount', none-given, 0)
+    save mounts, read-remote-mounts(text)
+
+  halt take
+    take error
+    save mounts, make list
+
+  flex out, make list
+
+  walk mounts
+    take point
+
+    case not(or(is-equal(here, point), here.starts-with('{point}/')))
+      out.push(point)
+
+  back out
+
+# whether a boot's project is `here`, never resolving a project
+# on a network mount `here` is not on
+task is-boot-of, mark private
+  take project, like text
+  take here, like text
+  take remotes, like list, like text
+  like boolean
+
+  case is-on-mount(project, remotes)
+    back false
+
+  back is-equal(real-folder(project), here)
+
+# a number not already in the list, pushed
+task push-new, mark private
+  take list, like list, like number
+  take value, like number
+  like void
+
+  case not(contains(list, value))
+    list.push(value)
+
+task report-item, mark private
+  take glyph, like text
+  take kind, like text
+  take verb, like text
+  take subject, like text
+  like void
+
+  report-typed
+    make-typed-item(make item-input, bind(glyph, glyph), bind(kind, kind), bind(verb, verb), bind(subject, subject), bind fields, no-item-fields())
+
+task report-stop, mark private
+  take subject, like text
+  take pid, like number
+  like void
+
+  flex facts, make list
+
+  facts.push('pid {pid}')
+  report-typed
+    make-typed-item(make item-input, bind(glyph, 'done'), bind(kind, 'lifecycle'), bind(verb, 'stop'), bind(subject, subject), bind(facts, facts), bind fields, no-item-fields())
+
+task close-halt, mark private
+  take verdict, like text
+  take stopped, like number
+  take noun, like text
+  take one, like text
+  like void
+
+  flex counts, make list
+
+  counts.push(count(stopped, noun, one))
+  close-typed-run
+    make run-closing
+      bind verdict, verdict
+      bind counts, counts
+
+# `term halt -p 2400,2401` stops the apps on those ports; bare
+# `term halt` (no ports) stops this project's term boot
+# instances, or every one outside a project. Each process
+# stopped is a `stop` lifecycle item, its pid a fact
+task call-halt, mark async
+  take ports, like list, like number
+  like void
+
+  firm root, read-process().directory
+
+  fork
+    case is-above(ports.length, 0)
+      flex facts, make list
+      walk ports
+        take port
+        facts.push(':{port}')
+
+      open-typed-run
+        make run-opening
+          bind verb, 'stop'
+          bind root, root
+          bind facts, facts
+
+      flex stopped, 0
+
+      # a program a `term boot` started is stopped through its
+      # boot, as bare `halt` does; read the process table lazily
+      # only once a port has a live listener so an unused port
+      # spawns neither netstat nor ps
+      flex owner, make hash
+      flex boots-read, false
+
+      walk ports
+        take port
+        flex pids, make list
+        firm listening, pids-on-port(port)
+
+        case and(is-above(listening.length, 0), not(boots-read))
+          save boots-read, true
+          firm running-boots, boots()
+
+          walk running-boots
+            take one
+            firm program-key, '{one.program}'
+            save owner.{program-key}, one.target
+
+        walk listening
+          take pid
+          firm key, '{pid}'
+          fork
+            case owner.has(key)
+              push-new(pids, owner.get(key))
+            miss
+              push-new(pids, pid)
+
+        case is-equal(pids.length, 0)
+          report-item 'warning', 'lifecycle', 'stop', 'Nothing is serving on :{port}'
+          turn next
+
+        walk pids
+          take pid
+
+          case stop-pid(pid)
+            save stopped, add(stopped, 1)
+
+            report-stop(':{port}', pid)
+
+      flex verdict, 'Nothing stopped'
+
+      case is-above(stopped, 0)
+        save verdict, 'Stopped'
+
+      close-halt(verdict, stopped, 'processes', 'process')
+    miss
+      halt-project(root)
+
+# bare `term halt`: in a project, its own boots, its browser
+# server and its `term work`; outside any project there is no
+# "own", and it stops them all, saying so
+task halt-project
+  mark async
+  mark private
+  take root, like text
+  like void
+
+  flex project, project-of(root)
+  flex here, ''
+  flex inside, false
+
+  sift project
+    case some
+      take found
+      save inside, true
+      save here, real-folder(found)
+    case none
+      firm outside, true
+
+  flex facts, make list
+
+  fork
+    case inside
+      facts.push('this project\'s term run')
+    miss
+      facts.push('every term run')
+
+  open-typed-run
+    make run-opening
+      bind verb, 'stop'
+      bind root, root
+      bind facts, facts
+
+  flex targets, make list
+  flex remotes, make list
+
+  case inside
+    save remotes, other-remote-mounts(here)
+
+  firm running-boots, boots()
+
+  walk running-boots
+    take one
+
+    case or(not(inside), is-boot-of(one.project, here, remotes))
+      push-new(targets, one.target)
+
+  flex stopped, 0
+
+  walk targets
+    take pid
+
+    case stop-pid(pid)
+      save stopped, add(stopped, 1)
+
+      report-stop('term run', pid)
+
+  # the project's browser server and `term work` too, by where
+  # each was started; outside a project, every one
+  flex running, make list
+  firm found-services, services(here)
+
+  walk found-services
+    take one
+
+    case not(contains(targets, one.pid))
+      fork
+        case not(inside)
+          running.push(one)
+        miss
+          sift one.project
+            case some
+              take where
+
+              case is-equal(real-folder(where), here)
+                running.push(one)
+            case none
+              firm unknown, true
+
+  walk running
+    take one
+
+    case stop-pid(one.pid)
+      save stopped, add(stopped, 1)
+
+      report-stop('term {one.verb}', one.pid)
+
+  flex verdict, 'No term run instance is running'
+
+  case inside
+    save verdict, 'No term run of this project is running'
+
+  case is-above(add(targets.length, running.length), 0)
+    save verdict, 'Stopped'
+
+  close-halt(verdict, stopped, 'instances', 'instance')

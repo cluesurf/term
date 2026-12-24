@@ -1,0 +1,879 @@
+# Verification suite for batched test runner, JSONL TestEvent
+# protocol, 5-tier isolation, tsx worker batching,
+# TERM_JOBS_BUDGET clamping, and LPT sharding.
+#
+# Pure Term port of test/harness/batched-test-runner.test.ts:
+#   1. Structured JSONL TestEvent protocol (--report-file): ANSI immunity, coverage
+#   2. Structured JSONL fail-closed on missing run_end or corrupt JSONL
+#   3. --manifest batching with per-file isolated TMPDIR and --temp-strict attribution
+#   4. 5-tier isolation separation (Tier 1/2 batch vs Tier 3 dedicated process)
+#   5. Warm in-process tsx worker batching (--batch-scripts) with exit interception
+#   6. TERM_JOBS_BUDGET global concurrency clamping and child budget propagation
+#   7. LPT shard balancing over seconds.json, frozen --shard-manifest determinism,
+#      and invalid shard refusal
+load @fate/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find contains, name list-contains
+
+load @fate/base/hash
+  find hash
+  find has, name hash-has
+  find keys, name hash-keys
+
+load @fate/base/text
+  find split
+  find trim
+  find ends-with
+  find contains, name text-contains
+
+load @fate/base/path
+  find join, name path-join
+  find resolve-path
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find read-bytes
+  find list, name list-directory
+  find write-path
+  find make-folder-link
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/copy
+  find copy-path
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/bytes
+  find to-text, name bytes-to-text
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+  find digest-sha256-bytes-text
+
+load @fate/base/uuid
+  find version4
+
+load @fate/base/pattern
+  find pattern
+  find matches
+
+load @fate/base/json
+  find parse, name json-parse
+  find get-field
+  find field-text
+  find field-number
+  find field-boolean
+  find is-array
+  find array-size
+  find array-item
+  find as-text
+  find make-object
+  find set-field
+  find from-text
+  find from-number
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load ../../task/lib/root
+  find term-root, name term-base-directory
+
+form command-outcome
+  link code, like number
+  link stdout, like text
+  link stderr, like text
+  link combined, like text
+
+task resolve-host-line
+  take base-directory, like text
+  like text
+
+  firm local-line, path-join(path-join(base-directory, 'host'), 'line.js')
+
+  case path-exists(local-line)
+    back local-line
+
+  firm sibling-line, resolve-path(base-directory, '../../term/host/line.js')
+
+  case path-exists(sibling-line)
+    back sibling-line
+
+  back local-line
+
+task node-executable-path
+  like text
+
+  firm current-executable, read-current-process().executable
+
+  case
+    or
+      ends-with(current-executable, '/node')
+      ends-with(current-executable, 'node.exe')
+
+    back current-executable
+
+  back 'node'
+
+task empty-environment
+  like hash
+    like text
+    like text
+
+  back make hash
+
+task create-temporary-workspace
+  take prefix, like text
+  like text
+
+  firm base-directory, term-base-directory()
+  firm workspace
+    path-join known-directory('temporary')
+      '{prefix}{read-current-process().id}-{version4()}'
+
+  make-folder path-join(workspace, 'deck/compiler')
+  make-folder path-join(workspace, 'host')
+  make-folder path-join(workspace, 'task/term/gate')
+  make-folder path-join(workspace, 'test/check')
+  make-folder path-join(workspace, 'test/call')
+  make-folder path-join(workspace, 'test/compile')
+  write-path path-join(workspace, 'deck/compiler/deck.term')
+    role text
+      deck @fate/compiler
+        code '0.0.0'
+
+  flex package-document, make-object()
+  save package-document, set-field(package-document, 'name', from-text('fixture-term'))
+  save package-document, set-field(package-document, 'type', from-text('module'))
+
+  write-path path-join(workspace, 'package.json')
+    stringify-indented(package-document, 2)
+
+  flex compiler-options, make-object()
+  save compiler-options, set-field(compiler-options, 'target', from-text('ES2022'))
+  save compiler-options, set-field(compiler-options, 'module', from-text('ESNext'))
+  flex tsconfig-document, make-object()
+  save tsconfig-document
+    set-field(tsconfig-document, 'compilerOptions', compiler-options)
+
+  write-path path-join(workspace, 'tsconfig.json')
+    stringify-indented(tsconfig-document, 2)
+  copy-path path-join(base-directory, 'task/term/gate/track.cjs')
+    path-join(workspace, 'task/term/gate/track.cjs')
+
+  firm source-modules, path-join(base-directory, 'node_modules')
+
+  case path-exists(source-modules)
+    make-folder-link source-modules, path-join(workspace, 'node_modules')
+
+  back workspace
+
+task write-mock-line-cli
+  take workspace, like text
+  take script-body, like text
+  like text
+
+  firm line-path, path-join(workspace, 'host/line.js')
+  flex lines, make list
+
+  lines.push '#!/usr/bin/env node'
+  lines.push script-body
+  lines.push ''
+  write-path line-path, list-join(lines, '\n')
+  write-permission line-path, 493
+
+  firm line-hash, digest-sha256-bytes-text(read-bytes(line-path))
+
+  flex output-hashes, make-object()
+  save output-hashes, set-field(output-hashes, 'host/line.js', from-text(line-hash))
+  flex manifest, make-object()
+  save manifest, set-field(manifest, 'schema', from-number(1))
+  save manifest, set-field(manifest, 'target', from-text('node-cli'))
+  save manifest
+    set-field manifest
+      'stage0Id'
+      from-text('fixturestage0000000000000000000000000000000000000000000000000000')
+  save manifest, set-field(manifest, 'portManifestHash', from-text(''))
+  save manifest, set-field(manifest, 'entryHashes', make-object())
+  save manifest, set-field(manifest, 'outputHashes', output-hashes)
+  save manifest
+    set-field manifest
+      'artifactHash'
+      from-text(digest-sha256-text('fixture:{line-hash}'))
+  save manifest, set-field(manifest, 'builtAt', from-text('2026-12-12T00:00:00.000Z'))
+  save manifest, set-field(manifest, 'gitHead', from-text('fixture'))
+
+  write-path path-join(workspace, 'host/artifact-manifest.json')
+    stringify-indented(manifest, 2)
+
+  back line-path
+
+task run-gate-in-workspace
+  take workspace, like text
+  take extra-arguments, like list, like text
+  take extra-environment
+    like hash
+      like text
+      like text
+  like command-outcome
+
+  firm base-directory, term-base-directory()
+  firm host-line, resolve-host-line(base-directory)
+  firm task-test, path-join(base-directory, 'task/test.term')
+  flex environment, make hash
+
+  environment.set 'TERM_ROOT', workspace
+  environment.set 'TERM_LINE', path-join(workspace, 'host/line.js')
+
+  walk extra-environment.keys()
+    take key
+    environment.set key, extra-environment.get(key)
+
+  flex arguments, make list
+
+  arguments.push host-line
+  arguments.push 'run'
+  arguments.push task-test
+  arguments.push '--'
+  arguments.push 'test'
+
+  walk extra-arguments
+    take argument
+    arguments.push argument
+
+  firm ran, run-wait(node-executable-path(), arguments, '', workspace, environment)
+  firm stdout-text, bytes-to-text(ran.output)
+  firm stderr-text, bytes-to-text(ran.error)
+
+  back
+    make command-outcome
+      bind code, ran.code
+      bind stdout, stdout-text
+      bind stderr, stderr-text
+      bind combined, '{stdout-text}\n{stderr-text}'
+
+task gate-cache-files
+  take workspace, like text
+  like list, like text
+
+  flex out, like list, like text
+    make list
+  firm gate-directory, path-join(workspace, '.base/@fate/code/gate')
+
+  case not(path-exists(gate-directory))
+    back out
+
+  walk list-directory(gate-directory)
+    take entry
+
+    case
+      and
+        ends-with(entry.name, '.json')
+        is-unequal(entry.name, 'seconds.json')
+
+      out.push path-join(gate-directory, entry.name)
+
+  back out
+
+task non-empty-trimmed-lines
+  take body, like text
+  like list, like text
+
+  flex out, like list, like text
+    make list
+
+  walk split(trim(body), '\n')
+    take line
+    firm trimmed, trim(line)
+    case is-present(trimmed)
+      out.push trimmed
+
+  back out
+
+# ---------------------------------------------------------------------------
+# 1. Structured JSONL TestEvent protocol (ANSI immunity + coverage propagation)
+# ---------------------------------------------------------------------------
+test 'JSONL TestEvent: parses --report-file cleanly, ignores noisy ANSI stdout, stores skipped coverage'
+  flex workspace, create-temporary-workspace('term-batch-jsonl-ok-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    write-mock-line-cli workspace
+      role javascript
+        import fs from 'node:fs'
+        const args = process.argv.slice(2)
+        const reportIndex = args.indexOf('--report-file')
+        const reportPath = reportIndex >= 0 ? args[reportIndex + 1] : ''
+        const fileArg = args[1] ?? 'test/check/jsonl-ok.term'
+        console.log('\x1b[31mTest run failed  99 tests · 0 passed · 99 failed\x1b[0m')
+        if (reportPath) {
+          const events = [
+            { kind: 'run_start', schema: 1, total_files: 1 },
+            { kind: 'suite_start', file: fileArg, name: fileArg, status: 'running', duration_ms: 0, message: '' },
+            { kind: 'case_pass', file: fileArg, name: 'a', label: 'a', status: 'pass', duration_ms: 4, message: '', cached: false },
+            { kind: 'case_pass', file: fileArg, name: 'b', label: 'b', status: 'pass', duration_ms: 5, message: '', cached: false },
+            { kind: 'case_pass', file: fileArg, name: 'c', label: 'c', status: 'pass', duration_ms: 6, message: '', cached: false },
+            { kind: 'case_skip', file: fileArg, name: 'd', label: 'd', status: 'skip', duration_ms: 0, message: 'requires full' },
+            { kind: 'suite_end', file: fileArg, name: fileArg, status: 'pass', duration_ms: 15, message: '', discovered: 4, executed: 3, passed: 3, failed: 0, skipped: 1, broken: 0, cached: false },
+            { kind: 'run_end', schema: 1, status: 'pass', duration_ms: 18, message: '', discovered: 4, executed: 3, passed: 3, failed: 0, skipped: 1, broken: 0, exit_code: 0 },
+          ]
+          fs.writeFileSync(reportPath, events.map(e => JSON.stringify(e)).join('\n') + '\n')
+        }
+        process.exit(0)
+    write-path path-join(workspace, 'test/check/jsonl-ok.term')
+      role text
+        test 'jsonl ok'
+          want hold, true
+    flex run
+      run-gate-in-workspace workspace
+        make list, '--only', 'check/jsonl-ok'
+        empty-environment()
+    flex cache-files, gate-cache-files(workspace)
+    flex cached, json-parse(read-file(list-get(cache-files, 0)))
+    flex coverage, get-field(cached, 'coverage')
+    flex ok-pattern, make pattern, 'ok\\s+check/jsonl-ok\\s+3 pass'
+    save passed
+      and
+        is-equal(run.code, 0)
+        matches(ok-pattern, run.combined)
+        is-equal(cache-files.length, 1)
+        is-equal(field-number(coverage, 'discovered'), 4)
+        is-equal(field-number(coverage, 'executed'), 3)
+        is-equal(field-number(coverage, 'passed'), 3)
+        is-equal(field-number(coverage, 'skipped'), 1)
+        is-equal(field-number(coverage, 'failed'), 0)
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 2. Structured JSONL fails closed on missing run_end or corrupt JSONL
+# ---------------------------------------------------------------------------
+test 'JSONL TestEvent: fails closed when run_end is missing or JSONL is corrupt'
+  flex workspace, create-temporary-workspace('term-batch-jsonl-fail-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    write-mock-line-cli workspace
+      role javascript
+        import fs from 'node:fs'
+        const args = process.argv.slice(2)
+        const reportIndex = args.indexOf('--report-file')
+        const reportPath = reportIndex >= 0 ? args[reportIndex + 1] : ''
+        const mode = process.env.MOCK_JSONL_MODE ?? 'truncated'
+        if (reportPath) {
+          if (mode === 'truncated') {
+            fs.writeFileSync(reportPath, JSON.stringify({ kind: 'suite_end', file: 'test/check/jsonl-bad.term', status: 'pass', discovered: 1, executed: 1, passed: 1, failed: 0, skipped: 0, broken: 0 }) + '\n')
+          } else {
+            fs.writeFileSync(reportPath, '{"kind":"run_start"}\n{corrupt json line\n')
+          }
+        }
+        process.exit(0)
+    write-path path-join(workspace, 'test/check/jsonl-bad.term')
+      role text
+        test 'jsonl bad'
+          want hold, true
+    flex truncated-env, empty-environment()
+    truncated-env.set 'MOCK_JSONL_MODE', 'truncated'
+    flex truncated
+      run-gate-in-workspace workspace
+        make list, '--only', 'check/jsonl-bad'
+        truncated-env
+    flex corrupt-env, empty-environment()
+    corrupt-env.set 'MOCK_JSONL_MODE', 'corrupt'
+    flex corrupt
+      run-gate-in-workspace workspace
+        make list, '--only', 'check/jsonl-bad'
+        corrupt-env
+    save passed
+      and
+        is-equal(truncated.code, 1)
+        text-contains(truncated.combined, 'missing run_end')
+        is-equal(corrupt.code, 1)
+        text-contains(corrupt.combined, 'corrupt JSONL')
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 3. --manifest batching + per-file isolated TMPDIR + --temp-strict attribution
+# ---------------------------------------------------------------------------
+test '--manifest batching: runs multiple pure tree suites in one CLI process with per-file TMPDIR isolation'
+  flex workspace, create-temporary-workspace('term-batch-manifest-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    flex invocation-log, path-join(workspace, 'invocations.jsonl')
+    flex mock-lines, make list
+    mock-lines.push 'import fs from "node:fs"'
+    mock-lines.push 'import path from "node:path"'
+    mock-lines.push 'const args = process.argv.slice(2)'
+    mock-lines.push 'const manifestIndex = args.indexOf("--manifest")'
+    mock-lines.push 'const reportIndex = args.indexOf("--report-file")'
+    mock-lines.push 'const manifestPath = manifestIndex >= 0 ? args[manifestIndex + 1] : ""'
+    mock-lines.push 'const reportPath = reportIndex >= 0 ? args[reportIndex + 1] : ""'
+    mock-lines.push 'const manifest = manifestPath ? JSON.parse(fs.readFileSync(manifestPath, "utf8")) : null'
+    mock-lines.push 'fs.appendFileSync("{invocation-log}", JSON.stringify(\{ hasManifest: Boolean(manifest), fileCount: manifest ? manifest.files.length : 1, files: manifest ? manifest.files : [args[1]], tempDirCount: manifest ? new Set(Object.values(manifest.tempDirs ?? \{\})).size : 1, budget: process.env.TERM_JOBS_BUDGET ?? "" \}) + "\\n")'
+    mock-lines.push 'const files = manifest ? manifest.files : [args[1]]'
+    mock-lines.push 'const events = [\{ kind: "run_start", schema: 1, total_files: files.length \}]'
+    mock-lines.push 'for (const file of files) \{'
+    mock-lines.push '  const fileTmp = manifest?.tempDirs?.[file] ?? process.env.TMPDIR'
+    mock-lines.push '  if (process.env.LEAK_TARGET && file.includes(process.env.LEAK_TARGET) && fileTmp) \{'
+    mock-lines.push '    fs.writeFileSync(path.join(fileTmp, "stray-batch-c.tmp"), "leaked")'
+    mock-lines.push '  \}'
+    mock-lines.push '  events.push(\{ kind: "suite_start", file, name: file, status: "running", duration_ms: 0, message: "" \})'
+    mock-lines.push '  events.push(\{ kind: "case_pass", file, name: "ok", label: "ok", status: "pass", duration_ms: 3, message: "", cached: false \})'
+    mock-lines.push '  events.push(\{ kind: "suite_end", file, name: file, status: "pass", duration_ms: 5, message: "", discovered: 1, executed: 1, passed: 1, failed: 0, skipped: 0, broken: 0, cached: false \})'
+    mock-lines.push '\}'
+    mock-lines.push 'events.push(\{ kind: "run_end", schema: 1, status: "pass", duration_ms: 10, message: "", discovered: files.length, executed: files.length, passed: files.length, failed: 0, skipped: 0, broken: 0, exit_code: 0 \})'
+    mock-lines.push 'if (reportPath) \{ fs.writeFileSync(reportPath, events.map(e => JSON.stringify(e)).join("\\n") + "\\n") \}'
+    mock-lines.push 'process.exit(0)'
+    write-mock-line-cli workspace, list-join(mock-lines, '\n')
+    walk
+      make list, 'a', 'b', 'c', 'd'
+      take label
+      write-path path-join(workspace, 'test/check/batch-{label}.term')
+        list-join(make(list, 'test \'{label}\'', '  want hold, true', ''), '\n')
+    flex batched
+      run-gate-in-workspace workspace
+        make list
+          '--only'
+          'check/batch-'
+          '--jobs'
+          '1'
+        empty-environment()
+    flex records, non-empty-trimmed-lines(read-file(invocation-log))
+    flex first-record, json-parse(list-get(records, 0))
+    flex leak-env, empty-environment()
+    leak-env.set 'LEAK_TARGET', 'batch-c.term'
+    flex strict
+      run-gate-in-workspace workspace
+        make list
+          '--only'
+          'check/batch-'
+          '--jobs'
+          '1'
+          '--temp-strict'
+        leak-env
+    flex fail-c, make pattern, 'FAIL\\s+check/batch-c.*stray-batch-c\\.tmp'
+    flex ok-a, make pattern, 'ok\\s+check/batch-a'
+    flex ok-b, make pattern, 'ok\\s+check/batch-b'
+    flex ok-d, make pattern, 'ok\\s+check/batch-d'
+    save passed
+      and
+        is-equal(batched.code, 0)
+        text-contains(batched.combined, '4 suites pass, 0 fail')
+        is-equal(records.length, 1)
+        field-boolean(first-record, 'hasManifest')
+        is-equal(field-number(first-record, 'fileCount'), 4)
+        is-equal(field-number(first-record, 'tempDirCount'), 4)
+        is-equal(strict.code, 1)
+        text-contains(strict.combined, '3 suites pass, 1 fail')
+        matches(fail-c, strict.combined)
+        matches(ok-a, strict.combined)
+        matches(ok-b, strict.combined)
+        matches(ok-d, strict.combined)
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 4. 5-tier isolation: Tier 1 batches while Tier 3 stays in dedicated process
+# ---------------------------------------------------------------------------
+test '5-tier isolation: Tier 1 pure tree suites batch while Tier 3 CLI/call suites stay isolated'
+  flex workspace, create-temporary-workspace('term-batch-tiers-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    flex invocation-log, path-join(workspace, 'tier-invocations.jsonl')
+    flex mock-lines, make list
+    mock-lines.push 'import fs from "node:fs"'
+    mock-lines.push 'const args = process.argv.slice(2)'
+    mock-lines.push 'const manifestIndex = args.indexOf("--manifest")'
+    mock-lines.push 'const reportIndex = args.indexOf("--report-file")'
+    mock-lines.push 'const manifestPath = manifestIndex >= 0 ? args[manifestIndex + 1] : ""'
+    mock-lines.push 'const reportPath = reportIndex >= 0 ? args[reportIndex + 1] : ""'
+    mock-lines.push 'const manifest = manifestPath ? JSON.parse(fs.readFileSync(manifestPath, "utf8")) : null'
+    mock-lines.push 'const files = manifest ? manifest.files : [args[1]]'
+    mock-lines.push 'fs.appendFileSync("{invocation-log}", JSON.stringify(\{ batched: Boolean(manifest), files \}) + "\\n")'
+    mock-lines.push 'const events = [\{ kind: "run_start", schema: 1, total_files: files.length \}]'
+    mock-lines.push 'for (const file of files) \{ events.push(\{ kind: "suite_end", file, name: file, status: "pass", duration_ms: 4, message: "", discovered: 1, executed: 1, passed: 1, failed: 0, skipped: 0, broken: 0, cached: false \}) \}'
+    mock-lines.push 'events.push(\{ kind: "run_end", schema: 1, status: "pass", duration_ms: 8, message: "", discovered: files.length, executed: files.length, passed: files.length, failed: 0, skipped: 0, broken: 0, exit_code: 0 \})'
+    mock-lines.push 'if (reportPath) \{ fs.writeFileSync(reportPath, events.map(e => JSON.stringify(e)).join("\\n") + "\\n") \}'
+    mock-lines.push 'process.exit(0)'
+    write-mock-line-cli workspace, list-join(mock-lines, '\n')
+    write-path path-join(workspace, 'test/check/iso-pure-1.term')
+      role text
+        test 'p1'
+          want hold, true
+    write-path path-join(workspace, 'test/check/iso-pure-2.term')
+      role text
+        test 'p2'
+          want hold, true
+    write-path path-join(workspace, 'test/call/iso-cli.term')
+      role text
+        test 'cli'
+          want hold, true
+    flex run
+      run-gate-in-workspace workspace
+        make list, '--only', 'iso-', '--jobs', '1'
+        empty-environment()
+    flex records, non-empty-trimmed-lines(read-file(invocation-log))
+    flex batched-count, 0
+    flex batched-files, 0
+    flex solo-count, 0
+    flex solo-has-cli, false
+    walk records
+      take line
+      flex entry, json-parse(line)
+      flex files-json, get-field(entry, 'files')
+
+      fork
+        case field-boolean(entry, 'batched')
+          save batched-count, add(batched-count, 1)
+          save batched-files, array-size(files-json)
+        miss
+          save solo-count, add(solo-count, 1)
+
+          fork test
+            text-contains(as-text(array-item(files-json, 0)), 'test/call/iso-cli.term')
+            hold
+              save solo-has-cli, true
+    save passed
+      and
+        is-equal(run.code, 0)
+        text-contains(run.combined, '3 suites pass, 0 fail')
+        is-equal(batched-count, 1)
+        is-equal(batched-files, 2)
+        is-equal(solo-count, 1)
+        solo-has-cli
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 5. Warm in-process tsx worker batching (--batch-scripts)
+# ---------------------------------------------------------------------------
+test 'tsx script batching: runs safe TypeScript suites in one warm worker with exit interception and per-suite TMPDIR'
+  flex workspace, create-temporary-workspace('term-batch-tsx-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    write-mock-line-cli workspace, 'process.exit(0)'
+    flex pid-log, path-join(workspace, 'tsx-worker-pids.jsonl')
+    walk
+      make list, '1', '2', '3'
+      take label
+      flex script-lines, make list
+
+      script-lines.push 'import fs from "node:fs"'
+      script-lines.push 'fs.appendFileSync("{pid-log}", JSON.stringify(\{ index: {label}, pid: process.pid, tmp: process.env.TMPDIR \}) + "\\n")'
+      script-lines.push 'console.log("{label} pass, 0 fail")'
+
+      case is-equal(label, '1')
+        script-lines.push 'process.exit(0)'
+
+      write-path path-join(workspace, 'test/compile/ts-batch-{label}.ts')
+        list-join(script-lines, '\n')
+    flex run
+      run-gate-in-workspace workspace
+        make list
+          '--only'
+          'compile/ts-batch-'
+          '--batch-scripts'
+          '--jobs'
+          '1'
+        empty-environment()
+    flex entries, non-empty-trimmed-lines(read-file(pid-log))
+    flex seen-pids
+      like hash
+        like text
+        like boolean
+      make hash
+    flex seen-tmps
+      like hash
+        like text
+        like boolean
+      make hash
+    walk entries
+      take line
+      flex entry, json-parse(line)
+      flex pid-text, '{field-number(entry, 'pid')}'
+      flex tmp-text, field-text(entry, 'tmp')
+
+      seen-pids.set pid-text, true
+      seen-tmps.set tmp-text, true
+    save passed
+      and
+        is-equal(run.code, 0)
+        text-contains(run.combined, '3 suites pass, 0 fail')
+        is-equal(entries.length, 3)
+        is-equal(hash-keys(seen-pids).length, 1)
+        is-equal(hash-keys(seen-tmps).length, 3)
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 6. TERM_JOBS_BUDGET clamping and child propagation
+# ---------------------------------------------------------------------------
+test 'TERM_JOBS_BUDGET: clamps outer --jobs and propagates bounded budget to children'
+  flex workspace, create-temporary-workspace('term-batch-budget-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    flex budget-log, path-join(workspace, 'budgets.jsonl')
+    flex mock-lines, make list
+    mock-lines.push 'import fs from "node:fs"'
+    mock-lines.push 'const args = process.argv.slice(2)'
+    mock-lines.push 'const reportIndex = args.indexOf("--report-file")'
+    mock-lines.push 'const reportPath = reportIndex >= 0 ? args[reportIndex + 1] : ""'
+    mock-lines.push 'fs.appendFileSync("{budget-log}", JSON.stringify(\{ budget: Number(process.env.TERM_JOBS_BUDGET ?? "0") \}) + "\\n")'
+    mock-lines.push 'if (reportPath) \{'
+    mock-lines.push '  const file = args[1] ?? "test/call/budget.term"'
+    mock-lines.push '  fs.writeFileSync(reportPath, [JSON.stringify(\{ kind: "run_start", schema: 1, total_files: 1 \}), JSON.stringify(\{ kind: "suite_end", file, name: file, status: "pass", duration_ms: 2, message: "", discovered: 1, executed: 1, passed: 1, failed: 0, skipped: 0, broken: 0, cached: false \}), JSON.stringify(\{ kind: "run_end", schema: 1, status: "pass", duration_ms: 2, message: "", discovered: 1, executed: 1, passed: 1, failed: 0, skipped: 0, broken: 0, exit_code: 0 \})].join("\\n") + "\\n")'
+    mock-lines.push '\}'
+    mock-lines.push 'process.exit(0)'
+    write-mock-line-cli workspace, list-join(mock-lines, '\n')
+    walk
+      make list, '1', '2', '3'
+      take label
+      write-path path-join(workspace, 'test/call/budget-{label}.term')
+        list-join(make(list, 'test \'b{label}\'', '  want hold, true', ''), '\n')
+    flex budget-env, empty-environment()
+    budget-env.set 'TERM_JOBS_BUDGET', '2'
+    flex run
+      run-gate-in-workspace workspace
+        make list
+          '--only'
+          'call/budget-'
+          '--jobs'
+          '8'
+        budget-env
+    flex records, non-empty-trimmed-lines(read-file(budget-log))
+    flex all-bounded, is-equal(records.length, 3)
+    walk records
+      take line
+      flex entry, json-parse(line)
+      flex child-budget, field-number(entry, 'budget')
+
+      case is-unequal(child-budget, 1)
+        save all-bounded, false
+    save passed
+      and
+        is-equal(run.code, 0)
+        text-contains(run.combined, 'with 2 jobs')
+        all-bounded
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed
+
+# ---------------------------------------------------------------------------
+# 7. LPT sharding + frozen --shard-manifest determinism + invalid shard exit 2
+# ---------------------------------------------------------------------------
+test 'LPT sharding & frozen --shard-manifest: balances durations, guarantees exact partition, and stays deterministic'
+  flex workspace, create-temporary-workspace('term-batch-shard-')
+  flex passed, false
+
+  fork
+    mark unsafe
+    write-mock-line-cli workspace, 'process.exit(0)'
+    flex durations-object, make-object()
+    save durations-object, set-field(durations-object, 'check/lpt-1', from-number(100))
+    save durations-object, set-field(durations-object, 'check/lpt-2', from-number(90))
+    save durations-object, set-field(durations-object, 'check/lpt-3', from-number(40))
+    save durations-object, set-field(durations-object, 'check/lpt-4', from-number(35))
+    save durations-object, set-field(durations-object, 'check/lpt-5', from-number(20))
+    save durations-object, set-field(durations-object, 'check/lpt-6', from-number(15))
+    flex expected-names
+      make list
+        'check/lpt-1'
+        'check/lpt-2'
+        'check/lpt-3'
+        'check/lpt-4'
+        'check/lpt-5'
+        'check/lpt-6'
+    walk
+      make list, '1', '2', '3', '4', '5', '6'
+      take index-text
+      write-path path-join(workspace, 'test/check/lpt-{index-text}.term')
+        list-join(make(list, 'test \'lpt-{index-text}\'', '  want hold, true', ''), '\n')
+    flex gate-directory, path-join(workspace, '.base/@fate/code/gate')
+    make-folder gate-directory
+    write-path path-join(gate-directory, 'seconds.json')
+      stringify-indented(durations-object, 2)
+    flex manifest-path, path-join(workspace, 'frozen-shards.json')
+    flex shard-zero-suites, like list, like text
+      make list
+    flex union-suites, like list, like text
+      make list
+    flex unique-suites
+      like hash
+        like text
+        like boolean
+      make hash
+    flex list-ok, true
+    walk
+      make list, '0', '1', '2'
+      take shard-index
+      flex listed
+        run-gate-in-workspace workspace
+          make list
+            '--only'
+            'check/lpt-'
+            '--list'
+            '--shard'
+            '{shard-index}/3'
+            '--shard-manifest'
+            manifest-path
+          empty-environment()
+
+      case is-unequal(listed.code, 0)
+        save list-ok, false
+
+      flex suites, non-empty-trimmed-lines(listed.stdout)
+
+      case is-equal(shard-index, '0')
+        save shard-zero-suites, suites
+
+      walk suites
+        take suite-name
+        union-suites.push suite-name
+        unique-suites.set suite-name, true
+    flex manifest, json-parse(read-file(manifest-path))
+    flex shards-array, get-field(manifest, 'shards')
+    flex minimum-load, 999999.0
+    flex maximum-load, 0.0
+    flex shard-cursor, 0
+    walk case, is-below(shard-cursor, array-size(shards-array))
+      flex load-value
+        field-number(array-item(shards-array, shard-cursor), 'estimatedSeconds')
+
+      case is-below(load-value, minimum-load)
+        save minimum-load, load-value
+
+      case is-above(load-value, maximum-load)
+        save maximum-load, load-value
+
+      save shard-cursor, add(shard-cursor, 1)
+    flex all-present, true
+    walk expected-names
+      take expected-name
+
+      fork test, not(list-contains(union-suites, expected-name))
+        hold
+          save all-present, false
+    flex mutated, make-object()
+    save mutated, set-field(mutated, 'check/lpt-1', from-number(1))
+    save mutated, set-field(mutated, 'check/lpt-6', from-number(999))
+    write-path path-join(gate-directory, 'seconds.json'), stringify-indented(mutated, 2)
+    flex rerun-zero
+      run-gate-in-workspace workspace
+        make list
+          '--only'
+          'check/lpt-'
+          '--list'
+          '--shard'
+          '0/3'
+          '--shard-manifest'
+          manifest-path
+        empty-environment()
+    flex rerun-suites, non-empty-trimmed-lines(rerun-zero.stdout)
+    flex same-shard-zero
+      is-equal(list-join(rerun-suites, '\n'), list-join(shard-zero-suites, '\n'))
+    flex bad-shard
+      run-gate-in-workspace workspace
+        make list
+          '--only'
+          'check/lpt-'
+          '--list'
+          '--shard'
+          '3/3'
+        empty-environment()
+    flex mismatch-shard
+      run-gate-in-workspace workspace
+        make list
+          '--only'
+          'check/lpt-'
+          '--list'
+          '--shard'
+          '0/2'
+          '--shard-manifest'
+          manifest-path
+        empty-environment()
+    save passed
+      and
+        list-ok
+        path-exists(manifest-path)
+        is-equal(field-number(manifest, 'schema'), 1)
+        is-equal(field-text(manifest, 'algorithm'), 'lpt')
+        is-equal(field-number(manifest, 'shardCount'), 3)
+        is-maximum(subtract(maximum-load, minimum-load), 15.0)
+        is-equal(union-suites.length, 6)
+        is-equal(hash-keys(unique-suites).length, 6)
+        all-present
+        is-equal(rerun-zero.code, 0)
+        same-shard-zero
+        is-equal(bad-shard.code, 2)
+        is-equal(mismatch-shard.code, 2)
+
+  halt take
+    take _problem
+    save passed, false
+
+  remove-all workspace
+
+  want passed

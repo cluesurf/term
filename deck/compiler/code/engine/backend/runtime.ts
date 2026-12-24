@@ -6,7 +6,7 @@ import {
   binary,
   indexGet,
   memberGet,
-} from '@term/compiler/code/engine/engine'
+} from '@fate/compiler/code/engine/engine'
 import {
   type Value,
   makeUnit,
@@ -17,9 +17,9 @@ import {
   truthy as isTruthy,
   display as show,
   keyOf,
-} from '@term/compiler/code/engine/value'
-import * as Arr from '@term/compiler/code/engine/data/array'
-import * as Mp from '@term/compiler/code/engine/data/map'
+} from '@fate/compiler/code/engine/value'
+import * as Arr from '@fate/compiler/code/engine/data/array'
+import * as Mp from '@fate/compiler/code/engine/data/map'
 
 export const UNIT_V: Value = makeUnit()
 

@@ -1,0 +1,621 @@
+# Verification suite for T-03 (lace text/layout/bytes), T-04 & T-14
+# (LSP package-index manifest/LRU/postings caching & memoized
+# completion), T-06 (Cargo release cache & O(N) Rust identifier
+# scanner), T-09 (borrow-once slice-level math kernels), and T-13
+# (single-lookup hash operations).
+
+load ../support/temp
+  find temp-folder
+  find remove-at-exit
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find to-byte-list
+
+load @fate/base/file/blocking
+  find resolve-real
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/hash
+  find clear, name hash-clear
+  find get, name hash-get
+  find get-or, name hash-get-or
+  find hash
+  find is-empty, name hash-is-empty
+  find length, name hash-length
+  find map-values, name hash-map-values
+  find merge, name hash-merge
+
+load @fate/base/lace/bytes
+  find begin-span
+  find byte-sink-offset
+  find end-span-u32-be
+  find end-span-u32-le
+  find end-span-varint
+  find finish-bytes
+  find finish-octet-list
+  find make-byte-sink
+  find write-bytes
+  find write-u16-be
+  find write-u16-le
+  find write-u32-be
+  find write-u32-le
+  find write-u64-be
+  find write-u64-le
+  find write-u8
+  find write-utf8
+  find write-varint
+
+load @fate/base/lace/layout
+  find layout-group
+  find layout-indent
+  find layout-join
+  find layout-sequence
+  find layout-soft
+  find layout-text
+  find render-layout
+
+load @fate/base/lace/sink
+  find finish-mixed-bytes
+  find finish-text
+  find make-text-sink
+  find make-text-sink-with-indent
+  find pop-indent
+  find push-indent
+  find text-sink-offset
+  find write-line
+  find write-pad
+  find write-raw-bytes
+  find write-text
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find is-none
+  find is-some
+  find unwrap-or
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/stop
+  find abandon
+
+load @fate/base/text
+  find contains, name text-contains
+  find split
+
+load @fate/base/time
+  find now-instant
+
+load @fate/math/native/linear
+  find native-dot
+  find native-gemm
+  find native-gemv
+
+load @fate/math/native/signal
+  find native-fft
+
+load @fate/command/work/native/building
+  find cargo-release-config-text
+  find partitioned-cargo-target-dir
+  find scan-rust-code-identifiers-joined
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load @fate/command/work/build/host-faces
+  find face-project-resolver
+
+load @fate/language-server/package-index
+  find find-symbols
+  find forget-defs
+  find importers-of
+  find make-workspace
+  find read-workspace-index-stats
+
+bind make-index-host
+  take resolve-fn, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({ textOf: () => undefined, readersOf: () => ({ role: undefined, lean: false }), resolverOf: () => {resolve-fn} })
+
+task octets-match, mark private
+  take actual, like list, like number
+  take expected, like list, like number
+  like boolean
+
+  case is-unequal(actual.length, expected.length)
+    back false
+
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, actual.length)
+    hook step
+      case is-unequal(actual.get(index), expected.get(index))
+        back false
+
+      save index, add(index, 1)
+
+  back true
+
+task approx-equal, mark private
+  take left, like float
+  take right, like float
+  take tolerance, like float
+  like boolean
+
+  back is-below(absolute(subtract(left, right)), tolerance)
+
+task double-value, mark private
+  take value, like number
+  like number
+
+  back multiply(value, 2)
+
+task check-true, mark private
+  take condition, like boolean
+  take message, like text
+  like void
+
+  case not(condition)
+    abandon(message)
+
+# ---- 1. T-03: lace text-sink & layout ----
+
+test 'T-03 lace text-sink zero-alloc counts, cached indents, mixed bytes, and layout'
+  firm sink, make-text-sink()
+
+  write-text(sink, 'hello')
+  write-text(sink, 'नमस्ते')
+  write-text(sink, '𝄞')
+
+  check-true(is-equal(text-sink-offset(sink), 27), 'utf8 offset after unicode')
+  check-true(is-equal(sink.column, 12), 'column after unicode')
+
+  # Exercise cached indent depths 1..6
+  flex depth-step, 0
+
+  walk test
+    hook test, is-below(depth-step, 6)
+    hook step
+      push-indent(sink)
+      save depth-step, add(depth-step, 1)
+
+  write-line(sink)
+  check-true(is-equal(sink.column, 12), 'cached indent depth 6 column')
+  check-true(is-equal(text-sink-offset(sink), 40), 'cached indent depth 6 offset')
+
+  write-pad(sink, '0', 6, '42')
+  check-true(is-equal(sink.column, 18), 'column after pad')
+  check-true(is-equal(text-sink-offset(sink), 46), 'offset after pad')
+
+  pop-indent(sink)
+  write-line(sink)
+  check-true(is-equal(sink.column, 10), 'column after pop-indent')
+
+  # Mixed raw bytes lazily backfill segments from prior chunks
+  firm mixed-sink, make-text-sink()
+
+  write-text(mixed-sink, '%PDF-1.7\n%')
+
+  flex binary-comment, make list
+  binary-comment.push(0xE2)
+  binary-comment.push(0xE3)
+  binary-comment.push(0xCF)
+  binary-comment.push(0xD3)
+
+  write-raw-bytes(mixed-sink, binary-comment)
+  write-text(mixed-sink, '\n')
+
+  firm mixed-bytes, finish-mixed-bytes(mixed-sink)
+  check-true(is-equal(bytes-length(mixed-bytes), 15), 'mixed bytes length')
+  check-true(is-equal(byte-at-or(mixed-bytes, 10, 0), 0xE2), 'mixed byte 10')
+  check-true(is-equal(byte-at-or(mixed-bytes, 13, 0), 0xD3), 'mixed byte 13')
+
+  # Custom indent unit and Wadler-Lindig layout
+  firm custom, make-text-sink-with-indent('\t')
+
+  push-indent(custom)
+  push-indent(custom)
+  write-line(custom)
+  check-true(is-equal(custom.column, 2), 'custom tab indent column')
+  check-true(is-equal(text-sink-offset(custom), 3), 'custom tab indent offset')
+  check-true(is-equal(finish-text(custom), '\n\t\t'), 'custom tab indent text')
+
+  flex items, make list
+  items.push(layout-text('one'))
+  items.push(layout-text('two'))
+  items.push(layout-text('three'))
+
+  flex sep, make list
+  sep.push(layout-text(','))
+  sep.push(layout-soft())
+
+  flex doc-parts, make list
+  doc-parts.push(layout-text('['))
+  doc-parts.push(layout-indent(layout-join(layout-sequence(sep), items)))
+  doc-parts.push(layout-text(']'))
+
+  firm doc, layout-group(layout-sequence(doc-parts))
+  check-true(is-equal(render-layout(doc, 40, '  '), '[one, two, three]'), 'layout wide')
+  check-true(is-equal(render-layout(doc, 10, '  '), '[one,\n  two,\n  three]'), 'layout narrow')
+
+# ---- 2. T-03: lace byte-sink in-place u32 spans, nested varints, and linear speed ----
+
+test 'T-03 lace byte-sink u32-le/u32-be in-place spans, nested varints, and large buffer speed'
+  # Nested spans: outer u32-le -> middle varint -> innermost varint + sibling u32-be
+  firm sink, make-byte-sink()
+
+  write-u8(sink, 0xFE)
+  begin-span(sink)
+  write-u8(sink, 0x01)
+  begin-span(sink)
+  begin-span(sink)
+  write-utf8(sink, 'hello')
+  end-span-varint(sink)
+  end-span-varint(sink)
+  end-span-u32-le(sink)
+  begin-span(sink)
+  write-u16-be(sink, 0xABCD)
+  end-span-u32-be(sink)
+  write-u8(sink, 0xFF)
+
+  check-true(is-equal(byte-sink-offset(sink), 20), 'nested span total offset')
+
+  flex expected, make list
+  expected.push(0xFE)
+  expected.push(8)
+  expected.push(0)
+  expected.push(0)
+  expected.push(0)
+  expected.push(0x01)
+  expected.push(6)
+  expected.push(5)
+  expected.push(104)
+  expected.push(101)
+  expected.push(108)
+  expected.push(108)
+  expected.push(111)
+  expected.push(0)
+  expected.push(0)
+  expected.push(0)
+  expected.push(2)
+  expected.push(0xAB)
+  expected.push(0xCD)
+  expected.push(0xFF)
+
+  firm materialized, finish-bytes(sink)
+  check-true(is-equal(bytes-length(materialized), 20), 'materialized byte length')
+  check-true(octets-match(to-byte-list(materialized), expected), 'materialized octets exact')
+  check-true(octets-match(finish-octet-list(sink), expected), 'finish-octet-list exact')
+
+  # Speed test: 4,000 sequential u32-le spans with 32-byte payloads (~144 KB total)
+  # Previously O(N^2) (~300M copies); now O(N) in-place patching
+  firm payload, from-text('0123456789abcdef0123456789abcdef')
+  firm started, now-instant().to-epoch-milliseconds()
+  firm bulk, make-byte-sink()
+  flex span-index, 0
+
+  walk test
+    hook test, is-below(span-index, 4000)
+    hook step
+      begin-span(bulk)
+      write-bytes(bulk, payload)
+      end-span-u32-le(bulk)
+      save span-index, add(span-index, 1)
+
+  firm bulk-bytes, finish-bytes(bulk)
+  firm elapsed, subtract(now-instant().to-epoch-milliseconds(), started)
+
+  check-true(is-equal(byte-sink-offset(bulk), 144000), 'bulk offset 144000')
+  check-true(is-equal(bytes-length(bulk-bytes), 144000), 'bulk bytes length 144000')
+  check-true(is-equal(byte-at-or(bulk-bytes, 0, 0), 32), 'first span len byte 0')
+  check-true(is-equal(byte-at-or(bulk-bytes, 1, 0), 0), 'first span len byte 1')
+  check-true(is-equal(byte-at-or(bulk-bytes, 36, 0), 32), 'second span len byte 0')
+  check-true(is-below(elapsed, 2000), '4000 spans must complete in under 2s')
+
+# ---- 3. T-13: single-lookup hash operations ----
+
+test 'T-13 hash get, get-or, clear, map-values, and merge preserve exact semantics'
+  flex table
+    like hash
+      like text
+      like number
+    make hash
+
+  table.set('alpha', 10)
+  table.set('beta', 20)
+  table.set('gamma', 30)
+
+  check-true(is-some(hash-get(table, 'alpha')), 'hash get hit is-some')
+  check-true(is-equal(unwrap-or(hash-get(table, 'alpha'), 0), 10), 'hash get hit value')
+  check-true(is-none(hash-get(table, 'missing')), 'hash get miss is-none')
+  check-true(is-equal(hash-get-or(table, 'beta', -1), 20), 'hash get-or hit')
+  check-true(is-equal(hash-get-or(table, 'missing', -1), -1), 'hash get-or miss')
+
+  firm doubled, hash-map-values(table, double-value)
+  check-true(is-equal(hash-length(doubled), 3), 'map-values length')
+  check-true(is-equal(hash-get-or(doubled, 'alpha', 0), 20), 'map-values alpha')
+  check-true(is-equal(hash-get-or(doubled, 'beta', 0), 40), 'map-values beta')
+  check-true(is-equal(hash-get-or(doubled, 'gamma', 0), 60), 'map-values gamma')
+
+  flex extra
+    like hash
+      like text
+      like number
+    make hash
+
+  extra.set('beta', 200)
+  extra.set('delta', 400)
+
+  hash-merge(table, extra)
+  check-true(is-equal(hash-length(table), 4), 'merge length')
+  check-true(is-equal(hash-get-or(table, 'beta', 0), 200), 'merge overwrites beta')
+  check-true(is-equal(hash-get-or(table, 'delta', 0), 400), 'merge adds delta')
+
+  hash-clear(table)
+  check-true(is-equal(hash-length(table), 0), 'clear length 0')
+  check-true(hash-is-empty(table), 'clear is-empty')
+  check-true(is-none(hash-get(table, 'alpha')), 'clear removes alpha')
+
+  table.set('reused', 7)
+  check-true(is-equal(hash-get-or(table, 'reused', 0), 7), 'reuse after clear')
+
+# ---- 4. T-09: math borrow-once slice kernels (dot, gemv, gemm, fft) ----
+
+test 'T-09 math native-dot, native-gemv, native-gemm, and native-fft accuracy'
+  # Dot product of 17 elements: sum_{i=1..17} i * 2 = 306
+  flex vec-a, make list
+  flex vec-b, make list
+  flex dot-i, 1
+
+  walk test
+    hook test, is-maximum(dot-i, 17)
+    hook step
+      vec-a.push(multiply(1.0, dot-i))
+      vec-b.push(2.0)
+      save dot-i, add(dot-i, 1)
+
+  check-true(approx-equal(native-dot(vec-a, vec-b), 306.0, 0.000000001), 'dot product 306')
+
+  # GEMV: [[1,2,3,4,5],[6,7,8,9,10]] * [1,1,1,1,1] = [15, 40]
+  flex mv-mat, make list
+  flex mv-x, make list
+  flex mv-i, 1
+
+  walk test
+    hook test, is-maximum(mv-i, 10)
+    hook step
+      mv-mat.push(multiply(1.0, mv-i))
+      save mv-i, add(mv-i, 1)
+
+  flex x-i, 0
+
+  walk test
+    hook test, is-below(x-i, 5)
+    hook step
+      mv-x.push(1.0)
+      save x-i, add(x-i, 1)
+
+  firm mv-out, native-gemv(mv-mat, mv-x, 2, 5)
+  check-true(is-equal(mv-out.length, 2), 'gemv length')
+  check-true(approx-equal(mv-out.get(0), 15.0, 0.000000001), 'gemv row 0')
+  check-true(approx-equal(mv-out.get(1), 40.0, 0.000000001), 'gemv row 1')
+
+  # GEMM crossing 32x32 tile boundary: 40x40 A * 40x40 I = A
+  firm dim, 40
+  flex mat-a, make list
+  flex mat-id, make list
+  flex row, 0
+
+  walk test
+    hook test, is-below(row, dim)
+    hook step
+      flex col, 0
+
+      walk test
+        hook test, is-below(col, dim)
+        hook step
+          mat-a.push(add(multiply(row, 0.5), multiply(col, 0.25)))
+
+          fork
+            case is-equal(row, col)
+              mat-id.push(1.0)
+            miss
+              mat-id.push(0.0)
+
+          save col, add(col, 1)
+
+      save row, add(row, 1)
+
+  firm product, native-gemm(mat-a, mat-id, dim, dim, dim)
+  check-true(is-equal(product.length, 1600), 'gemm 40x40 size')
+  check-true(approx-equal(product.get(0), mat-a.get(0), 0.000000001), 'gemm entry 0')
+  check-true(approx-equal(product.get(1599), mat-a.get(1599), 0.000000001), 'gemm entry 1599')
+  check-true(approx-equal(product.get(743), mat-a.get(743), 0.000000001), 'gemm entry 743')
+
+  # FFT forward + inverse roundtrip for N=16 (radix-2) and N=12 (Bluestein)
+  flex sig-re, make list
+  flex sig-im, make list
+  flex sample-i, 0
+
+  walk test
+    hook test, is-below(sample-i, 16)
+    hook step
+      sig-re.push(multiply(0.5, sample-i))
+      sig-im.push(0.0)
+      save sample-i, add(sample-i, 1)
+
+  firm spec16, native-fft(sig-re, sig-im, false)
+  flex spec16-re, make list
+  flex spec16-im, make list
+  flex copy-i, 0
+
+  walk test
+    hook test, is-below(copy-i, 16)
+    hook step
+      spec16-re.push(spec16.get(copy-i))
+      spec16-im.push(spec16.get(add(16, copy-i)))
+      save copy-i, add(copy-i, 1)
+
+  firm roundtrip16, native-fft(spec16-re, spec16-im, true)
+  check-true(approx-equal(roundtrip16.get(0), 0.0, 0.00000001), 'fft16 bin 0')
+  check-true(approx-equal(roundtrip16.get(5), 2.5, 0.00000001), 'fft16 bin 5')
+  check-true(approx-equal(roundtrip16.get(15), 7.5, 0.00000001), 'fft16 bin 15')
+
+  # Non-power-of-2 Bluestein roundtrip (N=12)
+  flex sig12-re, make list
+  flex sig12-im, make list
+  flex s12-i, 0
+
+  walk test
+    hook test, is-below(s12-i, 12)
+    hook step
+      sig12-re.push(add(1.0, multiply(0.25, s12-i)))
+      sig12-im.push(0.0)
+      save s12-i, add(s12-i, 1)
+
+  firm spec12, native-fft(sig12-re, sig12-im, false)
+  flex spec12-re, make list
+  flex spec12-im, make list
+  flex c12-i, 0
+
+  walk test
+    hook test, is-below(c12-i, 12)
+    hook step
+      spec12-re.push(spec12.get(c12-i))
+      spec12-im.push(spec12.get(add(12, c12-i)))
+      save c12-i, add(c12-i, 1)
+
+  firm roundtrip12, native-fft(spec12-re, spec12-im, true)
+  check-true(approx-equal(roundtrip12.get(0), 1.0, 0.0000001), 'fft12 bin 0')
+  check-true(approx-equal(roundtrip12.get(11), 3.75, 0.0000001), 'fft12 bin 11')
+
+# ---- 5. T-06: O(N) byte-based Rust identifier scanner & Cargo release cache ----
+
+test 'T-06 scan-rust-code-identifiers-joined linear speed and Cargo release config'
+  firm sample
+    '// comment_ident ignored\nfn alpha_fn(x: i64) -> i64 {\n  let msg = "string_ident \\"escaped\\"";\n  let beta_val = x + 1;\n  beta_val\n}\n'
+
+  firm scanned, scan-rust-code-identifiers-joined(sample)
+  check-true(text-contains(scanned, 'alpha_fn'), 'found alpha_fn')
+  check-true(text-contains(scanned, 'beta_val'), 'found beta_val')
+  check-true(not(text-contains(scanned, 'comment_ident')), 'skipped comment ident')
+  check-true(not(text-contains(scanned, 'string_ident')), 'skipped string ident')
+
+  # Linear speed check over ~80 KB of Rust source
+  flex lines, make list
+  flex line-i, 0
+
+  walk test
+    hook test, is-below(line-i, 1500)
+    hook step
+      lines.push('fn fn_{line-i}(arg_{line-i}: i64) -> i64 \{ arg_{line-i} + 1 \}')
+      save line-i, add(line-i, 1)
+
+  firm large-rust, lines.join('\n')
+  firm started, now-instant().to-epoch-milliseconds()
+  firm large-ids, scan-rust-code-identifiers-joined(large-rust)
+  firm elapsed, subtract(now-instant().to-epoch-milliseconds(), started)
+
+  check-true(is-above(split(large-ids, '\n').length, 3000), 'extracted >3000 idents')
+  check-true(is-below(elapsed, 2000), 'large rust scan under 2s')
+
+  # Cargo release config omits per-project remap flags so shared CARGO_TARGET_DIR hits
+  firm release-cfg, cargo-release-config-text('315532800', 'lld')
+  check-true(not(text-contains(release-cfg, '--remap-path-prefix')), 'release cfg omits remap')
+  check-true(not(text-contains(release-cfg, '-oso_prefix')), 'release cfg omits oso_prefix')
+  check-true(text-contains(release-cfg, 'SOURCE_DATE_EPOCH'), 'release cfg keeps epoch')
+  check-true(text-contains(release-cfg, 'ZERO_AR_DATE'), 'release cfg keeps zero ar date')
+  check-true(text-contains(release-cfg, '-fuse-ld=lld'), 'release cfg keeps fast linker')
+
+  firm rel-dir, partitioned-cargo-target-dir('release', 'aarch64-apple-darwin', 'thin')
+  check-true(text-contains(rel-dir, 'release-aarch64-apple-darwin-thin'), 'partitioned release target dir')
+
+# ---- 6. T-04: LSP package-index manifest, LRU, and incremental postings caches ----
+
+test 'T-04 LSP package-index manifest, LRU file-index, and incremental postings caches'
+  firm root, resolve-real(remove-at-exit(temp-folder('perf-lsp-cache-')))
+  firm alpha-dir, path-join(path-join(root, 'deck'), 'alpha')
+  firm beta-dir, path-join(path-join(root, 'deck'), 'beta')
+  firm alpha-code, path-join(alpha-dir, 'code')
+  firm beta-code, path-join(beta-dir, 'code')
+
+  make-folder(alpha-code)
+  make-folder(beta-code)
+
+  write-path
+    path-join(root, 'deck.term')
+    'deck @acme/workspace\n  mark \'0.0.1\'\n  deck ./deck/alpha\n  deck ./deck/beta\n'
+  write-path
+    path-join(alpha-dir, 'deck.term')
+    'deck @acme/alpha\n  mark \'0.0.1\'\n'
+  write-path
+    path-join(beta-dir, 'deck.term')
+    'deck @acme/beta\n  mark \'0.0.1\'\n'
+
+  firm greet-file, path-join(alpha-code, 'greet.term')
+  firm caller-file, path-join(beta-code, 'caller.term')
+
+  write-path
+    greet-file
+    'task hello-world\n  like number\n  back 42\n'
+  write-path
+    caller-file
+    'load @acme/alpha/greet\n  find hello-world\n\ntask use-hello\n  like number\n  back hello-world()\n'
+
+  firm resolver-fn, face-project-resolver(make-project-resolver(root))
+  firm space, make-workspace(make-index-host(resolver-fn))
+  flex roots, make list
+  roots.push(root)
+
+  # 1. find-symbols uses incremental-symbol-postings across workspace packages
+  firm syms-1, find-symbols(space, roots, 'hello')
+  check-true(is-minimum(syms-1.length, 2), 'find-symbols found >= 2 matches')
+  check-true(is-above(space.symbol-indexed-roots.size, 0), 'symbol-indexed-roots populated')
+
+  # Repeated keystroke query hits postings index with zero re-indexing
+  firm before-updates, space.symbol-postings.metrics.file-updates
+  firm syms-2, find-symbols(space, roots, 'use-hello')
+  check-true(is-equal(syms-2.length, 1), 'find-symbols exact match count')
+  check-true(is-equal(syms-2.get(0).name, 'use-hello'), 'find-symbols exact match name')
+  check-true(is-equal(space.symbol-postings.metrics.file-updates, before-updates), 'zero file re-indexes on second query')
+
+  # 2. importers-of resolves @acme/alpha/greet via cached manifests & populates file-index LRU
+  firm imp-1, importers-of(space, roots, 'hello-world', greet-file)
+  check-true(is-equal(imp-1.length, 1), 'importers-of found caller')
+  check-true(is-equal(imp-1.get(0).file, caller-file), 'importers-of matched caller file')
+  check-true(space.package-names.has('@acme/alpha'), 'package-names cached @acme/alpha')
+  check-true(space.manifests.has(alpha-dir), 'manifests cached alpha-dir')
+  check-true(space.file-indexes.has(caller-file), 'file-indexes LRU cached caller-file')
+
+  # Second importers-of hits both reverse-index and file-index LRU cache
+  firm imp-2, importers-of(space, roots, 'hello-world', greet-file)
+  firm stats, read-workspace-index-stats(space)
+  check-true(is-equal(imp-2.length, 1), 'second importers-of hit')
+  check-true(is-above(stats.reverse-index-hits, 0), 'reverse-index-hits incremented')
+
+  # 3. forget-defs invalidates file-index and refreshes postings on next find-symbols
+  write-path
+    caller-file
+    'load @acme/alpha/greet\n  find hello-world\n\ntask renamed-hello\n  like number\n  back hello-world()\n'
+  forget-defs(space, caller-file)
+  check-true(not(space.file-indexes.has(caller-file)), 'forget-defs evicted caller-file index')
+
+  firm syms-3, find-symbols(space, roots, 'renamed-hello')
+  check-true(is-equal(syms-3.length, 1), 'postings refreshed renamed symbol')
+  check-true(is-equal(syms-3.get(0).name, 'renamed-hello'), 'postings matched renamed-hello')

@@ -1,0 +1,548 @@
+# Fail-open loopback client for the warm compile daemon
+# (`work/serve/compile-daemon.term`).
+#
+# Reads `<project-root>/.base/@fate/code/daemon.json`, verifies
+# the compiler version and project root match, and sends
+# loopback HTTP requests to `http://127.0.0.1:<port>`. Every
+# entry point is strictly fail-open: missing discovery file,
+# `TERM_NO_DAEMON=1`, version mismatch, connection refusal,
+# timeout, non-200 status, or malformed JSON all return `none`,
+# so CLI commands (`term check`, `term build`) fall straight
+# through to normal in-process compilation with zero failure.
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/file/blocking
+  find exists, name file-exists
+  find read, name read-file
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find parse, name json-parse
+  find format, name json-stringify
+  find get-field, name json-field
+  find set-field, name json-set-field
+  find make-object, name json-make-object
+  find from-text, name json-from-text
+  find from-number, name json-from-number
+  find from-boolean, name json-from-boolean
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find json-kind
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/http
+  find post, name http-post
+
+load @fate/base/path
+  find join, name daemon-client-path-join
+  find resolve-path
+
+load @fate/base/text
+  find to-lower-case
+  find trim
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+load @fate/compiler/check/holding
+  find owed
+
+load @fate/command/work/small/home-folder
+  find project-home
+
+load @fate/command/work/tool/show-command
+  find term-version
+
+load @fate/command/work/workers/worker-codec
+  find decode-diagnostics
+  find decode-owed
+  find decode-text-list
+  find json-bool-or
+  find json-int-or
+  find json-str-or
+
+# Discovery record written by a running compile daemon at
+# `<project-root>/.base/@fate/code/daemon.json`
+form daemon-info
+  link port, like number
+  link pid, like number
+  link version, like text
+  link root, like text
+
+# Warm single-file check answer from `POST /analyze`
+form daemon-check-result
+  link ok, like boolean
+  link diagnostics, like list, like diagnostic
+
+# Warm batched single-file check answer from `POST /analyze`
+form daemon-batched-check-result
+  link ok, like boolean
+  link cache-hit, like boolean
+  link diagnostics, like list, like diagnostic
+  link shown-count, like number
+  link root-cause-count, like number
+  link file-count, like number
+  link suppressed-cascade-count, like number
+  link truncated, like boolean
+  link footer, like text
+
+# Warm incremental project build answer from `POST /build`
+form daemon-build-result
+  link ok, like boolean
+  link compiled, like number
+  link failed, like number
+  link files, like number
+  link built, like number
+  link reused, like number
+  link written, like number
+  link errors, like number
+  link warnings, like number
+  link diagnostics, like list, like diagnostic
+  link open, like list, like text
+  link obligations, like owed
+  link roll-ok, like boolean
+  link roll-exceptions, like number
+  link roll-tasks, like number
+  link roll-routes, like number
+  link roll-tells, like number
+
+# `<project-root>/.base/@fate/daemon.sock`
+task daemon-socket-path
+  take root, like text
+  like text
+
+  back daemon-client-path-join(root, '.base/@fate/daemon.sock')
+
+# `<project-root>/.base/@fate/code/daemon.json`
+task daemon-info-path
+  take root, like text
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  parts.push('daemon.json')
+  back project-home(root, parts)
+
+# True when `TERM_NO_DAEMON` opts out of talking to the compile
+# daemon
+task daemon-disabled
+  like boolean
+
+  case not(has-variable('TERM_NO_DAEMON'))
+    back false
+
+  firm raw, to-lower-case(trim(variable('TERM_NO_DAEMON')))
+  back or(is-equal(raw, '1'), is-equal(raw, 'true'))
+
+# Read a JSON integer field, or -1 when absent or not a number
+task json-whole, mark private
+  take obj, like dynamic
+  take key, like text
+  like number
+
+  firm val, json-field(obj, key)
+
+  case is-equal(json-kind(val), 'number')
+    back to-number(json-as-number(val))
+
+  back -1
+
+# Read and validate a single daemon descriptor JSON file against
+# `expected-version` and `root`
+task read-daemon-info-file, mark private
+  take info-path, like text
+  take root, like text
+  take expected-version, like text
+  like maybe, like daemon-info
+
+  fork
+    mark unsafe
+    case not(file-exists(info-path))
+      back make none
+    firm raw, read-file(info-path)
+    firm parsed, json-parse(raw)
+    case not(json-is-object(parsed))
+      back make none
+    firm port, json-whole(parsed, 'port')
+    firm pid, json-whole(parsed, 'pid')
+    firm raw-version, json-field(parsed, 'version')
+    firm raw-root, json-field(parsed, 'root')
+    case or(is-below(port, 1), is-above(port, 65535))
+      back make none
+    case is-below(pid, 1)
+      back make none
+    case or(not(json-is-text(raw-version)), not(json-is-text(raw-root)))
+      back make none
+    firm version, json-as-text(raw-version)
+    firm stored-root, json-as-text(raw-root)
+    case is-unequal(version, expected-version)
+      back make none
+    case is-unequal(resolve-path(root, ''), resolve-path(stored-root, ''))
+      back make none
+    firm info
+      make daemon-info
+        bind port, port
+        bind pid, pid
+        bind version, version
+        bind root, stored-root
+    back make some, info
+
+  halt take
+    take problem
+    back make none
+
+# Read and validate `<root>/.base/@fate/daemon.sock` (falling back
+# to `<root>/.base/@fate/code/daemon.json`) against
+# `expected-version` (default `term-version()`) and `root`
+task read-daemon-info-for
+  take root, like text
+  take expected-version, like text
+  like maybe, like daemon-info
+
+  firm socket-info
+    read-daemon-info-file
+      bind info-path, daemon-socket-path(root)
+      bind root, root
+      bind expected-version, expected-version
+
+  sift socket-info
+    case some
+      take found
+      back make some, found
+    case none
+      back
+        read-daemon-info-file
+          bind info-path, daemon-info-path(root)
+          bind root, root
+          bind expected-version, expected-version
+
+# Read and validate `<root>/.base/@fate/code/daemon.json`
+# against the running compiler's `term-version()`
+task read-daemon-info
+  take root, like text
+  like maybe, like daemon-info
+
+  back read-daemon-info-for(root, term-version())
+
+task json-headers, mark private
+  like hash
+    like text
+    like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set('content-type', 'application/json')
+  back headers
+
+task has-error-diagnostic, mark private
+  take diagnostics, like list, like diagnostic
+  like boolean
+
+  walk diagnostics
+    take one, like diagnostic
+
+    sift one.severity
+      case error
+        back true
+      case warning
+        turn next
+      case info
+        turn next
+
+  back false
+
+# Send loopback `POST http://127.0.0.1:<port>/analyze` for one
+# file on disk; returns `none` on any error or timeout
+task daemon-check-file-at, mark async
+  take port, like number
+  take file, like text
+  take timeout-ms, like number, fall 5000
+  like maybe, like daemon-check-result
+
+  fork
+    mark unsafe
+    firm payload, json-set-field(json-make-object(), 'file', json-from-text(file))
+    firm body, json-stringify(payload)
+    firm url, 'http://127.0.0.1:{port}/analyze'
+    firm res, http-post(url, body, json-headers(), timeout-ms)
+    case is-unequal(res.status, 200)
+      back make none
+    firm parsed, json-parse(res.body)
+    case not(json-is-object(parsed))
+      back make none
+    firm raw-diags, json-field(parsed, 'diagnostics')
+    case not(json-is-array(raw-diags))
+      back make none
+    firm diagnostics, decode-diagnostics(raw-diags)
+    firm raw-ok, json-field(parsed, 'ok')
+    flex ok, not(has-error-diagnostic(diagnostics))
+    case json-is-boolean(raw-ok)
+      save ok, json-as-boolean(raw-ok)
+    firm out
+      make daemon-check-result
+        bind ok, ok
+        bind diagnostics, diagnostics
+    back make some, out
+
+  halt take
+    take problem
+    back make none
+
+# Fail-open warm file check via the project's running compile
+# daemon
+task daemon-check-file, mark async
+  take root, like text
+  take file, like text
+  like maybe, like daemon-check-result
+
+  case daemon-disabled()
+    back make none
+
+  sift read-daemon-info(root)
+    case some
+      take info
+      back daemon-check-file-at(info.port, file)
+    case none
+      back make none
+
+# Send loopback `POST http://127.0.0.1:<port>/analyze` with batch
+# budgeting options; returns `none` on any error or timeout.
+task daemon-check-file-batched-at, mark async
+  take port, like number
+  take file, like text
+  take maximum-errors, like number
+    fall 50
+  take show-all, like boolean
+    fall false
+  take fail-fast, like boolean
+    fall false
+  take group-by, like text
+    fall 'location'
+  take timeout-milliseconds, like number
+    fall 5000
+  like maybe, like daemon-batched-check-result
+
+  fork
+    mark unsafe
+
+    flex payload, json-make-object()
+
+    save payload, json-set-field(payload, 'file', json-from-text(file))
+    save payload
+      json-set-field
+        payload
+        'maximum_errors'
+        json-from-number(to-decimal(maximum-errors))
+    save payload, json-set-field(payload, 'show_all', json-from-boolean(show-all))
+    save payload, json-set-field(payload, 'fail_fast', json-from-boolean(fail-fast))
+    save payload, json-set-field(payload, 'group_by', json-from-text(group-by))
+
+    firm body, json-stringify(payload)
+    firm url, 'http://127.0.0.1:{port}/analyze'
+    firm response, http-post(url, body, json-headers(), timeout-milliseconds)
+
+    case is-unequal(response.status, 200)
+      back make none
+
+    firm parsed, json-parse(response.body)
+
+    case not(json-is-object(parsed))
+      back make none
+
+    firm raw-diagnostics, json-field(parsed, 'diagnostics')
+
+    case not(json-is-array(raw-diagnostics))
+      back make none
+
+    firm diagnostics, decode-diagnostics(raw-diagnostics)
+    firm raw-ok, json-field(parsed, 'ok')
+    flex ok, not(has-error-diagnostic(diagnostics))
+
+    case json-is-boolean(raw-ok)
+      save ok, json-as-boolean(raw-ok)
+
+    firm shown-count
+      json-int-or
+        bind obj, parsed
+        bind key, 'shown_count'
+        bind fallback, diagnostics.length
+    firm root-cause-count
+      json-int-or
+        bind obj, parsed
+        bind key, 'root_cause_count'
+        bind fallback, diagnostics.length
+    firm file-count
+      json-int-or
+        bind obj, parsed
+        bind key, 'file_count'
+        bind fallback, 1
+    firm suppressed-cascade-count
+      json-int-or
+        bind obj, parsed
+        bind key, 'suppressed_cascade_count'
+        bind fallback, 0
+    firm truncated
+      json-bool-or
+        bind obj, parsed
+        bind key, 'truncated'
+        bind fallback, false
+    firm cache-hit
+      json-bool-or
+        bind obj, parsed
+        bind key, 'cache_hit'
+        bind fallback, false
+    firm footer
+      json-str-or
+        bind obj, parsed
+        bind key, 'footer'
+        bind fallback, ''
+    firm out
+      make daemon-batched-check-result
+        bind ok, ok
+        bind cache-hit, cache-hit
+        bind diagnostics, diagnostics
+        bind shown-count, shown-count
+        bind root-cause-count, root-cause-count
+        bind file-count, file-count
+        bind suppressed-cascade-count, suppressed-cascade-count
+        bind truncated, truncated
+        bind footer, footer
+
+    back make some, out
+
+  halt take
+    take problem
+    back make none
+
+# Fail-open warm batched file check via the running workspace or
+# compile daemon, falling back to `none` when no daemon is active.
+task daemon-check-file-batched, mark async
+  take root, like text
+  take file, like text
+  take maximum-errors, like number
+    fall 50
+  take show-all, like boolean
+    fall false
+  take fail-fast, like boolean
+    fall false
+  take group-by, like text
+    fall 'location'
+  like maybe, like daemon-batched-check-result
+
+  case daemon-disabled()
+    back make none
+
+  sift read-daemon-info(root)
+    case some
+      take info
+      back
+        daemon-check-file-batched-at
+          bind port, info.port
+          bind file, file
+          bind maximum-errors, maximum-errors
+          bind show-all, show-all
+          bind fail-fast, fail-fast
+          bind group-by, group-by
+    case none
+      back make none
+
+# Send loopback `POST http://127.0.0.1:<port>/build` for a warm
+# separate incremental build; returns `none` on any error
+task daemon-build-project-at, mark async
+  take port, like number
+  take timeout-ms, like number, fall 15000
+  like maybe, like daemon-build-result
+
+  fork
+    mark unsafe
+    firm payload
+      json-set-field(json-make-object(), 'separate', json-from-boolean(true))
+    firm body, json-stringify(payload)
+    firm url, 'http://127.0.0.1:{port}/build'
+    firm res, http-post(url, body, json-headers(), timeout-ms)
+    case is-unequal(res.status, 200)
+      back make none
+    firm parsed, json-parse(res.body)
+    case not(json-is-object(parsed))
+      back make none
+    firm raw-ok, json-field(parsed, 'ok')
+    firm raw-diags, json-field(parsed, 'diagnostics')
+    case or(not(json-is-boolean(raw-ok)), not(json-is-array(raw-diags)))
+      back make none
+    flex ok, json-as-boolean(raw-ok)
+    firm diagnostics, decode-diagnostics(raw-diags)
+    firm open, decode-text-list(json-field(parsed, 'open'))
+    flex obligations
+      make owed
+        bind total, 0
+        bind proven, 0
+    sift decode-owed(json-field(parsed, 'obligations'))
+      case some
+        take decoded-owed
+        save obligations, decoded-owed
+      case none
+        save obligations, obligations
+    firm out
+      make daemon-build-result
+        bind ok, ok
+        bind compiled, json-int-or(parsed, 'compiled', 0)
+        bind failed, json-int-or(parsed, 'failed', 0)
+        bind files, json-int-or(parsed, 'files', 0)
+        bind built, json-int-or(parsed, 'built', 0)
+        bind reused, json-int-or(parsed, 'reused', 0)
+        bind written, json-int-or(parsed, 'written', 0)
+        bind errors, json-int-or(parsed, 'errors', 0)
+        bind warnings, json-int-or(parsed, 'warnings', 0)
+        bind diagnostics, diagnostics
+        bind open, open
+        bind obligations, obligations
+        bind roll-ok, json-bool-or(parsed, 'rollOk', false)
+        bind roll-exceptions, json-int-or(parsed, 'rollExceptions', 0)
+        bind roll-tasks, json-int-or(parsed, 'rollTasks', 0)
+        bind roll-routes, json-int-or(parsed, 'rollRoutes', 0)
+        bind roll-tells, json-int-or(parsed, 'rollTells', 0)
+    back make some, out
+
+  halt take
+    take problem
+    back make none
+
+# Fail-open warm incremental project build via the project's
+# running compile daemon
+task daemon-build-project, mark async
+  take root, like text
+  like maybe, like daemon-build-result
+
+  case daemon-disabled()
+    back make none
+
+  sift read-daemon-info(root)
+    case some
+      take info
+      back daemon-build-project-at(info.port)
+    case none
+      back make none

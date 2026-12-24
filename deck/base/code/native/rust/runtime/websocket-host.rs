@@ -1,5 +1,5 @@
 // Runtime WebSocket client bridge for Rust over tokio-tungstenite.
-// Reached only through `@term/base/websocket`.
+// Reached only through `@fate/base/websocket`.
 mod websocket_host {
     use std::any::Any;
     use std::cell::{Cell, RefCell};
@@ -80,21 +80,21 @@ mod websocket_host {
     ) {
         let _ = (&dock, &on_text, &on_binary);
         panic!(
-            "@term/base/websocket on-message is not supported on Rust; use pull-based @term/base/network/websocket"
+            "@fate/base/websocket on-message is not supported on Rust; use pull-based @fate/base/network/websocket"
         );
     }
 
     pub fn on_close(dock: Rc<dyn Any>, handler: Rc<dyn Fn(i64, String)>) {
         let _ = (&dock, &handler);
         panic!(
-            "@term/base/websocket on-close is not supported on Rust; use pull-based @term/base/network/websocket"
+            "@fate/base/websocket on-close is not supported on Rust; use pull-based @fate/base/network/websocket"
         );
     }
 
     pub fn on_error(dock: Rc<dyn Any>, handler: Rc<dyn Fn(String)>) {
         let _ = (&dock, &handler);
         panic!(
-            "@term/base/websocket on-error is not supported on Rust; use pull-based @term/base/network/websocket"
+            "@fate/base/websocket on-error is not supported on Rust; use pull-based @fate/base/network/websocket"
         );
     }
 
@@ -124,7 +124,7 @@ mod websocket_host {
         on_raw_connection: Rc<dyn Fn(Rc<dyn Any>, String)>,
     ) -> Rc<dyn Any> {
         let _ = (port, &on_raw_connection);
-        panic!("@term/base/websocket server listen is not yet supported on Rust")
+        panic!("@fate/base/websocket server listen is not yet supported on Rust")
     }
 
     pub fn server_port(dock: Rc<dyn Any>, fallback: i64) -> i64 {
@@ -134,11 +134,11 @@ mod websocket_host {
 
     pub fn broadcast(dock: Rc<dyn Any>, payload: String) {
         let _ = (&dock, &payload);
-        panic!("@term/base/websocket server broadcast is not yet supported on Rust")
+        panic!("@fate/base/websocket server broadcast is not yet supported on Rust")
     }
 
     pub async fn close_server(dock: Rc<dyn Any>) {
         let _ = &dock;
-        panic!("@term/base/websocket server close is not yet supported on Rust")
+        panic!("@fate/base/websocket server close is not yet supported on Rust")
     }
 }

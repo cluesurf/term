@@ -1,0 +1,764 @@
+# THE DOCUMENT NOTIFICATIONS: a document opened, changed, saved
+# or closed in the editor, a file created, changed or deleted on
+# disk, and the client pulling a document's diagnostics. Each
+# keeps the server's documents in step with what the editor
+# shows and analyzes what that made stale
+# (document-analysis.term).
+#
+# Ported from server.ts: handle's cases `textDocument/didOpen`,
+# `didChange`, `didSave`, `didClose`,
+# `workspace/didChangeWatchedFiles` and `textDocument/diagnostic`,
+# each a task request-loop.term calls with the server record. The
+# decisions:
+#
+# - a message's parameters are @fate/base/json's value, read and the reports built
+# by document-params.term as the original read and built them
+# (`??`, optional chaining, key order), so this file loads no host
+# module and builds on every backend; a version is kept as the
+# client sent it
+#
+# - a uri the client sent that is not a text fails as the original failed, with its
+# message: `pathFor` called
+#     `uri.startsWith` on it (document-params.term `uri-text`)
+# - a folder is node's posix `path.dirname`, written in Term (package-paths.term
+# `dirname-of`)
+#
+# - the scratch-path and config-file patterns are written out by unit (self-host
+# T024)
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find substring
+
+load @fate/base/json
+  find get-field
+  find json-kind
+  find as-boolean
+  find is-object
+
+load @fate/compiler/fixing
+  find units-of
+
+load @fate/compiler/package/paths
+  find dirname-of
+
+load @fate/language-server/uri
+  find resolve-config-root
+
+load ./params
+  find document-item
+  find item-uri
+  find item-text
+  find item-version
+  find uri-text
+  find content-changes
+  find change-edit
+  find change-edit-of
+  find next-version
+  find file-events
+  find event-uri
+  find event-type
+  find is-type
+  find previous-result
+  find is-previous-result
+  find full-report
+  find unchanged-report
+  find items-report
+  find closed-params
+
+load @fate/language-server/geometry
+  find content-change
+  find lsp-range
+  find lsp-position
+
+load @fate/language-server/package-index
+  find forget-file
+  find forget-defs
+  find canonical
+
+load @fate/language-server/language-server
+  find language-server
+  find document
+  find open-document
+  find close-document
+  find set-unsaved
+  find drop-unsaved
+  find matches-disk
+  find turn-graphs-for
+  find renew-graph-readers
+  find path-for
+  find is-under
+  find is-given
+
+load ./analysis
+  find run-document
+  find schedule
+  find settled
+  find is-deferred-server
+
+load @fate/language-server/server/state
+  find sync-opened-document
+  find sync-changed-document
+  find sync-closed-document
+  find sync-watched-files
+  find sync-configuration-change
+  find active-revision-token
+  find record-settled-snapshot
+  find shared-analysis-snapshot
+
+load @fate/language-server/server/reply
+  find respond
+  find notify
+  find require-param
+  find uri-of
+
+# a file event, its path read off its uri
+form file-change
+  link file, like text
+  link type, like dynamic
+
+# one `didChange` content change as geometry.term applies it:
+# its range when the client sent one, its rangeLength when that
+# was a number
+task content-change-of, mark private
+  take each, like dynamic
+  like content-change
+
+  firm edit, change-edit-of(each)
+
+  back
+    make content-change
+      bind range, change-range(edit)
+      bind range-length, change-length(edit)
+      bind text, edit.text
+
+task change-range, mark private
+  take edit, like change-edit
+  like maybe, like lsp-range
+
+  case not(edit.ranged)
+    back make none
+
+  firm start
+    make lsp-position
+      bind line, edit.start-line
+      bind character, edit.start-character
+  firm end
+    make lsp-position
+      bind line, edit.end-line
+      bind character, edit.end-character
+
+  back
+    make some
+      make lsp-range
+        bind start, start
+        bind end, end
+
+task change-length, mark private
+  take edit, like change-edit
+  like maybe, like number
+
+  case not(edit.measured)
+    back make none
+
+  back make some, edit.range-length
+
+# ---- the paths ----
+task is-separator, mark private
+  take unit, like number
+  like boolean
+
+  back or(is-equal(unit, 47), is-equal(unit, 92))
+
+# whether units from `start` to `stop` spell a word
+task spells, mark private
+  take units, like list, like number
+  take start, like number
+  take stop, like number
+  take word, like text
+  like boolean
+
+  firm wanted, units-of(word)
+
+  case is-unequal(subtract(stop, start), wanted.length)
+    back false
+
+  flex k, 0
+
+  walk case, is-below(k, wanted.length)
+    case is-unequal(get(units, add(start, k)), get(wanted, k))
+      back false
+
+    save k, add(k, 1)
+
+  back true
+
+# A path no package builds from, so a change under it changes
+# nothing the server holds: scratch, caches, installed modules,
+# build output, and any hidden folder.
+# `/[\\/](?:tmp|node_modules|host|\.[^\\/]*)[\\/]/`: a segment
+# between two separators that is one of those names or begins
+# with a dot
+task is-ignored-path
+  take file, like text
+  like boolean
+
+  firm units, units-of(file)
+
+  flex open, -1
+  flex at, 0
+
+  walk units
+    take unit
+
+    case is-separator(unit)
+      case is-minimum(open, 0)
+        firm start, add(open, 1)
+
+        case
+          or
+            spells(units, start, at, 'tmp')
+            spells(units, start, at, 'node_modules')
+            spells(units, start, at, 'host')
+
+          back true
+        case
+          and
+            is-below(start, at)
+            is-equal(get(units, start), 46)
+
+          back true
+
+      save open, at
+
+    save at, add(at, 1)
+
+  back false
+
+# The part of a file's path inside the deepest graph root that
+# holds it, or the whole path when none does. A scratch, output
+# or hidden folder ABOVE a package is only where the package
+# sits (a project under a tmp folder in a home, or a gate's
+# TMPDIR with a tmp segment, as every M3 job's: release 2.10.2),
+# so only the folders inside it are read by is-ignored-path
+task below-graph-root
+  take server, like language-server
+  take file, like text
+  like text
+
+  flex best, ''
+  flex size, 0
+
+  walk server.graphs.values()
+    take one
+    firm length, units-of(one.root).length
+    case
+      and
+        is-under(file, one.root)
+        is-above(length, size)
+
+      save best, one.root
+      save size, length
+
+  case is-absent(best)
+    back file
+
+  back substring(file, size)
+
+# `/(?:^|[\\/])(?:role|deck)\.(?:fate|term|tree)$/`: a package's role
+# or deck file
+task is-config-file
+  take file, like text
+  like boolean
+
+  firm units, units-of(file)
+  flex size, units.length
+
+  case is-below(size, 9)
+    back false
+
+  firm start, subtract(size, 9)
+  firm is-fate-config
+    or
+      spells
+        bind units, units
+        bind start, start
+        bind stop, size
+        bind word, 'role.fate'
+      spells
+        bind units, units
+        bind start, start
+        bind stop, size
+        bind word, 'deck.fate'
+  firm is-term-config
+    or
+      spells(units, start, size, 'role.term')
+      spells(units, start, size, 'deck.term')
+  firm is-tree-config
+    or
+      spells(units, start, size, 'role.tree')
+      spells(units, start, size, 'deck.tree')
+
+  case not(or(is-fate-config, is-term-config, is-tree-config))
+    back false
+
+  case is-equal(start, 0)
+    back true
+
+  back is-separator(get(units, subtract(start, 1)))
+
+# Package root owning a manifest or role file: `<pkg>/base/role.term`
+# (or `.tree`) resolves up to `<pkg>` so invalidation covers
+# `<pkg>/code/**/*.term` and `<pkg>/test/**/*.term`.
+task config-root-of
+  take file, like text
+  like text
+
+  back resolve-config-root(file)
+
+# ---- the handlers ----
+task did-open
+  take server, like language-server
+  take params, like dynamic
+  like list, like dynamic
+
+  firm item, require-param(document-item(params), 'textDocument')
+  firm uri, uri-text(require-param(item-uri(item), 'textDocument.uri'))
+  firm body, item-text(item)
+  firm version, item-version(item)
+  firm doc, open-document(server, uri, body, version)
+  firm token, sync-opened-document(server, doc)
+
+  # the overlay holds only a text unlike the disk's: one read per
+  # open
+  case is-present(doc.path)
+    fork
+      case matches-disk(doc.file, body)
+        drop-unsaved(server, doc.file)
+      miss
+        set-unsaved(server, doc.file, body)
+
+  # Defer full compilation on deferred (live stdio) servers so
+  # opening large files never blocks the event loop or freezes
+  # O(1) textual go-to-definition (`cmd+click`). Synchronous
+  # callers (unit tests without `send` and `debounce`) keep
+  # immediate analysis.
+  case is-deferred-server(server)
+    schedule(server, doc, true)
+    back make list
+
+  firm notes, run-document(server, doc, true)
+
+  record-settled-snapshot(server, doc, token)
+  back notes
+
+task did-change
+  take server, like language-server
+  take params, like dynamic
+  like list, like dynamic
+
+  firm uri, uri-of(params)
+
+  case not(server.documents.has(uri))
+    back make list
+
+  firm doc, server.documents.get(uri)
+  firm changes, like list, like content-change
+    make list
+
+  walk content-changes(params)
+    take each
+    changes.push(content-change-of(each))
+
+  save doc.version, next-version(params, doc.version)
+  firm token, sync-changed-document(server, doc, changes)
+
+  # every keystroke's text over the disk, with no read (rule 3)
+  case is-present(doc.path)
+    set-unsaved(server, doc.file, doc.text)
+
+  case is-deferred-server(server)
+    schedule(server, doc, true)
+    back make list
+
+  firm notes, run-document(server, doc, true)
+
+  record-settled-snapshot(server, doc, token)
+  back notes
+
+# a document saved: the disk holds its text, so the graphs drop it
+# from their overlays. No turn: the walk memo keys a walk by its
+# text, and a file new to the disk arrives as a created event
+task did-save
+  take server, like language-server
+  take params, like dynamic
+  like list, like dynamic
+
+  firm uri, uri-of(params)
+  flex out, make list
+  flex saved-file, ''
+
+  fork
+    case server.documents.has(uri)
+      firm doc, server.documents.get(uri)
+      save saved-file, doc.file
+
+      case server.unsaved.has(doc.file)
+        drop-unsaved(server, doc.file)
+
+        # its next analysis builds its unit clean, and the store
+        # takes it
+        save doc.stale, true
+    miss
+      save saved-file, path-for(uri)
+
+  # Saving a manifest or role file (`deck.term`, `base/role.term`,
+  # `role.term`) invalidates package graphs and re-analyzes open
+  # documents under that package root even when the client does not
+  # emit a separate `workspace/didChangeWatchedFiles` event.
+  case and(is-present(saved-file), is-config-file(saved-file))
+    firm root, config-root-of(saved-file)
+    flex files, like list, like text
+      make list
+    flex config-roots, like list, like text
+      make list
+
+    files.push(saved-file)
+    config-roots.push(root)
+    server.exporting.clear()
+    forget-defs(server.workspace, saved-file)
+    turn-graphs-for(server, files, config-roots)
+    renew-graph-readers(server)
+
+    walk server.documents.values()
+      take open-doc
+      flex affected, or(is-under(open-doc.file, root), is-under(open-doc.file, canonical(root)))
+
+      case not(affected)
+        walk open-doc.closure.keys()
+          take dep
+
+          case or(is-under(dep, root), is-under(dep, canonical(root)))
+            save affected, true
+            halt
+
+      case affected
+        save open-doc.stale, true
+
+        fork
+          case is-deferred-server(server)
+            schedule(server, open-doc, false)
+          miss
+            walk run-document(server, open-doc, false)
+              take note
+              out.push(note)
+
+  back out
+
+task did-close
+  take server, like language-server
+  take params, like dynamic
+  like list, like dynamic
+
+  firm uri, uri-of(params)
+  firm had, server.documents.has(uri)
+
+  flex closed-file, ''
+  flex closed-path, ''
+
+  case had
+    firm closing, server.documents.get(uri)
+    save closed-file, closing.file
+    save closed-path, closing.path
+
+    drop-unsaved(server, closing.file)
+
+  sync-closed-document(server, uri, closed-file, closed-path)
+  close-document(server, uri)
+
+  flex out, make list
+
+  case and(had, is-equal(server.pull, false))
+    out.push(notify('textDocument/publishDiagnostics', closed-params(uri)))
+
+  back out
+
+# Every open document that read a file changed on disk is
+# analyzed again. An event costs what it changed:
+#
+# scratch, caches and output ignored. Nothing under them is a
+# file of any package (findTreeFiles) an open document SAVED
+# nothing. The editor's text is what every analysis already read
+# a file created or deleted the file lists of the packages
+# holding it, and no other a role or deck file the readers of
+# the packages holding it, and the deck names
+task did-change-watched-files
+  take server, like language-server
+  take params, like dynamic
+  like list, like dynamic
+
+  flex changes, make list
+
+  walk file-events(params)
+    take event
+    firm file, path-for(uri-text(event-uri(event)))
+    firm kind, event-type(event)
+
+    case
+      or
+        is-absent(file)
+        is-ignored-path(below-graph-root(server, file))
+
+      turn next
+
+    # LSP FileChangeType: 1 created, 2 changed, 3 deleted. A
+    # role or deck file is read from DISK by the readers, so its
+    # save counts even while it is open
+    case
+      and
+        is-type(kind, 2)
+        is-equal(is-config-file(file), false)
+        server.by-file.has(canonical(file))
+
+      turn next
+
+    changes.push
+      make file-change
+        bind file, file
+        bind type, kind
+
+  flex out, make list
+
+  case is-equal(changes.length, 0)
+    back out
+
+  flex files, like list, like text
+    make list
+  firm deleted-files, like list, like text
+    make list
+  flex seen, make hash
+
+  walk changes
+    take change
+
+    case is-type(change.type, 3)
+      deleted-files.push(change.file)
+
+    case not(seen.has(change.file))
+      seen.set(change.file, true)
+      files.push(change.file)
+
+  server.exporting.clear()
+  sync-watched-files(server, files, deleted-files)
+
+  # the packages whose role or deck file changed: a document
+  # reading any file of one is analyzed again
+  flex config-roots, make list
+
+  walk changes
+    take change
+
+    case is-config-file(change.file)
+      config-roots.push(config-root-of(change.file))
+
+  walk changes
+    take change
+
+    fork
+      case is-type(change.type, 2)
+        forget-defs(server.workspace, change.file)
+      miss
+        forget-file(server.workspace, change.file)
+
+  # THE TURN: turn only the package graphs whose root holds a
+  # changed file (or sits under a changed config root), leaving
+  # unrelated open packages warm
+  turn-graphs-for(server, files, config-roots)
+
+  # a role or deck file moved: every graph's readers are made
+  # again now, so this analysis reads the roles as they stand
+  case is-above(config-roots.length, 0)
+    renew-graph-readers(server)
+
+  walk server.documents.values()
+    take doc
+    flex touched, false
+
+    walk files
+      take one
+
+      case
+        or
+          doc.closure.has(one)
+          doc.closure.has(canonical(one))
+
+        save touched, true
+
+        halt
+
+    flex config, false
+
+    case is-above(config-roots.length, 0)
+      flex files-read, make list
+      files-read.push(doc.file)
+
+      walk doc.closure.keys()
+        take one
+        files-read.push(one)
+
+      walk files-read
+        take one
+
+        walk config-roots
+          take root
+
+          case
+            or
+              is-under(one, root)
+              is-under(one, canonical(root))
+
+            save config, true
+
+            halt
+
+        case config
+          halt
+
+    case or(touched, config)
+      save doc.stale, true
+
+      fork
+        case is-deferred-server(server)
+          schedule(server, doc, false)
+        miss
+          firm token, active-revision-token(server, doc)
+
+          walk run-document(server, doc, false)
+            take note
+            out.push(note)
+
+          record-settled-snapshot(server, doc, token)
+
+  back out
+
+task pull-diagnostics
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm previous, previous-result(params)
+  firm requested-uri, uri-of(params)
+
+  case server.documents.has(requested-uri)
+    firm open-document, server.documents.get(requested-uri)
+
+    case
+      and
+        not(open-document.stale)
+        is-equal(open-document.analyzed, open-document.revision)
+
+      sift shared-analysis-snapshot(server, open-document)
+        case some
+          take snapshot
+          firm cached-id, '{open-document.result-id}'
+
+          case is-previous-result(previous, cached-id)
+            back respond(message, unchanged-report(cached-id))
+
+          back respond(message, items-report(cached-id, snapshot.view.diagnostics))
+
+        case none
+          firm missed, true
+
+  firm found, settled(server, params, outbox)
+
+  sift found
+    case some
+      take doc
+      record-settled-snapshot(server, doc, active-revision-token(server, doc))
+
+      sift doc.view
+        case some
+          take seen
+          firm id, '{doc.result-id}'
+
+          case is-previous-result(previous, id)
+            back respond(message, unchanged-report(id))
+
+          back respond(message, items-report(id, seen.diagnostics))
+
+        case none
+          back respond(message, full-report())
+
+    case none
+      back respond(message, full-report())
+
+task bool-setting, mark private
+  take obj, like dynamic
+  take key, like text
+  take fallback, like boolean
+  like boolean
+
+  firm given, get-field(obj, key)
+
+  case is-equal(json-kind(given), 'boolean')
+    back as-boolean(given)
+
+  back fallback
+
+# `workspace/didChangeConfiguration`: update `server/config`
+# from `params.settings.fate` (falling back to `params.settings.term`),
+# mark open documents stale, and re-publish diagnostics cleanly.
+task did-change-configuration
+  take server, like language-server
+  take params, like dynamic
+  like list, like dynamic
+
+  firm settings, get-field(params, 'settings')
+  flex section, get-field(settings, 'fate')
+
+  case not(is-object(section))
+    save section, get-field(settings, 'term')
+
+  case is-object(section)
+    firm inlay, get-field(section, 'inlayHints')
+    firm lint, get-field(section, 'lint')
+    firm lens, get-field(section, 'codeLens')
+    firm fmt, get-field(section, 'format')
+    firm cfg, server.config
+    save cfg.inlay-types, bool-setting(inlay, 'types', cfg.inlay-types)
+    save cfg.inlay-parameters, bool-setting(inlay, 'parameters', cfg.inlay-parameters)
+    save cfg.lint-enable, bool-setting(lint, 'enable', cfg.lint-enable)
+    save cfg.lint-line-length, bool-setting(lint, 'lineLength', cfg.lint-line-length)
+    save cfg.lint-layout, bool-setting(lint, 'layout', cfg.lint-layout)
+    save cfg.code-lens-enable, bool-setting(lens, 'enable', cfg.code-lens-enable)
+    save cfg.format-enable, bool-setting(fmt, 'enable', cfg.format-enable)
+
+  sync-configuration-change(server)
+
+  flex out, make list
+
+  walk server.documents.values()
+    take doc
+    save doc.stale, true
+    fork
+      case is-deferred-server(server)
+        schedule(server, doc, false)
+      miss
+        firm token, active-revision-token(server, doc)
+
+        walk run-document(server, doc, false)
+          take note
+          out.push(note)
+
+        record-settled-snapshot(server, doc, token)
+
+  back out

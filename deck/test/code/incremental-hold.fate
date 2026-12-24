@@ -1,0 +1,366 @@
+# Incremental `term hold`: verify many files, skipping each
+# whose text (and the text of every module it loads, and the
+# toolchain version) is unchanged since it last held. The first
+# run checks everything, and later runs check only what moved.
+# The key of a file folds in every loaded module's text, so an
+# edit to a dependency drops its dependents' verdicts. A hit
+# skips the type check and the four backend emits of the
+# differential.
+#
+# Ported from deck/test/code/hold-incremental.ts. The ask is the
+# record `incremental-ask`, the original's object field for
+# field: `cross`, `force` and `read` are need-false maybes, so
+# an absent `cross` means true, an absent `force` false, and an
+# absent `read` "read the file" (on TypeScript they stay the
+# original's optional fields). The cache is
+# obligation-store.term's `obligation-cache`, its tasks called
+# as the original called them: `get` answers a maybe of the
+# `hold-verdict` the cache keeps (obligation-store.term's), and
+# prove-file takes file-proof.term's `hold-proof-ask`. The
+# module collector is compile/loading.term's `collect-modules`,
+# called as compile/load.ts `collectModules` called it: a parse
+# memo of its own from compile/loading-parses.term (cap 2048), a
+# fresh walk memo it does not keep, and a resolver that accepts
+# either a `caller-hands` record or a legacy resolver function
+# so existing callers keep working while `file-proof` and
+# `prove-gate` migrate.
+load @fate/base/list
+  find list
+
+load @fate/base/file/blocking
+  find read, name hold-read-file
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/truth
+  find is-truthy
+
+load @fate/base/json
+  find make-object, name json-make-object
+  find set-field, name json-set-field
+  find from-text, name json-from-text
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
+  find get-field, name json-get-field
+
+load ./file-proof
+  find prove-file
+  find file-report
+  find hold-proof-ask
+
+load ./obligation/key
+  find obligation-key
+
+load ./obligation/store
+  find obligation-cache
+  find hold-verdict
+
+load @fate/compiler/compile/program/entry
+  find caller-hands
+
+load @fate/compiler/compile/loading
+  find source, name module-source
+  find load-how, name module-load-how
+  find collect-modules
+  find scan-parsed
+  find import-scan
+  find walked-module
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+# what `hold-incremental` is asked: the files, the module
+# resolver (a `caller-hands` record or a legacy resolver
+# function, handed on to prove-file as it is), the cache, the
+# toolchain version, and the three optional switches
+form incremental-ask
+  link files, like list, like text
+  link resolve, like dynamic
+  link cache, like obligation-cache
+  link version, like text
+  # run the cross-backend differential: true when left out
+  link cross, like maybe, like boolean
+    need false
+  # check every file, the cache read for none: false when left
+  # out
+  link force, like maybe, like boolean
+    need false
+  # each file as the build reads it, or the file as written when
+  # left out
+  link read
+    like maybe
+      like task
+        take file, like text
+        like text
+    need false
+
+# one file's outcome: `checked` this run, or `cached` (a prior
+# verdict reused)
+form hold-outcome
+  link file, like text
+  link ok, like boolean
+  link source, like text
+  link report, like file-report
+    need false
+  link backends, like dynamic
+    need false
+
+form incremental-result
+  link outcomes, like list, like hold-outcome
+  link checked, like number
+  link cached, like number
+  link ok, like boolean
+
+task hold-resolver-of, mark private
+  take value, like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like dynamic
+    like dynamic
+
+  back value
+
+task hold-how-of, mark private
+  take how, like maybe, like module-load-how
+  like dynamic
+
+  sift how
+    case some
+      take asked
+      firm base, asked.base
+
+      case is-absent(base)
+        back json-make-object()
+
+      back json-set-field(json-make-object(), 'base', json-from-text(base))
+
+    case none
+      back void
+
+task hold-decoded-source, mark private
+  take found, like dynamic
+  like maybe, like module-source
+
+  case
+    or
+      not(is-truthy(found))
+      not(json-is-object(found))
+
+    back make none
+
+  firm file-val, json-get-field(found, 'file')
+  firm text-val, json-get-field(found, 'text')
+
+  case
+    and
+      json-is-text(file-val)
+      json-is-text(text-val)
+
+    fork
+      mark unsafe
+      firm shadowed-val, json-get-field(found, 'shadowed')
+      case json-is-text(shadowed-val)
+        firm with-shadow
+          make module-source
+            bind file, json-as-text(file-val)
+            bind text, json-as-text(text-val)
+            bind shadowed, json-as-text(shadowed-val)
+
+        back make some, with-shadow
+      firm plain
+        make module-source
+          bind file, json-as-text(file-val)
+          bind text, json-as-text(text-val)
+      back make some, plain
+
+    halt take
+      take problem
+      back make none
+
+  back make none
+
+# a need-false switch, `fallback` when it was left out
+task hold-switch-or, mark private
+  take given, like maybe, like boolean
+  take fallback, like boolean
+  like boolean
+
+  sift given
+    case some
+      take value
+      back value
+    case none
+      back fallback
+
+# the file as the build reads it: the ask's own reader when it
+# has one, else the file as written
+task hold-source-of, mark private
+  take ask, like incremental-ask
+  take file, like text
+  like text
+
+  sift ask.read
+    case some
+      take reader
+      back reader(file)
+    case none
+      back hold-read-file(file)
+
+# every loaded module's text, so a dependency edit drops this
+# file's verdict, or the file's own text when the walk throws.
+# Uses compile/loading.term `collect-modules` with a parse memo
+# of this walk's own (cap 2048) and a fresh walk memo it does
+# not keep, accepting either a `caller-hands` record or a legacy
+# resolver function
+task hold-dependencies
+  take file, like text
+  take own-text, like text
+  take resolve, like dynamic
+  like list, like text
+
+  firm memo, fresh-parse-memo(2048)
+  firm scan
+    task
+      take given, like module-source
+      like import-scan
+
+      back scan-parsed(parse-remembered(memo, given))
+  flex walked
+    like hash
+      like text
+      like walked-module
+    make hash
+  firm resolver
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+
+      sift resolve
+        case caller-hands
+          case resolve.has-resolve
+            back resolve.resolve(path, from, how)
+
+          back make none
+
+        miss
+          case
+            and
+              is-truthy(resolve)
+              not(json-is-object(resolve))
+
+            firm call-resolve, hold-resolver-of(resolve)
+            back hold-decoded-source(call-resolve(path, from, hold-how-of(how)))
+
+          back make none
+  firm texts, make list
+
+  fork
+    mark unsafe
+    firm collected
+      collect-modules
+        make module-source
+          bind file, file
+          bind text, own-text
+        resolver
+        scan
+        walked
+        false
+    walk collected.sources
+      take found
+      texts.push(found.text)
+
+  halt take
+    take problem
+    back make list, own-text
+
+  back texts
+
+# verify the files, the cache skipping each one unchanged since
+# it last held
+task hold-incremental
+  take ask, like incremental-ask
+  like incremental-result
+
+  firm resolve, ask.resolve
+  firm store, ask.cache
+  firm version, ask.version
+  firm cross, hold-switch-or(ask.cross, true)
+  firm force, hold-switch-or(ask.force, false)
+  firm outcomes, make list
+
+  flex checked, 0
+  flex cached, 0
+
+  walk ask.files
+    take file
+    firm source, hold-source-of(ask, file)
+    firm key, obligation-key(source, hold-dependencies(file, source, resolve), version)
+    flex reused, false
+
+    case not(force)
+      firm got, store.get(key)
+
+      sift got
+        case some
+          take hit
+          save cached, add(cached, 1)
+
+          outcomes.push
+            make hold-outcome
+              bind file, file
+              bind ok, hit.ok
+              bind source, 'cached'
+              bind backends, hit.backends
+
+          save reused, true
+
+        case none
+          save reused, false
+
+    case not(reused)
+      firm report
+        prove-file
+          make hold-proof-ask
+            bind file, file
+            bind resolve, resolve
+            bind cross, cross
+            bind text, source
+
+      store.set key
+        make hold-verdict
+          bind ok, report.ok
+          bind label, file
+          bind backends, report.backends
+
+      save checked, add(checked, 1)
+
+      outcomes.push
+        make hold-outcome
+          bind file, file
+          bind ok, report.ok
+          bind source, 'checked'
+          bind report, report
+          bind backends, report.backends
+
+  store.save()
+
+  flex all-ok, true
+
+  walk outcomes
+    take outcome
+
+    case not(outcome.ok)
+      save all-ok, false
+
+  back
+    make incremental-result
+      bind outcomes, outcomes
+      bind checked, checked
+      bind cached, cached
+      bind ok, all-ok

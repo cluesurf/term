@@ -1,0 +1,1042 @@
+# End-to-end live test suite for Term 4 surface-syntax cutover:
+#
+# 1. Clean conditionals & while-loops (`case <cond>`,
+#    `fork case, <cond>`, wrapping `fork / case ... / miss`,
+#    `walk case, <cond>`, nested `case` under `sift`, `case`/`fork`
+#    inside `lace`, legacy `fork test`/`walk test` compatibility,
+#    and 4-backend emission).
+# 2. Unified `hold` proof syntax (`hold take`, `hold back`,
+#    `hold down`, nested `take / hold`, `rule` with `hold take` +
+#    `hold`, `walk case` with leading `hold` invariants +
+#    `hold down` + inline `hold`, `form` invariants, and legacy
+#    `have`/`must`/`down` compatibility).
+# 3. Surface `send tool` / `tool` + `command` dialect wired into
+#    main Term grammar -> `@fate/compiler/compile/command`
+#    lowering -> 4-backend emission (TypeScript, Rust, Swift,
+#    Kotlin) + `CMD010`/`CMD011` diagnostics.
+# 4. Role-mill primitive `like` whitelist (`text`, `number`,
+#    `integer`, `float`, `boolean`, `bytes`, `void`).
+# 5. Formatter idempotency (`format-tree`) and lint autofix
+#    rules `L072` (`prefer-case-fork`), `L073`
+#    (`prefer-unified-hold`), and `L074`
+#    (`prefer-receiver-method`), plus `L042` non-regression on
+#    longhand `fork case, <cond>`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find trim
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/parser/diagnostic
+  find severity
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+  find mill-result
+
+load @fate/compiler/compile/mill/check
+  find check-mill-definition
+  find mill-load
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/check/checker-switches
+  find switches-from-env
+
+load @fate/compiler/compile/program/warnings
+  find wake-group
+
+load @fate/compiler/compile/view/lower
+  find runtime-bound
+
+load @fate/compiler/compile/typescript/program
+  find emit-type-script
+  find new-raise-memo
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+
+load @fate/compiler/compile/kotlin/program
+  find emit-kotlin
+
+load @fate/compiler/format/layout
+  find format-tree
+  find layout-options
+
+load @fate/compiler/lint/lint-lines
+  find apply-fixes
+  find lint-finding
+  find lint-setting
+
+load @fate/compiler/lint/rule/check-dispatch
+  find lint-program
+
+# ---- Shared Helpers ----
+
+form checked-fixture
+  link ok, like boolean
+  link error-messages, like list, like text
+  link program, like list, like statement
+
+task mill-source, mark private
+  take file-path, like text
+  take source-text, like text
+  like mill-result
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  firm no-role, like maybe, like text
+    make none
+
+  back mint-mill(parsed.tree, file-path, no-role, true)
+
+task check-source, mark private
+  take file-path, like text
+  take source-text, like text
+  like checked-fixture
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+  flex error-messages, like list, like text
+    make list
+
+  fork test, not(parsed.ok)
+    hold
+      walk parsed.diagnostics
+        take one
+        error-messages.push(one.message)
+
+      back
+        make checked-fixture
+          bind ok, false
+          bind error-messages, error-messages
+          bind program, make list
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, file-path, no-role, true)
+
+  fork test, not(built.ok)
+    hold
+      walk built.diagnostics
+        take one
+        error-messages.push(one.message)
+
+      back
+        make checked-fixture
+          bind ok, false
+          bind error-messages, error-messages
+          bind program, make list
+
+  flex no-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+  firm resolved, resolve-program(built.program, file-path, no-groups, no-scope, no-only)
+  flex infer-groups, make hash
+  firm no-profile, make none
+  firm checked
+    infer-program built.program
+      file-path
+      false
+      no-only
+      switches-from-env()
+      no-profile
+      infer-groups
+
+  walk resolved
+    take one
+
+    fork test, is-unequal(one.severity, make severity.warning)
+      hold
+        error-messages.push(one.message)
+
+  walk checked.diagnostics
+    take one
+
+    fork test, is-unequal(one.severity, make severity.warning)
+      hold
+        error-messages.push(one.message)
+
+  back
+    make checked-fixture
+      bind ok, is-equal(error-messages.length, 0)
+      bind error-messages, error-messages
+      bind program, checked.program
+
+task fail-emit, mark private
+  take reason, like text
+  like boolean
+
+  back false
+
+task emit-ts-of, mark private
+  take program, like list, like statement
+  like text
+
+  firm no-context, like maybe, like list, like statement
+    make none
+  firm no-variants, like list, like text
+    make list
+  firm no-exceptions, like list, like text
+    make list
+  firm no-wake, like list, like wake-group
+    make list
+  firm no-runtime, like list, like runtime-bound
+    make list
+
+  back
+    emit-type-script program
+      no-context
+      no-variants
+      false
+      no-exceptions
+      false
+      'node'
+      false
+      false
+      no-wake
+      no-runtime
+      new-raise-memo()
+      fail-emit
+
+task emit-rust-of, mark private
+  take program, like list, like statement
+  like text
+
+  firm no-wake, like list, like wake-group
+    make list
+
+  back emit-rust(program, no-wake, false, fail-emit)
+
+task emit-swift-of, mark private
+  take program, like list, like statement
+  like text
+
+  firm no-wake, like list, like wake-group
+    make list
+
+  back emit-swift(program, no-wake, false)
+
+task emit-kotlin-of, mark private
+  take program, like list, like statement
+  like text
+
+  firm no-wake, like list, like wake-group
+    make list
+
+  back emit-kotlin(program, no-wake, false, fail-emit)
+
+task format-source, mark private
+  take file-path, like text
+  take source-text, like text
+  like text
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+  firm options
+    make layout-options
+      bind wrap, make none
+      bind stack, make list
+      bind calls, make none
+      bind lean, make some, true
+      bind role, make none
+      bind dialect, make none
+
+  back format-tree(parsed.tree, options)
+
+task lint-source, mark private
+  take file-path, like text
+  take source-text, like text
+  like list, like lint-finding
+
+  firm milled, mill-source(file-path, source-text)
+  firm setting
+    make lint-setting
+      bind lean, make some, true
+
+  back lint-program(milled.program, file-path, source-text, setting)
+
+task findings-with-code, mark private
+  take findings, like list, like lint-finding
+  take code, like text
+  like list, like lint-finding
+
+  flex matched, like list, like lint-finding
+    make list
+
+  walk findings
+    take one
+
+    fork test, is-equal(one.code, code)
+      hold
+        matched.push(one)
+
+  back matched
+
+# ---- 1. Clean Conditionals & While-Loops ----
+
+firm conditionals-source
+  role fate
+    task classify-digit
+      take code, like number
+      like number
+
+      case is-below(code, 0)
+        back -1
+
+      fork case, is-above(code, 255)
+        back -2
+
+      fork
+        case is-below(code, 48)
+          back 0
+        case is-maximum(code, 57)
+          back subtract(code, 48)
+        miss
+          back 10
+
+    task count-up
+      take limit, like number
+      like number
+
+      flex index, 0
+      flex total, 0
+
+      walk case, is-below(index, limit)
+        save total, add(total, index)
+        save index, add(index, 1)
+
+      back total
+
+    task legacy-still-works
+      take flag, like boolean
+      like number
+
+      fork test, flag
+        hold
+          back 1
+        miss
+          back 0
+
+test 'clean conditionals (case, fork case, wrapping fork/case/miss, walk case) + legacy compat across 4 backends'
+  firm checked, check-source('conditionals.term', conditionals-source)
+
+  want is-equal(checked.error-messages.join(' | '), '')
+  want checked.ok
+  want is-equal(checked.program.length, 3)
+
+  firm ts-code, emit-ts-of(checked.program)
+
+  want contains(ts-code, 'if (code < 0)')
+  want contains(ts-code, 'if (code > 255)')
+  want contains(ts-code, 'else if (code <= 57)')
+  want contains(ts-code, 'while (index < limit)')
+
+  firm rust-code, emit-rust-of(checked.program)
+
+  want contains(rust-code, 'if code < 0')
+  want contains(rust-code, 'else if code <= 57')
+  want contains(rust-code, 'while index < limit')
+
+  firm swift-code, emit-swift-of(checked.program)
+
+  want contains(swift-code, 'if (code < 0)')
+  want contains(swift-code, 'while (index < limit)')
+
+  firm kotlin-code, emit-kotlin-of(checked.program)
+
+  want contains(kotlin-code, 'if (code < 0')
+  want contains(kotlin-code, 'while (index < limit')
+
+# ---- 2. Unified `hold` Proof Syntax ----
+
+firm unified-hold-source
+  role fate
+    form percent
+      link value, like number
+      hold is-minimum(value, 0)
+      hold is-maximum(value, 100)
+
+    task safe-divide-longhand
+      take dividend, like number
+      take divisor, like number
+        hold is-unequal(divisor, 0)
+      like number
+
+      hold lead, is-minimum(dividend, 0)
+      hold fall, dividend
+      hold land, is-minimum(back, 0)
+
+      back divide(dividend, divisor)
+
+    task safe-divide-shorthand
+      take dividend, like number
+        fall 0
+      take divisor, like number
+        fall 1
+        hold is-unequal(divisor, 0)
+      like number
+
+      lead is-minimum(dividend, 0)
+      fall dividend
+      land is-minimum(back, 0)
+
+      back divide(dividend, divisor)
+
+    task countdown
+      take limit, like number
+      like number
+
+      lead is-minimum(limit, 0)
+      land is-equal(back, 0)
+
+      flex current, limit
+
+      walk case, is-above(current, 0)
+        hold is-minimum(current, 0)
+        hold fall, current
+
+        flex next-step, subtract(current, 1)
+        hold is-minimum(next-step, 0)
+        save current, next-step
+
+      back current
+
+    task countdown-shorthand
+      take limit, like number
+      like number
+
+      lead is-minimum(limit, 0)
+      land is-equal(back, 0)
+
+      flex current, limit
+
+      walk case, is-above(current, 0)
+        hold is-minimum(current, 0)
+        fall current
+
+        save current, subtract(current, 1)
+
+      back current
+
+    rule square-monotone-longhand
+      take a, like number
+      take b, like number
+
+      hold lead, is-minimum(a, 0)
+      hold lead, is-maximum(a, b)
+      hold is-maximum(multiply(a, a), multiply(b, b))
+
+    rule square-monotone-shorthand
+      take a, like number
+      take b, like number
+
+      lead is-minimum(a, 0)
+      lead is-maximum(a, b)
+      hold is-maximum(multiply(a, a), multiply(b, b))
+
+    rule canonical-axiom
+      mark base
+      take a, like number
+      hold is-equal(a, a)
+
+    rule legacy-axiom
+      base true
+      take a, like number
+      hold is-equal(a, a)
+
+    task legacy-contracts
+      take x, like number
+      like number
+
+      have is-minimum(x, 0)
+      must is-minimum(back, 0)
+      down x
+
+      back x
+
+test 'unified hold syntax (hold lead/fall/land + lead/fall/land shorthand, take/fall default, take/hold, walk invariants, rule hypotheses, form invariants, legacy compat)'
+  firm milled, mill-source('unified-hold.term', unified-hold-source)
+  flex mill-errors, make list
+
+  walk milled.diagnostics
+    take item
+    mill-errors.push(item.message)
+
+  want is-equal(mill-errors.join(' | '), '')
+  want milled.ok
+
+  flex saw-percent-invariants, 0
+  flex saw-longhand-have, 0
+  flex saw-longhand-must, 0
+  flex saw-longhand-down, false
+  flex saw-shorthand-have, 0
+  flex saw-shorthand-must, 0
+  flex saw-shorthand-down, false
+  flex saw-shorthand-defaults, 0
+  flex saw-countdown-while-must, 0
+  flex saw-countdown-while-down, false
+  flex saw-countdown-inline-hold, false
+  flex saw-countdown-short-down, false
+  flex saw-rule-longhand-guarded, false
+  flex saw-rule-shorthand-guarded, false
+  flex saw-canonical-axiom, false
+  flex saw-legacy-axiom, false
+  flex saw-legacy-have, 0
+  flex saw-legacy-must, 0
+
+  walk milled.program
+    take stmt
+
+    sift stmt
+      case record-type
+        take name, name form-name
+        take invariants
+
+        fork test, is-equal(form-name, 'percent')
+          hold
+            save saw-percent-invariants, invariants.length
+
+      case function
+        take name, name fn-name
+        take params, name fn-params
+        take have, name fn-have
+        take must, name fn-must
+        take down, name fn-down
+        take axiom, name fn-axiom
+        take body, name fn-body
+
+        fork test, is-equal(fn-name, 'safe-divide-longhand')
+          hold
+            save saw-longhand-have, fn-have.length
+            save saw-longhand-must, fn-must.length
+
+            sift fn-down
+              case some
+                save saw-longhand-down, true
+              case none
+                void
+
+        fork test, is-equal(fn-name, 'safe-divide-shorthand')
+          hold
+            save saw-shorthand-have, fn-have.length
+            save saw-shorthand-must, fn-must.length
+
+            walk fn-params
+              take param-item
+
+              sift param-item.fallback
+                case some
+                  save saw-shorthand-defaults, add(saw-shorthand-defaults, 1)
+                case none
+                  void
+
+            sift fn-down
+              case some
+                save saw-shorthand-down, true
+              case none
+                void
+
+        fork test, is-equal(fn-name, 'countdown')
+          hold
+            walk fn-body
+              take inner
+
+              sift inner
+                case while
+                  take must, name loop-must
+                  take down, name loop-down
+                  take body, name loop-body
+                  save saw-countdown-while-must, loop-must.length
+
+                  sift loop-down
+                    case some
+                      save saw-countdown-while-down, true
+                    case none
+                      void
+
+                  walk loop-body
+                    take loop-step
+
+                    sift loop-step
+                      case hold
+                        save saw-countdown-inline-hold, true
+                      miss void
+
+                miss void
+
+        fork test, is-equal(fn-name, 'countdown-shorthand')
+          hold
+            walk fn-body
+              take inner
+
+              sift inner
+                case while
+                  take down, name short-loop-down
+
+                  sift short-loop-down
+                    case some
+                      save saw-countdown-short-down, true
+                    case none
+                      void
+
+                miss void
+
+        fork test, is-equal(fn-name, 'square-monotone-longhand')
+          hold
+            walk fn-body
+              take inner
+
+              sift inner
+                case if
+                  save saw-rule-longhand-guarded, true
+                miss void
+
+        fork test, is-equal(fn-name, 'square-monotone-shorthand')
+          hold
+            walk fn-body
+              take inner
+
+              sift inner
+                case if
+                  save saw-rule-shorthand-guarded, true
+                miss void
+
+        fork test, is-equal(fn-name, 'canonical-axiom')
+          hold
+            save saw-canonical-axiom, fn-axiom
+
+        fork test, is-equal(fn-name, 'legacy-axiom')
+          hold
+            save saw-legacy-axiom, fn-axiom
+
+        fork test, is-equal(fn-name, 'legacy-contracts')
+          hold
+            save saw-legacy-have, fn-have.length
+            save saw-legacy-must, fn-must.length
+
+      miss void
+
+  want is-equal(saw-percent-invariants, 2)
+  want is-equal(saw-longhand-have, 2)
+  want is-equal(saw-longhand-must, 1)
+  want saw-longhand-down
+  want is-equal(saw-shorthand-have, 2)
+  want is-equal(saw-shorthand-must, 1)
+  want saw-shorthand-down
+  want is-equal(saw-shorthand-defaults, 2)
+  want is-equal(saw-countdown-while-must, 1)
+  want saw-countdown-while-down
+  want saw-countdown-inline-hold
+  want saw-countdown-short-down
+  want saw-rule-longhand-guarded
+  want saw-rule-shorthand-guarded
+  want saw-canonical-axiom
+  want saw-legacy-axiom
+  want is-equal(saw-legacy-have, 1)
+  want is-equal(saw-legacy-must, 1)
+
+# ---- 3. Surface `send tool` / `tool` + `command` Dialect ----
+
+firm send-tool-surface-source
+  role fate
+    task deploy-backup
+      take port, like number
+      like void
+
+      send tool, command git push
+        bind directory, './project'
+
+      firm push-job
+        tool command git status
+          wait false
+
+      tool
+        command
+          pg_dump
+          --host localhost
+          --port \{port\}
+          my_database
+        pipe command gzip -9
+        bind directory, './project'
+        bind timeout, 120s
+        bind buffer-limit, 16mb
+        bind environment
+          bind NODE_ENV, 'production'
+        hook start
+        hook output-line
+          take line
+
+test 'surface send tool / tool + command dialect parses, checks, and emits across TS, Rust, Swift, and Kotlin'
+  firm checked, check-source('send-tool-surface.term', send-tool-surface-source)
+
+  want is-equal(checked.error-messages.join(' | '), '')
+  want checked.ok
+
+  firm ts-code, emit-ts-of(checked.program)
+
+  want contains(ts-code, 'spawn("git", ["push"]')
+  want contains(ts-code, 'shell: false')
+  want contains(ts-code, 'const processHandle = stage0;')
+  want contains(ts-code, '"pg_dump"')
+  want contains(ts-code, 'String(port)')
+  want contains(ts-code, 'stage0.stdout.pipe(stage1.stdin);')
+  want contains(ts-code, 'timeout: 120000')
+
+  firm rust-code, emit-rust-of(checked.program)
+
+  want contains(rust-code, 'std::process::Command::new("git")')
+  want contains(rust-code, 'let child = command_0.spawn()?;')
+  want contains(rust-code, 'std::process::Command::new("pg_dump")')
+  want contains(rust-code, 'std::process::Command::new("gzip")')
+
+  firm swift-code, emit-swift-of(checked.program)
+
+  want contains(swift-code, 'let process0 = Process()')
+  want contains(swift-code, '"/usr/bin/env"')
+  want contains(swift-code, '"pg_dump"')
+  want contains(swift-code, 'let pipe0 = Pipe()')
+
+  firm kotlin-code, emit-kotlin-of(checked.program)
+
+  want contains(kotlin-code, 'ProcessBuilder(listOf("git", "push"))')
+  want contains(kotlin-code, 'ProcessBuilder.startPipeline')
+
+test 'surface tool command rejects unknown option (CMD010) and unknown hook (CMD011) during milling'
+  firm bad-source
+    role fate
+      task broken-tool
+        like void
+
+        tool command echo hello
+          bind bogus-option, true
+          hook bogus-hook
+  firm milled, mill-source('bad-tool.term', bad-source)
+
+  want not(milled.ok)
+
+  flex joined, make list
+
+  walk milled.diagnostics
+    take item
+    joined.push(item.message)
+
+  firm all-messages, joined.join(' | ')
+
+  want contains(all-messages, 'CMD010')
+  want contains(all-messages, 'CMD011')
+
+# ---- 4. Role-Mill Primitive `like` Support ----
+
+test 'role mill allows built-in primitive types in mint <rule>, like <primitive> with 0 errors'
+  firm mill-source-text
+    text
+      mint decimal-number, like number
+        hook make
+          make number
+
+      mint raw-label, like text
+        hook make
+          make text
+
+      mint flag-value, like boolean
+        hook make
+          make boolean
+
+      mint int-value, like integer
+        hook make
+          make integer
+
+      mint float-value, like float
+        hook make
+          make float
+
+      mint raw-bytes, like bytes
+        hook make
+          make bytes
+
+      mint unit-value, like void
+        hook make
+          make void
+  firm no-loads, like list, like mill-load
+    make list
+  firm result
+    check-mill-definition
+      make token-source
+        bind file, 'decimal/mint.term'
+        bind text, mill-source-text
+      true
+      no-loads
+
+  want result.parsed
+  want is-equal(result.problems.length, 0)
+  want is-equal(result.diagnostics.length, 0)
+
+# ---- 5. Formatter Idempotency & Lint Autofixes (L072, L073, L074) ----
+
+test 'formatter formats case, fork case, wrapping fork/case/miss, walk case, hold lead/fall/land, lead/fall/land, and tool idempotently'
+  firm pass-one, format-source('conditionals.term', conditionals-source)
+  firm pass-two, format-source('conditionals.term', pass-one)
+
+  want is-equal(pass-one, pass-two)
+  want contains(pass-one, 'case is-below(code, 0)')
+  want contains(pass-one, 'fork case, is-above(code, 255)')
+  want contains(pass-one, 'walk case, is-below(index, limit)')
+
+  firm hold-one, format-source('unified-hold.term', unified-hold-source)
+  firm hold-two, format-source('unified-hold.term', hold-one)
+
+  want is-equal(hold-one, hold-two)
+  want contains(hold-one, 'hold lead, is-minimum(dividend, 0)')
+  want contains(hold-one, 'hold fall, dividend')
+  want contains(hold-one, 'hold land, is-minimum(back, 0)')
+  want contains(hold-one, 'lead is-minimum(dividend, 0)')
+  want contains(hold-one, 'fall dividend')
+  want contains(hold-one, 'land is-minimum(back, 0)')
+
+  firm tool-one, format-source('send-tool-surface.term', send-tool-surface-source)
+  firm tool-two, format-source('send-tool-surface.term', tool-one)
+
+  want is-equal(tool-one, tool-two)
+
+test 'L072 prefer-case-fork detects and autofixes fork test and walk test cleanly, and L042 ignores fork case if'
+  firm legacy-flow
+    role fate
+      task sample
+        take code, like number
+        like number
+
+        fork test, is-below(code, 0)
+          hold
+            back -1
+
+        fork test, is-below(code, 48)
+          hold
+            back 0
+          miss
+            back 1
+
+      task loop-sample
+        take limit, like number
+        like number
+
+        flex index, 0
+
+        walk test
+          hook test, is-below(index, limit)
+          hook hold
+            save index, add(index, 1)
+
+        back index
+  firm initial, lint-source('legacy-flow.term', legacy-flow)
+  firm l072, findings-with-code(initial, 'L072')
+
+  want is-equal(l072.length, 3)
+
+  firm fixed, apply-fixes(legacy-flow, l072)
+
+  want contains(fixed, 'case is-below(code, 0)')
+  want contains(fixed, 'fork\n')
+  want contains(fixed, 'walk case, is-below(index, limit)')
+
+  firm after, lint-source('legacy-flow.term', fixed)
+
+  want is-equal(findings-with-code(after, 'L072').length, 0)
+  firm fixed-checked, check-source('legacy-flow-fixed.term', fixed)
+
+  want is-equal(fixed-checked.error-messages.join(' | '), '')
+  want fixed-checked.ok
+
+  # Verify L042 (`prefer-sift`) does NOT fire on longhand `fork case, <cond>` single-branch if
+  firm cond-findings, lint-source('conditionals.term', conditionals-source)
+
+  want is-equal(findings-with-code(cond-findings, 'L042').length, 0)
+
+test 'L073 prefer-unified-hold detects and autofixes have -> lead, must -> land (hold in walk), down -> fall, base true -> mark base'
+  firm legacy-contracts-text
+    role fate
+      task bounded
+        take x, like number
+        like number
+
+        have is-minimum(x, 0)
+        must is-minimum(back, 0)
+        down x
+
+        flex current, x
+
+        walk case, is-above(current, 0)
+          must is-minimum(current, 0)
+          down current
+          save current, subtract(current, 1)
+
+        back current
+
+      rule legacy-rule-axiom
+        base true
+        take a, like number
+        hold is-equal(a, a)
+  firm initial, lint-source('legacy-contracts.term', legacy-contracts-text)
+  firm l073, findings-with-code(initial, 'L073')
+
+  want is-equal(l073.length, 6)
+
+  firm fixed, apply-fixes(legacy-contracts-text, l073)
+
+  want contains(fixed, 'lead is-minimum(x, 0)')
+  want contains(fixed, 'land is-minimum(back, 0)')
+  want contains(fixed, 'fall x')
+  want contains(fixed, 'hold is-minimum(current, 0)')
+  want contains(fixed, 'fall current')
+  want contains(fixed, 'mark base')
+
+  firm after, lint-source('legacy-contracts.term', fixed)
+
+  want is-equal(findings-with-code(after, 'L073').length, 0)
+  want check-source('legacy-contracts-fixed.term', fixed).ok
+
+test 'L074 prefer-receiver-method detects and autofixes push, get, trim, and list-length'
+  firm free-calls-source
+    role fate
+      load @fate/base/list
+        find list
+        find get
+
+      load @fate/base/text
+        find trim
+
+      task demo
+        take label, like text
+        like text
+
+        flex items, like list, like text
+          make list
+
+        push(items, trim(label))
+
+        firm count, list-length(items)
+
+        case is-above(count, 0)
+          back get(items, 0)
+
+        back ''
+  firm initial, lint-source('free-calls.term', free-calls-source)
+  firm l074-one, findings-with-code(initial, 'L074')
+
+  want is-minimum(l074-one.length, 3)
+
+  # Pass 1 fixes outer push/list-length/get; pass 2 fixes inner trim(label)
+  firm fixed-one, apply-fixes(free-calls-source, l074-one)
+  firm second, lint-source('free-calls.term', fixed-one)
+  firm l074-two, findings-with-code(second, 'L074')
+  firm fixed-two, apply-fixes(fixed-one, l074-two)
+
+  want contains(fixed-two, 'items.push(label.trim())')
+  want contains(fixed-two, 'items.length')
+  want contains(fixed-two, 'items.get(0)')
+
+  firm final-findings, lint-source('free-calls.term', fixed-two)
+
+  want is-equal(findings-with-code(final-findings, 'L074').length, 0)
+
+# ---- 6. Misplaced `bind` under inline `make` Compiler Error ----
+
+test 'misplaced bind under inline make emits clear compiler error while stacked and single-bind inline forms compile cleanly'
+  firm bad-back-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+
+      task bad-return
+        take middle, like number
+        like maybe, like number
+
+        back make some
+          bind value, middle
+  firm bad-back-milled, mill-source('bad-back-bind.term', bad-back-source)
+
+  want not(bad-back-milled.ok)
+  want is-above(bad-back-milled.diagnostics.length, 0)
+
+  firm first-bad-back, bad-back-milled.diagnostics.get(0)
+
+  want contains(first-bad-back.message, '`bind` is nested under `back`, not under `make some`')
+  want contains(first-bad-back.hint, 'move `make some` onto its own indented line')
+
+  firm bad-firm-source
+    role fate
+      load @fate/base/maybe
+        find maybe
+
+      task bad-binding
+        take middle, like number
+        like maybe, like number
+
+        firm wrapped, make some
+          bind value, middle
+        back wrapped
+  firm bad-firm-milled, mill-source('bad-firm-bind.term', bad-firm-source)
+
+  want not(bad-firm-milled.ok)
+  want is-above(bad-firm-milled.diagnostics.length, 0)
+  want contains(bad-firm-milled.diagnostics.get(0).message, '`bind` is nested under `firm`, not under `make some`')
+
+  firm valid-make-source
+    role fate
+      form maybe-box
+        case some
+          link value, like number
+        case none
+
+      task stacked-return
+        take middle, like number
+        like maybe-box
+
+        back
+          make some
+            bind value, middle
+
+      task inline-single-bind
+        take middle, like number
+        like maybe-box
+
+        back make some, bind value, middle
+  firm valid-checked, check-source('valid-make-bind.term', valid-make-source)
+
+  want is-equal(valid-checked.error-messages.join(' | '), '')
+  want valid-checked.ok

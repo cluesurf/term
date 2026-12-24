@@ -1,0 +1,2975 @@
+# The symbol index: the static model an editor navigates. Built from a checked
+# program, it records every definition
+# (function, type, variant, trait, parameter, local) with its span and signature,
+# every name reference with its span,
+# and the scope visible at any position. Go-to-definition, find-references, rename,
+# document symbols, completion and
+# signature help are all thin queries over this index. Spans are 0-based, matching
+# the compiler and the LSP wire.
+#
+# TWO SPANS PER ENTRY. `span` is what the compiler recorded: for a reference, the
+# whole expression it stands in (the
+# mill gives a call's callee the span of the entire call, arguments and all), and
+# for a definition, the whole
+# statement. `at` is where the NAME itself is written, found in the document text.
+# Rename edits `at` and never `span`:
+# editing `span` replaced a whole `task` with its new name, body included.
+#
+# Ported from symbols.ts. The decisions:
+# - a name is searched for in the text's UTF-16 units
+# since a span's column counts them
+# - `findName`'s `after` pattern `(?:^|\s)(?:task|rule)\s+$` is the list of head
+# words (`task`, `rule`): the text
+# before the name ends in one of them and a run of JavaScript white space, with the
+# start of the line or white
+#     space before the word (T024: every `\s` unit written out)
+# - `buildIndex(program, text?)`: no text is the empty text, which finds no name, as
+# no text did
+# - `forEachExpression` / `forEachCall` took a visitor: `expressions-of` and
+# `calls-of` answer the list, in the order
+# the visitor saw them (call/code/reach-graph.term `statements-in`, which was
+# written to that order)
+# - `occurrencesOf` took a name or a `Named`: it takes the `named-symbol` (`{ name
+# }` for a bare name)
+#   - an absent answer (`referenceAt`, `symbolAt`, `callAt`, `findName`) is a maybe
+# - `writtenName` is call/code/context-slice.term's `written-name`; `within` is
+# analysis.term's
+# - the aliases a text's `find` lines write are read by the compiler's own import
+# scan, the Term port compile/load.ts
+# faced (loading-parses.term `parse-remembered` over a memo of 4, loading.term
+# `scan-parsed`), so this file loads
+#     no host module
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find split
+  find index-of
+  find substring
+  find to-lower-case
+  find starts-with
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/math
+  find round-down
+
+load @fate/compiler/package/paths
+  find scan-defs
+
+load @fate/compiler/term/hash
+  find hash-key
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/parser/tree
+  find node, name cst-node
+  find root-node
+
+load @fate/compiler/parser/words
+  find word-of
+  find head-word
+  find span-of-node
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find function-param
+  find bind-param
+  find closure-param
+  find unknown-type
+  find unit-type
+  find expression-span
+  find expression-type
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/check/inferring/state
+  find symbol-id
+  find format-symbol-id
+
+load @fate/compiler/check/instance-search
+  find build-search-table
+  find mask-ancestors
+
+load @fate/compiler/check/scope
+  find written-form-name
+
+load @fate/compiler/fixing
+  find units-of
+
+load @fate/command/context-slice
+  find written-name
+
+load @fate/command/reach-graph
+  find statements-in
+
+load @fate/language-server/geometry
+  find lsp-position
+
+load @fate/language-server/analysis
+  find within
+
+load @fate/compiler/compile/loading
+  find source, name scan-source
+  find scan-imports
+  find scan-parsed
+  find import-find
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+form definition
+  link name, like text
+  # `function`, `type`, `variant`, `trait`, `parameter` or `local`
+  link kind, like text
+  link span, like span
+  link detail, like text
+  # where the name is written, when the text was given and the name was found in it
+  link at, like maybe, like span
+    need false
+  # canonical `(module, owner, name, arity)` identity when applicable
+  link symbol-id, like maybe, like symbol-id
+    need false
+
+form reference
+  link name, like text
+  link span, like span
+  link at, like maybe, like span
+    need false
+
+# a parameter or local a function makes available, with the span where it is
+# introduced
+form scope-local
+  link name, like text
+  link kind, like text
+  link detail, like text
+  link span, like span
+  link at, like maybe, like span
+    need false
+
+# the names a function makes available (for scope-aware completion)
+form function-scope
+  link name, like text
+  link span, like span
+  link locals, like list, like scope-local
+
+form param-type
+  link name, like text
+  link type, like text
+
+# a function's parameter types and result, for signature help
+form signature
+  link params, like list, like param-type
+  link result, like text
+
+# a concise property-head candidate on a call whose signature may live in an
+# imported module (`summary/signatures`)
+form property-candidate
+  link callee, like text
+  link name, like text
+  link span, like span
+
+form indexed-call
+  link callee, like text
+  link span, like span
+
+form indexed-record
+  link names, like list, like text
+  link span, like span
+
+form overload-entry
+  link name, like text
+  link written, like text
+  link arity, like number
+  link required-arity, like number
+  link parameter-names, like list, like text
+  link parameter-types, like list, like text
+  link definition, like definition
+  link method-owner, like text
+    need false
+  link method-name, like text
+    need false
+  link symbol-id, like maybe, like symbol-id
+    need false
+
+form call-context
+  link callee, like text
+  link argument-count, like number
+  link argument-names, like list, like text
+  link argument-types, like list, like text
+  link span, like span
+
+form symbol-index
+  link definitions
+    like hash
+      like text
+      like definition
+  link references, like list, like reference
+  link functions, like list, like definition
+  link scopes, like list, like function-scope
+  link signatures
+    like hash
+      like text
+      like signature
+  link properties, like list, like span
+  link property-candidates, like list, like property-candidate
+  link overloads, like list, like overload-entry
+  link method-bare
+    like hash
+      like text
+      like text
+  link symbol-ids
+    like hash
+      like text
+      like symbol-id
+  link method-table
+    like hash
+      like text
+      like list, like definition
+
+# what a position names, with the function whose scope holds it for a parameter or a
+# local
+form named-symbol
+  link name, like text
+  link scope, like maybe, like function-scope
+    need false
+
+form call-site
+  link name, like text
+  link active-param, like number
+
+# what `build-index` holds while it walks
+form index-build
+  mark shared
+  link rows, like list, like list, like number
+  # `find shout, name yell`: the mill binds every `yell` to `shout`, so a reference
+  # named `shout` is WRITTEN `yell`
+  link aliases
+    like hash
+      like text
+      like text
+  link definitions
+    like hash
+      like text
+      like definition
+  link references, like list, like reference
+  link properties, like list, like span
+  link property-seen
+    like hash
+      like text
+      like boolean
+  link property-candidates, like list, like property-candidate
+  link groups-by-start
+    like hash
+      like text
+      like cst-node
+  link ast-starts
+    like hash
+      like text
+      like boolean
+  link record-sites, like list, like indexed-record
+  link call-sites, like list, like indexed-call
+  link overloads, like list, like overload-entry
+  link method-bare
+    like hash
+      like text
+      like text
+  link symbol-ids
+    like hash
+      like text
+      like symbol-id
+  link method-table
+    like hash
+      like text
+      like list, like definition
+
+# ---- finding a name in the text ----
+# a unit that may be part of a Term name: `[A-Za-z0-9-]`
+task is-name-unit, mark private
+  take unit, like number
+  like boolean
+
+  case
+    or
+      and is-minimum(unit, 65), is-maximum(unit, 90)
+      and is-minimum(unit, 97), is-maximum(unit, 122)
+
+    back true
+
+  back or(and(is-minimum(unit, 48), is-maximum(unit, 57)), is-equal(unit, 45))
+
+# a unit JavaScript's `\s` matches
+task is-space-unit
+  mark private
+  take unit, like number
+
+  like boolean
+
+  case or(and(is-minimum(unit, 9), is-maximum(unit, 13)), is-equal(unit, 32))
+    back true
+  case or(is-equal(unit, 160), is-equal(unit, 5760))
+    back true
+  case and(is-minimum(unit, 8192), is-maximum(unit, 8202))
+    back true
+  case
+    or
+      is-equal(unit, 8232)
+      is-equal(unit, 8233)
+      is-equal(unit, 8239)
+      is-equal(unit, 8287)
+
+    back true
+  back or(is-equal(unit, 12288), is-equal(unit, 65279))
+
+# whether `word` is written in `row` from `start`
+task units-at, mark private
+  take row, like list, like number
+  take start, like number
+  take word, like list, like number
+  like boolean
+
+  case is-above(add(start, word.length), row.length)
+    back false
+
+  flex k, 0
+
+  walk case, is-below(k, word.length)
+    case is-unequal(get(row, add(start, k)), get(word, k))
+      back false
+
+    save k, add(k, 1)
+
+  back true
+
+# the first place from `from` where `word` is written in `row`, -1 for none, as
+# `indexOf` answers
+task index-of-units, mark private
+  take row, like list, like number
+  take word, like list, like number
+  take from, like number
+  like number
+
+  flex at, from
+
+  case is-below(at, 0)
+    save at, 0
+
+  walk case, is-maximum(add(at, word.length), row.length)
+    case units-at(row, at, word)
+      back at
+
+    save at, add(at, 1)
+
+  back -1
+
+# whether the units before `at` end in one of the head words and white space:
+# `(?:^|\s)(?:task|rule)\s+$`
+task follows-head, mark private
+  take row, like list, like number
+  take at, like number
+  take heads, like list, like text
+  like boolean
+
+  flex end, at
+
+  walk case, and(is-above(end, 0), is-space-unit(get(row, subtract(end, 1))))
+    save end, subtract(end, 1)
+
+  case is-equal(end, at)
+    back false
+
+  walk heads
+    take one
+    firm word, units-of(one)
+    firm start, subtract(end, word.length)
+
+    case and(is-minimum(start, 0), units-at(row, start, word))
+      case is-equal(start, 0)
+        back true
+      case is-space-unit(get(row, subtract(start, 1)))
+        back true
+
+  back false
+
+# the span of `name` written as a whole word inside `where`, searching from its
+# start, over the lines as units. None
+# when the text does not hold it (a synthesized node, or a span from a different
+# text)
+task name-in-rows
+  mark private
+  take rows, like list, like list, like number
+  take where, like span
+  take name, like text
+  take heads, like list, like text
+
+  like maybe, like span
+
+  firm written, written-name(name)
+
+  case is-absent(written)
+    back make none
+  firm word, units-of(written)
+  firm inverted, is-below(where.end.line, where.start.line)
+  flex last, where.end.line
+
+  case inverted
+    save last, add(where.start.line, 1)
+  case is-above(last, subtract(rows.length, 1))
+    save last, subtract(rows.length, 1)
+  flex passes, make list
+
+  case is-above(heads.length, 0)
+    passes.push(true)
+  passes.push(false)
+
+  walk passes
+    take strict
+    flex line, where.start.line
+    case is-below(line, 0)
+      save line, 0
+    walk case, is-maximum(line, last)
+      flex row, get(rows, line)
+      flex from, 0
+      case is-equal(line, where.start.line)
+        save from, where.start.column
+      flex to, row.length
+      case
+        and
+          not(inverted)
+          is-equal(line, where.end.line)
+          is-below(where.end.column, to)
+
+        save to, where.end.column
+      flex at, index-of-units(row, word, from)
+      walk case, and(is-minimum(at, 0), is-maximum(add(at, word.length), to))
+        flex before-unit, 32
+        case is-above(at, 0)
+          save before-unit, get(row, subtract(at, 1))
+        flex after-unit, 32
+        case is-below(add(at, word.length), row.length)
+          save after-unit, get(row, add(at, word.length))
+        firm whole
+          and
+            is-equal(is-name-unit(before-unit), false)
+            is-equal(is-name-unit(after-unit), false)
+        flex placed, true
+        case strict
+          save placed, follows-head(row, at, heads)
+        case and(whole, placed)
+          firm start
+            make position
+              bind line, line
+              bind column, at
+          flex end
+            make position
+              bind line, line
+              bind column, add(at, word.length)
+          flex found
+            make span
+              bind start, start
+              bind end, end
+          back make some, found
+        save at, index-of-units(row, word, add(at, 1))
+      save line, add(line, 1)
+  back make none
+
+# a text's lines, as UTF-16 units
+task rows-of, mark private
+  take text, like text
+  like list, like list, like number
+
+  flex rows, make list
+  flex row, make list
+
+  walk units-of(text)
+    take unit
+
+    fork
+      case is-equal(unit, 10)
+        rows.push(row)
+
+        save row, make list
+      miss
+        row.push(unit)
+
+  rows.push(row)
+  back rows
+
+# the span of `name` written as a whole word inside `where`, searching from its
+# start. `heads` are the words the name
+# must follow on its line, tried first (`take` for a parameter); none tries anywhere
+task find-name
+  take lines, like list, like text
+  take where, like span
+  take name, like text
+  take heads, like list, like text
+    fall make list
+
+  like maybe, like span
+
+  # only the lines the span reaches are read
+  flex rows, make list
+  flex line, 0
+
+  walk lines
+    take one
+    fork
+      case and(is-minimum(line, where.start.line), is-maximum(line, where.end.line))
+        rows.push(units-of(one))
+      miss
+        flex blank, make list
+
+        rows.push(blank)
+    save line, add(line, 1)
+  back name-in-rows(rows, where, name, heads)
+
+# ---- building the index ----
+# a host answer that is a non-empty text, as a maybe. Narrowed through `like
+# unknown` (a `sift` on a dock's `dynamic` compares with the word), which also
+# tells a need-false text that is absent
+task given-text, mark private
+  take value, like unknown
+  like maybe, like text
+
+  sift value
+    case text
+      case is-unequal(value, '')
+        back make some, value
+    miss back make none
+
+  back make none
+
+task add-aliases
+  mark private
+  take entries, like list, like import-find
+  take aliases
+    like hash
+      like text
+      like text
+
+  like void
+
+  walk entries
+    take entry
+    flex at, 0
+    walk case, is-below(at, entry.names.length)
+      case is-below(at, entry.aliases.length)
+        firm alias, get(entry.aliases, at)
+        sift alias
+          case some
+            take written
+            # an empty alias reads as none, as compile/load.ts's text or
+            # undefined did through `given-text`
+            case is-present(written)
+              aliases.set(get(entry.names, at), written)
+          case none
+            firm skipped, true
+      save at, add(at, 1)
+
+# the aliases the text's `find` lines write, by the name each binds
+task aliases-of, mark private
+  take text, like text
+  like hash
+    like text
+    like text
+
+  flex aliases, make hash
+
+  case is-absent(text)
+    back aliases
+
+  firm scanned
+    make scan-source
+      bind file, '\<index>'
+      bind text, text
+  firm memo, fresh-parse-memo(4)
+
+  add-aliases(scan-parsed(parse-remembered(memo, scanned)).finds, aliases)
+  back aliases
+
+task name-in, mark private
+  take build, like index-build
+  take where, like span
+  take name, like text
+  take heads, like list, like text
+  like maybe, like span
+
+  back name-in-rows(build.rows, where, name, heads)
+
+# render compound `like` chains without commas inside hover/signature labels:
+# `list, like number` -> `list number`, `maybe, like text` -> `maybe text`
+task clean-type-text
+  take shown, like text
+  like text
+
+  back join(split(shown, ', like '), ' ')
+
+task closure-param-text, mark private
+  take param, like closure-param
+  like text
+
+  sift param.type
+    case some
+      take given
+      back clean-type-text(show-type(given))
+    case none
+      back show-type(unknown-type())
+
+task function-param-text, mark private
+  take param, like function-param
+  like text
+
+  sift param.type
+    case some
+      take given
+      back clean-type-text(show-type(given))
+    case none
+      back show-type(unknown-type())
+
+# a function's parameter types and result, none for any other statement's
+task signature-of, mark private
+  take one, like statement
+  like signature
+
+  flex shown, make list
+  flex result-text, show-type(unit-type())
+
+  sift one
+    case function
+      walk params
+        take param
+        firm typed
+          make param-type
+            bind name, param.name
+            bind type, function-param-text(param)
+
+        shown.push(typed)
+
+      sift result
+        case some
+          take given
+          save result-text, clean-type-text(show-type(given))
+        case none
+          firm kept, true
+
+    miss firm kept, true
+
+  back
+    make signature
+      bind params, shown
+      bind result, result-text
+
+# `(a: number, b: number) -> number`
+task signature-text, mark private
+  take sig, like signature
+  like text
+
+  flex parts, make list
+  walk sig.params
+    take one
+    parts.push('{one.name}: {one.type}')
+
+  firm joined, join(parts, ', ')
+  back '({joined}) -> {sig.result}'
+
+task bind-param-text, mark private
+  take parameter, like bind-param
+  like text
+
+  sift parameter.type
+    case some
+      take given
+      back clean-type-text(show-type(given))
+    case none
+      back show-type(unknown-type())
+
+task bind-signature-of, mark private
+  take parameters, like list, like bind-param
+  take result, like maybe, like type
+  like signature
+
+  flex shown, make list
+  flex result-text, show-type(unit-type())
+
+  walk parameters
+    take parameter
+    firm typed
+      make param-type
+        bind name, parameter.name
+        bind type, bind-param-text(parameter)
+
+    shown.push(typed)
+
+  sift result
+    case some
+      take given
+      save result-text, clean-type-text(show-type(given))
+    case none
+      firm kept, true
+
+  back
+    make signature
+      bind params, shown
+      bind result, result-text
+
+task define-as, mark private
+  take build, like index-build
+  take name, like text
+  take written-search, like text
+  take kind, like text
+  take where, like span
+  take detail, like text
+  take heads, like list, like text
+  like definition
+
+  firm entry
+    make definition
+      bind name, name
+      bind kind, kind
+      bind span, where
+      bind detail, detail
+      bind at, name-in(build, where, written-search, heads)
+
+  case is-equal(build.definitions.has(name), false)
+    build.definitions.set(name, entry)
+
+  back entry
+
+task define, mark private
+  take build, like index-build
+  take name, like text
+  take kind, like text
+  take where, like span
+  take detail, like text
+  take heads, like list, like text
+  like definition
+
+  back define-as(build, name, name, kind, where, detail, heads)
+
+task method-tail-of, mark private
+  take name, like text
+  like text
+
+  firm base, written-name(name)
+  firm split-at, index-of(base, '_')
+
+  case and(is-above(split-at, 0), is-below(add(split-at, 1), base.length))
+    back substring(base, add(split-at, 1))
+
+  back ''
+
+task reference-at-name, mark private
+  take build, like index-build
+  take name, like text
+  take where, like span
+  like maybe, like span
+
+  flex none-heads, make list
+  flex found, name-in(build, where, name, none-heads)
+
+  sift found
+    case some
+      take hit
+      back make some, hit
+
+    case none
+      case build.aliases.has(name)
+        firm aliased, name-in(build, where, build.aliases.get(name), none-heads)
+
+        sift aliased
+          case some
+            take hit
+            back make some, hit
+          case none
+            firm skipped, true
+
+      case build.method-bare.has(name)
+        firm bare-hit, name-in(build, where, build.method-bare.get(name), none-heads)
+
+        sift bare-hit
+          case some
+            take hit
+            back make some, hit
+          case none
+            firm skipped, true
+
+      firm tail, method-tail-of(name)
+
+      case is-present(tail)
+        back name-in(build, where, tail, none-heads)
+
+  back make none
+
+task refer, mark private
+  take build, like index-build
+  take name, like text
+  take where, like span
+  like void
+
+  firm one
+    make reference
+      bind name, name
+      bind span, where
+      bind at, reference-at-name(build, name, where)
+
+  build.references.push(one)
+
+task local-of, mark private
+  take build, like index-build
+  take name, like text
+  take kind, like text
+  take detail, like text
+  take where, like span
+  take heads, like list, like text
+  like scope-local
+
+  back
+    make scope-local
+      bind name, name
+      bind kind, kind
+      bind detail, detail
+      bind span, where
+      bind at, name-in(build, where, name, heads)
+
+# whether a function signature declares a parameter with `name`
+task signature-has-param
+  take sig, like signature
+  take name, like text
+
+  like boolean
+
+  walk sig.params
+    take param
+    case is-equal(param.name, name)
+      back true
+  back false
+
+task add-property, mark private
+  take build, like index-build
+  take where, like span
+  like void
+
+  case is-unequal(where.start.line, where.end.line)
+    back
+  case is-maximum(where.end.column, where.start.column)
+    back
+
+  firm key, '{where.start.line}:{where.start.column}'
+
+  case is-equal(build.property-seen.has(key), false)
+    build.property-seen.set(key, true)
+    build.properties.push(where)
+
+task record-ast-start, mark private
+  take build, like index-build
+  take where, like span
+  like void
+
+  firm key, '{where.start.line}:{where.start.column}'
+
+  build.ast-starts.set(key, true)
+
+task starts-with-name, mark private
+  take one, like cst-node
+  like boolean
+
+  sift one
+    case name
+      back true
+
+    case group
+      case is-above(nodes.length, 0)
+        firm first, get(nodes, 0)
+
+        sift first
+          case name
+            back true
+          miss back false
+
+      back false
+
+    miss back false
+
+task is-plain-label-word, mark private
+  take word, like text
+  like boolean
+
+  case is-absent(word)
+    back false
+  case or(contains(word, '/'), contains(word, '\{'))
+    back false
+
+  back true
+
+task index-cst-node
+  mark private
+  mark roam
+  take build, like index-build
+  take one, like cst-node
+  take level, like number
+
+  like void
+
+  sift one
+    case group
+      case is-above(nodes.length, 0)
+        firm first, get(nodes, 0)
+        sift first
+          case name
+            sift span-of-node(first)
+              case some
+                take head-span
+                firm key, '{head-span.start.line}:{head-span.start.column}'
+                case is-equal(build.groups-by-start.has(key), false)
+                  build.groups-by-start.set(key, one)
+              case none
+                firm nothing, 0
+            flex head, ''
+            sift word-of(first)
+              case some
+                take w
+                save head, w
+              case none
+                firm nothing, 0
+            # explicit `bind <prop>, <value>` anywhere inside a top-level item
+            # (level >= 1; level 0 `bind name, take ...` is a host binding declaration)
+            case
+              and
+                is-above(level, 0)
+                is-equal(head, 'bind')
+                is-minimum(nodes.length, 2)
+
+              firm prop-node, get(nodes, 1)
+              case starts-with-name(prop-node)
+                sift word-of(prop-node)
+                  case some
+                    take prop-word
+                    case is-plain-label-word(prop-word)
+                      sift span-of-node(prop-node)
+                        case some
+                          take prop-span
+                          add-property(build, prop-span)
+                        case none
+                          firm nothing, 0
+                  case none
+                    firm nothing, 0
+          miss firm nothing, 0
+        walk nodes
+          take child
+          index-cst-node(build, child, add(level, 1))
+    case name
+      walk parts
+        take part
+        index-cst-node(build, part, add(level, 1))
+    case text
+      walk parts
+        take part
+        index-cst-node(build, part, add(level, 1))
+    case interpolation
+      sift group
+        case some
+          take inner
+          index-cst-node(build, inner, add(level, 1))
+        case none
+          firm nothing, 0
+    miss firm nothing, 0
+
+task index-cst-root, mark private
+  take build, like index-build
+  take tree, like root-node
+  like void
+
+  sift tree
+    case root
+      walk nodes
+        take top
+        index-cst-node(build, top, 0)
+
+task unwrap-wait-group, mark private
+  take one, like cst-node
+  like cst-node
+
+  sift one
+    case group
+      flex head, ''
+
+      sift head-word(one)
+        case some
+          take w
+          save head, w
+        case none
+          firm nothing, 0
+
+      case and(is-equal(head, 'wait'), is-minimum(nodes.length, 2))
+        firm unwrapped, get(nodes, 1)
+
+        sift unwrapped
+          case group
+            take nodes, name inner-nodes
+            take optional, name inner-opt
+            take comments, name inner-comments
+            back unwrapped
+          miss back one
+
+      back one
+
+    miss back one
+
+task push-tail-children, mark private
+  take one, like cst-node
+  take start, like number
+  take out, like list, like cst-node
+  like list, like cst-node
+
+  sift one
+    case group
+      flex idx, start
+
+      walk case, is-below(idx, nodes.length)
+        out.push(get(nodes, idx))
+
+        save idx, add(idx, 1)
+
+    miss firm nothing, 0
+
+  back out
+
+task group-argument-children
+  mark private
+  take group-node, like cst-node
+
+  like list, like cst-node
+
+  flex out, make list
+  firm current, unwrap-wait-group(group-node)
+
+  sift current
+    case group
+      flex head, ''
+      sift head-word(current)
+        case some
+          take w
+          save head, w
+        case none
+          firm nothing, 0
+      firm prefixed
+        or
+          is-equal(head, 'make')
+          is-equal(head, 'call')
+          is-equal(head, 'tick')
+      fork
+        case prefixed
+          case is-minimum(nodes.length, 2)
+            save out, push-tail-children(get(nodes, 1), 1, out)
+          save out, push-tail-children(current, 2, out)
+        miss
+          save out, push-tail-children(current, 1, out)
+    miss firm nothing, 0
+  back out
+
+task has-text-item, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take one
+
+    case is-equal(one, needle)
+      back true
+
+  back false
+
+task is-call-modifier
+  mark private
+  take word, like text
+
+  like boolean
+
+  case
+    or
+      is-equal(word, 'bind')
+      is-equal(word, 'wait')
+      is-equal(word, 'halt')
+
+    back true
+  back or(is-equal(word, 'like'), is-equal(word, 'link'))
+
+task resolve-concise-properties
+  mark private
+  take build, like index-build
+  take signatures
+    like hash
+      like text
+      like signature
+
+  like void
+
+  walk build.record-sites
+    take rec
+    firm key, '{rec.span.start.line}:{rec.span.start.column}'
+    case build.groups-by-start.has(key)
+      firm grp, build.groups-by-start.get(key)
+      walk group-argument-children(grp)
+        take child
+        case starts-with-name(child)
+          sift word-of(child)
+            case some
+              take w
+              case
+                and
+                  is-plain-label-word(w)
+                  is-unequal(w, 'bind')
+                  has-text-item(rec.names, w)
+
+                sift span-of-node(child)
+                  case some
+                    take prop-span
+                    firm prop-key, '{prop-span.start.line}:{prop-span.start.column}'
+                    case is-equal(build.ast-starts.has(prop-key), false)
+                      add-property(build, prop-span)
+                  case none
+                    firm nothing, 0
+            case none
+              firm nothing, 0
+  walk build.call-sites
+    take site
+    firm key, '{site.span.start.line}:{site.span.start.column}'
+    case build.groups-by-start.has(key)
+      firm grp, build.groups-by-start.get(key)
+      walk group-argument-children(grp)
+        take child
+        case starts-with-name(child)
+          sift word-of(child)
+            case some
+              take w
+              case and(is-plain-label-word(w), not(is-call-modifier(w)))
+                sift span-of-node(child)
+                  case some
+                    take prop-span
+                    firm prop-key, '{prop-span.start.line}:{prop-span.start.column}'
+                    case is-equal(build.ast-starts.has(prop-key), false)
+                      fork
+                        case signatures.has(site.callee)
+                          case signature-has-param(signatures.get(site.callee), w)
+                            add-property(build, prop-span)
+                        miss
+                          firm cand
+                            make property-candidate
+                              bind callee, site.callee
+                              bind name, w
+                              bind span, prop-span
+                          build.property-candidates.push(cand)
+                  case none
+                    firm nothing, 0
+            case none
+              firm nothing, 0
+
+task record-expression-site, mark private
+  take build, like index-build
+  take node, like expression
+  like void
+
+  sift node
+    case variable
+      record-ast-start(build, span)
+    case hole
+      record-ast-start(build, span)
+    case binary
+      record-ast-start(build, span)
+    case unary
+      record-ast-start(build, span)
+    case member
+      record-ast-start(build, span)
+
+    case record
+      record-ast-start(build, span)
+
+      case is-above(fields.length, 0)
+        flex field-names, make list
+        walk fields
+          take field
+          field-names.push(field.name)
+
+        firm rec-site
+          make indexed-record
+            bind names, field-names
+            bind span, span
+
+        build.record-sites.push(rec-site)
+
+    case call
+      record-ast-start(build, span)
+
+      sift callee-name(callee)
+        case some
+          take called
+          firm call-site-entry
+            make indexed-call
+              bind callee, called
+              bind span, span
+
+          build.call-sites.push(call-site-entry)
+
+        case none
+          firm nothing, 0
+
+    miss firm nothing, 0
+
+# references, and the parameters a task written as a value adds to the enclosing
+# function's scope
+task index-expression
+  mark private
+  take build, like index-build
+  take node, like expression
+  take locals, like list, like scope-local
+
+  like void
+
+  record-expression-site(build, node)
+
+  sift node
+    case variable
+      refer(build, name, span)
+    case hole
+      refer(build, name, span)
+    case record
+      refer(build, name, span)
+      walk fields
+        take field
+        index-expression(build, field.value, locals)
+      # read where it stands, never handed to a call, which would write an empty
+      # list into a record that has none
+      walk positional
+        take one
+        index-expression(build, one, locals)
+    case binary
+      index-expression(build, left, locals)
+      index-expression(build, right, locals)
+    case unary
+      index-expression(build, operand, locals)
+    case call
+      index-expression(build, callee, locals)
+      walk args
+        take arg
+        index-expression(build, arg, locals)
+    case member
+      index-expression(build, target, locals)
+      sift index
+        case some
+          take inner
+          index-expression(build, inner, locals)
+        case none
+          firm nothing, 0
+    case await
+      index-expression(build, expr, locals)
+    case array
+      walk items
+        take item
+        index-expression(build, item, locals)
+    case map
+      walk entries
+        take entry
+        index-expression(build, entry.key, locals)
+        index-expression(build, entry.value, locals)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            take inner
+            index-expression(build, inner, locals)
+          miss firm nothing, 0
+    case closure
+      firm take-heads, make list, 'take'
+      walk params
+        take param
+        locals.push
+          local-of(build, param.name, 'parameter', closure-param-text(param), span, take-heads)
+      index-statements(build, body, locals)
+    case conditional
+      walk branches
+        take branch
+        index-expression(build, branch.cond, locals)
+        index-expression(build, branch.value, locals)
+      sift otherwise
+        case some
+          take last
+          index-expression(build, last, locals)
+        case none
+          firm nothing, 0
+    miss firm nothing, 0
+
+task index-statements
+  mark private
+  take build, like index-build
+  take block, like list, like statement
+  take locals, like list, like scope-local
+
+  like void
+
+  walk block
+    take one
+    sift one
+      case let
+        index-expression(build, init, locals)
+        flex detail, show-type(unknown-type())
+        sift type
+          case some
+            take given
+            save detail, show-type(given)
+          case none
+            firm kept, true
+        firm let-heads
+          make list
+            'firm'
+            'flex'
+            'save'
+            'host'
+        locals.push(local-of(build, name, 'local', detail, span, let-heads))
+      case assign
+        index-expression(build, target, locals)
+        index-expression(build, value, locals)
+      case expression
+        index-expression(build, expr, locals)
+      case hold
+        index-expression(build, expr, locals)
+      case return
+        sift value
+          case some
+            take sent
+            index-expression(build, sent, locals)
+          case none
+            firm nothing, 0
+      case throw
+        index-expression(build, value, locals)
+      case while
+        index-expression(build, cond, locals)
+        index-statements(build, body, locals)
+      case for-each
+        index-expression(build, iterable, locals)
+        firm loop-heads, make list, 'name', 'take'
+        flex names, make list
+        firm item-name, given-text(item)
+        sift item-name
+          case some
+            take written
+            names.push(written)
+          case none
+            firm kept, true
+        firm index-name, given-text(index)
+        sift index-name
+          case some
+            take written
+            names.push(written)
+          case none
+            firm kept, true
+        walk names
+          take one-name
+          locals.push
+            local-of(build, one-name, 'local', 'iteration item', span, loop-heads)
+        index-statements(build, body, locals)
+      case if
+        walk branches
+          take branch
+          index-expression(build, branch.cond, locals)
+          index-statements(build, branch.body, locals)
+        sift otherwise
+          case some
+            take rest
+            index-statements(build, rest, locals)
+          case none
+            firm nothing, 0
+      case match
+        index-expression(build, subject, locals)
+        walk cases
+          take arm
+          index-statements(build, arm.body, locals)
+        sift otherwise
+          case some
+            take rest
+            index-statements(build, rest, locals)
+          case none
+            firm nothing, 0
+      case guard
+        # `risk` block (or legacy `fork` / `mark unsafe`): the body is
+        # ordinary code, each `hook halt` binds its `take` local (typed
+        # when `like <form>` is present), and `hook end` runs last
+        index-statements(build, body, locals)
+
+        walk catches
+          take handler
+          flex handler-type, 'exception'
+
+          sift handler.type
+            case some
+              take given
+              save handler-type, clean-type-text(show-type(given))
+            case none
+              firm kept, true
+
+          case is-present(handler.name)
+            firm catch-heads, make list, 'take'
+            locals.push
+              local-of
+                bind build, build
+                bind name, handler.name
+                bind kind, 'local'
+                bind detail, handler-type
+                bind where, handler.span
+                bind heads, catch-heads
+
+          index-statements
+            bind build, build
+            bind block, handler.body
+            bind locals, locals
+
+        sift finally
+          case some
+            take final-body
+            index-statements
+              bind build, build
+              bind block, final-body
+              bind locals, locals
+          case none
+            firm nothing, 0
+      case function
+        index-statements(build, body, locals)
+      miss firm nothing, 0
+
+task span-module-file, mark private
+  take where, like span
+  like text
+
+  sift where.file
+    case some
+      take written
+      back written
+    case none
+      back ''
+
+task primitive-owner-of-type-text
+  mark private
+  take type-text, like text
+
+  like text
+
+  case or(is-equal(type-text, 'text'), is-equal(type-text, 'string'))
+    back 'text'
+  case is-equal(type-text, 'bytes')
+    back 'bytes'
+  case
+    or
+      is-equal(type-text, 'number')
+      is-equal(type-text, 'integer')
+      is-equal(type-text, 'size')
+      is-equal(type-text, 'natural')
+
+    back 'number'
+  case or(is-equal(type-text, 'float'), is-equal(type-text, 'decimal'))
+    back 'float'
+  case is-equal(type-text, 'boolean')
+    back 'boolean'
+  back ''
+
+task add-indexed-method, mark private
+  take build, like index-build
+  take owner, like text
+  take entry, like definition
+  like void
+
+  case is-absent(owner)
+    back
+
+  flex listed, make list
+
+  case build.method-table.has(owner)
+    save listed, build.method-table.get(owner)
+
+  flex entry-label, written-name(entry.name)
+
+  sift entry.symbol-id
+    case some
+      take identity
+      save entry-label, identity.name
+    case none
+      firm nothing, 0
+
+  walk listed
+    take existing
+    flex existing-label, written-name(existing.name)
+
+    sift existing.symbol-id
+      case some
+        take identity
+        save existing-label, identity.name
+      case none
+        firm nothing, 0
+
+    case is-equal(existing-label, entry-label)
+      back
+
+  listed.push(entry)
+  build.method-table.set(owner, listed)
+
+task build-index
+  take program, like list, like statement
+  take text, like text
+    fall ''
+  take parsed-root, like maybe, like root-node
+    fall make none
+
+  like symbol-index
+
+  flex aliases, make hash
+  flex parsed-tree, make none
+
+  sift parsed-root
+    case some
+      take tree
+      add-aliases(scan-imports(tree).finds, aliases)
+      save parsed-tree, make some, tree
+    case none
+      case is-present(text)
+        firm scanned
+          make scan-source
+            bind file, '\<index>'
+            bind text, text
+        firm memo, fresh-parse-memo(4)
+        firm parsed, parse-remembered(memo, scanned)
+        add-aliases(scan-parsed(parsed).finds, aliases)
+        save parsed-tree, make some, parsed.tree
+  firm build
+    make index-build
+      bind rows, rows-of(text)
+      bind aliases, aliases
+      bind definitions, make hash
+      bind references, make list
+      bind properties, make list
+      bind property-seen, make hash
+      bind property-candidates, make list
+      bind groups-by-start, make hash
+      bind ast-starts, make hash
+      bind record-sites, make list
+      bind call-sites, make list
+      bind overloads, make list
+      bind method-bare, make hash
+      bind symbol-ids, make hash
+      bind method-table, make hash
+  sift parsed-tree
+    case some
+      take tree
+      index-cst-root(build, tree)
+    case none
+      firm nothing, 0
+  flex functions, make list
+  flex scopes, make list
+  flex signatures, make hash
+  flex mask-methods, make hash
+  firm search-table, build-search-table(program)
+
+  # top-level definitions first, so forward references resolve
+  walk program
+    take statement
+    sift statement
+      case function
+        firm sig, signature-of(statement)
+        firm task-heads, make list, 'task', 'rule', 'view'
+        flex search-name, name
+        flex owner-form, ''
+        flex bare-method, ''
+        sift method
+          case some
+            take method-info
+            save owner-form, written-form-name(method-info.form)
+            save bare-method, method-info.name
+            save search-name, method-info.name
+            build.method-bare.set(name, method-info.name)
+          case none
+            firm nothing, 0
+        flex written-label, written-name(name)
+        case is-present(bare-method)
+          save written-label, bare-method
+        firm canonical-id
+          make symbol-id
+            bind module, span-module-file(span)
+            bind owner, owner-form
+            bind name, written-label
+            bind arity, params.length
+        build.symbol-ids.set(name, canonical-id)
+        firm entry
+          define-as build
+            name
+            search-name
+            'function'
+            span
+            signature-text(sig)
+            task-heads
+        save entry.symbol-id, make some, canonical-id
+        build.definitions.set(name, entry)
+        functions.push(entry)
+        signatures.set(name, sig)
+        fork
+          case is-present(owner-form)
+            add-indexed-method(build, owner-form, entry)
+          miss
+            case is-above(params.length, 0)
+              firm primitive-owner
+                primitive-owner-of-type-text(function-param-text(get(params, 0)))
+              case is-present(primitive-owner)
+                add-indexed-method(build, primitive-owner, entry)
+        flex parameter-names, make list
+        flex parameter-types, make list
+        flex required-count, 0
+        walk params
+          take parameter
+          parameter-names.push(parameter.name)
+          parameter-types.push(function-param-text(parameter))
+          flex has-fallback, false
+          sift parameter.fallback
+            case some
+              save has-fallback, true
+            case none
+              firm nothing, 0
+          case and(not(parameter.optional), not(has-fallback))
+            save required-count, add(required-count, 1)
+        build.overloads.push
+          make overload-entry
+            bind name, name
+            bind written, written-label
+            bind arity, params.length
+            bind required-arity, required-count
+            bind parameter-names, parameter-names
+            bind parameter-types, parameter-types
+            bind definition, entry
+            bind method-owner, owner-form
+            bind method-name, bare-method
+            bind symbol-id, make some, canonical-id
+      case
+        bind
+        firm sig, bind-signature-of(params, result)
+        firm bind-heads, make list, 'bind'
+        firm canonical-id
+          make symbol-id
+            bind module, span-module-file(span)
+            bind owner, ''
+            bind name, written-name(name)
+            bind arity, params.length
+        build.symbol-ids.set(name, canonical-id)
+        firm entry
+          define-as build, name, name, 'function', span, signature-text(sig), bind-heads
+        save entry.symbol-id, make some, canonical-id
+        build.definitions.set(name, entry)
+        functions.push(entry)
+        signatures.set(name, sig)
+        case is-above(params.length, 0)
+          firm primitive-owner
+            primitive-owner-of-type-text(bind-param-text(get(params, 0)))
+          case is-present(primitive-owner)
+            add-indexed-method(build, primitive-owner, entry)
+        flex parameter-names, make list
+        flex parameter-types, make list
+        flex required-count, 0
+        walk params
+          take parameter
+          parameter-names.push(parameter.name)
+          parameter-types.push(bind-param-text(parameter))
+          case not(parameter.optional)
+            save required-count, add(required-count, 1)
+        build.overloads.push
+          make overload-entry
+            bind name, name
+            bind written, written-name(name)
+            bind arity, params.length
+            bind required-arity, required-count
+            bind parameter-names, parameter-names
+            bind parameter-types, parameter-types
+            bind definition, entry
+            bind method-owner, ''
+            bind method-name, ''
+            bind symbol-id, make some, canonical-id
+      case native
+        firm native-heads, make list, 'name', 'load'
+        define-as(build, alias, alias, 'native', span, 'dock {module}', native-heads)
+      case record-type
+        flex form-kind, 'struct'
+        case is-above(variants.length, 0)
+          save form-kind, 'enum'
+        firm form-heads, make list, 'form'
+        define(build, name, 'type', span, form-kind, form-heads)
+        firm case-heads, make list, 'case'
+        walk variants
+          take variant
+          define(build, variant.name, 'variant', span, '{name} variant', case-heads)
+      case mask
+        firm mask-heads, make list, 'mask'
+        define(build, name, 'trait', span, 'trait', mask-heads)
+        flex declared-entries, make list
+        walk tasks
+          take declared
+          flex mask-parameters, make list
+          walk declared.signature.params
+            take declared-parameter
+            flex parameter-shown, 'unknown'
+            sift declared-parameter.type
+              case some
+                take given-type
+                save parameter-shown, clean-type-text(show-type(given-type))
+              case none
+                firm nothing, 0
+            mask-parameters.push(parameter-shown)
+          flex mask-result, show-type(unit-type())
+          sift declared.signature.result
+            case some
+              take given-result
+              save mask-result, clean-type-text(show-type(given-result))
+            case none
+              firm nothing, 0
+          firm mask-symbol
+            make symbol-id
+              bind module, span-module-file(span)
+              bind owner, written-form-name(name)
+              bind name, declared.name
+              bind arity, declared.signature.params.length
+          firm mask-entry
+            make definition
+              bind name, '{name}_{declared.name}'
+              bind kind, 'function'
+              bind span, span
+              bind detail, '({join(mask-parameters, ', ')}) -> {mask-result}'
+              bind symbol-id, make some, mask-symbol
+          declared-entries.push(mask-entry)
+        mask-methods.set(name, declared-entries)
+      case let
+        firm global-heads
+          make list
+            'firm'
+            'flex'
+            'host'
+            'save'
+        define(build, name, 'global', span, 'global', global-heads)
+      miss firm nothing, 0
+  # index worn mask methods (including ancestor masks) onto their wearing form
+  walk program
+    take statement
+    sift statement
+      case instance
+        firm owner-name, written-form-name(target)
+        flex checked-masks, make list
+        checked-masks.push(mask)
+        walk mask-ancestors(search-table, mask)
+          take ancestor-mask
+          checked-masks.push(ancestor-mask)
+        walk checked-masks
+          take current-mask
+          case mask-methods.has(current-mask)
+            walk mask-methods.get(current-mask)
+              take mask-entry
+              add-indexed-method(build, owner-name, mask-entry)
+      miss firm nothing, 0
+  # references, and each function's local scope
+  walk program
+    take statement
+    sift statement
+      case function
+        flex locals, make list
+        firm param-heads, make list, 'take', 'slot'
+        walk params
+          take param
+          locals.push
+            local-of(build, param.name, 'parameter', function-param-text(param), span, param-heads)
+        index-statements(build, body, locals)
+        walk
+          read have
+          take one
+          index-expression(build, one, locals)
+        walk
+          read must
+          take one
+          index-expression(build, one, locals)
+        firm scope
+          make function-scope
+            bind name, name
+            bind span, span
+            bind locals, locals
+        scopes.push(scope)
+      case let
+        flex empty-locals, make list
+        index-expression(build, init, empty-locals)
+        flex one-stmt, make list
+        one-stmt.push(statement)
+        flex exprs, make list
+        statements-in(one-stmt, exprs)
+        walk exprs
+          take expr
+          record-expression-site(build, expr)
+      miss firm nothing, 0
+  resolve-concise-properties(build, signatures)
+  back
+    make symbol-index
+      bind definitions, build.definitions
+      bind references, build.references
+      bind functions, functions
+      bind scopes, scopes
+      bind signatures, signatures
+      bind properties, build.properties
+      bind property-candidates, build.property-candidates
+      bind overloads, build.overloads
+      bind method-bare, build.method-bare
+      bind symbol-ids, build.symbol-ids
+      bind method-table, build.method-table
+
+# every function's signature. A signature is span-free, so this is safe over the
+# whole merged program: signature help
+# and argument-type ranking then work for imported functions too, while the
+# document-scoped index keeps definitions and
+# references local
+task signatures-of
+  take program, like list, like statement
+
+  like hash
+    like text
+    like signature
+
+  flex signatures, make hash
+
+  walk program
+    take statement
+    sift statement
+      case function
+        signatures.set(name, signature-of(statement))
+      miss firm nothing, 0
+  back signatures
+
+# ---- queries ----
+# a compiler position as an LSP one (the two differ only in the column's name)
+task lsp-of, mark private
+  take at, like position
+  like lsp-position
+
+  back
+    make lsp-position
+      bind line, at.line
+      bind character, at.column
+
+task holds-position, mark private
+  take where, like span
+  take at, like lsp-position
+  like boolean
+
+  back within(where, at)
+
+task span-size, mark private
+  take where, like span
+  like number
+
+  back
+    add multiply(subtract(where.end.line, where.start.line), 100000)
+      subtract(where.end.column, where.start.column)
+
+# is the position at or after the start of a span (a local is in scope once its
+# declaration has begun)
+task begun-at, mark private
+  take where, like span
+  take at, like lsp-position
+  like boolean
+
+  back
+    or
+      is-above(at.line, where.start.line)
+      and is-equal(at.line, where.start.line), is-minimum(at.character, where.start.column)
+
+# the reference under the position. A reference whose NAME is under the cursor wins;
+# failing that, the narrowest
+# reference whose expression contains it (the cursor on `read` of `read n` still
+# means `n`)
+task reference-at
+  take symbols, like symbol-index
+  take at, like lsp-position
+  take strict, like boolean
+    fall false
+
+  like maybe, like reference
+
+  walk symbols.references
+    take ref
+    sift ref.at
+      case some
+        take written
+        case holds-position(written, at)
+          back make some, ref
+      case none
+        firm kept, true
+  case strict
+    back make none
+  flex best, -1
+  flex best-size, 0
+  flex k, 0
+
+  walk symbols.references
+    take ref
+    case holds-position(ref.span, at)
+      firm size, span-size(ref.span)
+      case or(is-below(best, 0), is-below(size, best-size))
+        save best, k
+        save best-size, size
+    save k, add(k, 1)
+  case is-below(best, 0)
+    back make none
+  firm chosen, get(symbols.references, best)
+  back make some, chosen
+
+# whether a function holding the position has a parameter or local of this name
+task scope-holding, mark private
+  take symbols, like symbol-index
+  take at, like lsp-position
+  take name, like text
+  like maybe, like function-scope
+
+  walk symbols.scopes
+    take scope
+
+    case holds-position(scope.span, at)
+      walk scope.locals
+        take local
+
+        case is-equal(local.name, name)
+          back make some, scope
+
+  back make none
+
+# what a position names: a reference, a top-level definition's name, or a
+# parameter's or local's name, with the
+# function it is confined to for a parameter or a local
+task symbol-at
+  take symbols, like symbol-index
+  take at, like lsp-position
+  take strict, like boolean
+    fall false
+
+  like maybe, like named-symbol
+
+  # a definition's own name
+  walk symbols.definitions.values()
+    take one
+    sift one.at
+      case some
+        take written
+        case holds-position(written, at)
+          firm plain, make named-symbol, bind name, one.name
+          back make some, plain
+      case none
+        firm kept, true
+  walk symbols.scopes
+    take scope
+    walk scope.locals
+      take local
+      sift local.at
+        case some
+          take written
+          case holds-position(written, at)
+            firm confined
+              make named-symbol
+                bind name, local.name
+                bind scope, make some, scope
+            back make some, confined
+        case none
+          firm kept, true
+  flex found, reference-at(symbols, at, strict)
+
+  sift found
+    case some
+      take ref
+      # a reference to a parameter or local of the function it sits in is that
+      # local, not a top-level name
+      firm holder, scope-holding(symbols, lsp-of(ref.span.start), ref.name)
+      sift holder
+        case some
+          take scope
+          firm confined
+            make named-symbol
+              bind name, ref.name
+              bind scope, make some, scope
+          back make some, confined
+        case none
+          firm plain, make named-symbol, bind name, ref.name
+          back make some, plain
+    case none
+      back make none
+  back make none
+
+# a span, unless one starting at the same place is already in
+task add-once, mark private
+  take out, like list, like span
+  take seen
+    like hash
+      like text
+      like boolean
+  take one, like span
+  like void
+
+  firm key, '{one.start.line}:{one.start.column}'
+
+  case is-equal(seen.has(key), false)
+    seen.set(key, true)
+    out.push(one)
+
+# spans by line, then column, the equal ones in the order they came
+task sort-spans, mark private
+  take spans, like list, like span
+  like list, like span
+
+  flex out, make list
+
+  walk spans
+    take one
+    flex place, out.length
+
+    walk case, and(is-above(place, 0), span-after(get(out, subtract(place, 1)), one))
+      save place, subtract(place, 1)
+
+    flex moved, make list
+    flex k, 0
+
+    walk out
+      take kept
+
+      case is-equal(k, place)
+        moved.push(one)
+
+      moved.push(kept)
+
+      save k, add(k, 1)
+
+    case is-equal(place, out.length)
+      moved.push(one)
+
+    save out, moved
+
+  back out
+
+task span-after, mark private
+  take left, like span
+  take right, like span
+  like boolean
+
+  back
+    or
+      is-above(left.start.line, right.start.line)
+      and is-equal(left.start.line, right.start.line), is-above(left.start.column, right.start.column)
+
+# every place a symbol's NAME is written: its references and its definition,
+# confined to the declaring function for a
+# parameter or local. Only name spans: a reference whose name was not found in the
+# text is left out rather than
+# answered with its whole expression
+task occurrences-of
+  take symbols, like symbol-index
+  take symbol, like named-symbol
+
+  like list, like span
+
+  flex out, make list
+  flex seen, make hash
+
+  walk symbols.references
+    take ref
+    case is-equal(ref.name, symbol.name)
+      firm start, lsp-of(ref.span.start)
+      flex counted, true
+      sift symbol.scope
+        case some
+          take scope
+          save counted, holds-position(scope.span, start)
+        case none
+          # a reference inside a function that has its own local of this name is
+          # that local's, not the top-level one
+          firm holder, scope-holding(symbols, start, symbol.name)
+          sift holder
+            case some
+              save counted, false
+            case none
+              firm kept, true
+      case counted
+        sift ref.at
+          case some
+            take written
+            add-once(out, seen, written)
+          case none
+            firm kept, true
+  sift symbol.scope
+    case some
+      take scope
+      walk scope.locals
+        take local
+        case is-equal(local.name, symbol.name)
+          sift local.at
+            case some
+              take written
+              add-once(out, seen, written)
+            case none
+              firm kept, true
+    case none
+      case symbols.definitions.has(symbol.name)
+        firm one, symbols.definitions.get(symbol.name)
+        sift one.at
+          case some
+            take written
+            add-once(out, seen, written)
+          case none
+            firm kept, true
+  back sort-spans(out)
+
+# the names visible at a position: every top-level definition plus the enclosing
+# function's parameters and the locals
+# introduced before the cursor
+task scope-at
+  take symbols, like symbol-index
+  take at, like lsp-position
+
+  like list, like definition
+
+  flex out, make list
+
+  walk symbols.definitions.values()
+    take one
+    out.push(one)
+  walk symbols.scopes
+    take scope
+    case holds-position(scope.span, at)
+      walk scope.locals
+        take local
+        case or(is-equal(local.kind, 'parameter'), begun-at(local.span, at))
+          firm shown
+            make definition
+              bind name, local.name
+              bind kind, local.kind
+              bind span, local.span
+              bind detail, local.detail
+              bind at, local.at
+          out.push(shown)
+      back out
+  back out
+
+# every expression in a program, a parent before its parts. Every statement and
+# expression form a body can hold is
+# walked, so one inside `mark unsafe`, a closure or a text template is found as well
+task expressions-of
+  take program, like list, like statement
+
+  like list, like expression
+
+  flex out, make list
+  statements-in(program, out)
+  back out
+
+# every call in a program, in the same order
+task calls-of
+  take program, like list, like statement
+
+  like list, like expression
+
+  flex out, make list
+
+  walk expressions-of(program)
+    take node
+    sift node
+      case call
+        out.push(node)
+      miss firm nothing, 0
+  back out
+
+# the name a callee is written by, when it is a plain name
+task callee-name, mark private
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case variable
+      back make some, name
+    miss back make none
+
+# the innermost call enclosing the position, with the active argument index, for
+# signature help
+task call-at
+  take program, like list, like statement
+  take at, like lsp-position
+
+  like maybe, like call-site
+
+  flex best-name, ''
+  flex best-active, 0
+  flex best-size, 0
+  flex found, false
+
+  walk calls-of(program)
+    take node
+    sift node
+      case call
+        firm call-span, span
+        firm named, callee-name(callee)
+        sift named
+          case some
+            take written
+            case holds-position(call-span, at)
+              # the active parameter is the count of arguments that begin before
+              # the cursor
+              flex begun, 0
+              flex inside, false
+              walk args
+                take arg
+                firm arg-span, expression-span(arg)
+                case begun-at(arg-span, at)
+                  save begun, add(begun, 1)
+                case holds-position(arg-span, at)
+                  save inside, true
+              case inside
+                save begun, subtract(begun, 1)
+              case is-below(begun, 0)
+                save begun, 0
+              firm size, span-size(call-span)
+              case or(is-equal(found, false), is-below(size, best-size))
+                save found, true
+                save best-name, written
+                save best-active, begun
+                save best-size, size
+          case none
+            firm kept, true
+      miss firm kept, true
+  case found
+    firm site
+      make call-site
+        bind name, best-name
+        bind active-param, best-active
+    back make some, site
+  back make none
+
+# Extract the innermost call expression whose callee (or call span) holds `at`,
+# recording argument count, named `bind` argument labels, and inferred argument
+# types for overload-aware Go-to-Definition.
+task call-context-at
+  take program, like list, like statement
+  take at, like lsp-position
+
+  like maybe, like call-context
+
+  flex best-callee, ''
+  flex best-count, -1
+  flex best-names, make list
+  flex best-types, make list
+  flex best-span
+    make span
+      bind start
+        make position
+          bind line, 0
+          bind column, 0
+      bind end
+        make position
+          bind line, 0
+          bind column, 0
+  flex best-size, 0
+  flex found, false
+
+  walk calls-of(program)
+    take node
+    sift node
+      case call
+        firm call-span, span
+        case holds-position(call-span, at)
+          flex inside-argument, false
+          walk args
+            take argument
+            case holds-position(expression-span(argument), at)
+              save inside-argument, true
+          case not(inside-argument)
+            flex called-name, ''
+            sift callee
+              case variable
+                save called-name, name
+              case member
+                save called-name, name
+              miss firm skipped, true
+            case is-present(called-name)
+              firm size, span-size(call-span)
+              case or(not(found), is-below(size, best-size))
+                save found, true
+                save best-size, size
+                save best-callee, called-name
+                save best-count, args.length
+                save best-span, call-span
+                flex collected-names, make list
+                walk names
+                  take label
+                  case is-present(label)
+                    collected-names.push(label)
+                save best-names, collected-names
+                flex collected-types, make list
+                walk args
+                  take argument
+                  sift expression-type(argument)
+                    case some
+                      take inferred
+                      collected-types.push(clean-type-text(show-type(inferred)))
+                    case none
+                      collected-types.push('')
+                save best-types, collected-types
+      miss firm skipped, true
+  case found
+    firm context
+      make call-context
+        bind callee, best-callee
+        bind argument-count, best-count
+        bind argument-names, best-names
+        bind argument-types, best-types
+        bind span, best-span
+    back make some, context
+  back make none
+
+task entry-has-all-names, mark private
+  take parameter-names, like list, like text
+  take wanted-names, like list, like text
+  like boolean
+
+  walk wanted-names
+    take wanted
+
+    case not(has-text-item(parameter-names, wanted))
+      back false
+
+  back true
+
+task count-matching-types, mark private
+  take parameter-types, like list, like text
+  take argument-types, like list, like text
+  like number
+
+  flex matched, 0
+  flex index, 0
+
+  walk case
+    and
+      is-below(index, parameter-types.length)
+      is-below(index, argument-types.length)
+
+    firm argument-type, get(argument-types, index)
+    firm parameter-type, get(parameter-types, index)
+
+    case and(is-present(argument-type), is-equal(argument-type, parameter-type))
+      save matched, add(matched, 1)
+
+    save index, add(index, 1)
+
+  back matched
+
+# Pick the best matching overload definition in `symbols` for `name` at a call site
+# with `argument-count`, named `argument-names`, and inferred `argument-types`.
+task resolve-overload
+  take symbols, like symbol-index
+  take name, like text
+  take argument-count, like number
+  take argument-names, like list, like text
+  take argument-types, like list, like text
+
+  like maybe, like definition
+
+  firm written-target, written-name(name)
+  flex best-score, -1
+  flex best-definition, like maybe, like definition
+    make none
+
+  walk symbols.overloads
+    take entry
+    firm exact-mangled, is-equal(entry.name, name)
+    firm same-written
+      and(is-equal(entry.written, written-target), is-absent(entry.method-owner))
+    case or(exact-mangled, same-written)
+      flex score, 1
+      case exact-mangled
+        save score, add(score, 100)
+      case is-minimum(argument-count, 0)
+        fork
+          case is-equal(entry.arity, argument-count)
+            save score, add(score, 50)
+          miss
+            case
+              and
+                is-minimum(argument-count, entry.required-arity)
+                is-maximum(argument-count, entry.arity)
+
+              save score, add(score, 25)
+      case
+        and
+          is-above(argument-names.length, 0)
+          entry-has-all-names(entry.parameter-names, argument-names)
+
+        save score, add(score, 20)
+      firm type-hits, count-matching-types(entry.parameter-types, argument-types)
+      save score, add(score, multiply(type-hits, 4))
+      case is-above(score, best-score)
+        save best-score, score
+        save best-definition, make some, entry.definition
+  back best-definition
+
+# ---- incremental file-id inverted symbol postings ----
+# One symbol posting contributed by a specific dense file identifier.
+form symbol-posting
+  link file-id, like number
+  link file, like text
+  link name, like text
+  link lower-name, like text
+  link kind, like text
+  link line, like number
+  link column, like number
+
+# Observability counters tracking incremental file-ID symbol posting updates.
+form postings-metrics, mark shared
+  link files-indexed, like number
+  link noop-updates, like number
+  link file-updates, like number
+  link file-removals, like number
+  link symbols-rebuilt, like number
+  link touched-buckets-sorted, like number
+  link queries, like number
+
+# File-ID inverted symbol postings table: editing 1 file replaces ONLY that
+# file's postings in O(symbols-in-file) and batch-sorts ONLY touched name buckets.
+form incremental-symbol-postings, mark shared
+  link next-file-id, like number
+  link file-to-id
+    like hash
+      like text
+      like number
+  link id-to-file
+    like hash
+      like number
+      like text
+  link by-file-id
+    like hash
+      like number
+      like list, like symbol-posting
+  link by-name
+    like hash
+      like text
+      like list, like symbol-posting
+  link dirty-buckets
+    like hash
+      like text
+      like boolean
+  link file-hashes
+    like hash
+      like number
+      like text
+  link metrics, like postings-metrics
+
+# Create a fresh incremental file-ID symbol postings index.
+task make-symbol-postings
+  like incremental-symbol-postings
+
+  firm metrics
+    make postings-metrics
+      bind files-indexed, 0
+      bind noop-updates, 0
+      bind file-updates, 0
+      bind file-removals, 0
+      bind symbols-rebuilt, 0
+      bind touched-buckets-sorted, 0
+      bind queries, 0
+
+  back
+    make incremental-symbol-postings
+      bind next-file-id, 1
+      bind file-to-id, make hash
+      bind id-to-file, make hash
+      bind by-file-id, make hash
+      bind by-name, make hash
+      bind dirty-buckets, make hash
+      bind file-hashes, make hash
+      bind metrics, metrics
+
+# Return or assign the dense integer identifier for a canonical file path.
+task intern-file-id
+  take postings, like incremental-symbol-postings
+  take file, like text
+
+  like number
+
+  case postings.file-to-id.has(file)
+    back postings.file-to-id.get(file)
+  firm assigned, postings.next-file-id
+  save postings.next-file-id, add(assigned, 1)
+  postings.file-to-id.set(file, assigned)
+  postings.id-to-file.set(assigned, file)
+  back assigned
+
+# Extract symbol postings for one source file using the canonical parser.
+task extract-file-postings
+  take file-id, like number
+  take file, like text
+  take source-text, like text
+
+  like list, like symbol-posting
+
+  firm output, like list, like symbol-posting
+    make list
+
+  walk scan-defs(source-text)
+    take entry
+    firm item
+      make symbol-posting
+        bind file-id, file-id
+        bind file, file
+        bind name, entry.name
+        bind lower-name, to-lower-case(entry.name)
+        bind kind, entry.kind
+        bind line, entry.line
+        bind column, entry.column
+    output.push(item)
+  back output
+
+# Build symbol postings directly from an already-indexed `symbol-index`.
+task postings-from-index
+  take file-id, like number
+  take file, like text
+  take index, like symbol-index
+
+  like list, like symbol-posting
+
+  firm output, like list, like symbol-posting
+    make list
+
+  walk index.definitions.values()
+    take entry
+    flex line-at, entry.span.start.line
+    flex column-at, entry.span.start.column
+    sift entry.at
+      case some
+        take written
+        save line-at, written.start.line
+        save column-at, written.start.column
+      case none
+        firm unchanged, true
+    flex mapped-kind, entry.kind
+    fork
+      case is-equal(mapped-kind, 'function')
+        save mapped-kind, 'task'
+      miss
+        fork
+          case is-equal(mapped-kind, 'type')
+            save mapped-kind, 'form'
+          miss
+            case is-equal(mapped-kind, 'trait')
+              save mapped-kind, 'mask'
+    firm label, written-name(entry.name)
+    firm item
+      make symbol-posting
+        bind file-id, file-id
+        bind file, file
+        bind name, label
+        bind lower-name, to-lower-case(label)
+        bind kind, mapped-kind
+        bind line, line-at
+        bind column, column-at
+    output.push(item)
+  back output
+
+task posting-comes-before, mark private
+  take left, like symbol-posting
+  take right, like symbol-posting
+  like boolean
+
+  firm order, from-texts(left.file, right.file)
+
+  case order.is-less()
+    back true
+  case order.is-greater()
+    back false
+  case is-below(left.line, right.line)
+    back true
+  case is-above(left.line, right.line)
+    back false
+
+  back is-below(left.column, right.column)
+
+task sort-posting-bucket
+  mark private
+  mark roam
+  take items, like list, like symbol-posting
+
+  like list, like symbol-posting
+
+  case is-below(items.length, 2)
+    back items
+  firm middle, round-down(divide(items.length, 2))
+  firm left, like list, like symbol-posting
+    make list
+  firm right, like list, like symbol-posting
+    make list
+  flex index, 0
+
+  walk items
+    take one
+    fork
+      case is-below(index, middle)
+        left.push(one)
+      miss
+        right.push(one)
+    save index, add(index, 1)
+
+  firm sorted-left, sort-posting-bucket(left)
+  firm sorted-right, sort-posting-bucket(right)
+  firm merged, like list, like symbol-posting
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk case
+    and
+      is-below(left-index, sorted-left.length)
+      is-below(right-index, sorted-right.length)
+
+    fork
+      case
+        posting-comes-before get(sorted-right, right-index)
+          get(sorted-left, left-index)
+
+        merged.push(get(sorted-right, right-index))
+
+        save right-index, add(right-index, 1)
+      miss
+        merged.push(get(sorted-left, left-index))
+
+        save left-index, add(left-index, 1)
+  walk case, is-below(left-index, sorted-left.length)
+    merged.push(get(sorted-left, left-index))
+    save left-index, add(left-index, 1)
+  walk case, is-below(right-index, sorted-right.length)
+    merged.push(get(sorted-right, right-index))
+    save right-index, add(right-index, 1)
+  back merged
+
+task detach-file-id-from-bucket, mark private
+  take postings, like incremental-symbol-postings
+  take bucket-key, like text
+  take file-id, like number
+  like void
+
+  case not(postings.by-name.has(bucket-key))
+    back
+
+  firm existing, postings.by-name.get(bucket-key)
+  firm retained, like list, like symbol-posting
+    make list
+
+  walk existing
+    take item
+
+    case is-unequal(item.file-id, file-id)
+      retained.push(item)
+
+  fork
+    case is-equal(retained.length, 0)
+      postings.by-name.remove(bucket-key)
+      postings.dirty-buckets.remove(bucket-key)
+    miss
+      postings.by-name.set(bucket-key, retained)
+      postings.dirty-buckets.set(bucket-key, true)
+
+# Replace one file's symbol contributions by file ID in O(symbols-in-file),
+# leaving every other file's postings untouched and deferring bucket sorting
+# to `flush-dirty-postings`.
+task replace-file-postings
+  take postings, like incremental-symbol-postings
+  take file, like text
+  take next-items, like list, like symbol-posting
+
+  like number
+
+  firm file-id, intern-file-id(postings, file)
+
+  case postings.by-file-id.has(file-id)
+    firm previous-items, postings.by-file-id.get(file-id)
+    firm cleared-keys, make hash
+    walk previous-items
+      take old-item
+      case not(cleared-keys.has(old-item.lower-name))
+        cleared-keys.set(old-item.lower-name, true)
+        detach-file-id-from-bucket(postings, old-item.lower-name, file-id)
+
+  firm normalized, like list, like symbol-posting
+    make list
+
+  walk next-items
+    take candidate
+    firm entry
+      make symbol-posting
+        bind file-id, file-id
+        bind file, file
+        bind name, candidate.name
+        bind lower-name, candidate.lower-name
+        bind kind, candidate.kind
+        bind line, candidate.line
+        bind column, candidate.column
+    normalized.push(entry)
+    flex bucket, like list, like symbol-posting
+      make list
+    case postings.by-name.has(entry.lower-name)
+      save bucket, postings.by-name.get(entry.lower-name)
+    bucket.push(entry)
+    postings.by-name.set(entry.lower-name, bucket)
+    postings.dirty-buckets.set(entry.lower-name, true)
+
+  postings.by-file-id.set(file-id, normalized)
+  save postings.metrics.files-indexed, postings.by-file-id.size
+  save postings.metrics.file-updates, add(postings.metrics.file-updates, 1)
+  save postings.metrics.symbols-rebuilt
+    add(postings.metrics.symbols-rebuilt, normalized.length)
+  back normalized.length
+
+# Update one file's postings directly from source text, skipping all work when the
+# file content hash matches the last indexed revision.
+task update-file-postings-from-text
+  take postings, like incremental-symbol-postings
+  take file, like text
+  take source-text, like text
+
+  like number
+
+  firm file-id, intern-file-id(postings, file)
+  firm digest, hash-key(source-text)
+
+  case
+    and
+      postings.file-hashes.has(file-id)
+      is-equal(postings.file-hashes.get(file-id), digest)
+
+    save postings.metrics.noop-updates, add(postings.metrics.noop-updates, 1)
+    back 0
+
+  firm extracted, extract-file-postings(file-id, file, source-text)
+  firm rebuilt, replace-file-postings(postings, file, extracted)
+  postings.file-hashes.set(file-id, digest)
+  back rebuilt
+
+# Remove every symbol posting contributed by `file` in O(symbols-in-file).
+task remove-file-postings
+  take postings, like incremental-symbol-postings
+  take file, like text
+
+  like void
+
+  case not(postings.file-to-id.has(file))
+    back
+  firm file-id, postings.file-to-id.get(file)
+
+  case postings.by-file-id.has(file-id)
+    firm previous-items, postings.by-file-id.get(file-id)
+    firm cleared-keys, make hash
+    walk previous-items
+      take old-item
+      case not(cleared-keys.has(old-item.lower-name))
+        cleared-keys.set(old-item.lower-name, true)
+        detach-file-id-from-bucket(postings, old-item.lower-name, file-id)
+    postings.by-file-id.remove(file-id)
+  postings.file-hashes.remove(file-id)
+  save postings.metrics.files-indexed, postings.by-file-id.size
+  save postings.metrics.file-removals, add(postings.metrics.file-removals, 1)
+
+# Batch-sort only the posting buckets touched since the last flush.
+task flush-dirty-postings
+  take postings, like incremental-symbol-postings
+
+  like number
+
+  flex sorted-count, 0
+  firm dirty-keys, like list, like text
+    make list
+
+  walk postings.dirty-buckets.keys()
+    take key
+    dirty-keys.push(key)
+
+  walk dirty-keys
+    take key
+    case postings.by-name.has(key)
+      firm bucket, postings.by-name.get(key)
+      postings.by-name.set(key, sort-posting-bucket(bucket))
+      save sorted-count, add(sorted-count, 1)
+  postings.dirty-buckets.clear()
+  save postings.metrics.touched-buckets-sorted
+    add(postings.metrics.touched-buckets-sorted, sorted-count)
+  back sorted-count
+
+task fuzzy-matches-posting, mark private
+  take name-lower, like text
+  take query-lower, like text
+  like boolean
+
+  case is-absent(query-lower)
+    back true
+
+  firm name-units, units-of(name-lower)
+  firm query-units, units-of(query-lower)
+
+  flex name-cursor, 0
+  flex query-cursor, 0
+
+  walk case
+    and
+      is-below(query-cursor, query-units.length)
+      is-below(name-cursor, name-units.length)
+
+    case is-equal(get(name-units, name-cursor), get(query-units, query-cursor))
+      save query-cursor, add(query-cursor, 1)
+
+    save name-cursor, add(name-cursor, 1)
+
+  back is-equal(query-cursor, query-units.length)
+
+task sort-text-keys
+  mark private
+  mark roam
+  take items, like list, like text
+
+  like list, like text
+
+  case is-below(items.length, 2)
+    back items
+  firm middle, round-down(divide(items.length, 2))
+  firm left, like list, like text
+    make list
+  firm right, like list, like text
+    make list
+  flex index, 0
+
+  walk items
+    take one
+    fork
+      case is-below(index, middle)
+        left.push(one)
+      miss
+        right.push(one)
+    save index, add(index, 1)
+
+  firm sorted-left, sort-text-keys(left)
+  firm sorted-right, sort-text-keys(right)
+  firm merged, like list, like text
+    make list
+  flex left-index, 0
+  flex right-index, 0
+
+  walk case
+    and
+      is-below(left-index, sorted-left.length)
+      is-below(right-index, sorted-right.length)
+
+    fork
+      case from-texts(get(sorted-right, right-index), get(sorted-left, left-index)).is-less()
+        merged.push(get(sorted-right, right-index))
+        save right-index, add(right-index, 1)
+      miss
+        merged.push(get(sorted-left, left-index))
+        save left-index, add(left-index, 1)
+  walk case, is-below(left-index, sorted-left.length)
+    merged.push(get(sorted-left, left-index))
+    save left-index, add(left-index, 1)
+  walk case, is-below(right-index, sorted-right.length)
+    merged.push(get(sorted-right, right-index))
+    save right-index, add(right-index, 1)
+  back merged
+
+# Exact-name O(1) lookup of sorted postings after flushing only dirty buckets.
+task lookup-symbol-postings
+  take postings, like incremental-symbol-postings
+  take symbol-name, like text
+
+  like list, like symbol-posting
+
+  flush-dirty-postings(postings)
+  firm key, to-lower-case(symbol-name)
+
+  case postings.by-name.has(key)
+    back postings.by-name.get(key)
+  firm empty, like list, like symbol-posting
+    make list
+  back empty
+
+# Query the incremental postings index with exact matches first, prefix matches
+# second, and ordered fuzzy matches third, bounded by `limit`.
+task query-symbol-postings
+  take postings, like incremental-symbol-postings
+  take query, like text
+  take limit, like number, fall 100
+
+  like list, like symbol-posting
+
+  flush-dirty-postings(postings)
+  save postings.metrics.queries, add(postings.metrics.queries, 1)
+  firm wanted, to-lower-case(query)
+  firm exact-keys, like list, like text
+    make list
+  firm prefix-keys, like list, like text
+    make list
+  firm fuzzy-keys, like list, like text
+    make list
+
+  walk postings.by-name.keys()
+    take key
+    fork
+      case is-absent(wanted)
+        prefix-keys.push(key)
+      miss
+        fork
+          case is-equal(key, wanted)
+            exact-keys.push(key)
+          miss
+            fork
+              case starts-with(key, wanted)
+                prefix-keys.push(key)
+              miss
+                case fuzzy-matches-posting(key, wanted)
+                  fuzzy-keys.push(key)
+
+  firm ordered-keys, like list, like text
+    make list
+
+  walk sort-text-keys(exact-keys)
+    take key
+    ordered-keys.push(key)
+  walk sort-text-keys(prefix-keys)
+    take key
+    ordered-keys.push(key)
+  walk sort-text-keys(fuzzy-keys)
+    take key
+    ordered-keys.push(key)
+
+  firm output, like list, like symbol-posting
+    make list
+
+  walk ordered-keys
+    take key
+    walk postings.by-name.get(key)
+      take item
+      output.push(item)
+      case is-minimum(output.length, limit)
+        back output
+  back output
+
+# Read observability counters for incremental file-ID symbol postings.
+task read-postings-metrics
+  take postings, like incremental-symbol-postings
+
+  like postings-metrics
+
+  back postings.metrics

@@ -1,5 +1,5 @@
 // Cloudflare Workers R2 Object Storage runtime shim (`R2Bucket`).
-// Reached only through `@term/base/native/cloudflare/r2`.
+// Reached only through `@fate/base/native/cloudflare/r2`.
 const cloudflareR2 = {
   getObject: async (dock: unknown, key: string): Promise<unknown> => {
     const bucket = dock as {

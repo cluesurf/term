@@ -1,0 +1,796 @@
+# Executable unit, DST fault-injection, relational hyperproperty,
+# refinement, IEEE-754 float safety, and DDC verification suite
+# for Wave D9 (`test/suite/self-verify-side-effects.term`).
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @fate/proof/relational-laws
+  find can-fold-add-positive-zero
+  find can-fold-multiply-one
+  find can-fold-multiply-zero
+  find can-fold-self-equal
+  find check-ddc-equivalence
+  find combined-ulp-error-bound
+  find constant-time-trace
+  find ddc-build-artifact
+  find float-class
+  find is-bijection
+  find is-constant-time-trace
+  find is-deterministic
+  find is-idempotent
+  find is-metamorphic-invariant
+  find is-refinement-composed
+  find is-refinement-step
+  find ulp-error-within
+
+load @fate/proof/effects
+  find atomic-rename-durable-state
+  find balanced-acquire-release
+  find capability-subset
+  find effect-kind
+  find evaluate-crash-point
+  find ffi-call-contract
+  find happens-before
+  find happens-before-kinds
+  find is-crash-atomic
+  find make-effect-trace
+  find never-emits
+  find never-emits-tainted
+  find path-confined-under-root
+  find trace-append
+  find verify-ffi-boundary
+
+load @fate/proof/self-verify/side-effects
+  find atomic-store-temp-clean-flag
+  find bounded-queue-enqueue-length
+  find idempotent-commit-transition
+  find installer-activation-gate
+  find multiply-zero-fold-safe-code
+  find public-sink-taint-after-redaction
+  find self-equal-fold-safe-code
+  find subprocess-isolation-gate
+  find verify-atomic-file-store-trace
+  find verify-idempotent-retry-trace
+  find verify-ieee754-fold-guards
+  find verify-installer-trust-trace
+  find verify-secret-non-interference
+  find verify-subprocess-argv-isolation
+
+load @fate/test/deterministic-sim
+  find run-atomic-file-store-workload
+  find run-buggy-direct-overwrite-workload
+  find run-exhaustive-crash-matrix
+  find run-idempotent-retry-network-sim
+  find virtual-fs
+
+# ---- Helpers ----
+
+task numbers-equal, mark private
+  take left, like number
+  take right, like number
+  like boolean
+
+  back is-equal(left, right)
+
+task clamp-zero-to-ten, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+
+  case is-above(value, 10)
+    back 10
+
+  back value
+
+task add-one-value, mark private
+  take value, like number
+  like number
+
+  back add(value, 1)
+
+task encode-shift, mark private
+  take value, like number
+  like number
+
+  back add(value, 17)
+
+task decode-shift, mark private
+  take value, like number
+  like number
+
+  back subtract(value, 17)
+
+task broken-decode-shift, mark private
+  take value, like number
+  like number
+
+  back subtract(value, 16)
+
+task alpha-rename-sample, mark private
+  take value, like number
+  like number
+
+  back value
+
+task evaluate-polynomial, mark private
+  take value, like number
+  like number
+
+  back add(multiply(value, 3), 5)
+
+task constant-time-compare-trace, mark private
+  take public-length, like number
+  take secret-value, like number
+  like constant-time-trace
+
+  back
+    make constant-time-trace
+      bind step-count, multiply(public-length, 4)
+      bind branch-signature, 'fixed-xor-fold'
+      bind memory-signature, 'linear-0..n'
+
+task leaky-compare-trace, mark private
+  take public-length, like number
+  take secret-value, like number
+  like constant-time-trace
+
+  case is-equal(secret-value, 0)
+    back
+      make constant-time-trace
+        bind step-count, 1
+        bind branch-signature, 'early-exit'
+        bind memory-signature, 'linear-0'
+
+  back
+    make constant-time-trace
+      bind step-count, multiply(public-length, 4)
+      bind branch-signature, 'full-scan'
+      bind memory-signature, 'linear-0..n'
+
+form concrete-queue
+  link count, like number
+  link capacity, like number
+  link head-offset, like number
+
+task queue-abstraction, mark private
+  take queue, like concrete-queue
+  like number
+
+  back queue.count
+
+task queue-concrete-enqueue, mark private
+  take queue, like concrete-queue
+  like concrete-queue
+
+  case is-below(queue.count, queue.capacity)
+    back
+      make concrete-queue
+        bind count, add(queue.count, 1)
+        bind capacity, queue.capacity
+        bind head-offset, modulo(add(queue.head-offset, 1), queue.capacity)
+
+  back queue
+
+task queue-buggy-enqueue, mark private
+  take queue, like concrete-queue
+  like concrete-queue
+
+  back
+    make concrete-queue
+      bind count, add(queue.count, 2)
+      bind capacity, queue.capacity
+      bind head-offset, queue.head-offset
+
+task queue-abstract-enqueue, mark private
+  take count, like number
+  like number
+
+  case is-below(count, 4)
+    back add(count, 1)
+
+  back count
+
+task middle-to-high-projection, mark private
+  take count, like number
+  like number
+
+  back count
+
+task run-safe-store, mark private
+  take filesystem, like virtual-fs
+  like boolean
+
+  back
+    run-atomic-file-store-workload
+      bind filesystem, filesystem
+      bind target-path, '/store/state.json'
+      bind temporary-path, '/store/state.json.tmp'
+      bind new-content, '{"version":2,"payload":"committed-ok"}'
+
+task run-buggy-store, mark private
+  take filesystem, like virtual-fs
+  like boolean
+
+  back
+    run-buggy-direct-overwrite-workload
+      bind filesystem, filesystem
+      bind target-path, '/store/state.json'
+      bind new-content, '{"version":2,"payload":"committed-ok"}'
+
+# ---- 1. DST exhaustive single-point crash injection ----
+
+task check-atomic-store-crash-matrix
+  like boolean
+
+  firm report
+    run-exhaustive-crash-matrix
+      bind workload-name, 'atomic-file-store'
+      bind target-path, '/store/state.json'
+      bind before-content, '{"version":1,"payload":"initial"}'
+      bind committed-content, '{"version":2,"payload":"committed-ok"}'
+      bind maximum-steps, 6
+      bind workload, run-safe-store
+
+  case not(report.all-passed)
+    back false
+
+  case is-unequal(report.failed-crash-points, 0)
+    back false
+
+  case is-unequal(report.total-crash-points, 8)
+    back false
+
+  case is-unequal(report.passed-crash-points, 8)
+    back false
+
+  back is-equal(report.first-failed-step, subtract(0, 1))
+
+task check-buggy-direct-overwrite-fails-crash-matrix
+  like boolean
+
+  firm report
+    run-exhaustive-crash-matrix
+      bind workload-name, 'buggy-direct-overwrite'
+      bind target-path, '/store/state.json'
+      bind before-content, '{"version":1,"payload":"initial"}'
+      bind committed-content, '{"version":2,"payload":"committed-ok"}'
+      bind maximum-steps, 3
+      bind workload, run-buggy-store
+
+  case report.all-passed
+    back false
+
+  case is-maximum(report.failed-crash-points, 0)
+    back false
+
+  case is-unequal(report.first-failed-step, 1)
+    back false
+
+  case not(contains(report.first-failure-detail, 'torn durable state'))
+    back false
+
+  back is-above(report.first-failure-trace.length, 0)
+
+# ---- 2. Atomic file-store ghost trace & path confinement ----
+
+task check-atomic-store-ghost-trace
+  like boolean
+
+  flex good-trace, make-effect-trace()
+
+  save good-trace
+    trace-append
+      bind trace, good-trace
+      bind kind, make effect-kind.acquire-resource
+      bind target, '/store/a.tmp'
+      bind detail, 'open'
+      bind succeeded, true
+      bind taint-level, 0
+  save good-trace
+    trace-append
+      bind trace, good-trace
+      bind kind, make effect-kind.write-temporary
+      bind target, '/store/a.tmp'
+      bind detail, 'write'
+      bind succeeded, true
+      bind taint-level, 0
+  save good-trace
+    trace-append
+      bind trace, good-trace
+      bind kind, make effect-kind.fsync
+      bind target, '/store/a.tmp'
+      bind detail, 'fsync'
+      bind succeeded, true
+      bind taint-level, 0
+  save good-trace
+    trace-append
+      bind trace, good-trace
+      bind kind, make effect-kind.rename
+      bind target, '/store/a'
+      bind detail, 'rename'
+      bind succeeded, true
+      bind taint-level, 0
+  save good-trace
+    trace-append
+      bind trace, good-trace
+      bind kind, make effect-kind.release-resource
+      bind target, '/store/a.tmp'
+      bind detail, 'close'
+      bind succeeded, true
+      bind taint-level, 0
+
+  firm valid-verdict
+    verify-atomic-file-store-trace
+      bind trace, good-trace
+      bind root-directory, '/store/'
+      bind temporary-path, '/store/a.tmp'
+      bind target-path, '/store/a'
+      bind handle-name, '/store/a.tmp'
+  firm escaped-verdict
+    verify-atomic-file-store-trace
+      bind trace, good-trace
+      bind root-directory, '/store/'
+      bind temporary-path, '/store/../etc/passwd'
+      bind target-path, '/store/a'
+      bind handle-name, '/store/a.tmp'
+
+  case not(valid-verdict.passed)
+    back false
+
+  case escaped-verdict.passed
+    back false
+
+  fork test, is-unequal(atomic-rename-durable-state(0, 1, 2), 1)
+    hold back false
+
+  fork test, is-unequal(atomic-rename-durable-state(2, 1, 2), 1)
+    hold back false
+
+  fork test, is-unequal(atomic-rename-durable-state(3, 1, 2), 2)
+    hold back false
+
+  back is-equal(atomic-store-temp-clean-flag(2, 1), 1)
+
+# ---- 3. Package installer verify-before-activate ordering ----
+
+task check-installer-verify-before-activate
+  like boolean
+
+  flex valid-trace, make-effect-trace()
+
+  save valid-trace
+    trace-append
+      bind trace, valid-trace
+      bind kind, make effect-kind.download
+      bind target, 'pkg-a'
+      bind detail, 'fetched'
+      bind succeeded, true
+      bind taint-level, 0
+  save valid-trace
+    trace-append
+      bind trace, valid-trace
+      bind kind, make effect-kind.verify-sha256
+      bind target, 'pkg-a'
+      bind detail, 'digest-ok'
+      bind succeeded, true
+      bind taint-level, 0
+  save valid-trace
+    trace-append
+      bind trace, valid-trace
+      bind kind, make effect-kind.verify-ed25519
+      bind target, 'pkg-a'
+      bind detail, 'sig-ok'
+      bind succeeded, true
+      bind taint-level, 0
+  save valid-trace
+    trace-append
+      bind trace, valid-trace
+      bind kind, make effect-kind.activate
+      bind target, 'pkg-a'
+      bind detail, 'active'
+      bind succeeded, true
+      bind taint-level, 0
+
+  firm ok-verdict, verify-installer-trust-trace(valid-trace, 'pkg-a')
+  flex unsigned-trace, make-effect-trace()
+
+  save unsigned-trace
+    trace-append
+      bind trace, unsigned-trace
+      bind kind, make effect-kind.download
+      bind target, 'pkg-b'
+      bind detail, 'fetched'
+      bind succeeded, true
+      bind taint-level, 0
+  save unsigned-trace
+    trace-append
+      bind trace, unsigned-trace
+      bind kind, make effect-kind.verify-sha256
+      bind target, 'pkg-b'
+      bind detail, 'digest-ok'
+      bind succeeded, true
+      bind taint-level, 0
+  save unsigned-trace
+    trace-append
+      bind trace, unsigned-trace
+      bind kind, make effect-kind.activate
+      bind target, 'pkg-b'
+      bind detail, 'active'
+      bind succeeded, true
+      bind taint-level, 0
+
+  firm bad-verdict, verify-installer-trust-trace(unsigned-trace, 'pkg-b')
+
+  case not(ok-verdict.passed)
+    back false
+
+  case bad-verdict.passed
+    back false
+
+  fork test, is-unequal(installer-activation-gate(1, 1, 1), 1)
+    hold back false
+
+  fork test, is-unequal(installer-activation-gate(1, 0, 1), 0)
+    hold back false
+
+  back is-equal(installer-activation-gate(1, 1, 0), 0)
+
+# ---- 4. Subprocess argv isolation & secret redaction ----
+
+task check-subprocess-and-secret-redaction
+  like boolean
+
+  flex clean-args, like list, like text
+    make list
+
+  clean-args.push('git')
+  clean-args.push('status')
+
+  firm clean-verdict, verify-subprocess-argv-isolation(false, clean-args, 3, 7)
+  firm shell-verdict, verify-subprocess-argv-isolation(true, clean-args, 3, 7)
+  firm cap-verdict, verify-subprocess-argv-isolation(false, clean-args, 8, 7)
+  flex nul-args, like list, like text
+    make list
+
+  nul-args.push('bad\0arg')
+
+  firm nul-verdict, verify-subprocess-argv-isolation(false, nul-args, 1, 7)
+  flex safe-log, make-effect-trace()
+
+  save safe-log
+    trace-append
+      bind trace, safe-log
+      bind kind, make effect-kind.log-public
+      bind target, 'stdout'
+      bind detail, 'token=[REDACTED]'
+      bind succeeded, true
+      bind taint-level, 0
+
+  firm safe-verdict, verify-secret-non-interference(safe-log)
+  flex leaked-log, make-effect-trace()
+
+  save leaked-log
+    trace-append
+      bind trace, leaked-log
+      bind kind, make effect-kind.log-public
+      bind target, 'stdout'
+      bind detail, 'raw-secret'
+      bind succeeded, true
+      bind taint-level, 1
+
+  firm leak-verdict, verify-secret-non-interference(leaked-log)
+
+  case not(clean-verdict.passed)
+    back false
+
+  case shell-verdict.passed
+    back false
+
+  case cap-verdict.passed
+    back false
+
+  case nul-verdict.passed
+    back false
+
+  fork test, is-unequal(subprocess-isolation-gate(0, 0, 1), 1)
+    hold back false
+
+  fork test, is-unequal(subprocess-isolation-gate(1, 0, 1), 0)
+    hold back false
+
+  fork test, is-unequal(subprocess-isolation-gate(0, 1, 1), 0)
+    hold back false
+
+  case not(safe-verdict.passed)
+    back false
+
+  case leak-verdict.passed
+    back false
+
+  back is-equal(public-sink-taint-after-redaction(1, 1), 0)
+
+# ---- 5. FFI assume-guarantee boundary & idempotent network retries ----
+
+task check-ffi-and-idempotent-retries
+  like boolean
+
+  firm contract
+    make ffi-call-contract
+      bind symbol-name, 'posix_read'
+      bind input-minimum, 0
+      bind input-maximum, 4096
+      bind output-minimum, 0
+      bind output-maximum, 4096
+      bind require-non-empty-buffer, true
+  firm valid, verify-ffi-boundary(contract, 512, 1024, 512)
+  firm bad-input, verify-ffi-boundary(contract, subtract(0, 1), 1024, 512)
+  firm bad-empty-buf, verify-ffi-boundary(contract, 128, 0, 128)
+  firm bad-host-return, verify-ffi-boundary(contract, 512, 1024, 99999)
+  firm first-run, run-idempotent-retry-network-sim(42, 16, 'req-key-77', 'publish-v3')
+  firm second-run, run-idempotent-retry-network-sim(42, 16, 'req-key-77', 'publish-v3')
+
+  case not(valid.allowed)
+    back false
+
+  case is-unequal(valid.sanitized-output, 512)
+    back false
+
+  case bad-input.allowed
+    back false
+
+  case bad-input.precondition-held
+    back false
+
+  case bad-empty-buf.allowed
+    back false
+
+  case bad-host-return.allowed
+    back false
+
+  case not(bad-host-return.precondition-held)
+    back false
+
+  case bad-host-return.postcondition-held
+    back false
+
+  case is-unequal(first-run.commit-count, 1)
+    back false
+
+  case is-unequal(first-run.final-value, 'publish-v3')
+    back false
+
+  case is-unequal(first-run.delivered-count, second-run.delivered-count)
+    back false
+
+  case is-unequal(first-run.dropped-count, second-run.dropped-count)
+    back false
+
+  case is-unequal(first-run.reset-count, second-run.reset-count)
+    back false
+
+  case is-unequal(first-run.trace-log.length, second-run.trace-log.length)
+    back false
+
+  case is-unequal(idempotent-commit-transition(0, 0), 1)
+    back false
+
+  back is-equal(idempotent-commit-transition(1, 1), 1)
+
+# ---- 6. Relational hyperproperties, refinement, IEEE-754, and DDC ----
+
+task check-relational-hyperproperties
+  like boolean
+
+  flex samples, like list, like number
+    make list
+
+  samples.push(subtract(0, 5))
+  samples.push(0)
+  samples.push(4)
+  samples.push(15)
+
+  firm det-ok, is-deterministic(samples, clamp-zero-to-ten, clamp-zero-to-ten, numbers-equal)
+  firm det-bad, is-deterministic(samples, clamp-zero-to-ten, add-one-value, numbers-equal)
+  firm idem-ok, is-idempotent(samples, clamp-zero-to-ten, numbers-equal)
+  firm idem-bad, is-idempotent(samples, add-one-value, numbers-equal)
+  firm bij-ok, is-bijection(samples, samples, encode-shift, decode-shift, numbers-equal, numbers-equal)
+  firm bij-bad, is-bijection(samples, samples, encode-shift, broken-decode-shift, numbers-equal, numbers-equal)
+  firm meta-ok, is-metamorphic-invariant(samples, alpha-rename-sample, evaluate-polynomial, numbers-equal)
+  flex public-lengths, like list, like number
+    make list
+
+  public-lengths.push(8)
+  public-lengths.push(32)
+
+  flex left-secrets, like list, like number
+    make list
+
+  left-secrets.push(0)
+  left-secrets.push(99)
+
+  flex right-secrets, like list, like number
+    make list
+
+  right-secrets.push(7)
+  right-secrets.push(12345)
+
+  firm ct-ok, is-constant-time-trace(public-lengths, left-secrets, right-secrets, constant-time-compare-trace)
+  firm ct-bad, is-constant-time-trace(public-lengths, left-secrets, right-secrets, leaky-compare-trace)
+
+  case not(det-ok.passed)
+    back false
+
+  case det-bad.passed
+    back false
+
+  case not(idem-ok.passed)
+    back false
+
+  case idem-bad.passed
+    back false
+
+  case not(bij-ok.passed)
+    back false
+
+  case bij-bad.passed
+    back false
+
+  case not(meta-ok.passed)
+    back false
+
+  case not(ct-ok.passed)
+    back false
+
+  back not(ct-bad.passed)
+
+task check-refinement-ieee754-and-ddc
+  like boolean
+
+  flex queue-states, like list, like concrete-queue
+    make list
+
+  queue-states.push
+    make concrete-queue
+      bind count, 0
+      bind capacity, 4
+      bind head-offset, 0
+  queue-states.push
+    make concrete-queue
+      bind count, 3
+      bind capacity, 4
+      bind head-offset, 2
+  queue-states.push
+    make concrete-queue
+      bind count, 4
+      bind capacity, 4
+      bind head-offset, 1
+
+  firm ref-ok
+    is-refinement-step
+      bind concrete-states, queue-states
+      bind abstraction, queue-abstraction
+      bind concrete-step, queue-concrete-enqueue
+      bind abstract-step, queue-abstract-enqueue
+      bind abstract-equal, numbers-equal
+  firm ref-bad
+    is-refinement-step
+      bind concrete-states, queue-states
+      bind abstraction, queue-abstraction
+      bind concrete-step, queue-buggy-enqueue
+      bind abstract-step, queue-abstract-enqueue
+      bind abstract-equal, numbers-equal
+  firm ref-composed
+    is-refinement-composed
+      bind low-states, queue-states
+      bind alpha-low, queue-abstraction
+      bind alpha-middle, middle-to-high-projection
+      bind low-step, queue-concrete-enqueue
+      bind high-step, queue-abstract-enqueue
+      bind high-equal, numbers-equal
+  firm float-verdict, verify-ieee754-fold-guards()
+  firm node-build
+    make ddc-build-artifact
+      bind bootstrap-origin, 'node-stage0'
+      bind source-digest, 'sha256:src-abc'
+      bind stage-one-digest, 'sha256:s1-node'
+      bind stage-two-digest, 'sha256:s2-clean-999'
+  firm native-build
+    make ddc-build-artifact
+      bind bootstrap-origin, 'native-stage0'
+      bind source-digest, 'sha256:src-abc'
+      bind stage-one-digest, 'sha256:s1-native'
+      bind stage-two-digest, 'sha256:s2-clean-999'
+  firm trojan-build
+    make ddc-build-artifact
+      bind bootstrap-origin, 'native-stage0'
+      bind source-digest, 'sha256:src-abc'
+      bind stage-one-digest, 'sha256:s1-trojan'
+      bind stage-two-digest, 'sha256:s2-backdoor-666'
+  firm ddc-ok, check-ddc-equivalence(node-build, native-build)
+  firm ddc-bad, check-ddc-equivalence(node-build, trojan-build)
+
+  case not(ref-ok.passed)
+    back false
+
+  case ref-bad.passed
+    back false
+
+  case not(ref-composed.passed)
+    back false
+
+  case is-unequal(bounded-queue-enqueue-length(2, 4), 3)
+    back false
+
+  case not(float-verdict.passed)
+    back false
+
+  case not(can-fold-multiply-zero(make float-class.finite-positive))
+    back false
+
+  case can-fold-multiply-zero(make float-class.negative-zero)
+    back false
+
+  case can-fold-multiply-zero(make float-class.not-a-number)
+    back false
+
+  case can-fold-add-positive-zero(make float-class.negative-zero)
+    back false
+
+  case can-fold-self-equal(make float-class.not-a-number)
+    back false
+
+  case not(can-fold-multiply-one(make float-class.negative-zero))
+    back false
+
+  case is-unequal(multiply-zero-fold-safe-code(0), 1)
+    back false
+
+  case is-unequal(multiply-zero-fold-safe-code(3), 0)
+    back false
+
+  case is-unequal(multiply-zero-fold-safe-code(6), 0)
+    back false
+
+  case is-unequal(self-equal-fold-safe-code(6), 0)
+    back false
+
+  case not(ulp-error-within(2, 4))
+    back false
+
+  case is-unequal(combined-ulp-error-bound(2, 3), 5)
+    back false
+
+  case not(ddc-ok.equivalent)
+    back false
+
+  back not(ddc-bad.equivalent)
+
+test 'atomic file-store passes exhaustive single-point crash matrix at every step 0..N'
+  want check-atomic-store-crash-matrix()
+
+test 'buggy non-fsynced direct overwrite writer fails exhaustive crash matrix with torn witness'
+  want check-buggy-direct-overwrite-fails-crash-matrix()
+
+test 'atomic file-store ghost trace verifies write-temporary -> fsync -> rename and rejects escape'
+  want check-atomic-store-ghost-trace()
+
+test 'package installer requires download -> verify-sha256 -> verify-ed25519 -> activate'
+  want check-installer-verify-before-activate()
+
+test 'subprocess argv isolation and secret mask true sink redaction hold'
+  want check-subprocess-and-secret-redaction()
+
+test 'ffi assume-guarantee boundary and idempotent retry network simulation hold'
+  want check-ffi-and-idempotent-retries()
+
+test 'relational hyperproperties verify determinism, idempotence, bijection, constant-time, and metamorphic laws'
+  want check-relational-hyperproperties()
+
+test 'refinement simulation, ieee-754 float folding guards, ulp bounds, and ddc equivalence hold'
+  want check-refinement-ieee754-and-ddc()

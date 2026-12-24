@@ -1,0 +1,518 @@
+# Verification suite for EverParse-style `mine`/`mint` grammar
+# verification (unambiguity, left-recursion freedom, linear-time
+# predictability, round-trip bijection) and automatic
+# `need <capability>` -> macOS Seatbelt + Linux `seccomp-bpf` OS
+# sandbox compilation.
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/minting
+  find mill
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/mill/running
+  find mine-rule
+  find mint-bind
+  find mint-case
+  find mint-make
+  find mint-rule
+
+load @fate/compiler/check/grammar-verify
+  find grammar-finding
+  find verify-grammar-source
+  find verify-mine-mint-grammar
+
+load @fate/compiler/check/sandbox
+  find collect-program-capability-rows
+  find compile-capabilities-to-os-sandbox
+  find compile-capability-seatbelt-profile
+  find compile-seccomp-bpf-policy
+  find diff-capability-rows
+  find is-known-capability-token
+  find seccomp-bpf-instruction
+
+load @fate/command/work/sandbox/os-sandbox
+  find audit-need-row-widening
+  find build-seccomp-policy-for-os-policy
+  find compile-need-rows-to-os-sandbox
+  find os-sandbox-policy-from-need-rows
+
+# ---- shared test helpers ----
+task has-grammar-finding-code
+  take findings, like list, like grammar-finding
+  take expected-code, like text
+  like boolean
+
+  walk findings
+    take finding
+
+    case is-equal(finding.code, expected-code)
+      back true
+
+  back false
+
+task has-bpf-comment
+  take instructions, like list, like seccomp-bpf-instruction
+  take fragment, like text
+  like boolean
+
+  walk instructions
+    take instruction
+
+    fork test, text-contains(instruction.comment, fragment)
+      hold back true
+
+  back false
+
+task mill-capability-program
+  take source-text, like text
+  take file-name, like text
+  like list, like statement
+
+  firm parsed
+    parse
+      make token-source
+        bind file, file-name
+        bind text, source-text
+
+  case not(parsed.ok)
+    halt 'parse failed for {file-name}'
+
+  firm no-role, make none
+  firm milled, mill(parsed.tree, file-name, no-role, true)
+
+  case is-above(milled.diagnostics.length, 0)
+    halt 'mill failed for {file-name}'
+
+  back milled.program
+
+# ---- 1. EverParse-style `mine` / `mint` grammar verifier tests ----
+test 'clean LL(1) mine/mint grammar with complete site bijection passes all four checks'
+  firm clean-mine-source
+    text
+      mine route-def
+        mine term, term route
+          mine path
+            site target
+          mine list
+            mine any
+              mine form, like route-note
+                site note
+              mine form, like route-limit
+                site limit
+
+      mine route-note
+        mine term, term note
+          mine text
+            site value
+
+      mine route-limit
+        mine term, term limit
+          mine code
+            site count
+  firm clean-mint-source
+    text
+      mint route-def
+        case target
+          site target
+        case note, mint route-note
+          site note
+        case limit, mint route-limit
+          site limit
+        hook make
+          make route
+            bind target, read target
+            bind note, read note
+            bind limit, read limit
+
+      mint route-note
+        case value
+          site value
+        hook make
+          make route-note
+            bind value, read value
+
+      mint route-limit
+        case count
+          site count
+        hook make
+          make route-limit
+            bind count, read count
+  firm result
+    verify-grammar-source(clean-mine-source, clean-mint-source, 'clean-grammar.term')
+
+  want result.ok
+  want result.unambiguous
+  want result.left-recursion-free
+  want result.linear-time
+  want result.round-trip-bijective
+  want is-equal(result.findings.length, 0)
+  want is-equal(result.diagnostics.length, 0)
+
+test 'ambiguous mine any with overlapping FIRST prefixes fails unambiguity and linear-time checks'
+  firm ambiguous-mine
+    text
+      mine statement-rule
+        mine any
+          mine term, term bind
+            mine word
+              site first-name
+          mine term, term bind
+            mine text
+              site second-value
+  firm empty-mint, ''
+  firm result, verify-grammar-source(ambiguous-mine, empty-mint, 'ambiguous.term')
+
+  want not(result.ok)
+  want not(result.unambiguous)
+  want not(result.linear-time)
+  want has-grammar-finding-code(result.findings, 'grammar/ambiguity')
+  want has-grammar-finding-code(result.findings, 'grammar/backtracking')
+
+test 'direct and mutual left-recursion cycles are rejected with grammar/left-recursion'
+  firm direct-left-recursion-mine
+    text
+      mine expression
+        mine form, like expression
+        mine term, term plus
+  firm direct-result
+    verify-grammar-source(direct-left-recursion-mine, '', 'direct-left.term')
+
+  want not(direct-result.ok)
+  want not(direct-result.left-recursion-free)
+  want has-grammar-finding-code(direct-result.findings, 'grammar/left-recursion')
+
+  firm mutual-left-recursion-mine
+    text
+      mine alpha
+        mine form, like beta
+        mine term, term end-alpha
+
+      mine beta
+        mine form, like alpha
+        mine term, term end-beta
+  firm mutual-result
+    verify-grammar-source(mutual-left-recursion-mine, '', 'mutual-left.term')
+
+  want not(mutual-result.ok)
+  want not(mutual-result.left-recursion-free)
+  want has-grammar-finding-code(mutual-result.findings, 'grammar/left-recursion')
+
+test 'nullable list repetition is rejected as catastrophic backtracking'
+  firm nullable-list-mine
+    text
+      mine runaway
+        mine list
+          mine maybe
+            mine term, term flag
+  firm result, verify-grammar-source(nullable-list-mine, '', 'runaway.term')
+
+  want not(result.ok)
+  want not(result.linear-time)
+  want has-grammar-finding-code(result.findings, 'grammar/backtracking')
+
+test 'round-trip bijection rejects dropped fields, missing mint source sites, and non-invertible adjacent captures'
+  firm mismatched-mine
+    text
+      mine record-entry
+        mine term, term entry
+          mine word
+            site key
+          mine text
+            site payload
+          mine text
+            site extra-note
+  firm mismatched-mint
+    text
+      mint record-entry
+        case key
+          site key
+        case ghost
+          site ghost
+        hook make
+          make entry
+            bind key, read key
+            bind ghost, read ghost
+  firm result, verify-grammar-source(mismatched-mine, mismatched-mint, 'mismatch.term')
+
+  want not(result.ok)
+  want not(result.round-trip-bijective)
+  want
+    has-grammar-finding-code(result.findings, 'grammar/round-trip-dropped-field')
+  want
+    has-grammar-finding-code(result.findings, 'grammar/round-trip-missing-source')
+  want
+    has-grammar-finding-code(result.findings, 'grammar/round-trip-non-invertible')
+
+test 'direct mine-rule and mint-rule tables verify programmatically'
+  flex mine-table
+    like hash
+      like text
+      like list, like mine-rule
+    make hash
+  flex mint-table
+    like hash
+      like text
+      like mint-rule
+    make hash
+  flex children, like list, like mine-rule
+    make list
+
+  children.push make mine-rule.text, bind site, make some, 'label'
+
+  flex base-rules, like list, like mine-rule
+    make list
+
+  base-rules.push
+    make mine-rule.term
+      bind word, make some, 'badge'
+      bind children, children
+      bind site, make none
+  mine-table.set('badge', base-rules)
+
+  flex binds, like list, like mint-bind
+    make list
+
+  binds.push
+    make mint-bind
+      bind name, 'label'
+      bind read, 'label'
+      bind nested, make none
+
+  flex cases, like list, like mint-case
+    make list
+
+  cases.push
+    make mint-case
+      bind name, 'label'
+      bind mint, make none
+      bind site, make some, 'label'
+
+  firm built-make
+    make mint-make
+      bind form, 'badge'
+      bind binds, binds
+
+  mint-table.set 'badge'
+    make mint-rule
+      bind name, 'badge'
+      bind like, make some, 'badge'
+      bind cases, cases
+      bind make, make some, built-make
+
+  firm checked, verify-mine-mint-grammar(mine-table, mint-table, 'badge.term')
+
+  want checked.ok
+  want checked.round-trip-bijective
+
+# ---- 2. Automatic `need <capability>` -> Seatbelt & `seccomp-bpf` tests ----
+test 'pure compute need rows deny socket, connect, execve, and file writes in both Seatbelt and seccomp-bpf'
+  want is-known-capability-token('file-read')
+  want is-known-capability-token('file-write')
+  want is-known-capability-token('network')
+  want is-known-capability-token('process')
+  want is-known-capability-token('environment')
+  want is-known-capability-token('clock')
+  want is-known-capability-token('random')
+  want is-known-capability-token('gpu')
+
+  flex pure-rows, like list, like text
+    make list
+  firm compiled, compile-capabilities-to-os-sandbox(pure-rows, '/workspace', 'x86_64')
+
+  # Linux `seccomp-bpf` policy assertions
+  want is-equal(compiled.seccomp-policy.architecture, 'x86_64')
+  want is-equal(compiled.seccomp-policy.default-action, 'SCMP_ACT_ERRNO(1)')
+  want not(compiled.seccomp-policy.write-openat-allowed)
+  want compiled.seccomp-policy.allowed-syscalls.contains('read')
+  want compiled.seccomp-policy.allowed-syscalls.contains('exit_group')
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('socket'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('connect'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('execve'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('execveat'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('openat'))
+  want compiled.seccomp-policy.denied-syscalls.contains('socket')
+  want compiled.seccomp-policy.denied-syscalls.contains('execve')
+  want
+    text-contains compiled.seccomp-policy.json-policy
+      '"defaultAction":"SCMP_ACT_ERRNO"'
+  want
+    has-bpf-comment(compiled.seccomp-policy.instructions, 'verify architecture x86_64')
+  want has-bpf-comment(compiled.seccomp-policy.instructions, 'default deny')
+
+  # macOS Seatbelt profile assertions
+  want text-contains(compiled.seatbelt-profile, '(version 1)')
+  want text-contains(compiled.seatbelt-profile, '(deny default)')
+  want text-contains(compiled.seatbelt-profile, '(deny network*)')
+  want text-contains(compiled.seatbelt-profile, '(deny process-exec*)')
+  want text-contains(compiled.seatbelt-profile, '(deny file-write*)')
+
+test 'need network permits socket and connect while still denying execve and openat writes'
+  flex network-rows, like list, like text
+    make list
+
+  network-rows.push('network')
+
+  firm compiled
+    compile-capabilities-to-os-sandbox(network-rows, '/workspace', 'x86_64')
+
+  want compiled.seccomp-policy.allowed-syscalls.contains('socket')
+  want compiled.seccomp-policy.allowed-syscalls.contains('connect')
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('execve'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('execveat'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('openat'))
+  want not(compiled.seccomp-policy.write-openat-allowed)
+  want compiled.seccomp-policy.denied-syscalls.contains('execve')
+  want text-contains(compiled.seatbelt-profile, '(allow network*)')
+  want text-contains(compiled.seatbelt-profile, '(deny process-exec*)')
+  want text-contains(compiled.seatbelt-profile, '(deny file-write*)')
+
+test 'need file-read without file-write guards openat flags in BPF and denies unlinkat and execve'
+  flex read-rows, like list, like text
+    make list
+
+  read-rows.push('file-read:/workspace/data')
+
+  firm compiled, compile-capabilities-to-os-sandbox(read-rows, '/workspace', 'x86_64')
+
+  want compiled.seccomp-policy.allowed-syscalls.contains('openat')
+  want not(compiled.seccomp-policy.write-openat-allowed)
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('unlinkat'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('socket'))
+  want not(compiled.seccomp-policy.allowed-syscalls.contains('execve'))
+  want compiled.seccomp-policy.denied-syscalls.contains('openat(write)')
+  want
+    has-bpf-comment compiled.seccomp-policy.instructions
+      'O_WRONLY|O_RDWR|O_CREAT|O_TRUNC'
+  want text-contains(compiled.seccomp-policy.json-policy, '"SCMP_CMP_MASKED_EQ"')
+  want
+    text-contains compiled.seatbelt-profile
+      '(allow file-read* (subpath "/workspace/data"))'
+  want text-contains(compiled.seatbelt-profile, '(deny file-write*)')
+
+test 'need file-write and process unlock write syscalls and execve across x86_64 and aarch64'
+  flex elevated-rows, like list, like text
+    make list
+
+  elevated-rows.push('file-write:/workspace/out')
+  elevated-rows.push('process')
+  elevated-rows.push('clock')
+  elevated-rows.push('random')
+  elevated-rows.push('gpu')
+
+  firm aarch64-policy, compile-seccomp-bpf-policy(elevated-rows, 'aarch64')
+
+  want is-equal(aarch64-policy.architecture, 'aarch64')
+  want aarch64-policy.write-openat-allowed
+  want aarch64-policy.allowed-syscalls.contains('openat')
+  want aarch64-policy.allowed-syscalls.contains('unlinkat')
+  want aarch64-policy.allowed-syscalls.contains('execve')
+  want aarch64-policy.allowed-syscalls.contains('clock_gettime')
+  want aarch64-policy.allowed-syscalls.contains('getrandom')
+  want aarch64-policy.allowed-syscalls.contains('ioctl')
+  want not(aarch64-policy.allowed-syscalls.contains('socket'))
+  want text-contains(aarch64-policy.json-policy, '"SCMP_ARCH_AARCH64"')
+
+  firm seatbelt, compile-capability-seatbelt-profile(elevated-rows, '/workspace')
+
+  want text-contains(seatbelt, '(allow file-write* (subpath "/workspace/out"))')
+  want text-contains(seatbelt, '(allow process-exec)')
+  want text-contains(seatbelt, '(allow iokit-open)')
+  want text-contains(seatbelt, '(deny network*)')
+
+test 'deterministic capability audit diffing flags widening and risk escalation'
+  flex previous-rows, like list, like text
+    make list
+
+  previous-rows.push('file-read:/workspace/data')
+  previous-rows.push('clock')
+
+  flex widened-rows, like list, like text
+    make list
+
+  widened-rows.push('file-read:/workspace/data')
+  widened-rows.push('network')
+  widened-rows.push('process')
+
+  firm diff, diff-capability-rows(previous-rows, widened-rows)
+
+  want diff.widened
+  want diff.risk-escalation
+  want diff.added.contains('network')
+  want diff.added.contains('process')
+  want diff.removed.contains('clock')
+  want diff.unchanged.contains('file-read:/workspace/data')
+  want text-contains(diff.summary, '+ network')
+  want text-contains(diff.summary, '- clock')
+
+  flex narrowed-rows, like list, like text
+    make list
+
+  narrowed-rows.push('file-read:/workspace/data')
+
+  firm narrowed, audit-need-row-widening(widened-rows, narrowed-rows)
+
+  want not(narrowed.widened)
+  want not(narrowed.risk-escalation)
+  want narrowed.removed.contains('network')
+  want narrowed.removed.contains('process')
+
+test 'program capability collection and CLI os-sandbox bridge produce consistent Seatbelt and seccomp profiles'
+  firm program-source
+    role fate
+      task fetch-and-save
+        need network
+        need file-read:/workspace/input
+        take url, like text
+        like text
+        back url
+  firm program, mill-capability-program(program-source, 'worker.term')
+  flex empty-module-capabilities
+    like hash
+      like text
+      like list, like text
+    make hash
+  firm resolved-rows
+    collect-program-capability-rows(program, empty-module-capabilities)
+
+  want resolved-rows.contains('network')
+  want resolved-rows.contains('file-read:/workspace/input')
+
+  firm cli-compiled
+    compile-need-rows-to-os-sandbox(resolved-rows, '/workspace', 'x86_64')
+
+  want cli-compiled.seccomp-policy.allowed-syscalls.contains('socket')
+  want not(cli-compiled.seccomp-policy.allowed-syscalls.contains('execve'))
+  want text-contains(cli-compiled.seatbelt-profile, '(allow network*)')
+
+  firm runtime-policy
+    os-sandbox-policy-from-need-rows(resolved-rows, '/workspace', 'auto')
+
+  want runtime-policy.allow-net
+  want is-above(runtime-policy.read-roots.length, 0)
+  want is-equal(runtime-policy.write-roots.length, 0)
+
+  firm derived-seccomp, build-seccomp-policy-for-os-policy(runtime-policy, 'x86_64')
+
+  want derived-seccomp.allowed-syscalls.contains('socket')
+  want derived-seccomp.allowed-syscalls.contains('openat')
+  want not(derived-seccomp.write-openat-allowed)
+  want not(derived-seccomp.allowed-syscalls.contains('execve'))

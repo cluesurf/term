@@ -1,0 +1,832 @@
+# Verify that every `take` of every CLI command reaches code that reads
+# it (no silently dropped flags or slots).
+#
+# Pure Term port of task/fate/take-reach.ts using the compiler's own
+# AST, `command-routes`, and `reach-statements`.
+#
+# Run:
+#   term run task/check/take-reach.term -- take-reach [--file <path>] [--routes]
+
+load @fate/base/console
+  find log
+
+load @fate/base/exception
+  find exception
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find format, name json-stringify
+  find from-boolean
+  find from-text
+  find make-array
+  find make-object
+  find push-item
+  find set-field
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find directory, name path-directory
+  find join, name path-join
+  find resolve-path
+
+load @fate/base/process
+  find exit
+
+load @fate/command/work/build/project/compiling
+  find project-request
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+
+load @fate/command/work/build/role-reading
+  find make-role-reader
+
+load @fate/command/work/hook/parsing
+  find command-routes
+  find program-of
+
+load @fate/compiler/compile/node
+  find binding
+  find dock-route
+  find dock-take
+  find expression
+  find function-param
+  find statement
+  find type, name ast-type
+
+load @fate/compiler/compile/node/reach
+  find reach-statements
+
+load @fate/compiler/compile/program/entry
+  find compile-text
+
+load @/task/lib/root
+  find term-root
+
+form console-compile-failure
+  like exception
+    bind note, 'Console file failed to compile for take-reach analysis'
+    link file, like text
+    link reason, like text
+
+form console-command
+  link path, like text
+  link takes, like list, like dock-take
+  link task-name, like maybe, like text
+  link passes, like boolean
+
+form take-drop
+  link path, like text
+  link take-name, like text
+  link task-name, like text
+  link reason, like text
+
+form take-shape
+  link name, like text
+  link kind, like text
+  link positional, like boolean
+  link list, like boolean
+  link maybe, like boolean
+  link choices, like list, like text
+  link short, like text
+
+form console-program-data
+  link program, like list, like statement
+  link commands, like list, like console-command
+
+form function-entry
+  link name, like text
+  link parameter-names, like list, like text
+  link body, like list, like statement
+
+form forwarded-call
+  link callee, like text
+  link target-parameter, like text
+
+form reach-analyzer
+  mark shared
+  link functions
+    like hash
+      like text
+      like function-entry
+  link memo
+    like hash
+      like text
+      like maybe, like text
+
+task collect-route-commands
+  mark private
+  take route, like dock-route
+  take parent-path, like text
+  like list, like console-command
+
+  flex full-path, route.path
+
+  case is-present(parent-path)
+    save full-path, '{parent-path} {route.path}'
+
+  flex bound-task, like maybe, like text
+    make none
+
+  case is-above(route.calls.length, 0)
+    firm first-call, route.calls.get(0)
+
+    save bound-task
+      make some
+        bind value, first-call.name
+
+  firm entry
+    make console-command
+      bind path, full-path
+      bind takes, route.takes
+      bind task-name, bound-task
+      bind passes, route.passes
+
+  flex collected, like list, like console-command
+    make list
+
+  collected.push(entry)
+
+  walk route.children
+    take child
+
+    walk collect-route-commands(child, full-path)
+      take nested
+
+      collected.push(nested)
+
+  back collected
+
+# Compile a console file unoptimized (preserving forwarders) and return
+# its checked program and flattened command routes.
+task read-console
+  take file, like text
+  take root-directory, like text
+  like console-program-data
+
+  firm source-text, read-file(file)
+  firm resolver, make-project-resolver(root-directory)
+  firm reader, make-role-reader(root-directory)
+  firm request
+    project-request
+      bind file, file
+      bind text, source-text
+      bind resolver, resolver
+      bind reader, reader
+
+  save request.optimize, false
+
+  firm compiled, compile-text(request)
+
+  case not(compiled.ok)
+    flex messages, like list, like text
+      make list
+
+    flex count, 0
+
+    walk compiled.diagnostics
+      take diagnostic
+
+      case is-minimum(count, 3)
+        halt
+
+      messages.push(diagnostic.message)
+      save count, add(count, 1)
+
+    halt console-compile-failure
+      bind file, file
+      bind reason, messages.join('; ')
+
+  firm top-routes, program-of(command-routes(compiled.program))
+  flex commands, like list, like console-command
+    make list
+
+  walk top-routes.commands
+    take route
+
+    walk collect-route-commands(route, '')
+      take item
+
+      commands.push(item)
+
+  back
+    make console-program-data
+      bind program, compiled.program
+      bind commands, commands
+
+# Map each route take name to the task parameter name that receives it.
+task reached-parameters
+  mark private
+  take takes, like list, like dock-take
+  take parameter-names, like list, like text
+  like hash
+    like text
+    like text
+
+  flex mapping
+    like hash
+      like text
+      like text
+    make hash
+
+  flex take-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk takes
+    take item
+
+    take-names.set(item.name, true)
+
+  flex index, 0
+
+  walk parameter-names
+    take parameter-name
+
+    fork
+      case take-names.has(parameter-name)
+        mapping.set(parameter-name, parameter-name)
+      miss
+        case is-below(index, takes.length)
+          firm positional-take, takes.get(index)
+
+          case not(mapping.has(positional-take.name))
+            mapping.set(positional-take.name, parameter-name)
+
+    save index, add(index, 1)
+
+  back mapping
+
+task make-reach-analyzer
+  take program, like list, like statement
+  like reach-analyzer
+
+  flex functions
+    like hash
+      like text
+      like function-entry
+    make hash
+
+  walk program
+    take item
+
+    sift item
+      case function
+        take name
+        take params
+        take body
+
+        flex parameter-names, like list, like text
+          make list
+
+        walk params
+          take parameter
+
+          parameter-names.push(parameter.name)
+
+        firm entry
+          make function-entry
+            bind name, name
+            bind parameter-names, parameter-names
+            bind body, body
+
+        functions.set(name, entry)
+
+      miss
+        firm ignored, 0
+
+  flex memo
+    like hash
+      like text
+      like maybe, like text
+    make hash
+
+  back
+    make reach-analyzer
+      bind functions, functions
+      bind memo, memo
+
+task is-parameter-variable
+  mark private
+  take node, like expression
+  take parameter-name, like text
+  like boolean
+
+  sift node
+    case variable
+      take name
+      take binding, name variable-binding
+
+      case is-unequal(name, parameter-name)
+        back false
+
+      sift variable-binding
+        case none
+          back false
+        case some
+          take resolved
+
+          sift resolved
+            case parameter
+              back true
+            miss
+              back false
+    miss
+      back false
+
+task callee-function-name
+  mark private
+  take node, like expression
+  like maybe, like text
+
+  sift node
+    case variable
+      take name
+      take binding, name variable-binding
+
+      sift variable-binding
+        case none
+          back make none
+        case some
+          take resolved
+
+          sift resolved
+            case function
+              back make some, bind value, name
+            miss
+              back make none
+    miss
+      back make none
+
+task compute-unread-reason
+  mark private
+  take analyzer, like reach-analyzer
+  take function-name, like text
+  take parameter-name, like text
+  take visiting
+    like hash
+      like text
+      like boolean
+  like maybe, like text
+
+  case not(analyzer.functions.has(function-name))
+    back make some, bind value, '{function-name} is not in the program'
+
+  firm found, analyzer.functions.get(function-name)
+
+  firm skip-fields
+    make list
+      'span'
+      'type'
+
+  firm reached, reach-statements(found.body, skip-fields)
+  flex read-count, 0
+
+  walk reached.expressions
+    take item
+
+    case is-parameter-variable(item, parameter-name)
+      save read-count, add(read-count, 1)
+
+  case is-equal(read-count, 0)
+    back make some, bind value, '{function-name} never reads it'
+
+  flex handed, like list, like forwarded-call
+    make list
+
+  walk reached.expressions
+    take item
+
+    sift item
+      case call
+        take callee
+        take args
+        take names
+
+        sift callee-function-name(callee)
+          case none
+            firm ignored, 0
+          case some
+            take callee-name
+
+            case analyzer.functions.has(callee-name)
+              firm callee-entry, analyzer.functions.get(callee-name)
+              flex argument-index, 0
+
+              walk args
+                take argument-expression
+
+                case is-parameter-variable(argument-expression, parameter-name)
+                  flex target-parameter, ''
+
+                  case is-below(argument-index, names.length)
+                    save target-parameter, names.get(argument-index)
+
+                  case is-absent(target-parameter)
+                    case is-below(argument-index, callee-entry.parameter-names.length)
+                      save target-parameter, callee-entry.parameter-names.get(argument-index)
+
+                  case is-present(target-parameter)
+                    firm forwarded
+                      make forwarded-call
+                        bind callee, callee-name
+                        bind target-parameter, target-parameter
+
+                    handed.push(forwarded)
+
+                save argument-index, add(argument-index, 1)
+      miss
+        firm ignored, 0
+
+  case is-below(handed.length, read-count)
+    back make none
+
+  flex reasons, like list, like text
+    make list
+
+  flex seen-reasons
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk handed
+    take call-site
+
+    firm reason
+      unread-parameter
+        bind analyzer, analyzer
+        bind function-name, call-site.callee
+        bind parameter-name, call-site.target-parameter
+        bind visiting, visiting
+
+    sift reason
+      case none
+        back make none
+      case some
+        take detail
+
+        case not(seen-reasons.has(detail))
+          seen-reasons.set(detail, true)
+          reasons.push(detail)
+
+  back make some, bind value, reasons.join(', ')
+
+task unread-parameter
+  take analyzer, like reach-analyzer
+  take function-name, like text
+  take parameter-name, like text
+  take visiting
+    like hash
+      like text
+      like boolean
+  like maybe, like text
+
+  firm key, '{function-name}::{parameter-name}'
+
+  case analyzer.memo.has(key)
+    back analyzer.memo.get(key)
+
+  case visiting.has(key)
+    back make some, bind value, '{function-name} never reads it'
+
+  visiting.set(key, true)
+
+  firm answer
+    compute-unread-reason
+      bind analyzer, analyzer
+      bind function-name, function-name
+      bind parameter-name, parameter-name
+      bind visiting, visiting
+
+  visiting.remove(key)
+  analyzer.memo.set(key, answer)
+
+  back answer
+
+# Collect every dropped take across all commands in the console.
+task drops-of
+  take data, like console-program-data
+  like list, like take-drop
+
+  firm analyzer, make-reach-analyzer(data.program)
+  flex drops, like list, like take-drop
+    make list
+
+  walk data.commands
+    take command
+
+    case is-equal(command.takes.length, 0)
+      turn next
+
+    sift command.task-name
+      case none
+        walk command.takes
+          take item
+
+          firm drop-entry
+            make take-drop
+              bind path, command.path
+              bind take-name, item.name
+              bind task-name, '(none)'
+              bind reason, 'the hook binds no task'
+
+          drops.push(drop-entry)
+
+      case some
+        take bound-task
+
+        fork
+          case not(analyzer.functions.has(bound-task))
+            walk command.takes
+              take item
+
+              firm drop-entry
+                make take-drop
+                  bind path, command.path
+                  bind take-name, item.name
+                  bind task-name, bound-task
+                  bind reason, '{bound-task} is not in the program'
+
+              drops.push(drop-entry)
+
+          miss
+            firm function-record, analyzer.functions.get(bound-task)
+            firm reached, reached-parameters(command.takes, function-record.parameter-names)
+
+            walk command.takes
+              take item
+
+              fork
+                case not(reached.has(item.name))
+                  firm drop-entry
+                    make take-drop
+                      bind path, command.path
+                      bind take-name, item.name
+                      bind task-name, bound-task
+                      bind reason, '{bound-task} has no parameter for it'
+
+                  drops.push(drop-entry)
+
+                miss
+                  firm parameter-name, reached.get(item.name)
+
+                  flex visiting
+                    like hash
+                      like text
+                      like boolean
+                    make hash
+
+                  firm reason
+                    unread-parameter
+                      bind analyzer, analyzer
+                      bind function-name, bound-task
+                      bind parameter-name, parameter-name
+                      bind visiting, visiting
+
+                  sift reason
+                    case none
+                      firm ignored, 0
+                    case some
+                      take detail
+
+                      firm drop-entry
+                        make take-drop
+                          bind path, command.path
+                          bind take-name, item.name
+                          bind task-name, bound-task
+                          bind reason, detail
+
+                      drops.push(drop-entry)
+
+  back drops
+
+task drop-line
+  take item, like take-drop
+  like text
+
+  back 'dropped: {item.path} --{item.take-name} ({item.reason})'
+
+task type-kind-label
+  mark private
+  take current, like ast-type
+  like text
+
+  sift current
+    case string
+      back 'text'
+    case number
+      back 'number'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case array
+      back 'array'
+    case map
+      back 'map'
+    case named
+      back 'named'
+    case bytes
+      back 'bytes'
+    case unit
+      back 'unit'
+    miss
+      back 'text'
+
+task shape-of
+  take item, like dock-take
+  like take-shape
+
+  flex is-maybe, false
+  flex is-list, item.variadic
+  flex kind-name, 'text'
+
+  sift item.type
+    case none
+      firm ignored, 0
+    case some
+      take declared-type
+
+      flex inner-type, declared-type
+
+      sift declared-type
+        case named
+          take name
+          take args
+
+          firm is-maybe-named
+            and
+              is-equal(name, 'maybe')
+              is-above(args.length, 0)
+
+          case is-maybe-named
+            save is-maybe, true
+            save inner-type, args.get(0)
+        miss
+          firm ignored, 0
+
+      sift inner-type
+        case array
+          save is-list, true
+        miss
+          firm ignored, 0
+
+      save kind-name, type-kind-label(inner-type)
+
+  back
+    make take-shape
+      bind name, item.name
+      bind kind, kind-name
+      bind positional, item.positional
+      bind list, is-list
+      bind maybe, is-maybe
+      bind choices, item.choices
+      bind short, item.short
+
+task routes-json
+  take commands, like list, like console-command
+  like text
+
+  flex array-value, make-array()
+
+  walk commands
+    take command
+
+    flex entry, make-object()
+
+    save entry, set-field(entry, 'path', from-text(command.path))
+
+    sift command.task-name
+      case some
+        take bound-task
+
+        save entry, set-field(entry, 'task', from-text(bound-task))
+      case none
+        firm ignored, 0
+
+    save entry, set-field(entry, 'passes', from-boolean(command.passes))
+
+    flex takes-array, make-array()
+
+    walk command.takes
+      take item
+
+      firm shape, shape-of(item)
+      flex take-object, make-object()
+
+      save take-object, set-field(take-object, 'name', from-text(shape.name))
+      save take-object, set-field(take-object, 'kind', from-text(shape.kind))
+      save take-object, set-field(take-object, 'positional', from-boolean(shape.positional))
+      save take-object, set-field(take-object, 'list', from-boolean(shape.list))
+      save take-object, set-field(take-object, 'maybe', from-boolean(shape.maybe))
+
+      flex choices-array, make-array()
+
+      walk shape.choices
+        take choice
+
+        save choices-array, push-item(choices-array, from-text(choice))
+
+      save take-object
+        set-field
+          bind value, take-object
+          bind key, 'choices'
+          bind field, choices-array
+
+      case is-present(shape.short)
+        save take-object, set-field(take-object, 'short', from-text(shape.short))
+
+      save takes-array, push-item(takes-array, take-object)
+
+    save entry
+      set-field
+        bind value, entry
+        bind key, 'takes'
+        bind field, takes-array
+    save array-value, push-item(array-value, entry)
+
+  back json-stringify(array-value)
+
+form take-reach-outcome
+  link code, like number
+  link output, like text
+
+task evaluate-take-reach
+  take file, like text
+  take routes, like boolean
+  like take-reach-outcome
+
+  firm repository-root, term-root()
+  flex target-file, path-join(repository-root, 'deck/command/code/line/base.term')
+  flex project-root, repository-root
+
+  case is-present(file)
+    save target-file, resolve-path(repository-root, file)
+    save project-root, path-directory(target-file)
+
+  firm console-data, read-console(target-file, project-root)
+
+  case routes
+    back
+      make take-reach-outcome
+        bind code, 0
+        bind output, routes-json(console-data.commands)
+
+  firm drops, drops-of(console-data)
+  flex lines, like list, like text
+    make list
+
+  walk drops
+    take item
+
+    lines.push(drop-line(item))
+
+  lines.push('take-reach: {drops.length} dropped')
+
+  flex exit-code, 0
+
+  case is-above(drops.length, 0)
+    save exit-code, 1
+
+  back
+    make take-reach-outcome
+      bind code, exit-code
+      bind output, lines.join('\n')
+
+task run-take-reach
+  take file, like text
+  take routes, like boolean
+
+  firm outcome, evaluate-take-reach(file, routes)
+
+  log outcome.output
+
+  case is-above(outcome.code, 0)
+    exit outcome.code
+
+# Check whether every CLI hook take reaches a task parameter that reads it
+hook take-reach
+  # Console .term file to inspect (defaults to deck/command/code/line/base.term)
+  take file
+    like text
+    bind ''
+
+  # Print flattened commands and take shapes as JSON
+  take routes
+    like boolean
+    bind code false
+
+  task run-take-reach

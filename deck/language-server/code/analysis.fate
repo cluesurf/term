@@ -1,0 +1,666 @@
+# The editor-facing analysis: run the compiler on a document and
+# turn its output into the shapes an LSP client wants. `analyze`
+# produces diagnostics (errors and warnings, with ranges) plus
+# the typed program; `hover-at` answers a hover request by
+# finding the narrowest typed expression under the cursor. Pure:
+# no streams, no document store.
+#
+# Ported from analyze.ts. The decisions:
+#
+# - the compiler is still compile/compile.ts, reached by `dock load`; `{ ...options,
+# optimize: false }` is a host expression, so every option a
+# caller hands in (resolve, cache, roleOf, role, lean) reaches
+# it as it did. The
+#     options are required: a caller with none passes an empty record
+#   - `hoverAt` answers a maybe, not undefined
+# - `forEachExpression(program, visit)` is symbol-index.term's
+# `expressions-of(program)`, the same walk in the same order
+# (call/code/reach-graph.term `statements-in`); hover reads that
+# walk here directly, since symbol-index
+#     docks this module's original for `within` until the flow integrate
+# - `SEVERITY` is written out in `severity-number`; `code` is unknown, so a lint
+# finding's `L003` fits as it did
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/truth
+  find is-truthy
+
+load @fate/base/json
+  find make-object, name json-make-object
+  find set-field, name json-set-field
+  find from-text, name json-from-text
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
+  find get-field, name json-get-field
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+  find severity
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse-result
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find expression-type
+  find expression-span
+  find twin
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/compile/loading
+  find source, name module-source
+  find load-how, name module-load-how
+  find walked-module
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @fate/compiler/compile/rolling
+  find roll-deck
+
+load @fate/compiler/compile/cache/store
+  find compile-cache
+
+load @fate/compiler/compile/program/entry
+  find caller-hands
+  find compile-text
+  find text-request
+
+load @fate/command/reach-graph
+  find statements-in
+
+load ./geometry
+  find lsp-position
+  find lsp-range
+
+bind server-host, name '@fate/language-server/code/runtime/server-host'
+
+form related-location
+  link uri, like text
+  link range, like lsp-range
+
+# the place in ANOTHER file a diagnostic is about (an error
+# inside an imported module)
+form related-information
+  link location, like related-location
+  link message, like text
+
+form lsp-diagnostic
+  link range, like lsp-range
+  link severity, like number
+  # the compiler's permanent numeric code, or a lint rule's
+  # `L003`
+  link code, like unknown
+  link source, like text
+  link message, like text
+
+  link related-information
+    like maybe, like list, like related-information
+    need false
+
+  # a lint finding's fix, carried so a code action can apply it
+  # without re-linting
+  link data, like maybe, like unknown
+    need false
+
+# the document the compiler reads
+form source-document
+  link file, like text
+  link text, like text
+
+form analysis
+  link diagnostics, like list, like lsp-diagnostic
+
+  link program, like maybe, like list, like statement
+    need false
+
+task option-field, mark private
+  take options, like dynamic
+  take name, like text
+  like dynamic
+
+  back server-host.option-field(options, name)
+
+task call-one-text, mark private
+  take fn, like dynamic
+  take file, like text
+  like dynamic
+
+  fork
+    mark unsafe
+    back server-host.call-one-text(fn, file)
+
+  halt take
+    take problem
+
+    back void
+
+task cache-state-of, mark private
+  take cache, like dynamic
+  like compile-cache
+
+  back server-host.cache-state-of(cache)
+
+task cache-has-state, mark private
+  take cache, like dynamic
+  like boolean
+
+  fork
+    mark unsafe
+    back server-host.cache-has-state(cache)
+
+  halt take
+    take problem
+
+    back false
+
+task cache-clean-at, mark private
+  take cache, like dynamic
+  take file, like text
+  like boolean
+
+  fork
+    mark unsafe
+    back server-host.cache-clean-at(cache, file)
+
+  halt take
+    take problem
+
+    back true
+
+task analysis-resolver-of, mark private
+  take value, like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like dynamic
+    like dynamic
+
+  back value
+
+task analysis-how-of, mark private
+  take how, like maybe, like module-load-how
+  like dynamic
+
+  sift how
+    case some
+      take asked
+
+      firm base, asked.base
+
+      case is-absent(base)
+        back json-make-object()
+
+      back json-set-field(json-make-object(), 'base', json-from-text(base))
+
+    case none
+      back void
+
+task analysis-decoded-source, mark private
+  take found, like dynamic
+  like maybe, like module-source
+
+  case
+    or
+      not(is-truthy(found))
+      not(json-is-object(found))
+
+    back make none
+
+  firm file-val, json-get-field(found, 'file')
+  firm text-val, json-get-field(found, 'text')
+
+  case
+    and
+      json-is-text(file-val)
+      json-is-text(text-val)
+
+    fork
+      mark unsafe
+      firm shadowed-val, json-get-field(found, 'shadowed')
+
+      case json-is-text(shadowed-val)
+        firm with-shadow
+          make module-source
+            bind file, json-as-text(file-val)
+            bind text, json-as-text(text-val)
+            bind shadowed, json-as-text(shadowed-val)
+
+        back make some, with-shadow
+
+      firm plain
+        make module-source
+          bind file, json-as-text(file-val)
+          bind text, json-as-text(text-val)
+
+      back make some, plain
+
+    halt take
+      take problem
+
+      back make none
+
+  back make none
+
+task analysis-text-or-empty, mark private
+  take value, like unknown
+  like text
+
+  sift value
+    case text
+      back value
+    miss back ''
+
+task analysis-deck-of, mark private
+  take fn, like dynamic
+  take file, like text
+  like maybe, like roll-deck
+
+  case not(is-truthy(fn))
+    back make none
+
+  flex found, call-one-text(fn, file)
+
+  case
+    or
+      not(is-truthy(found))
+      not(json-is-object(found))
+
+    back make none
+
+  firm name-val, json-get-field(found, 'name')
+  firm root-val, json-get-field(found, 'root')
+
+  case
+    and
+      json-is-text(name-val)
+      json-is-text(root-val)
+
+    fork
+      mark unsafe
+      back
+        make some
+          make roll-deck
+            bind name, json-as-text(name-val)
+            bind root, json-as-text(root-val)
+
+    halt take
+      take problem
+
+      back make none
+
+  back make none
+
+task analysis-mark-of, mark private
+  take fn, like dynamic
+  take file, like text
+  like text
+
+  case not(is-truthy(fn))
+    back ''
+
+  flex found, call-one-text(fn, file)
+
+  case
+    or
+      not(is-truthy(found))
+      not(json-is-object(found))
+
+    back ''
+
+  firm mark-val, json-get-field(found, 'mark')
+
+  case json-is-text(mark-val)
+    fork
+      mark unsafe
+      back json-as-text(mark-val)
+
+    halt take
+      take problem
+
+      back ''
+
+  back ''
+
+# LSP geometry is 0-based line and character, exactly the
+# compiler's own coordinates, so a span maps across unchanged
+task to-range
+  take where, like span
+  like lsp-range
+
+  firm start-line, where.start.line
+  firm start-column, where.start.column
+
+  flex end-line, where.end.line
+  flex end-column, where.end.column
+
+  firm inverted
+    or
+      is-below(end-line, start-line)
+      and
+        is-equal(end-line, start-line)
+        is-below(end-column, start-column)
+
+  case inverted
+    save end-line, start-line
+    save end-column, start-column
+
+  back
+    make lsp-range
+      bind start
+        make lsp-position
+          bind line, start-line
+          bind character, start-column
+      bind end
+        make lsp-position
+          bind line, end-line
+          bind character, end-column
+
+task severity-number, mark private
+  take level, like severity
+  like number
+
+  firm given, level
+  flex number, 3
+
+  sift given
+    case error
+      save number, 1
+    case warning
+      save number, 2
+    case info
+      save number, 3
+
+  back number
+
+# a hint that is a non-empty text, as a maybe: an absent hint
+# and an empty one read alike, as `d.hint ?` read them
+task present-text, mark private
+  take value, like unknown
+  like maybe, like text
+
+  sift value
+    case text
+      case is-unequal(value, '')
+        back make some, value
+    miss back make none
+
+  back make none
+
+# one compiler diagnostic to the LSP shape (shared by the
+# whole-program and incremental analyzers)
+task to-lsp-diagnostic
+  take found, like diagnostic
+  like lsp-diagnostic
+
+  flex message, found.message
+  firm hint, present-text(found.hint)
+
+  sift hint
+    case some
+      take given
+      save message, '{found.message} ({given})'
+    case none
+      firm skipped, true
+
+  back
+    make lsp-diagnostic
+      bind range, to-range(found.span)
+      bind severity, severity-number(found.severity)
+      bind code, found.code
+      bind source, 'term'
+      bind message, message
+
+task lsp-diagnostics-of, mark private
+  take found, like list, like diagnostic
+  like list, like lsp-diagnostic
+
+  flex out, make list
+  walk found
+    take one
+
+    out.push(to-lsp-diagnostic(one))
+
+  back out
+
+task analyze
+  take document, like source-document
+  take options, like dynamic
+  like analysis
+
+  firm request, text-request(document.file, document.text)
+  save request.optimize, false
+  firm given-resolve, option-field(options, 'resolve')
+  firm given-cache, option-field(options, 'cache')
+  firm given-role-of, option-field(options, 'roleOf')
+  firm given-role, option-field(options, 'role')
+  firm given-lean-of, option-field(options, 'leanOf')
+  firm given-lean, option-field(options, 'lean')
+  firm given-deck-of, option-field(options, 'deckOf')
+  firm has-resolve, is-truthy(given-resolve)
+  firm memo, fresh-parse-memo(2048)
+
+  firm resolve
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+
+      case has-resolve
+        firm call-resolve, analysis-resolver-of(given-resolve)
+
+        back
+          analysis-decoded-source(call-resolve(path, from, analysis-how-of(how)))
+
+      back make none
+
+  firm parse
+    task
+      take unit, like token-source
+      like parse-result
+
+      back
+        parse-remembered memo
+          make module-source
+            bind file, unit.file
+            bind text, unit.text
+
+  firm adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+
+      back twins
+
+  firm has-cache, cache-has-state(given-cache)
+
+  firm clean
+    task
+      take file, like text
+      like boolean
+
+      case has-cache
+        back cache-clean-at(given-cache, file)
+
+      back true
+
+  firm on-load
+    task
+      take file, like text
+      take graph, like dynamic
+      like boolean
+
+      back true
+
+  flex walked
+    like hash
+      like text
+      like walked-module
+    make hash
+
+  firm hands
+    make caller-hands
+      bind has-resolve, has-resolve
+      bind resolve, resolve
+      bind parse, parse
+      bind walked, walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust
+      bind clean, clean
+      bind on-load, on-load
+
+  save request.hands, make some, hands
+
+  case has-cache
+    firm state, cache-state-of(given-cache)
+    save request.cache, make some, state
+
+  firm role-fn
+    task
+      take file, like text
+      like text
+
+      case is-truthy(given-role-of)
+        back analysis-text-or-empty(call-one-text(given-role-of, file))
+
+      back analysis-text-or-empty(given-role)
+
+  firm lean-fn
+    task
+      take file, like text
+      like boolean
+
+      case is-truthy(given-lean-of)
+        back is-truthy(call-one-text(given-lean-of, file))
+
+      back is-truthy(given-lean)
+
+  firm deck-fn
+    task
+      take file, like text
+      like maybe, like roll-deck
+
+      back analysis-deck-of(given-deck-of, file)
+
+  firm mark-fn
+    task
+      take file, like text
+      like text
+
+      back analysis-mark-of(given-deck-of, file)
+
+  save request.role-of, role-fn
+  save request.lean-of, lean-fn
+  save request.deck-of, deck-fn
+  save request.mark-of, mark-fn
+  firm result, compile-text(request)
+
+  case not(result.ok)
+    back
+      make analysis, bind diagnostics, lsp-diagnostics-of(result.diagnostics)
+
+  firm program, result.program
+
+  back
+    make analysis
+      bind program, make some, program
+      bind diagnostics, lsp-diagnostics-of(result.warnings)
+
+# position `at` is within the span (inclusive), comparing line
+# then column
+task within
+  take where, like span
+  take at, like lsp-position
+  like boolean
+
+  firm after
+    or
+      is-above(at.line, where.start.line)
+      and
+        is-equal(at.line, where.start.line)
+        is-minimum(at.character, where.start.column)
+
+  case not(after)
+    back false
+
+  back
+    or
+      is-below(at.line, where.end.line)
+      and
+        is-equal(at.line, where.end.line)
+        is-maximum(at.character, where.end.column)
+
+# the size of a span, for picking the narrowest match (a small
+# column delta on one line beats a multi-line span)
+task span-size, mark private
+  take where, like span
+  like number
+
+  back
+    add multiply(subtract(where.end.line, where.start.line), 100000)
+      subtract(where.end.column, where.start.column)
+
+# the inferred type of the narrowest typed expression under the
+# cursor, as a text
+task hover-at
+  take program, like list, like statement
+  take position, like lsp-position
+  like maybe, like text
+
+  flex nodes, make list
+
+  statements-in(program, nodes)
+
+  flex found, false
+  flex best-size, 0
+  flex best-text, ''
+
+  walk nodes
+    take node
+
+    firm typed, expression-type(node)
+
+    sift typed
+      case some
+        take given
+
+        firm where, expression-span(node)
+
+        case within(where, position)
+          firm size, span-size(where)
+
+          case
+            or
+              is-equal(found, false)
+              is-below(size, best-size)
+
+            save found, true
+            save best-size, size
+            save best-text, show-type(given)
+
+      case none
+        firm skipped, true
+
+  case found
+    back make some, best-text
+
+  back make none

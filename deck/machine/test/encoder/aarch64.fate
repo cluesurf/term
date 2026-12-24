@@ -1,0 +1,1894 @@
+# Exhaustive bit-exact AArch64 encoder, printer, peephole, and
+# ABI selection verification suite with live dual-oracle
+# checking against Apple LLVM (`clang` + `objdump` / `otool`)
+# and GNU binutils `objdump` on raw emitted machine code.
+
+load @fate/base/bit
+  find bitwise-or
+  find shift-left
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/directory
+  find with-temporary
+
+load @fate/base/file
+  find exists, name file-exists
+  find write, name write-file
+  find write-bytes
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/run
+  find run, name run-process
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/machine/isa/aarch64/encode
+  find decode-bitmask-hex
+  find encode-a64-function
+  find encode-a64-word
+  find encode-bitmask-64
+  find encode-bitmask-immediate
+  find format-u32-hex
+
+load @fate/machine/isa/aarch64/form
+  find a64-bitmask
+  find a64-cond
+  find a64-encoded-function
+  find a64-extend
+  find a64-index-mode
+  find a64-inst
+  find a64-mem-width
+  find a64-reg
+  find a64-reloc
+  find a64-reloc-kind
+  find a64-shift
+  find a64-vec-lane
+  find reg-d
+  find reg-fp
+  find reg-lr
+  find reg-q
+  find reg-s
+  find reg-sp
+  find reg-v
+  find reg-w
+  find reg-wzr
+  find reg-x
+  find reg-xzr
+
+load @fate/machine/isa/aarch64/peephole
+  find materialize-imm-number
+  find materialize-imm64
+  find optimize-a64-peephole
+
+load @fate/machine/isa/aarch64/print
+  find print-a64-function
+  find print-a64-instruction
+  find print-a64-instruction-for
+
+load @fate/machine/isa/aarch64/select
+  find abi-callee-saved-fp
+  find abi-callee-saved-gp
+  find abi-float-arg-regs
+  find abi-integer-arg-regs
+  find align-stack-16
+  find select-add-imm
+  find select-epilogue
+  find select-linux-syscall
+  find select-prologue
+  find select-srem
+  find select-symbol-address
+  find select-urem
+
+# ---- Test helpers ----
+
+# Read one little-endian 32-bit word from `buffer` at byte
+# `offset`.
+task read-u32-le, mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  firm b0, byte-at-or(buffer, offset, 0)
+  firm b1, byte-at-or(buffer, add(offset, 1), 0)
+  firm b2, byte-at-or(buffer, add(offset, 2), 0)
+  firm b3, byte-at-or(buffer, add(offset, 3), 0)
+
+  flex word, b0
+  save word, bitwise-or(word, shift-left(b1, 8))
+  save word, bitwise-or(word, shift-left(b2, 16))
+  save word, bitwise-or(word, shift-left(b3, 24))
+
+  back word
+
+# Encode one instruction and format it as 8 lowercase hex
+# digits.
+task hex-of, mark private
+  take instruction, like a64-inst
+  like text
+
+  back format-u32-hex(encode-a64-word(instruction))
+
+# Return true when every rune of `text-value` is an ASCII hex
+# digit.
+task is-hex-text, mark private
+  take text-value, like text
+  like boolean
+
+  firm count, rune-count(text-value)
+
+  case is-equal(count, 0)
+    back false
+
+  firm hex-digits, '0123456789abcdef'
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook step
+      firm ch, text-value.char-at(index)
+      fork test, not(text-contains(hex-digits, ch))
+        hold back false
+      save index, add(index, 1)
+
+  back true
+
+# Extract every 8-hex-digit machine word from Apple or GNU
+# `objdump` output.
+task parse-objdump-hex-words, mark private
+  take output, like text
+  like list, like text
+
+  flex words, like list, like text
+    make list
+  firm raw-lines, split(output, '\n')
+
+  walk raw-lines
+    take line
+    firm cleaned, trim(line)
+    firm colon-parts, split(cleaned, ':')
+
+    fork test, is-minimum(colon-parts.length, 2)
+      hold
+        firm addr-part, to-lower-case(trim(colon-parts.get(0)))
+        firm rest, to-lower-case(trim(colon-parts.get(1)))
+
+        fork test
+          and
+            is-hex-text(addr-part)
+            is-minimum(rune-count(rest), 8)
+          hold
+            firm candidate, substring(rest, 0, 8)
+            firm next-ch
+              fork
+                case is-above(rune-count(rest), 8)
+                  rest.char-at 8
+                miss
+                  ' '
+
+            case
+              and
+                is-hex-text(candidate)
+                or(is-equal(next-ch, ' '), is-equal(next-ch, '\t'))
+
+              words.push(candidate)
+
+  back words
+
+# Return a printable relocation kind label for assertions.
+task reloc-kind-text, mark private
+  take kind, like a64-reloc-kind
+  like text
+
+  sift kind
+    case b26
+      back 'b26'
+    case cond19
+      back 'cond19'
+    case cbz19
+      back 'cbz19'
+    case adrp21
+      back 'adrp21'
+    case add12
+      back 'add12'
+    case ldr12
+      back 'ldr12'
+
+# Build the comprehensive 80+ instruction oracle corpus covering
+# every instruction family, register class, and intra-function
+# branch form.
+task build-oracle-corpus, mark private
+  like list, like a64-inst
+
+  flex insts, like list, like a64-inst
+    make list
+
+  # Prologue & Data Processing (Immediate)
+  insts.push
+    make stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, -16
+      bind mode, make index-pre
+  insts.push
+    make mov
+      bind destination, reg-fp()
+      bind source, reg-sp()
+  insts.push
+    make add-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind immediate, 42
+      bind shift-12, false
+  insts.push
+    make add-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind immediate, 1
+      bind shift-12, true
+  insts.push
+    make adds-imm
+      bind destination, reg-w(2)
+      bind source, reg-w(3)
+      bind immediate, 100
+      bind shift-12, false
+  insts.push
+    make sub-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 32
+      bind shift-12, false
+  insts.push
+    make subs-imm
+      bind destination, reg-x(4)
+      bind source, reg-x(5)
+      bind immediate, 7
+      bind shift-12, false
+  insts.push
+    make cmp-imm
+      bind source, reg-x(2)
+      bind immediate, 16
+      bind shift-12, false
+  insts.push
+    make cmn-imm
+      bind source, reg-w(3)
+      bind immediate, 8
+      bind shift-12, false
+  insts.push
+    make movz
+      bind destination, reg-x(0)
+      bind immediate, 0x1234
+      bind shift, 0
+  insts.push
+    make movz
+      bind destination, reg-x(1)
+      bind immediate, 0x5678
+      bind shift, 16
+  insts.push
+    make movk
+      bind destination, reg-x(1)
+      bind immediate, 0x9abc
+      bind shift, 32
+  insts.push
+    make movk
+      bind destination, reg-x(1)
+      bind immediate, 0xdef0
+      bind shift, 48
+  insts.push
+    make movn
+      bind destination, reg-x(2)
+      bind immediate, 0
+      bind shift, 0
+  insts.push
+    make movn
+      bind destination, reg-w(3)
+      bind immediate, 5
+      bind shift, 16
+
+  # Logical bitmask immediates & bitfields / shifts / extends
+  insts.push
+    make and-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind n-bit, 1
+      bind rotate, 0
+      bind size-bits, 7
+  insts.push
+    make orr-imm
+      bind destination, reg-x(2)
+      bind source, reg-x(3)
+      bind n-bit, 0
+      bind rotate, 0
+      bind size-bits, 60
+  insts.push
+    make eor-imm
+      bind destination, reg-w(4)
+      bind source, reg-w(5)
+      bind n-bit, 0
+      bind rotate, 1
+      bind size-bits, 1
+  insts.push
+    make tst-imm
+      bind source, reg-x(6)
+      bind n-bit, 1
+      bind rotate, 0
+      bind size-bits, 2
+  insts.push
+    make ands-imm
+      bind destination, reg-x(7)
+      bind source, reg-x(8)
+      bind n-bit, 1
+      bind rotate, 60
+      bind size-bits, 3
+  insts.push
+    make lsl-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind amount, 3
+  insts.push
+    make lsr-imm
+      bind destination, reg-x(2)
+      bind source, reg-x(3)
+      bind amount, 4
+  insts.push
+    make asr-imm
+      bind destination, reg-x(4)
+      bind source, reg-x(5)
+      bind amount, 1
+  insts.push
+    make lsl-imm
+      bind destination, reg-w(0)
+      bind source, reg-w(1)
+      bind amount, 5
+  insts.push
+    make lsr-imm
+      bind destination, reg-w(2)
+      bind source, reg-w(3)
+      bind amount, 2
+  insts.push
+    make asr-imm
+      bind destination, reg-w(4)
+      bind source, reg-w(5)
+      bind amount, 3
+  insts.push
+    make ubfm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind rotate, 4
+      bind size-bits, 11
+  insts.push
+    make sbfm
+      bind destination, reg-x(2)
+      bind source, reg-x(3)
+      bind rotate, 0
+      bind size-bits, 15
+  insts.push
+    make sxtw
+      bind destination, reg-x(0)
+      bind source, reg-w(1)
+  insts.push
+    make sxtb
+      bind destination, reg-x(2)
+      bind source, reg-w(3)
+  insts.push
+    make sxth
+      bind destination, reg-x(4)
+      bind source, reg-w(5)
+  insts.push
+    make uxtb
+      bind destination, reg-w(2)
+      bind source, reg-w(3)
+  insts.push
+    make uxth
+      bind destination, reg-w(4)
+      bind source, reg-w(5)
+
+  # Data Processing (Register)
+  insts.push
+    make add-reg
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 3
+  insts.push
+    make adds-reg
+      bind destination, reg-x(3)
+      bind left, reg-x(4)
+      bind right, reg-x(5)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make sub-reg
+      bind destination, reg-x(6)
+      bind left, reg-x(7)
+      bind right, reg-x(8)
+      bind shift-kind, make shift-lsr
+      bind shift-amount, 2
+  insts.push
+    make subs-reg
+      bind destination, reg-w(0)
+      bind left, reg-w(1)
+      bind right, reg-w(2)
+      bind shift-kind, make shift-asr
+      bind shift-amount, 1
+  insts.push
+    make and-reg
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make orr-reg
+      bind destination, reg-x(3)
+      bind left, reg-x(4)
+      bind right, reg-x(5)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make eor-reg
+      bind destination, reg-x(6)
+      bind left, reg-x(7)
+      bind right, reg-x(8)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make orn-reg
+      bind destination, reg-x(9)
+      bind left, reg-x(10)
+      bind right, reg-x(11)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make bic-reg
+      bind destination, reg-x(12)
+      bind left, reg-x(13)
+      bind right, reg-x(14)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make mvn
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+  insts.push
+    make mov
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+  insts.push
+    make lslv
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+  insts.push
+    make lsrv
+      bind destination, reg-x(3)
+      bind left, reg-x(4)
+      bind right, reg-x(5)
+  insts.push
+    make asrv
+      bind destination, reg-x(6)
+      bind left, reg-x(7)
+      bind right, reg-x(8)
+  insts.push
+    make mul
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+  insts.push
+    make madd
+      bind destination, reg-x(3)
+      bind left, reg-x(4)
+      bind right, reg-x(5)
+      bind accumulator, reg-x(6)
+  insts.push
+    make msub
+      bind destination, reg-x(7)
+      bind left, reg-x(8)
+      bind right, reg-x(9)
+      bind accumulator, reg-x(10)
+  insts.push
+    make sdiv
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+  insts.push
+    make udiv
+      bind destination, reg-w(3)
+      bind left, reg-w(4)
+      bind right, reg-w(5)
+  insts.push
+    make cmp-reg
+      bind left, reg-x(0)
+      bind right, reg-x(1)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make cmn-reg
+      bind left, reg-x(2)
+      bind right, reg-x(3)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make tst-reg
+      bind left, reg-x(4)
+      bind right, reg-x(5)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+  insts.push
+    make csel
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+      bind condition, make eq
+  insts.push
+    make csinc
+      bind destination, reg-x(3)
+      bind left, reg-x(4)
+      bind right, reg-x(5)
+      bind condition, make lt
+  insts.push
+    make cset
+      bind destination, reg-x(0)
+      bind condition, make gt
+  insts.push
+    make clz
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+  insts.push
+    make rbit
+      bind destination, reg-x(2)
+      bind source, reg-x(3)
+
+  # Loads & Stores
+  insts.push
+    make ldr-imm
+      bind target, reg-x(0)
+      bind base, reg-x(1)
+      bind offset, 16
+      bind width, make width-64
+  insts.push
+    make str-imm
+      bind source, reg-x(2)
+      bind base, reg-sp()
+      bind offset, 8
+      bind width, make width-64
+  insts.push
+    make ldr-imm
+      bind target, reg-w(3)
+      bind base, reg-x(4)
+      bind offset, 12
+      bind width, make width-32
+  insts.push
+    make str-imm
+      bind source, reg-w(5)
+      bind base, reg-x(6)
+      bind offset, 4
+      bind width, make width-16
+  insts.push
+    make ldr-imm
+      bind target, reg-w(7)
+      bind base, reg-x(8)
+      bind offset, 3
+      bind width, make width-8
+  insts.push
+    make ldr-imm
+      bind target, reg-w(9)
+      bind base, reg-x(10)
+      bind offset, 6
+      bind width, make width-16
+  insts.push
+    make str-imm
+      bind source, reg-w(11)
+      bind base, reg-x(12)
+      bind offset, 12
+      bind width, make width-32
+  insts.push
+    make str-imm
+      bind source, reg-w(13)
+      bind base, reg-x(14)
+      bind offset, 5
+      bind width, make width-8
+  insts.push
+    make ldur
+      bind target, reg-x(0)
+      bind base, reg-fp()
+      bind offset, -8
+      bind width, make width-64
+  insts.push
+    make stur
+      bind source, reg-x(1)
+      bind base, reg-fp()
+      bind offset, -16
+      bind width, make width-64
+  insts.push
+    make ldur
+      bind target, reg-w(2)
+      bind base, reg-fp()
+      bind offset, -4
+      bind width, make width-32
+  insts.push
+    make stur
+      bind source, reg-w(3)
+      bind base, reg-fp()
+      bind offset, -2
+      bind width, make width-16
+  insts.push
+    make ldur
+      bind target, reg-w(4)
+      bind base, reg-fp()
+      bind offset, -1
+      bind width, make width-8
+  insts.push
+    make str-pre
+      bind source, reg-x(0)
+      bind base, reg-sp()
+      bind offset, -16
+      bind width, make width-64
+  insts.push
+    make ldr-post
+      bind target, reg-x(0)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make width-64
+  insts.push
+    make ldr-pre
+      bind target, reg-w(1)
+      bind base, reg-x(2)
+      bind offset, 4
+      bind width, make width-32
+  insts.push
+    make str-post
+      bind source, reg-w(1)
+      bind base, reg-x(2)
+      bind offset, -4
+      bind width, make width-32
+  insts.push
+    make ldr-reg
+      bind target, reg-x(0)
+      bind base, reg-x(1)
+      bind index, reg-x(2)
+      bind extend, make extend-lsl
+      bind scaled, true
+      bind width, make width-64
+  insts.push
+    make ldr-reg
+      bind target, reg-w(6)
+      bind base, reg-x(7)
+      bind index, reg-x(8)
+      bind extend, make extend-lsl
+      bind scaled, false
+      bind width, make width-8
+  insts.push
+    make str-reg
+      bind source, reg-w(3)
+      bind base, reg-x(4)
+      bind index, reg-w(5)
+      bind extend, make extend-sxtw
+      bind scaled, true
+      bind width, make width-32
+  insts.push
+    make stp
+      bind first, reg-x(0)
+      bind second, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make index-offset
+  insts.push
+    make ldp
+      bind first, reg-w(2)
+      bind second, reg-w(3)
+      bind base, reg-sp()
+      bind offset, 8
+      bind mode, make index-offset
+  insts.push
+    make ldp
+      bind first, reg-d(8)
+      bind second, reg-d(9)
+      bind base, reg-sp()
+      bind offset, 0
+      bind mode, make index-offset
+  insts.push
+    make stp
+      bind first, reg-s(4)
+      bind second, reg-s(5)
+      bind base, reg-sp()
+      bind offset, 8
+      bind mode, make index-offset
+  insts.push
+    make ldp
+      bind first, reg-q(0)
+      bind second, reg-q(1)
+      bind base, reg-x(2)
+      bind offset, 32
+      bind mode, make index-offset
+
+  # Branches, Labels & System (all condition codes)
+  insts.push make label, bind name, 'L_loop'
+  insts.push
+    make adr
+      bind destination, reg-x(9)
+      bind target, 'L_done'
+  insts.push
+    make ldr-literal
+      bind target, reg-x(10)
+      bind label, 'L_done'
+  insts.push
+    make ldr-literal
+      bind target, reg-w(11)
+      bind label, 'L_done'
+  insts.push
+    make ldr-literal
+      bind target, reg-d(12)
+      bind label, 'L_done'
+  insts.push
+    make ldr-literal
+      bind target, reg-s(13)
+      bind label, 'L_done'
+  insts.push
+    make ldr-literal
+      bind target, reg-q(14)
+      bind label, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make eq
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make ne
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make cs
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make cc
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make mi
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make pl
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make vs
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make vc
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make hi
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make ls
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make ge
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make lt
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make gt
+      bind target, 'L_done'
+  insts.push
+    make b-cond
+      bind condition, make le
+      bind target, 'L_done'
+  insts.push
+    make cbz
+      bind source, reg-x(0)
+      bind target, 'L_done'
+  insts.push
+    make cbnz
+      bind source, reg-w(1)
+      bind target, 'L_loop'
+  insts.push
+    make tbz
+      bind source, reg-x(2)
+      bind bit, 63
+      bind target, 'L_done'
+  insts.push
+    make tbnz
+      bind source, reg-w(3)
+      bind bit, 5
+      bind target, 'L_loop'
+  insts.push make bl, bind target, 'L_done'
+  insts.push make b, bind target, 'L_done'
+  insts.push make label, bind name, 'L_done'
+  insts.push make br, bind target, reg-x(16)
+  insts.push make blr, bind target, reg-x(17)
+  insts.push make ret, bind target, reg-x(16)
+  insts.push make svc, bind immediate, 0
+  insts.push make brk, bind immediate, 1
+  insts.push(make nop)
+
+  # Scalar Floating-Point (`f64` & `f32`, full precision matrix)
+  insts.push
+    make fadd
+      bind destination, reg-d(0)
+      bind left, reg-d(1)
+      bind right, reg-d(2)
+  insts.push
+    make fadd
+      bind destination, reg-s(0)
+      bind left, reg-s(1)
+      bind right, reg-s(2)
+  insts.push
+    make fsub
+      bind destination, reg-d(3)
+      bind left, reg-d(4)
+      bind right, reg-d(5)
+  insts.push
+    make fsub
+      bind destination, reg-s(3)
+      bind left, reg-s(4)
+      bind right, reg-s(5)
+  insts.push
+    make fmul
+      bind destination, reg-d(6)
+      bind left, reg-d(7)
+      bind right, reg-d(8)
+  insts.push
+    make fmul
+      bind destination, reg-s(6)
+      bind left, reg-s(7)
+      bind right, reg-s(8)
+  insts.push
+    make fdiv
+      bind destination, reg-s(0)
+      bind left, reg-s(1)
+      bind right, reg-s(2)
+  insts.push
+    make fdiv
+      bind destination, reg-d(0)
+      bind left, reg-d(1)
+      bind right, reg-d(2)
+  insts.push
+    make fsqrt
+      bind destination, reg-d(0)
+      bind source, reg-d(1)
+  insts.push
+    make fsqrt
+      bind destination, reg-s(0)
+      bind source, reg-s(1)
+  insts.push
+    make fmadd
+      bind destination, reg-d(0)
+      bind left, reg-d(1)
+      bind right, reg-d(2)
+      bind accumulator, reg-d(3)
+  insts.push
+    make fmadd
+      bind destination, reg-s(4)
+      bind left, reg-s(5)
+      bind right, reg-s(6)
+      bind accumulator, reg-s(7)
+  insts.push
+    make fneg
+      bind destination, reg-d(4)
+      bind source, reg-d(5)
+  insts.push
+    make fneg
+      bind destination, reg-s(4)
+      bind source, reg-s(5)
+  insts.push
+    make fabs
+      bind destination, reg-s(6)
+      bind source, reg-s(7)
+  insts.push
+    make fabs
+      bind destination, reg-d(6)
+      bind source, reg-d(7)
+  insts.push
+    make fmov-reg
+      bind destination, reg-d(0)
+      bind source, reg-d(1)
+  insts.push
+    make fmov-reg
+      bind destination, reg-s(0)
+      bind source, reg-s(1)
+  insts.push
+    make fmov-fp-to-gp
+      bind destination, reg-x(0)
+      bind source, reg-d(1)
+  insts.push
+    make fmov-gp-to-fp
+      bind destination, reg-d(2)
+      bind source, reg-x(3)
+  insts.push
+    make fmov-fp-to-gp
+      bind destination, reg-w(4)
+      bind source, reg-s(5)
+  insts.push
+    make fmov-gp-to-fp
+      bind destination, reg-s(6)
+      bind source, reg-w(7)
+  insts.push
+    make fcmp
+      bind left, reg-d(0)
+      bind right, reg-d(1)
+  insts.push
+    make fcmp
+      bind left, reg-s(0)
+      bind right, reg-s(1)
+  insts.push make fcmp-zero, bind source, reg-s(2)
+  insts.push make fcmp-zero, bind source, reg-d(2)
+  insts.push
+    make fcvt
+      bind destination, reg-d(0)
+      bind source, reg-s(1)
+  insts.push
+    make fcvt
+      bind destination, reg-s(2)
+      bind source, reg-d(3)
+  insts.push
+    make scvtf
+      bind destination, reg-d(0)
+      bind source, reg-x(1)
+  insts.push
+    make scvtf
+      bind destination, reg-d(2)
+      bind source, reg-w(3)
+  insts.push
+    make scvtf
+      bind destination, reg-s(4)
+      bind source, reg-x(5)
+  insts.push
+    make scvtf
+      bind destination, reg-s(6)
+      bind source, reg-w(7)
+  insts.push
+    make fcvtzs
+      bind destination, reg-x(2)
+      bind source, reg-d(3)
+  insts.push
+    make fcvtzs
+      bind destination, reg-w(4)
+      bind source, reg-d(5)
+  insts.push
+    make fcvtzs
+      bind destination, reg-x(6)
+      bind source, reg-s(7)
+  insts.push
+    make fcvtzs
+      bind destination, reg-w(8)
+      bind source, reg-s(9)
+  insts.push
+    make ldr-fp
+      bind target, reg-d(0)
+      bind base, reg-x(1)
+      bind offset, 16
+  insts.push
+    make str-fp
+      bind source, reg-d(4)
+      bind base, reg-x(5)
+      bind offset, 24
+  insts.push
+    make ldr-fp
+      bind target, reg-s(6)
+      bind base, reg-x(7)
+      bind offset, 12
+  insts.push
+    make str-fp
+      bind source, reg-s(2)
+      bind base, reg-x(3)
+      bind offset, 8
+
+  # 128-bit NEON / ASIMD (`4s`, `2d`, `16b`)
+  insts.push
+    make vfadd
+      bind destination, reg-v(0)
+      bind left, reg-v(1)
+      bind right, reg-v(2)
+      bind lane, make lane-4s
+  insts.push
+    make vfsub
+      bind destination, reg-v(3)
+      bind left, reg-v(4)
+      bind right, reg-v(5)
+      bind lane, make lane-4s
+  insts.push
+    make vfmul
+      bind destination, reg-v(6)
+      bind left, reg-v(7)
+      bind right, reg-v(8)
+      bind lane, make lane-4s
+  insts.push
+    make vfdiv
+      bind destination, reg-v(9)
+      bind left, reg-v(10)
+      bind right, reg-v(11)
+      bind lane, make lane-4s
+  insts.push
+    make vfsqrt
+      bind destination, reg-v(0)
+      bind source, reg-v(1)
+      bind lane, make lane-4s
+  insts.push
+    make vfmla
+      bind destination, reg-v(2)
+      bind left, reg-v(3)
+      bind right, reg-v(4)
+      bind lane, make lane-4s
+  insts.push
+    make vfmax
+      bind destination, reg-v(5)
+      bind left, reg-v(6)
+      bind right, reg-v(7)
+      bind lane, make lane-4s
+  insts.push
+    make vfmin
+      bind destination, reg-v(8)
+      bind left, reg-v(9)
+      bind right, reg-v(10)
+      bind lane, make lane-4s
+  insts.push
+    make vfadd
+      bind destination, reg-v(0)
+      bind left, reg-v(1)
+      bind right, reg-v(2)
+      bind lane, make lane-2d
+  insts.push
+    make vfsub
+      bind destination, reg-v(3)
+      bind left, reg-v(4)
+      bind right, reg-v(5)
+      bind lane, make lane-2d
+  insts.push
+    make vfmul
+      bind destination, reg-v(6)
+      bind left, reg-v(7)
+      bind right, reg-v(8)
+      bind lane, make lane-2d
+  insts.push
+    make vfdiv
+      bind destination, reg-v(9)
+      bind left, reg-v(10)
+      bind right, reg-v(11)
+      bind lane, make lane-2d
+  insts.push
+    make vfsqrt
+      bind destination, reg-v(0)
+      bind source, reg-v(1)
+      bind lane, make lane-2d
+  insts.push
+    make vfmla
+      bind destination, reg-v(2)
+      bind left, reg-v(3)
+      bind right, reg-v(4)
+      bind lane, make lane-2d
+  insts.push
+    make vfmax
+      bind destination, reg-v(5)
+      bind left, reg-v(6)
+      bind right, reg-v(7)
+      bind lane, make lane-2d
+  insts.push
+    make vfmin
+      bind destination, reg-v(8)
+      bind left, reg-v(9)
+      bind right, reg-v(10)
+      bind lane, make lane-2d
+  insts.push
+    make vadd
+      bind destination, reg-v(0)
+      bind left, reg-v(1)
+      bind right, reg-v(2)
+      bind lane, make lane-4s
+  insts.push
+    make vadd
+      bind destination, reg-v(6)
+      bind left, reg-v(7)
+      bind right, reg-v(8)
+      bind lane, make lane-2d
+  insts.push
+    make vadd
+      bind destination, reg-v(3)
+      bind left, reg-v(4)
+      bind right, reg-v(5)
+      bind lane, make lane-16b
+  insts.push
+    make vand
+      bind destination, reg-v(0)
+      bind left, reg-v(1)
+      bind right, reg-v(2)
+  insts.push
+    make vorr
+      bind destination, reg-v(3)
+      bind left, reg-v(4)
+      bind right, reg-v(5)
+  insts.push
+    make veor
+      bind destination, reg-v(6)
+      bind left, reg-v(7)
+      bind right, reg-v(8)
+  insts.push
+    make vdup-gp
+      bind destination, reg-v(0)
+      bind source, reg-w(1)
+      bind lane, make lane-4s
+  insts.push
+    make vdup-gp
+      bind destination, reg-v(4)
+      bind source, reg-x(5)
+      bind lane, make lane-2d
+  insts.push
+    make vdup-gp
+      bind destination, reg-v(6)
+      bind source, reg-w(7)
+      bind lane, make lane-16b
+  insts.push
+    make vdup-lane
+      bind destination, reg-v(2)
+      bind source, reg-v(3)
+      bind lane, make lane-4s
+      bind element, 2
+  insts.push
+    make vdup-lane
+      bind destination, reg-v(4)
+      bind source, reg-v(5)
+      bind lane, make lane-2d
+      bind element, 1
+  insts.push
+    make vdup-lane
+      bind destination, reg-v(6)
+      bind source, reg-v(7)
+      bind lane, make lane-16b
+      bind element, 7
+  insts.push
+    make ldr-fp
+      bind target, reg-q(0)
+      bind base, reg-x(1)
+      bind offset, 32
+  insts.push
+    make str-fp
+      bind source, reg-q(2)
+      bind base, reg-sp()
+      bind offset, 16
+  insts.push
+    make vfcvtzs
+      bind destination, reg-v(0)
+      bind source, reg-v(1)
+      bind lane, make lane-4s
+  insts.push
+    make vfcvtzs
+      bind destination, reg-v(2)
+      bind source, reg-v(3)
+      bind lane, make lane-2d
+
+  # Epilogue
+  insts.push
+    make add-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 32
+      bind shift-12, false
+  insts.push
+    make ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make index-post
+  insts.push make ret, bind target, reg-lr()
+
+  back insts
+
+# ---- 1. Data Processing (Immediate) exact ARMv8 hex encodings ----
+
+test 'encodes add/sub/cmp/movz/movk/movn/adr/adrp immediates bit-exact'
+  firm add-x
+    make add-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind immediate, 42
+      bind shift-12, false
+  firm add-lsl12
+    make add-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind immediate, 1
+      bind shift-12, true
+  firm sub-sp
+    make sub-imm
+      bind destination, reg-sp()
+      bind source, reg-sp()
+      bind immediate, 32
+      bind shift-12, false
+  firm cmp-x
+    make cmp-imm
+      bind source, reg-x(2)
+      bind immediate, 16
+      bind shift-12, false
+  firm movz-x
+    make movz
+      bind destination, reg-x(0)
+      bind immediate, 0x1234
+      bind shift, 0
+  firm movk-x
+    make movk
+      bind destination, reg-x(0)
+      bind immediate, 0x5678
+      bind shift, 16
+  firm movn-x
+    make movn
+      bind destination, reg-x(1)
+      bind immediate, 0
+      bind shift, 0
+  firm adr-pos
+    make adr-imm
+      bind destination, reg-x(0)
+      bind offset, 16
+  firm adrp-p1
+    make adrp-imm
+      bind destination, reg-x(1)
+      bind page-offset, 1
+
+  want, is-equal(hex-of(add-x), '9100a820')
+  want, is-equal(hex-of(add-lsl12), '91400420')
+  want, is-equal(hex-of(sub-sp), 'd10083ff')
+  want, is-equal(hex-of(cmp-x), 'f100405f')
+  want, is-equal(hex-of(movz-x), 'd2824680')
+  want, is-equal(hex-of(movk-x), 'f2aacf00')
+  want, is-equal(hex-of(movn-x), '92800001')
+  want, is-equal(hex-of(adr-pos), '10000080')
+  want, is-equal(hex-of(adrp-p1), 'b0000001')
+
+# ---- 2. Logical bitmask immediate codec & bitfield aliases ----
+
+test 'encodes and decodes ARMv8 logical bitmask immediates and bitfields'
+  firm bm-ff, encode-bitmask-immediate(true, 0xff)
+  firm bm-f0, encode-bitmask-immediate(true, 0xf0)
+  firm bm-alt, encode-bitmask-64(true, 0x55555555, 0x55555555)
+  firm bm-wrap, encode-bitmask-64(false, 0, 0x80000001)
+  firm bm-zero, encode-bitmask-immediate(true, 0)
+  firm bm-bad, encode-bitmask-immediate(false, 5)
+  firm bm-all1, encode-bitmask-64(true, 0xffffffff, 0xffffffff)
+  flex ff-hex, ''
+
+  sift bm-ff
+    case some
+      take value
+      save ff-hex
+        hex-of
+          make and-imm
+            bind destination, reg-x(0)
+            bind source, reg-x(1)
+            bind n-bit, value.n-bit
+            bind rotate, value.rotate
+            bind size-bits, value.size-bits
+
+    case none
+      save ff-hex, 'none'
+
+  want, is-equal(ff-hex, '92401c20')
+
+  flex f0-roundtrip, ''
+
+  sift bm-f0
+    case some
+      take value
+      save f0-roundtrip
+        decode-bitmask-hex(true, value.n-bit, value.rotate, value.size-bits)
+    case none
+      save f0-roundtrip, 'none'
+
+  want, is-equal(f0-roundtrip, '0x000000f0')
+
+  flex alt-roundtrip, ''
+
+  sift bm-alt
+    case some
+      take value
+      save alt-roundtrip
+        decode-bitmask-hex(true, value.n-bit, value.rotate, value.size-bits)
+    case none
+      save alt-roundtrip, 'none'
+
+  want, is-equal(alt-roundtrip, '0x5555555555555555')
+
+  flex wrap-roundtrip, ''
+
+  sift bm-wrap
+    case some
+      take value
+      save wrap-roundtrip
+        decode-bitmask-hex(false, value.n-bit, value.rotate, value.size-bits)
+    case none
+      save wrap-roundtrip, 'none'
+
+  want, is-equal(wrap-roundtrip, '0x80000001')
+
+  flex rejected-count, 0
+
+  sift bm-zero
+    case none
+      save rejected-count, add(rejected-count, 1)
+    case some
+      save rejected-count, rejected-count
+
+  sift bm-bad
+    case none
+      save rejected-count, add(rejected-count, 1)
+    case some
+      save rejected-count, rejected-count
+
+  sift bm-all1
+    case none
+      save rejected-count, add(rejected-count, 1)
+    case some
+      save rejected-count, rejected-count
+
+  want, is-equal(rejected-count, 3)
+
+  firm lsl-x
+    make lsl-imm
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+      bind amount, 3
+  firm lsr-x
+    make lsr-imm
+      bind destination, reg-x(2)
+      bind source, reg-x(3)
+      bind amount, 4
+  firm asr-x
+    make asr-imm
+      bind destination, reg-x(4)
+      bind source, reg-x(5)
+      bind amount, 1
+  firm sxtw-x
+    make sxtw
+      bind destination, reg-x(0)
+      bind source, reg-w(1)
+  firm uxtb-w
+    make uxtb
+      bind destination, reg-w(2)
+      bind source, reg-w(3)
+  firm uxth-w
+    make uxth
+      bind destination, reg-w(4)
+      bind source, reg-w(5)
+
+  want, is-equal(hex-of(lsl-x), 'd37df020')
+  want, is-equal(hex-of(lsr-x), 'd344fc62')
+  want, is-equal(hex-of(asr-x), '9341fca4')
+  want, is-equal(hex-of(sxtw-x), '93407c20')
+  want, is-equal(hex-of(uxtb-w), '53001c62')
+  want, is-equal(hex-of(uxth-w), '53003ca4')
+
+# ---- 3. Data Processing (Register), Multiply/Divide, CondSelect ----
+
+test 'encodes register ALU, shifts, mul/madd/sdiv, csel/cset, clz/rbit, mov'
+  firm mov-gp
+    make mov
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+  firm mov-sp
+    make mov
+      bind destination, reg-fp()
+      bind source, reg-sp()
+  firm mul-x
+    make mul
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+  firm madd-x
+    make madd
+      bind destination, reg-x(3)
+      bind left, reg-x(4)
+      bind right, reg-x(5)
+      bind accumulator, reg-x(6)
+  firm msub-x
+    make msub
+      bind destination, reg-x(7)
+      bind left, reg-x(8)
+      bind right, reg-x(9)
+      bind accumulator, reg-x(10)
+  firm sdiv-x
+    make sdiv
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+  firm udiv-w
+    make udiv
+      bind destination, reg-w(3)
+      bind left, reg-w(4)
+      bind right, reg-w(5)
+  firm csel-x
+    make csel
+      bind destination, reg-x(0)
+      bind left, reg-x(1)
+      bind right, reg-x(2)
+      bind condition, make eq
+  firm cset-x
+    make cset
+      bind destination, reg-x(0)
+      bind condition, make gt
+  firm clz-x
+    make clz
+      bind destination, reg-x(0)
+      bind source, reg-x(1)
+  firm rbit-x
+    make rbit
+      bind destination, reg-x(2)
+      bind source, reg-x(3)
+
+  want, is-equal(hex-of(mov-gp), 'aa0103e0')
+  want, is-equal(hex-of(mov-sp), '910003fd')
+  want, is-equal(hex-of(mul-x), '9b027c20')
+  want, is-equal(hex-of(madd-x), '9b051883')
+  want, is-equal(hex-of(msub-x), '9b09a907')
+  want, is-equal(hex-of(sdiv-x), '9ac20c20')
+  want, is-equal(hex-of(udiv-w), '1ac50883')
+  want, is-equal(hex-of(csel-x), '9a820020')
+  want, is-equal(hex-of(cset-x), '9a9fd7e0')
+  want, is-equal(hex-of(clz-x), 'dac01020')
+  want, is-equal(hex-of(rbit-x), 'dac00062')
+
+# ---- 4. Loads, Stores, Pairs, Branches, System ----
+
+test 'encodes iconic prologue/epilogue pairs, loads/stores, branches, and traps'
+  firm stp-pro
+    make stp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, -16
+      bind mode, make index-pre
+  firm ldp-epi
+    make ldp
+      bind first, reg-fp()
+      bind second, reg-lr()
+      bind base, reg-sp()
+      bind offset, 16
+      bind mode, make index-post
+  firm ret-lr, make ret, bind target, reg-lr()
+  firm svc-0, make svc, bind immediate, 0
+  firm svc-80, make svc, bind immediate, 0x80
+  firm brk-1, make brk, bind immediate, 1
+  firm nop-inst, make nop
+  firm ldr-q
+    make ldr-fp
+      bind target, reg-q(0)
+      bind base, reg-x(1)
+      bind offset, 32
+  firm str-q
+    make str-fp
+      bind source, reg-q(2)
+      bind base, reg-sp()
+      bind offset, 16
+
+  want, is-equal(hex-of(stp-pro), 'a9bf7bfd')
+  want, is-equal(hex-of(ldp-epi), 'a8c17bfd')
+  want, is-equal(hex-of(ret-lr), 'd65f03c0')
+  want, is-equal(hex-of(svc-0), 'd4000001')
+  want, is-equal(hex-of(svc-80), 'd4001001')
+  want, is-equal(hex-of(brk-1), 'd4200020')
+  want, is-equal(hex-of(nop-inst), 'd503201f')
+  want, is-equal(hex-of(ldr-q), '3dc00820')
+  want, is-equal(hex-of(str-q), '3d8007e2')
+
+# ---- 5. Label resolution & external symbol relocations ----
+
+test 'resolves intra-function labels and emits all 6 external relocation kinds'
+  flex insts, like list, like a64-inst
+    make list
+
+  insts.push make label, bind name, 'entry'
+  insts.push
+    make cbz
+      bind source, reg-x(0)
+      bind target, 'done'
+  insts.push make bl, bind target, '_external_fn'
+  insts.push
+    make b-cond
+      bind condition, make ne
+      bind target, '_external_err'
+  insts.push
+    make cbz
+      bind source, reg-x(1)
+      bind target, '_external_zero'
+  insts.push
+    make adrp
+      bind destination, reg-x(2)
+      bind symbol, '_global_data'
+  insts.push
+    make add-imm-symbol
+      bind destination, reg-x(2)
+      bind source, reg-x(2)
+      bind symbol, '_global_data'
+  insts.push
+    make ldr-symbol-pageoff
+      bind target, reg-x(3)
+      bind base, reg-x(2)
+      bind symbol, '_global_data'
+  insts.push make b, bind target, 'entry'
+  insts.push make label, bind name, 'done'
+  insts.push make ret, bind target, reg-lr()
+
+  firm encoded, encode-a64-function(insts)
+
+  want, is-equal(bytes-length(encoded.code), 36)
+  want, is-equal(encoded.label-offsets.get-or('entry', -1), 0)
+  want, is-equal(encoded.label-offsets.get-or('done', -1), 32)
+
+  # `cbz x0, done` at offset 0 -> +32 bytes (+8 words):
+  # `0xb4000100`.
+  want, is-equal(format-u32-hex(read-u32-le(encoded.code, 0)), 'b4000100')
+
+  # `b entry` at offset 28 -> -28 bytes (-7 words):
+  # `0x17fffff9`.
+  want, is-equal(format-u32-hex(read-u32-le(encoded.code, 28)), '17fffff9')
+
+  # Exactly 6 external relocations: b26, cond19, cbz19, adrp21,
+  # add12, ldr12.
+  want, is-equal(encoded.relocations.length, 6)
+  want, is-equal(reloc-kind-text(encoded.relocations.get(0).kind), 'b26')
+  want, is-equal(encoded.relocations.get(0).offset, 4)
+  want, is-equal(reloc-kind-text(encoded.relocations.get(1).kind), 'cond19')
+  want, is-equal(encoded.relocations.get(1).offset, 8)
+  want, is-equal(reloc-kind-text(encoded.relocations.get(2).kind), 'cbz19')
+  want, is-equal(encoded.relocations.get(2).offset, 12)
+  want, is-equal(reloc-kind-text(encoded.relocations.get(3).kind), 'adrp21')
+  want, is-equal(encoded.relocations.get(3).offset, 16)
+  want, is-equal(reloc-kind-text(encoded.relocations.get(4).kind), 'add12')
+  want, is-equal(encoded.relocations.get(4).offset, 20)
+  want, is-equal(reloc-kind-text(encoded.relocations.get(5).kind), 'ldr12')
+  want, is-equal(encoded.relocations.get(5).offset, 24)
+
+# ---- 6. Peephole optimizer & minimal constant materialization ----
+
+test 'peephole eliminates self-moves, fuses madd/msub/stp/ldp, drops fallthrough b, and folds constants'
+  flex raw, like list, like a64-inst
+    make list
+
+  # Self-moves (must be eliminated)
+  raw.push
+    make mov
+      bind destination, reg-x(0)
+      bind source, reg-x(0)
+  raw.push
+    make fmov-reg
+      bind destination, reg-d(1)
+      bind source, reg-d(1)
+
+  # `mul` + `add` -> `madd`
+  raw.push
+    make mul
+      bind destination, reg-x(2)
+      bind left, reg-x(3)
+      bind right, reg-x(4)
+  raw.push
+    make add-reg
+      bind destination, reg-x(2)
+      bind left, reg-x(2)
+      bind right, reg-x(5)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  # `mul` + `sub` -> `msub`
+  raw.push
+    make mul
+      bind destination, reg-x(6)
+      bind left, reg-x(7)
+      bind right, reg-x(8)
+  raw.push
+    make sub-reg
+      bind destination, reg-x(6)
+      bind left, reg-x(9)
+      bind right, reg-x(6)
+      bind shift-kind, make shift-lsl
+      bind shift-amount, 0
+
+  # Contiguous `str` pair -> `stp`
+  raw.push
+    make str-imm
+      bind source, reg-x(0)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make width-64
+  raw.push
+    make str-imm
+      bind source, reg-x(1)
+      bind base, reg-sp()
+      bind offset, 24
+      bind width, make width-64
+
+  # Contiguous `ldr` pair -> `ldp`
+  raw.push
+    make ldr-imm
+      bind target, reg-x(10)
+      bind base, reg-sp()
+      bind offset, 16
+      bind width, make width-64
+  raw.push
+    make ldr-imm
+      bind target, reg-x(11)
+      bind base, reg-sp()
+      bind offset, 24
+      bind width, make width-64
+
+  # Unsafe `ldr` aliasing base (MUST NOT fuse)
+  raw.push
+    make ldr-imm
+      bind target, reg-x(12)
+      bind base, reg-x(12)
+      bind offset, 0
+      bind width, make width-64
+  raw.push
+    make ldr-imm
+      bind target, reg-x(13)
+      bind base, reg-x(12)
+      bind offset, 8
+      bind width, make width-64
+
+  # Redundant `movz` + zero `movk`s (must fold to 1 `movz`)
+  raw.push
+    make movz
+      bind destination, reg-x(14)
+      bind immediate, 0x1234
+      bind shift, 0
+  raw.push
+    make movk
+      bind destination, reg-x(14)
+      bind immediate, 0
+      bind shift, 16
+  raw.push
+    make movk
+      bind destination, reg-x(14)
+      bind immediate, 0
+      bind shift, 32
+
+  # Jump to immediately following label (must drop `b`)
+  raw.push make b, bind target, 'next_block'
+  raw.push make label, bind name, 'next_block'
+  raw.push make ret, bind target, reg-lr()
+
+  firm opt, optimize-a64-peephole(raw)
+
+  # 18 raw instructions -> 9 optimized instructions.
+  want, is-equal(opt.length, 9)
+  want, is-equal(print-a64-instruction(opt.get(0)), 'madd x2, x3, x4, x5')
+  want, is-equal(print-a64-instruction(opt.get(1)), 'msub x6, x7, x8, x9')
+  want, is-equal(print-a64-instruction(opt.get(2)), 'stp x0, x1, [sp, #16]')
+  want, is-equal(print-a64-instruction(opt.get(3)), 'ldp x10, x11, [sp, #16]')
+  want, is-equal(print-a64-instruction(opt.get(4)), 'ldr x12, [x12]')
+  want, is-equal(print-a64-instruction(opt.get(5)), 'ldr x13, [x12, #8]')
+  want, is-equal(print-a64-instruction(opt.get(6)), 'movz x14, #4660')
+  want, is-equal(print-a64-instruction(opt.get(7)), 'next_block:')
+  want, is-equal(print-a64-instruction(opt.get(8)), 'ret')
+
+  # Minimal 64-bit constant materialization counts (1..4
+  # instructions).
+  want, is-equal(materialize-imm-number(reg-x(0), 0).length, 1)
+  want, is-equal(materialize-imm-number(reg-x(0), -1).length, 1)
+  want, is-equal(materialize-imm-number(reg-x(0), -42).length, 1)
+  want, is-equal(materialize-imm64(reg-x(0), 0x00010000, 0).length, 1)
+  want, is-equal(materialize-imm64(reg-x(0), 0x11110000, 0x22220000).length, 2)
+  want, is-equal(materialize-imm64(reg-x(0), 0x12345678, 0x9abcdef0).length, 4)
+
+# ---- 7. ABI & instruction-selection helpers ----
+
+test 'selects aligned frames, large-immediate adds, remainders, syscalls, and symbols'
+  want, is-equal(abi-integer-arg-regs().length, 8)
+  want, is-equal(abi-float-arg-regs().length, 8)
+  want, is-equal(abi-callee-saved-gp().length, 10)
+  want, is-equal(abi-callee-saved-fp().length, 8)
+  want, is-equal(align-stack-16(0), 0)
+  want, is-equal(align-stack-16(1), 16)
+  want, is-equal(align-stack-16(24), 32)
+
+  firm pro, select-prologue(24)
+  firm epi, select-epilogue(24)
+
+  want, is-equal(pro.length, 2)
+  want, is-equal(print-a64-instruction(pro.get(0)), 'stp x29, x30, [sp, #-48]!')
+  want, is-equal(print-a64-instruction(pro.get(1)), 'mov x29, sp')
+  want, is-equal(epi.length, 2)
+  want, is-equal(print-a64-instruction(epi.get(0)), 'ldp x29, x30, [sp], #48')
+  want, is-equal(print-a64-instruction(epi.get(1)), 'ret')
+
+  firm small-add, select-add-imm(reg-x(0), reg-x(1), 100)
+  firm page-add, select-add-imm(reg-x(0), reg-x(1), 8192)
+  firm big-add, select-add-imm(reg-x(0), reg-x(1), 100000)
+
+  want, is-equal(small-add.length, 1)
+  want, is-equal(page-add.length, 1)
+  want, is-equal(big-add.length, 3)
+
+  firm rem-s, select-srem(reg-x(0), reg-x(1), reg-x(2))
+  firm rem-u, select-urem(reg-x(0), reg-x(1), reg-x(2))
+  firm sys-write, select-linux-syscall(64)
+  firm sym-mac, select-symbol-address(reg-x(0), '_hello')
+
+  want, is-equal(rem-s.length, 2)
+  want, is-equal(rem-u.length, 2)
+  want, is-equal(sys-write.length, 2)
+  want, is-equal(print-a64-instruction-for(sym-mac.get(0), true), 'adrp x0, _hello@PAGE')
+  want
+    is-equal print-a64-instruction-for(sym-mac.get(1), false)
+      'add x0, x0, :lo12:_hello'
+
+# ---- 8. Live dual-oracle verification (Apple LLVM + GNU objdump) ----
+
+test 'matches Apple LLVM clang+objdump bit-for-bit and decodes cleanly in GNU objdump across 185+ instructions'
+  firm corpus, build-oracle-corpus()
+  firm encoded, encode-a64-function(corpus)
+  firm asm-text, print-a64-function('a64_oracle_corpus', corpus, true)
+  firm expected-count, divide(bytes-length(encoded.code), 4)
+
+  # Must cover 185+ distinct real instructions with zero
+  # external relocs.
+  want, is-minimum(expected-count, 185)
+  want, is-equal(encoded.relocations.length, 0)
+
+  firm has-clang, file-exists('/usr/bin/clang', wait true)
+  firm has-apple-objdump, file-exists('/usr/bin/objdump', wait true)
+
+  want, has-clang
+  want, has-apple-objdump
+
+  firm outcome
+    with-temporary 'a64-oracle-'
+      task
+        mark async
+        take temp-dir, like text
+        like text
+
+        firm asm-path, path-join(temp-dir, 'corpus.s')
+        firm obj-path, path-join(temp-dir, 'corpus.o')
+        firm bin-path, path-join(temp-dir, 'corpus.bin')
+
+        write-file(asm-path, asm-text, wait true)
+        write-bytes(bin-path, encoded.code, wait true)
+
+        # Oracle 1: Assemble our printed `.s` with Apple LLVM
+        # clang and extract every 32-bit word via Apple LLVM
+        # objdump.
+        flex clang-args, like list, like text
+          make list
+
+        clang-args.push('-target')
+        clang-args.push('arm64-apple-macos')
+        clang-args.push('-c')
+        clang-args.push(asm-path)
+        clang-args.push('-o')
+        clang-args.push(obj-path)
+
+        firm cc-res, run-process('/usr/bin/clang', clang-args, wait true)
+
+        case is-unequal(cc-res.code, 0)
+          back 'clang-failed:{cc-res.error}'
+
+        flex dump-args, like list, like text
+          make list
+
+        dump-args.push('-d')
+        dump-args.push(obj-path)
+
+        firm dump-res, run-process('/usr/bin/objdump', dump-args, wait true)
+
+        case is-unequal(dump-res.code, 0)
+          back 'objdump-failed:{dump-res.error}'
+
+        firm llvm-words, parse-objdump-hex-words(dump-res.output)
+
+        case is-unequal(llvm-words.length, expected-count)
+          back 'count-mismatch:{llvm-words.length}!={expected-count}'
+
+        flex index, 0
+
+        walk test
+          hook test, is-below(index, expected-count)
+          hook step
+            firm our-hex, format-u32-hex(read-u32-le(encoded.code, multiply(index, 4)))
+            firm llvm-hex, llvm-words.get(index)
+            case is-unequal(our-hex, llvm-hex)
+              back 'word-mismatch@{index}:ours={our-hex}:llvm={llvm-hex}'
+            save index, add(index, 1)
+
+        # Oracle 2: Disassemble raw encoded bytes directly with
+        # GNU binutils objdump (if installed) and verify zero
+        # `.inst`/undefined.
+        firm gnu-objdump, '/opt/homebrew/opt/binutils/bin/objdump'
+        firm has-gnu, file-exists(gnu-objdump, wait true)
+
+        fork test, has-gnu
+          hold
+            flex gnu-args, like list, like text
+              make list
+
+            gnu-args.push('-D')
+            gnu-args.push('-b')
+            gnu-args.push('binary')
+            gnu-args.push('-m')
+            gnu-args.push('aarch64')
+            gnu-args.push('-EL')
+            gnu-args.push(bin-path)
+
+            firm gnu-res, run-process(gnu-objdump, gnu-args, wait true)
+
+            case is-unequal(gnu-res.code, 0)
+              back 'gnu-objdump-failed:{gnu-res.error}'
+            case
+              or
+                text-contains(gnu-res.output, '.inst')
+                text-contains(gnu-res.output, 'undefined')
+
+              back 'gnu-undefined-instruction'
+
+            firm gnu-words, parse-objdump-hex-words(gnu-res.output)
+
+            case is-unequal(gnu-words.length, expected-count)
+              back 'gnu-count-mismatch:{gnu-words.length}!={expected-count}'
+
+        # Also verify Apple `otool -tV` decodes cleanly.
+        firm has-otool, file-exists('/usr/bin/otool', wait true)
+
+        fork test, has-otool
+          hold
+            flex otool-args, like list, like text
+              make list
+
+            otool-args.push('-tV')
+            otool-args.push(obj-path)
+
+            firm otool-res, run-process('/usr/bin/otool', otool-args, wait true)
+
+            case is-unequal(otool-res.code, 0)
+              back 'otool-failed:{otool-res.error}'
+            case
+              or
+                not(text-contains(otool-res.output, 'stp'))
+                not(text-contains(otool-res.output, 'fadd.4s'))
+                not(text-contains(otool-res.output, 'fcvtzs.4s'))
+                not(text-contains(otool-res.output, 'ret'))
+
+              back 'otool-mnemonic-missing'
+
+        back 'ok'
+      wait true
+  flex oracle-status, 'io-error'
+
+  sift outcome
+    case okay
+      take value
+      save oracle-status, value
+    case error
+      save oracle-status, 'io-error'
+
+  want, is-equal(oracle-status, 'ok')

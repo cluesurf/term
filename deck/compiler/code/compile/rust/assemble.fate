@@ -1,0 +1,3312 @@
+# The Rust module around the emitted statements: the `use`
+# lines, which statements are written, and the module itself,
+# the runtime it needs in front (the insertion-ordered `TermMap`
+# and the `TermHash` keys, `TermShared`, the text cursor,
+# `term_number`, the exception carrier, the preemption budget,
+# the executor, `TermKey`), each task's spare boxes, the box
+# pools of the forms an arm opened and a construction built, and
+# the `fill` / `melt` walkers and the wake chain after.
+#
+# Ported from compile/rust.ts (self-hosting, 2026-10-06), which
+# stays as the face and the driver: it writes each statement's
+# text and hands the texts in, with what the pass recorded while
+# writing them (a raise, a budget check, a spawn, a boxed
+# future, the boxes opened and built). The wake chain stays
+# there: its entries are open JSON records. The regular
+# expressions are written out by character: `\b` is a place
+# where a word character (`[A-Za-z0-9_]`) meets a non-word one
+# or an end, and `\w+` a run of word characters.
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find decode-utf8-lossy, name bytes-to-text
+  find length, name bytes-length
+  find byte-at-or
+  find slice, name bytes-slice
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-at
+  find rune-code-at
+  find substring
+  find starts-with
+  find ends-with
+  find index-of
+  find split
+  find to-upper-case
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/compile/node
+  find statement
+  find bind-import
+
+load ./names
+  find snake
+  find pascal
+
+load @fate/compiler/compile/unit/split
+  find mark-unit
+
+load @fate/compiler/compile/node/query
+  find file-of-statement
+
+load @fate/compiler/compile/frames
+  find frame-limit
+
+load @fate/compiler/compile/main-entry
+  find entry-stack-bytes
+
+load ./executor
+  find catching-text
+  find executor-text
+
+load @fate/compiler/compile/worker-dispatch
+  find worker-entries
+  find docks-worker
+  find rust-worker-dispatch
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find join-texts
+
+# ---- small helpers ----
+task contains-text, mark private
+  take value, like text
+  take part, like text
+  like boolean
+
+  back is-minimum(index-of(value, part, 0), 0)
+
+# every occurrence of `part` replaced by `with`, left to right,
+# as `split(part).join(with)`
+task replace-text, mark private
+  take value, like text
+  take part, like text
+  take with, like text
+  like text
+
+  back join-texts(split(value, part), with)
+
+task word-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      and is-minimum(code, 48), is-maximum(code, 57)
+      is-equal(code, 95)
+
+task word-at, mark private
+  take value, like text
+  take at, like number
+  like boolean
+
+  case or(is-below(at, 0), is-minimum(at, value.length))
+    back false
+
+  back word-code(rune-code-at(value, at))
+
+task boundary-at, mark private
+  take value, like text
+  take at, like number
+  like boolean
+
+  back is-unequal(word-at(value, subtract(at, 1)), word-at(value, at))
+
+# `part` somewhere in a text with `\b` before it, and after it
+# too when `after` says so
+task has-bounded, mark private
+  take source, like text
+  take part, like text
+  take after, like boolean
+  like boolean
+
+  flex from, 0
+
+  walk case, is-maximum(from, source.length)
+    flex at, index-of(source, part, from)
+
+    case is-below(at, 0)
+      back false
+    case
+      and
+        boundary-at(source, at)
+        or(not(after), boundary-at(source, add(at, part.length)))
+
+      back true
+
+    save from, add(at, 1)
+
+  back false
+
+# ---- the `use` lines ----
+# a native module's path as a `use` writes it: `::`, `:` and `/`
+# each `::`
+task use-path, mark private
+  take module, like text
+  like text
+
+  flex raw, module
+
+  case starts-with(raw, 'rust:')
+    save raw, substring(raw, 5, raw.length)
+
+  flex out, ''
+  flex at, 0
+
+  walk case, is-below(at, raw.length)
+    firm one, rune-at(raw, at)
+
+    case
+      and
+        is-equal(one, ':')
+        is-below(add(at, 1), raw.length)
+        is-equal(rune-at(raw, add(at, 1)), ':')
+
+      save out, '{out}::'
+      save at, add(at, 2)
+
+      turn next
+
+    case or(is-equal(one, ':'), is-equal(one, '/'))
+      save out, '{out}::'
+      save at, add(at, 1)
+
+      turn next
+
+    save out, '{out}{one}'
+    save at, add(at, 1)
+
+  back out
+
+# the end of a run of word characters starting at `at`
+task word-end, mark private
+  take value, like text
+  take at, like number
+  like number
+
+  flex end, at
+
+  walk case, word-at(value, end)
+    save end, add(end, 1)
+
+  back end
+
+# the name a `use` line binds, `/use .*?(\w+)(?: as (\w+))?;$/`:
+# the alias, else the last path segment, else none. The earliest
+# place a run of word characters can start and still reach the
+# `;` at the end is the one the lazy prefix takes
+task use-name, mark private
+  take line, like text
+  like maybe, like text
+
+  firm start, index-of(line, 'use ', 0)
+
+  case is-below(start, 0)
+    back make none
+
+  flex at, add(start, 4)
+
+  walk case, is-below(at, line.length)
+    firm one, rune-at(line, at)
+
+    case or(is-equal(one, '\n'), is-equal(one, '\r'))
+      back make none
+
+    case word-at(line, at)
+      flex end, word-end(line, at)
+      firm rest, substring(line, end, line.length)
+
+      case is-equal(rest, ';')
+        flex name, substring(line, at, end)
+        back make some, name
+
+      case starts-with(rest, ' as ')
+        firm alias-start, add(end, 4)
+        firm alias-end, word-end(line, alias-start)
+
+        case
+          and
+            is-above(alias-end, alias-start)
+            is-equal(substring(line, alias-end, line.length), ';')
+
+          firm alias, substring(line, alias-start, alias-end)
+          back make some, alias
+
+    save at, add(at, 1)
+
+  back make none
+
+# the last `::` segment of a path
+task last-segment, mark private
+  take path, like text
+  like text
+
+  firm parts, split(path, '::')
+  back get(parts, subtract(parts.length, 1))
+
+# whether a native module specifier maps to a valid Rust `use`
+# path (skipping `<global:...>`, JS/Node/Swift/Kotlin specifiers,
+# scoped `@pkg/...` imports, and relative paths)
+task is-rust-use-module, mark private
+  take module-name, like text
+  like boolean
+
+  case
+    or
+      is-absent(module-name)
+      starts-with(module-name, 'global:')
+      starts-with(module-name, 'node:')
+      starts-with(module-name, 'swift:')
+      starts-with(module-name, 'kotlin:')
+      starts-with(module-name, 'js:')
+      starts-with(module-name, 'ts:')
+      starts-with(module-name, '@')
+      starts-with(module-name, '.')
+    back false
+
+  firm path, use-path(module-name)
+  firm segments, split(path, '::')
+
+  case is-equal(segments.length, 0)
+    back false
+
+  walk segments
+    take segment
+    take segment-index
+
+    case is-equal(segment.length, 0)
+      back false
+
+    case and(is-equal(segment, '*'), is-equal(add(segment-index, 1), segments.length))
+      turn next
+
+    firm codes, to-runes(segment)
+
+    case is-equal(codes.length, 0)
+      back false
+
+    firm first-code, codes.get(0)
+    firm first-valid
+      or
+        and is-minimum(first-code, 65), is-maximum(first-code, 90)
+        and is-minimum(first-code, 97), is-maximum(first-code, 122)
+        is-equal(first-code, 95)
+
+    case not(first-valid)
+      back false
+
+    flex index, 1
+
+    walk case, is-below(index, codes.length)
+      case not(word-code(codes.get(index)))
+        back false
+
+      save index, add(index, 1)
+
+  back true
+
+# `use` declarations for native module bindings (a `<global:X>`
+# binding needs no use, a `type` dock is an inline type
+# reference), then the `use` each called bind needs. Two paths
+# that bind the same final name collide (E0252), so the first
+# binds the name and a later one comes in anonymously with
+# `as _`
+task rust-uses
+  take program, like list, like statement
+  take needs, like list, like bind-import
+  like list, like text
+
+  flex uses, make list
+
+  walk program
+    take one
+
+    sift one
+      case native
+        take alias, name native-alias
+        take module, name native-module
+        take kind, name native-kind
+        flex is-type, false
+
+        sift native-kind
+          case some
+            take known
+
+            case is-equal(to-text(known), 'type')
+              save is-type, true
+          case none
+            firm nothing, 0
+
+        case and(not(is-type), is-rust-use-module(native-module))
+          firm use-line, 'use {use-path(native-module)};'
+
+          case not(has-text(uses, use-line))
+            uses.push(use-line)
+
+      miss firm nothing, 0
+
+  flex bound, make list
+
+  walk uses
+    take line
+
+    sift use-name(line)
+      case some
+        take name
+
+        case not(has-text(bound, name))
+          bound.push(name)
+      case none
+        firm nothing, 0
+
+  walk needs
+    take need
+    firm path, use-path(need.module)
+    firm alias, need.alias
+    flex name, alias
+
+    case is-absent(alias)
+      save name, last-segment(path)
+
+    flex line, 'use {path};'
+
+    fork
+      case is-present(alias)
+        save line, 'use {path} as {alias};'
+      miss
+        case has-text(bound, name)
+          save line, 'use {path} as _;'
+
+    case not(has-text(bound, name))
+      bound.push(name)
+
+    case not(has-text(uses, line))
+      uses.push(line)
+
+  back uses
+
+# ---- which statements are written ----
+# the statements written, in order: no native binding, no
+# signature-only task another module implements, a task once per
+# name and arity (a module collected twice emits its functions
+# twice), and a form once, an empty declaration yielding to a
+# full one
+task kept-statements
+  take program, like list, like statement
+  like list, like statement
+
+  flex implemented, make list
+  flex full-forms, make list
+
+  walk program
+    take one
+
+    sift one
+      case function
+        take name, name task-name
+        take params, name task-params
+        take body, name task-body
+
+        case is-above(task-body.length, 0)
+          implemented.push(task-name)
+
+      case record-type
+        take name, name form-name
+        take params, name form-params
+        take indices, name form-indices
+        take fields, name form-fields
+        take variants, name form-variants
+
+        case
+          or
+            is-above(form-fields.length, 0)
+            is-above(form-variants.length, 0)
+
+          full-forms.push(form-name)
+
+      miss firm nothing, 0
+
+  flex seen-forms, make list
+  flex seen-tasks, make list
+  flex out, make list
+
+  walk program
+    take one
+
+    sift one
+      case native
+        turn next
+
+      case function
+        take name, name task-name
+        take params, name task-params
+        take body, name task-body
+
+        case
+          and
+            is-equal(task-body.length, 0)
+            has-text(implemented, task-name)
+
+          turn next
+
+        firm key, '{task-name}/{task-params.length}'
+
+        case has-text(seen-tasks, key)
+          turn next
+
+        seen-tasks.push(key)
+
+      case record-type
+        take name, name form-name
+        take params, name form-params
+        take indices, name form-indices
+        take fields, name form-fields
+        take variants, name form-variants
+
+        case
+          and
+            is-equal(form-fields.length, 0)
+            is-equal(form-variants.length, 0)
+            has-text(full-forms, form-name)
+
+          turn next
+        case has-text(seen-forms, form-name)
+          turn next
+
+        seen-forms.push(form-name)
+
+      miss firm nothing, 0
+
+    out.push(one)
+
+  back out
+
+# ---- the module ----
+# a payload case's struct, keyed `form/case`
+form payload-entry
+  link key, like text
+  link name, like text
+
+# what the pass recorded while it wrote the statements, and the
+# texts around them
+form rust-module-input
+  link uses, like list, like text
+  link body, like list, like text
+  link body-files, like list, like text
+  link carries, like boolean
+  link fills, like boolean
+  link budget-uses, like number
+  link spawn-uses, like number
+  link boxed-futures, like boolean
+  link text-keys, like boolean
+  link reuse-opened, like list, like text
+  link reuse-built, like list, like text
+  link boxed-forms, like list, like text
+  link payloads, like list, like payload-entry
+  link form-walk, like list, like text
+  link wake, like list, like text
+  link parallel-used, like boolean
+  link parallel-has-data, like boolean
+  link parallel-turns, like list, like text
+
+# the payload a form's reused boxes hold: its one payload
+# case's, none for a form with two or more
+task reused-payload, mark private
+  take payloads, like list, like payload-entry
+  take owner, like text
+  like maybe, like text
+
+  flex own, make list
+
+  walk payloads
+    take entry
+
+    case starts-with(entry.key, '{owner}/')
+      own.push(entry.name)
+
+  case is-equal(own.length, 1)
+    firm only, get(own, 0)
+    back make some, only
+
+  back make none
+
+# the field-less case of a form, the first the program declares
+task empty-case, mark private
+  take program, like list, like statement
+  take form, like text
+  like text
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        take name, name form-name
+        take params, name form-params
+        take indices, name form-indices
+        take fields, name form-fields
+        take variants, name form-variants
+
+        case is-equal(form-name, form)
+          walk form-variants
+            take variant
+
+            case is-equal(variant.fields.length, 0)
+              back variant.name
+
+          back ''
+
+      miss firm nothing, 0
+
+  back ''
+
+# each call to `helper(` in a text with one more argument,
+# `, extra`, inserted at its own closing parenthesis, and the
+# helper renamed
+task add-argument, mark private
+  take text, like text
+  take helper, like text
+  take renamed, like text
+  take extra, like text
+  like text
+
+  flex parts, make list
+  flex at, 0
+  firm size, text.length
+
+  walk case, true
+    firm start, index-of(text, '{helper}(', at)
+
+    case is-below(start, 0)
+      case is-equal(at, 0)
+        back text
+
+      case is-below(at, size)
+        parts.push(substring(text, at, size))
+
+      back join-texts(parts, '')
+
+    flex depth, 0
+    flex end, add(start, helper.length)
+    flex in-string, false
+    flex escaped, false
+    flex in-line-comment, false
+
+    walk case, is-below(end, size)
+      firm one, rune-at(text, end)
+
+      case in-line-comment
+        case is-equal(one, '\n')
+          save in-line-comment, false
+
+        save end, add(end, 1)
+        turn next
+
+      case in-string
+        fork
+          case escaped
+            save escaped, false
+          miss
+            case is-equal(one, '\\')
+              save escaped, true
+
+            case is-equal(one, '"')
+              save in-string, false
+
+        save end, add(end, 1)
+        turn next
+
+      case
+        and
+          is-equal(one, '/')
+          and is-below(add(end, 1), size), is-equal(rune-at(text, add(end, 1)), '/')
+
+        save in-line-comment, true
+        save end, add(end, 2)
+
+        turn next
+
+      case is-equal(one, '"')
+        save in-string, true
+        save end, add(end, 1)
+
+        turn next
+
+      case is-equal(one, '(')
+        save depth, add(depth, 1)
+
+      case is-equal(one, ')')
+        save depth, subtract(depth, 1)
+
+        case is-equal(depth, 0)
+          halt
+
+      save end, add(end, 1)
+
+    flex inside, ''
+    firm inner-start, add(add(start, helper.length), 1)
+
+    case is-below(inner-start, end)
+      save inside, substring(text, inner-start, end)
+
+    parts.push(substring(text, at, start))
+    parts.push('{renamed}({inside}, {extra})')
+    save at, add(end, 1)
+
+  back join-texts(parts, '')
+
+# `term_open_<name>(<word>)` rewritten, `\w+` the argument,
+# every one
+task rewrite-open, mark private
+  take text, like text
+  take name, like text
+  take boxed, like boolean
+  like text
+
+  firm head, 'term_open_{name}('
+  firm size, text.length
+
+  flex parts, make list
+  flex at, 0
+
+  walk case, true
+    firm start, index-of(text, head, at)
+
+    case is-below(start, 0)
+      case is-equal(at, 0)
+        back text
+
+      case is-below(at, size)
+        parts.push(substring(text, at, size))
+
+      back join-texts(parts, '')
+
+    firm word-start, add(start, head.length)
+    firm word-stop, word-end(text, word-start)
+
+    fork
+      case
+        and
+          is-above(word-stop, word-start)
+          is-below(word-stop, size)
+          is-equal(rune-at(text, word-stop), ')')
+
+        firm word, substring(text, word-start, word-stop)
+        flex made, 'std::rc::Rc::unwrap_or_clone({word})'
+
+        case boxed
+          save made, '*{word}'
+
+        parts.push(substring(text, at, start))
+        parts.push(made)
+        save at, add(word-stop, 1)
+      miss
+        parts.push(substring(text, at, add(start, 1)))
+        save at, add(start, 1)
+
+  back join-texts(parts, '')
+
+# Shared generic box-reuse pool emitted once under the
+# `__Term*` runtime marker so multi-crate workspace builds
+# extract it cleanly into `term_shims`.
+task term-box-pool-text, mark private
+  like text
+
+  back
+    text
+      // Generic box reuse pool for opened recursive form boxes (spare + up to 64 cached slots)
+      #[allow(dead_code, clippy::vec_box)]
+      pub struct __TermBoxPool<T> \{ spare: std::cell::Cell<Option<T>>, more: std::cell::RefCell<Vec<T>> \}
+      #[allow(dead_code)]
+      impl<T> __TermBoxPool<T> \{
+          pub const fn new() -> Self \{
+              Self \{ spare: std::cell::Cell::new(None), more: std::cell::RefCell::new(Vec::new()) \}
+          \}
+          #[inline]
+          pub fn keep(&self, held: T) \{
+              if let Some(before) = self.spare.replace(Some(held)) \{
+                  let mut more = self.more.borrow_mut();
+                  if more.len() < 64 \{ more.push(before); \}
+              \}
+          \}
+          #[inline]
+          pub fn take(&self) -> Option<T> \{
+              self.spare.take().or_else(|| self.more.borrow_mut().pop())
+          \}
+      \}
+
+# Owning unit file for each declared form in `kept-statements`.
+task form-unit-files-of, mark private
+  take program, like list, like statement
+  like hash
+    like text
+    like text
+
+  flex table
+    like hash
+      like text
+      like text
+    make hash
+
+  walk kept-statements(program)
+    take one
+
+    sift one
+      case record-type
+        take name, name form-name
+        firm owner-file, file-of-statement(one)
+
+        case is-present(owner-file)
+          table.set(form-name, owner-file)
+
+      miss
+        firm idle, 0
+
+  back table
+
+# the box pools of one form a program both opens and builds
+task reuse-pool, mark private
+  take form, like text
+  take empty, like text
+  take boxed, like boolean
+  take payload, like maybe, like text
+  take local, like boolean
+  like text
+
+  firm type, pascal(form)
+  flex name, snake(form)
+  firm pool, 'TERM_POOL_{to-upper-case(name)}'
+
+  sift payload
+    case some
+      take held-payload
+      flex kept, 'Box<std::mem::MaybeUninit<{held-payload}\>\>'
+      flex out, make list
+
+      out.push
+        '// Boxes of `{form}` opened by an arm and kept for the next `{form}` built: a spare and up to 64 more'
+      out.push
+        '// for a run of frees before a run of builds. Each holds uninitialized memory of `{held-payload}`'
+      out.push
+        'thread_local! \{ static {pool}: __TermBoxPool<{kept}\> = const \{ __TermBoxPool::new() \}; \}'
+      out.push
+        '// a node read out of its box, and the box kept as memory of the same layout'
+      out.push('#[inline]')
+      out.push
+        'fn term_split_{name}(held: Box<{held-payload}\>) -> ({held-payload}, {kept}) \{'
+      out.push('    let raw = Box::into_raw(held);')
+      out.push
+        '    // SAFETY: `raw` came from a live box: the node is read out once, and the allocation is handed back as uninitialized'
+      out.push
+        '    unsafe \{ (std::ptr::read(raw), Box::from_raw(raw.cast::<std::mem::MaybeUninit<{held-payload}\>\>())) \}'
+      out.push('\}')
+      out.push('#[inline]')
+      out.push('fn term_open_{name}(held: Box<{held-payload}\>) -> {held-payload} \{')
+      out.push('    let (value, held) = term_split_{name}(held);')
+      out.push('    {pool}.with(|pool| pool.keep(held));')
+      out.push('    value')
+      out.push('\}')
+      out.push('#[inline]')
+      out.push('fn term_box_{name}(value: {held-payload}) -> Box<{held-payload}\> \{')
+      out.push('    match {pool}.with(|pool| pool.take()) \{')
+      out.push('        Some(held) => Box::write(held, value),')
+      out.push('        None => Box::new(value),')
+      out.push('    \}')
+      out.push('\}')
+
+      case local
+        out.push
+          '// the same, through a task\'s own spare first (`localForms`): a box opened is kept there, a box built takes it'
+        out.push('#[inline]')
+        out.push
+          'fn term_open_local_{name}(held: Box<{held-payload}\>, spare: &mut Option<{kept}\>) -> {held-payload} \{'
+        out.push('    let (value, held) = term_split_{name}(held);')
+        out.push('    if let Some(before) = spare.replace(held) \{')
+        out.push('        {pool}.with(|pool| pool.keep(before));')
+        out.push('    \}')
+        out.push('    value')
+        out.push('\}')
+        out.push('#[inline]')
+        out.push
+          'fn term_box_local_{name}(value: {held-payload}, spare: &mut Option<{kept}\>) -> Box<{held-payload}\> \{'
+        out.push('    match spare.take() \{')
+        out.push('        Some(held) => Box::write(held, value),')
+        out.push('        None => term_box_{name}(value),')
+        out.push('    \}')
+        out.push('\}')
+
+      back join-texts(out, '\n')
+
+    case none
+      firm nothing, 0
+
+  flex holder, 'std::rc::Rc<{type}\>'
+
+  case boxed
+    save holder, 'Box<{type}\>'
+
+  flex out, make list
+
+  out.push
+    '// Boxes of `{form}` unboxed by an arm and kept for the next `{form}` built: a spare and up to 64 more'
+  out.push('// for a run of frees before a run of builds')
+  out.push
+    'thread_local! \{ static {pool}: __TermBoxPool<{holder}\> = const \{ __TermBoxPool::new() \}; \}'
+  out.push('#[inline]')
+
+  fork
+    case boxed
+      out.push('fn term_open_{name}(mut held: {holder}) -> {type} \{')
+      out.push('    let value = std::mem::replace(&mut *held, {empty});')
+      out.push('    {pool}.with(|pool| pool.keep(held));')
+      out.push('    value')
+      out.push('\}')
+      out.push('#[inline]')
+      out.push('fn term_box_{name}(value: {type}) -> {holder} \{')
+      out.push('    match {pool}.with(|pool| pool.take()) \{')
+      out.push('        Some(mut held) => \{')
+      out.push
+        '            // a kept box holds the field-less case its opening left, so it is forgotten rather than dropped'
+      out.push('            std::mem::forget(std::mem::replace(&mut *held, value));')
+      out.push('            held')
+      out.push('        \}')
+      out.push('        None => Box::new(value),')
+      out.push('    \}')
+      out.push('\}')
+    miss
+      out.push('fn term_open_{name}(mut held: {holder}) -> {type} \{')
+      out.push('    match std::rc::Rc::get_mut(&mut held) \{')
+      out.push('        Some(inner) => \{')
+      out.push('            let value = std::mem::replace(inner, {empty});')
+      out.push('            {pool}.with(|pool| pool.keep(held));')
+      out.push('            value')
+      out.push('        \}')
+      out.push('        None => (*held).clone(),')
+      out.push('    \}')
+      out.push('\}')
+      out.push('#[inline]')
+      out.push('fn term_box_{name}(value: {type}) -> {holder} \{')
+      out.push('    match {pool}.with(|pool| pool.take()) \{')
+      out.push('        Some(mut held) => match std::rc::Rc::get_mut(&mut held) \{')
+      out.push('            Some(inner) => \{')
+      out.push('                std::mem::forget(std::mem::replace(inner, value));')
+      out.push('                held')
+      out.push('            \}')
+      out.push('            None => std::rc::Rc::new(value),')
+      out.push('        \},')
+      out.push('        None => std::rc::Rc::new(value),')
+      out.push('    \}')
+      out.push('\}')
+
+  case local
+    out.push
+      '// the same, through a task\'s own spare first (`localForms`): a box opened is kept there, a box built takes it'
+    out.push('#[inline]')
+    out.push
+      'fn term_open_local_{name}(mut held: {holder}, spare: &mut Option<{holder}\>) -> {type} \{'
+    out.push('    let value = std::mem::replace(&mut *held, {empty});')
+    out.push('    if let Some(before) = spare.replace(held) \{')
+    out.push('        {pool}.with(|pool| pool.keep(before));')
+    out.push('    \}')
+    out.push('    value')
+    out.push('\}')
+    out.push('#[inline]')
+    out.push
+      'fn term_box_local_{name}(value: {type}, spare: &mut Option<{holder}\>) -> {holder} \{'
+    out.push('    match spare.take() \{')
+    out.push('        Some(mut held) => \{')
+    out.push('            std::mem::forget(std::mem::replace(&mut *held, value));')
+    out.push('            held')
+    out.push('        \}')
+    out.push('        None => term_box_{name}(value),')
+    out.push('    \}')
+    out.push('\}')
+
+  back join-texts(out, '\n')
+
+form rust-prelude-usage
+  mark private
+  mark shared
+  link key, like boolean
+  link map, like boolean
+  link hash, like boolean
+  link shared, like boolean
+  link cursor, like boolean
+  link text-fast, like boolean
+  link any-text, like boolean
+  link int-float, like boolean
+  link number, like boolean
+  link carrier, like boolean
+  link float-guard, like boolean
+  link catching, like boolean
+
+task record-prelude-token, mark private
+  take usage, like rust-prelude-usage
+  take first-code, like number
+  take token, like text
+
+  case is-equal(first-code, 84)
+    case is-equal(token, 'TermKey')
+      save usage.key, true
+    case is-equal(token, 'TermMap')
+      save usage.map, true
+    case is-equal(token, 'TermHash')
+      save usage.hash, true
+    case is-equal(token, 'TermShared')
+      save usage.shared, true
+    case is-equal(token, 'TermFloatStateGuard')
+      save usage.float-guard, true
+    case
+      or
+        is-equal(token, 'TermException')
+        is-equal(token, 'TermRaised')
+        is-equal(token, 'TermResult')
+
+      save usage.carrier, true
+
+    back
+
+  case is-equal(first-code, 70)
+    case is-equal(token, 'FxHasher')
+      save usage.map, true
+
+    back
+
+  case is-equal(first-code, 95)
+    case is-equal(token, '__TERM_CATCHING')
+      save usage.catching, true
+    case
+      or
+        is-equal(token, '__term_unhandled')
+        is-equal(token, '__term_unhandled_async')
+        is-equal(token, '__TERM_JOB_RAISED')
+        is-equal(token, '__TermUnwind')
+        is-equal(token, '__TermFinally')
+
+      save usage.carrier, true
+
+    back
+
+  case starts-with(token, 'term_str_')
+    save usage.text-fast, true
+    back
+
+  case starts-with(token, 'term_cursor')
+    save usage.cursor, true
+    back
+
+  case or(is-equal(token, 'term_hash'), is-equal(token, 'term_eq'))
+    save usage.hash, true
+  case is-equal(token, 'term_width')
+    save usage.cursor, true
+  case is-equal(token, 'term_any_text')
+    save usage.any-text, true
+  case
+    or
+      is-equal(token, 'term_eq_int_float')
+      is-equal(token, 'term_cmp_int_float')
+
+    save usage.int-float, true
+  case is-equal(token, 'term_number')
+    save usage.number, true
+  case
+    or
+      is-equal(token, 'term_fail')
+      is-equal(token, 'term_fail_with')
+      is-equal(token, 'term_defect')
+      is-equal(token, 'term_defect_at')
+      is-equal(token, 'term_defect_div_zero')
+
+    save usage.carrier, true
+
+# Single-pass scan over emitted Rust fragments for all optional
+# prelude symbols, avoiding repeated full-output text scans.
+task scan-rust-prelude-usage, mark private
+  take texts, like list, like text
+  like rust-prelude-usage
+
+  firm usage
+    make rust-prelude-usage
+      bind key, false
+      bind map, false
+      bind hash, false
+      bind shared, false
+      bind cursor, false
+      bind text-fast, false
+      bind any-text, false
+      bind int-float, false
+      bind number, false
+      bind carrier, false
+      bind float-guard, false
+      bind catching, false
+
+  walk texts
+    take source
+    firm source-bytes, bytes-from-text(source)
+    firm limit, bytes-length(source-bytes)
+    flex at, 0
+
+    walk case, is-below(at, limit)
+      firm code
+        byte-at-or
+          bind value, source-bytes
+          bind index, at
+          bind fallback, 0
+
+      case not(word-code(code))
+        save at, add(at, 1)
+        turn next
+
+      firm start, at
+      save at, add(at, 1)
+
+      walk case, is-below(at, limit)
+        firm next-code
+          byte-at-or
+            bind value, source-bytes
+            bind index, at
+            bind fallback, 0
+
+        case not(word-code(next-code))
+          halt
+
+        save at, add(at, 1)
+
+      firm interesting-start
+        or
+          is-equal(code, 84)
+          is-equal(code, 70)
+          is-equal(code, 116)
+          is-equal(code, 95)
+
+      case
+        and
+          interesting-start
+          is-minimum(subtract(at, start), 7)
+
+        firm token-bytes
+          bytes-slice
+            bind value, source-bytes
+            bind start, start
+            bind end, at
+
+        firm token, bytes-to-text(token-bytes)
+        record-prelude-token
+          bind usage, usage
+          bind first-code, code
+          bind token, token
+
+  back usage
+
+# whether the program docks any of these native module names
+task docks-any, mark private
+  take program, like list, like statement
+  take names, like list, like text
+  like boolean
+
+  walk program
+    take one
+
+    sift one
+      case native
+        take module
+
+        case has-text(names, module)
+          back true
+      miss firm idle, 0
+
+  back false
+
+# whether the program docks a Rust runtime shim that references
+# `crate::TermMap`
+task shim-needs-map
+  take program, like list, like statement
+  like boolean
+
+  firm shims
+    make list
+      'global:runner', 'global:child-process', 'global:wait-runner'
+      'global:env-variable', 'global:shape', 'global:http'
+      'global:server', 'global:server-serve', 'global:http-exchange'
+      'global:http2'
+
+  back docks-any(program, shims)
+
+# whether the program docks a Rust runtime shim that references
+# `TermException`, `term_fail`, or `__TermUnwind`
+task shim-needs-carrier, mark private
+  take program, like list, like statement
+  like boolean
+
+  firm shims
+    make list
+      'global:job', 'global:server'
+
+  back docks-any(program, shims)
+
+# whether any text of the body starts a task, `\basync fn\b`,
+# sleeps, `__term_sleep(`, reads a job, `\bjob::`, or calls into
+# the executor's ring or spawn helpers (`__term_ring`,
+# `__term_spawn`)
+task runs-async, mark private
+  take body, like list, like text
+  like boolean
+
+  walk body
+    take line
+
+    case
+      or
+        has-bounded(line, 'async fn', true)
+        contains-text(line, '__term_sleep(')
+        has-bounded(line, 'job::', false)
+        contains-text(line, '__term_ring')
+        contains-text(line, '__term_spawn')
+
+      back true
+
+  back false
+
+# whether a Rust function body opens a nested function, closure,
+# or async block whose inner
+# `term_open_`/`term_box_`/`return Err(term_fail(...))` sites
+# cannot borrow the outer function's local spare slot
+task has-inner-scope, mark private
+  take source, like text
+  like boolean
+
+  firm open, index-of(source, '\{\n', 0)
+
+  case is-below(open, 0)
+    back true
+
+  firm inner, substring(source, add(open, 2), source.length)
+
+  case has-bounded(inner, 'fn', true)
+    back true
+  case
+    or
+      contains-text(inner, 'move |')
+      contains-text(inner, '(|')
+      contains-text(inner, ', |')
+      contains-text(inner, '= |')
+
+    back true
+  case
+    or
+      contains-text(inner, 'return |')
+      contains-text(inner, 'async \{')
+      contains-text(inner, 'async move \{')
+
+    back true
+
+  back false
+
+form assembled-statement-cache
+  link marked, like text
+  link used-forms, like list, like text
+
+firm assembled-statement-memo
+  like hash
+    like text
+    like assembled-statement-cache
+  make hash
+
+# The module: the `use` lines, the runtime in front, the
+# statements with their spares and their modules marked, the box
+# pools, and the walkers and wake chain after
+task rust-module
+  take input, like rust-module-input
+  take program, like list, like statement
+  like text
+
+  firm body, input.body
+  flex drains, false
+
+  walk body
+    take line
+
+    case contains-text(line, '__term_drain(')
+      save drains, true
+
+  firm runs
+    or
+      is-above(input.spawn-uses, 0)
+      drains
+      is-above(input.budget-uses, 0)
+      runs-async(body)
+
+  # a task that both opens and builds a boxed form keeps the box
+  # it opened in a local spare
+  flex local-forms, make list
+
+  walk input.reuse-opened
+    take form
+
+    case
+      and
+        has-text(input.reuse-built, form)
+        has-text(input.boxed-forms, form)
+
+      local-forms.push(form)
+
+  flex local-used, like list, like text
+    make list
+  flex local-body, like list, like text
+    make list
+  firm local-forms-key, join-texts(local-forms, ',')
+
+  walk body
+    take text
+    take index
+    firm body-file, input.body-files.get(index)
+    firm can-rewrite
+      and
+        is-above(local-forms.length, 0)
+        or(starts-with(text, 'fn '), starts-with(text, 'pub fn '))
+        not(has-inner-scope(text))
+
+    case not(can-rewrite)
+      local-body.push(mark-unit(body-file, text))
+      turn next
+
+    firm memo-key, '{local-forms-key}\n{body-file}\n{text}'
+
+    case assembled-statement-memo.has(memo-key)
+      firm cached, assembled-statement-memo.get(memo-key)
+
+      walk cached.used-forms
+        take used-form
+
+        case not(has-text(local-used, used-form))
+          local-used.push(used-form)
+
+      local-body.push(cached.marked)
+      turn next
+
+    flex out, text
+    flex spares, like list, like text
+      make list
+    flex used-in-statement, like list, like text
+      make list
+
+    walk local-forms
+      take form
+      flex name, snake(form)
+      firm missing-pair
+        or
+          not(contains-text(out, 'term_open_{name}('))
+          not(contains-text(out, 'term_box_{name}('))
+
+      case missing-pair
+        turn next
+
+      firm open, index-of(out, '\{\n', 0)
+
+      case is-below(open, 0)
+        turn next
+
+      firm spare, '__spare_{name}'
+      save out
+        add-argument out
+          'term_open_{name}'
+          'term_open_local_{name}'
+          '&mut {spare}'
+      save out
+        add-argument out, 'term_box_{name}', 'term_box_local_{name}', '&mut {spare}'
+      flex kept, pascal(form)
+
+      sift reused-payload(input.payloads, form)
+        case some
+          take payload
+          save kept, 'std::mem::MaybeUninit<{payload}\>'
+        case none
+          firm nothing, 0
+
+      firm cut, add(open, 2)
+      save out
+        '{substring(out, 0, cut)}    let mut {spare}: Option<Box<{kept}\>\> = None;\n{substring(out, cut, out.length)}'
+
+      case not(has-text(local-used, form))
+        local-used.push(form)
+
+      case not(has-text(used-in-statement, form))
+        used-in-statement.push(form)
+
+      spares.push(spare)
+
+    case is-above(spares.length, 0)
+      flex held, spares.get(0)
+
+      case is-above(spares.length, 1)
+        save held, '({join-texts(spares, ', ')})'
+
+      save out
+        replace-text out
+          'return std::result::Result::Err(term_fail('
+          'return std::result::Result::Err(term_fail_with({held}, '
+
+      # a raise that carries its frame,
+      # `Err((term_fail(..)).at(..))` (term/hive decision 001,
+      # base-v1-0046)
+      save out
+        replace-text out
+          'return std::result::Result::Err((term_fail('
+          'return std::result::Result::Err((term_fail_with({held}, '
+
+    firm marked-out, mark-unit(body-file, out)
+
+    case is-below(assembled-statement-memo.length(), 4096)
+      firm cache-entry
+        make assembled-statement-cache
+          bind marked, marked-out
+          bind used-forms, used-in-statement
+      assembled-statement-memo.set(memo-key, cache-entry)
+
+    local-body.push(marked-out)
+
+  flex assembled, join-texts(local-body, '\n\n')
+  flex reuse, make list
+  flex forms, make list
+
+  walk input.reuse-opened
+    take form
+
+    case not(has-text(forms, form))
+      forms.push(form)
+
+  walk input.reuse-built
+    take form
+
+    case not(has-text(forms, form))
+      forms.push(form)
+
+  firm form-files, form-unit-files-of(program)
+  flex entry-file, ''
+
+  walk input.body-files
+    take body-unit-file
+
+    case is-present(body-unit-file)
+      save entry-file, body-unit-file
+
+  walk forms
+    take form
+    firm type, pascal(form)
+    flex name, snake(form)
+    firm empty, '{type}::{pascal(empty-case(program, form))}'
+    firm boxed, has-text(input.boxed-forms, form)
+    firm unshared-reuse
+      or
+        not(has-text(input.reuse-opened, form))
+        not(has-text(input.reuse-built, form))
+
+    case unshared-reuse
+      flex made, 'std::rc::Rc::new('
+
+      case boxed
+        save made, 'Box::new('
+
+      save assembled
+        rewrite-open(replace-text(assembled, 'term_box_{name}(', made), name, boxed)
+
+      turn next
+
+    flex form-file, ''
+
+    case form-files.has(form)
+      save form-file, form-files.get(form)
+
+    firm pool-text
+      reuse-pool
+        bind form, form
+        bind empty, empty
+        bind boxed, boxed
+        bind payload, reused-payload(input.payloads, form)
+        bind local, has-text(local-used, form)
+
+    reuse.push(mark-unit(form-file, pool-text))
+
+  # collect every emitted section after the prelude so each
+  # optional prelude block is emitted only when referenced by
+  # the emitted module, a transitive prelude dependency, or a
+  # docked Rust runtime shim
+  flex parallel-prelude, ''
+
+  case input.parallel-used
+    firm raw-parallel-prelude, rust-parallel-prelude(input.parallel-has-data)
+    flex parallel-prelude-file, entry-file
+
+    case and(input.parallel-has-data, form-files.has('data'))
+      save parallel-prelude-file, form-files.get('data')
+
+    save parallel-prelude, mark-unit(parallel-prelude-file, raw-parallel-prelude)
+
+  flex scanned, make list
+  walk reuse
+    take one
+    scanned.push(one)
+
+  case is-above(body.length, 0)
+    scanned.push(assembled)
+
+  walk input.form-walk
+    take one
+    scanned.push(one)
+
+  case input.parallel-used
+    scanned.push(parallel-prelude)
+
+    walk input.parallel-turns
+      take one
+      scanned.push(one)
+
+  walk input.wake
+    take one
+    scanned.push(one)
+
+  firm usage, scan-rust-prelude-usage(scanned)
+  firm needs-key
+    and
+      input.text-keys
+      usage.key
+  firm needs-map
+    or
+      usage.map
+      needs-key
+      shim-needs-map(program)
+  firm needs-hash
+    or
+      needs-map
+      usage.hash
+  firm needs-shared, usage.shared
+  firm needs-cursor, usage.cursor
+  firm needs-text-fast, usage.text-fast
+  firm needs-any-text, usage.any-text
+  firm needs-int-float, usage.int-float
+  firm needs-number
+    or
+      usage.number
+      needs-any-text
+  firm needs-carrier
+    or
+      usage.carrier
+      shim-needs-carrier(program)
+  firm needs-float-guard, usage.float-guard
+  firm needs-catching
+    or
+      needs-carrier
+      runs
+      usage.catching
+
+  # the order the original joined them in: the uses, the
+  # self-contained core runtime (delimited so Cargo workspace
+  # builds can import it from the prebuilt `term_runtime` crate
+  # without recompiling it), the async
+  # carrier/catching/budget/executor, the pools, the statements,
+  # the walkers, the wake chain
+  firm has-core-runtime
+    or
+      needs-map
+      needs-hash
+      needs-shared
+      needs-cursor
+      needs-text-fast
+      needs-number
+      needs-any-text
+      needs-int-float
+      needs-key
+      needs-carrier
+      needs-float-guard
+      input.boxed-futures
+  flex ordered, make list
+  walk input.uses
+    take line
+    ordered.push(line)
+
+  case has-core-runtime
+    ordered.push('// __TERM_RUNTIME_START__')
+
+  case needs-map
+    ordered.push(term-map-text())
+
+  case needs-hash
+    ordered.push(term-hash-text())
+
+  case needs-shared
+    ordered.push(term-shared-text(needs-hash))
+
+  case needs-cursor
+    ordered.push(term-cursor-text())
+
+  case needs-text-fast
+    ordered.push(term-text-fast-text())
+    ordered.push(term-grapheme-text())
+
+  case needs-number
+    ordered.push(term-number-text())
+
+  case needs-any-text
+    ordered.push(term-any-text-text())
+
+  case needs-int-float
+    ordered.push(term-int-float-text())
+
+  case needs-key
+    ordered.push(term-key-text())
+
+  case needs-carrier
+    ordered.push(carrier-core-text())
+
+  case needs-float-guard
+    ordered.push(term-float-state-guard-text())
+
+  # an async closure's boxed future is written whether or not
+  # the executor is
+  case input.boxed-futures
+    ordered.push(boxed-text())
+
+  case has-core-runtime
+    ordered.push('// __TERM_RUNTIME_END__')
+
+  case needs-carrier
+    ordered.push(carrier-async-text())
+
+  case needs-catching
+    ordered.push(catching-text())
+
+  case is-above(input.budget-uses, 0)
+    ordered.push(budget-text())
+
+  case runs
+    ordered.push(executor-text())
+
+  case is-above(reuse.length, 0)
+    ordered.push(term-box-pool-text())
+
+  walk reuse
+    take one
+    ordered.push(one)
+
+  case is-above(body.length, 0)
+    ordered.push(assembled)
+
+  walk input.form-walk
+    take one
+    ordered.push(one)
+
+  case input.parallel-used
+    ordered.push(parallel-prelude)
+
+    walk input.parallel-turns
+      take one
+      ordered.push(one)
+
+  # the worker entries by name, for a program that docks the
+  # worker runtime, which calls them (ruling 1747)
+  case docks-worker(program)
+    firm entries, worker-entries(program)
+    flex spelled, make list
+    walk entries
+      take name
+      spelled.push(snake(name))
+
+    ordered.push(rust-worker-dispatch(entries, spelled, needs-carrier))
+
+  walk input.wake
+    take one
+    ordered.push(one)
+
+  assembled-statement-memo.clear()
+
+  back '{join-texts(ordered, '\n\n')}\n'
+
+# ---- the runtime texts ----
+# the preemption budget: BEAM's 4,000 reductions, counted per
+# thread, refilled on a yield
+task budget-text, mark private
+  like text
+
+  back
+    role rust
+      // Preemption budget: an asynchronous loop yields to the scheduler
+      // once every 4000 turns so no task starves others on its runtime
+      thread_local! { static __TERM_BUDGET: std::cell::Cell<u32> = std::cell::Cell::new(4000); }
+      async fn __term_budget() {
+          let left = __TERM_BUDGET.with(|b| { let n = b.get().saturating_sub(1); b.set(n); n });
+          if left == 0 {
+              __TERM_BUDGET.with(|b| b.set(4000));
+              __term_yield().await;
+          }
+      }
+
+# the Term `hash` on this backend: an insertion-ordered map
+# backed by a per-process seeded `BuildHasherDefault<FxHasher>`
+# for zero per-map entropy syscalls and fast deterministic
+# hashing on every AST/symbol map
+task term-map-text, mark private
+  like text
+
+  back
+    role rust
+      // Per-process randomized seed derived once from OS entropy via RandomState
+      #[allow(dead_code)]
+      #[inline(always)]
+      fn __term_hash_seed() -> u64 {
+          static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+          *SEED.get_or_init(|| {
+              let state = std::collections::hash_map::RandomState::new();
+              let mut h = std::hash::BuildHasher::build_hasher(&state);
+              std::hash::Hasher::write_u64(&mut h, 0x9e3779b97f4a7c15);
+              std::hash::Hasher::finish(&h) | 1
+          })
+      }
+      #[allow(dead_code)]
+      #[derive(Clone, Copy)]
+      pub struct FxHasher { hash: u64 }
+      impl Default for FxHasher {
+          #[inline(always)]
+          fn default() -> Self { FxHasher { hash: __term_hash_seed() } }
+      }
+      #[allow(dead_code)]
+      impl FxHasher {
+          const K: u64 = 0x517cc1b727220a95;
+          #[inline(always)]
+          pub fn with_seed(seed: u64) -> Self { FxHasher { hash: seed } }
+          #[inline(always)]
+          fn add(&mut self, word: u64) { self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K); }
+      }
+      impl std::hash::Hasher for FxHasher {
+          #[inline(always)]
+          fn write(&mut self, mut bytes: &[u8]) {
+              while bytes.len() >= 8 { let word = u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]); self.add(word); bytes = &bytes[8..]; }
+              if bytes.len() >= 4 { let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64; self.add(word); bytes = &bytes[4..]; }
+              if bytes.len() >= 2 { let word = u16::from_ne_bytes([bytes[0], bytes[1]]) as u64; self.add(word); bytes = &bytes[2..]; }
+              if let Some(&b) = bytes.first() { self.add(b as u64); }
+          }
+          #[inline(always)]
+          fn write_u8(&mut self, i: u8) { self.add(i as u64); }
+          #[inline(always)]
+          fn write_u16(&mut self, i: u16) { self.add(i as u64); }
+          #[inline(always)]
+          fn write_u32(&mut self, i: u32) { self.add(i as u64); }
+          #[inline(always)]
+          fn write_u64(&mut self, i: u64) { self.add(i); }
+          #[inline(always)]
+          fn write_usize(&mut self, i: usize) { self.add(i as u64); }
+          #[inline(always)]
+          fn finish(&self) -> u64 { self.hash ^ (self.hash >> 32) }
+      }
+      // Insertion-ordered hash map implementing Term `hash` semantics
+      #[allow(dead_code)]
+      #[derive(Clone)]
+      pub struct TermMap<K, V> { table: Vec<u32>, entry: Vec<Option<(u64, K, V)>>, live: usize, tombs: usize, dead: usize, state: std::hash::BuildHasherDefault<FxHasher> }
+      #[allow(dead_code)]
+      impl<K: TermHash + Clone, V> TermMap<K, V> {
+          // each key is held once, in its entry: the table holds entry indexes (EMPTY, or TOMB where one was removed), probed
+          // linearly from the key's hash, and a key is compared in its entry. The entries keep insertion order, which is
+          // what a walk visits
+          const EMPTY: u32 = u32::MAX;
+          const TOMB: u32 = u32::MAX - 1;
+          #[inline(always)]
+          pub fn new() -> Self { TermMap { table: Vec::new(), entry: Vec::new(), live: 0, tombs: 0, dead: 0, state: std::hash::BuildHasherDefault::default() } }
+          pub fn len(&self) -> usize { self.live }
+          pub fn is_empty(&self) -> bool { self.live == 0 }
+          // a key hashed and compared AS A KEY (TermHash), never by value equality: a NaN key is one key and `-0.0` is
+          // `0.0`, as on every backend
+          #[inline(always)]
+          fn hash<Q: TermHash + ?Sized>(&self, key: &Q) -> u64 { let mut h = std::hash::BuildHasher::build_hasher(&self.state); key.term_hash(&mut h); std::hash::Hasher::finish(&h) }
+          // the table slot holding the key, if it is present
+          fn find<Q: TermHash + ?Sized>(&self, h: u64, key: &Q) -> Option<usize> where K: std::borrow::Borrow<Q> {
+              if self.table.is_empty() { return None; }
+              let mask = self.table.len() - 1;
+              let mut at = (h as usize) & mask;
+              loop {
+                  let i = self.table[at];
+                  if i == Self::EMPTY { return None; }
+                  if i != Self::TOMB { if let Some((eh, k, _)) = &self.entry[i as usize] { if *eh == h && k.borrow().term_eq(key) { return Some(at); } } }
+                  at = (at + 1) & mask;
+              }
+          }
+          // the table rebuilt at a size for the live entries, which also clears every tomb
+          fn rebuild(&mut self, size: usize) {
+              let size = size.max(8).next_power_of_two();
+              self.table = vec![Self::EMPTY; size];
+              self.tombs = 0;
+              let mask = size - 1;
+              for (i, e) in self.entry.iter().enumerate() {
+                  if let Some((h, _, _)) = e {
+                      let mut at = (*h as usize) & mask;
+                      while self.table[at] != Self::EMPTY { at = (at + 1) & mask; }
+                      self.table[at] = i as u32;
+                  }
+              }
+          }
+          pub fn contains_key(&self, key: &K) -> bool { self.find(self.hash(key), key).is_some() }
+          // a text key looked up as the `str` it is, so a `String` key and a `TermKey` are read alike, with nothing made
+          pub fn has_text(&self, key: &str) -> bool where K: std::borrow::Borrow<str> { self.find(self.hash(key), key).is_some() }
+          pub fn get_text(&self, key: &str) -> Option<&V> where K: std::borrow::Borrow<str> {
+              let at = self.find(self.hash(key), key)?;
+              self.entry[self.table[at] as usize].as_ref().map(|e| &e.2)
+          }
+          pub fn remove_text(&mut self, key: &str) -> Option<V> where K: std::borrow::Borrow<str> {
+              let at = self.find(self.hash(key), key)?;
+              self.take_at(at)
+          }
+          pub fn get(&self, key: &K) -> Option<&V> {
+              let at = self.find(self.hash(key), key)?;
+              self.entry[self.table[at] as usize].as_ref().map(|e| &e.2)
+          }
+          pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+              let at = self.find(self.hash(key), key)?;
+              let i = self.table[at] as usize;
+              self.entry[i].as_mut().map(|e| &mut e.2)
+          }
+          pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+              let h = self.hash(&key);
+              if let Some(at) = self.find(h, &key) {
+                  let i = self.table[at] as usize;
+                  return self.entry[i].as_mut().map(|e| std::mem::replace(&mut e.2, value));
+              }
+              self.push(h, key, value);
+              None
+          }
+          // a new entry for a key that is not present, its index answered
+          fn push(&mut self, h: u64, key: K, value: V) -> usize {
+              // compact before entry index can collide with TOMB / EMPTY u32 sentinels
+              if self.entry.len() >= Self::TOMB as usize {
+                  self.compact();
+                  assert!(self.entry.len() < Self::TOMB as usize, "defect: TermMap entry table overflow");
+              }
+              // at most half full, tombs counted, so a probe always ends at an EMPTY
+              if (self.live + self.tombs + 1) * 2 > self.table.len() { self.rebuild((self.live + 1) * 4); }
+              let mask = self.table.len() - 1;
+              let mut at = (h as usize) & mask;
+              while self.table[at] != Self::EMPTY && self.table[at] != Self::TOMB { at = (at + 1) & mask; }
+              if self.table[at] == Self::TOMB { self.tombs -= 1; }
+              self.table[at] = self.entry.len() as u32;
+              self.entry.push(Some((h, key, value)));
+              self.live += 1;
+              self.entry.len() - 1
+          }
+          // the value of a key, made `fallback` first when it is absent: one hash and one probe for a read and write
+          // in-place map update
+          pub fn upsert(&mut self, key: K, fallback: V) -> &mut V {
+              let h = self.hash(&key);
+              let i = match self.find(h, &key) { Some(at) => self.table[at] as usize, None => self.push(h, key, fallback) };
+              &mut self.entry[i].as_mut().unwrap().2
+          }
+          // the same through a borrowed key (a `&str` for a String key or a `TermKey`), made owned only when it is new: a
+          // key read out of a larger text costs nothing for an entry already there
+          pub fn upsert_ref<Q: TermHash + ?Sized>(&mut self, key: &Q, fallback: V) -> &mut V where K: std::borrow::Borrow<Q> + for<'a> From<&'a Q> {
+              let h = self.hash(key);
+              let i = match self.find(h, key) { Some(at) => self.table[at] as usize, None => self.push(h, K::from(key), fallback) };
+              &mut self.entry[i].as_mut().unwrap().2
+          }
+          pub fn remove(&mut self, key: &K) -> Option<V> {
+              let at = self.find(self.hash(key), key)?;
+              self.take_at(at)
+          }
+          // the entry at a table slot taken out, its slot a tomb
+          fn take_at(&mut self, at: usize) -> Option<V> {
+              let i = self.table[at] as usize;
+              self.table[at] = Self::TOMB;
+              self.tombs += 1;
+              self.live -= 1;
+              let out = self.entry[i].take().map(|e| e.2);
+              self.dead += 1;
+              if self.dead > 16 && self.dead * 2 > self.entry.len() { self.compact(); }
+              out
+          }
+          fn compact(&mut self) {
+              self.entry.retain(|e| e.is_some());
+              self.dead = 0;
+              let wanted = (self.live + 1).saturating_mul(4);
+              let size = if wanted < self.table.len() / 2 { wanted } else { self.table.len() };
+              self.rebuild(size);
+              self.entry.shrink_to_fit();
+          }
+          pub fn clear(&mut self) { self.table.clear(); self.entry.clear(); self.live = 0; self.tombs = 0; self.dead = 0; }
+          pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> { self.entry.iter().filter_map(|e| e.as_ref().map(|(_, k, v)| (k, v))) }
+          pub fn keys(&self) -> impl Iterator<Item = &K> { self.iter().map(|(k, _)| k) }
+          pub fn values(&self) -> impl Iterator<Item = &V> { self.iter().map(|(_, v)| v) }
+      }
+      impl<K: TermHash + Clone, V> Default for TermMap<K, V> { fn default() -> Self { Self::new() } }
+      impl<K: TermHash + Clone, V, const N: usize> From<[(K, V); N]> for TermMap<K, V> {
+          fn from(items: [(K, V); N]) -> Self { let mut m = Self::new(); for (k, v) in items { m.insert(k, v); } m }
+      }
+      impl<K: TermHash + Clone, V> std::iter::FromIterator<(K, V)> for TermMap<K, V> {
+          fn from_iter<I: IntoIterator<Item = (K, V)>>(items: I) -> Self { let mut m = Self::new(); for (k, v) in items { m.insert(k, v); } m }
+      }
+      // two maps are equal when they hold the same keys with equal values, in any order (Kotlin's Map.equals)
+      impl<K: TermHash + Clone, V: PartialEq> PartialEq for TermMap<K, V> {
+          fn eq(&self, other: &Self) -> bool { self.len() == other.len() && self.iter().all(|(k, v)| other.get(k) == Some(v)) }
+      }
+      impl<K: TermHash + Clone, V: Eq> Eq for TermMap<K, V> {}
+      impl<K: TermHash + Clone + std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for TermMap<K, V> {
+          fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_map().entries(self.iter()).finish() }
+      }
+      // a map as a key: by its entries in any order, so the hash is the sum of each entry's own hash
+      impl<K: TermHash + Clone, V: TermHash> TermHash for TermMap<K, V> {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) {
+              let mut sum: u64 = 0;
+              for (k, v) in self.iter() {
+                  let mut one = FxHasher::default();
+                  k.term_hash(&mut one);
+                  v.term_hash(&mut one);
+                  sum = sum.wrapping_add(std::hash::Hasher::finish(&one));
+              }
+              std::hash::Hash::hash(&(self.len(), sum), h)
+          }
+          fn term_eq(&self, other: &Self) -> bool { self.len() == other.len() && self.iter().all(|(k, v)| other.get(k).is_some_and(|w| v.term_eq(w))) }
+      }
+
+# a value as a map key: canonical hashing and equality over
+# scalars, containers, and tuples
+task term-hash-text, mark private
+  like text
+
+  back
+    role rust
+      // A VALUE AS A MAP KEY: canonical hashing and equality across all backends.
+      // NaN is one key and `-0.0` is `0.0`; RefCell avoids re-entrant double-borrow panics.
+      pub trait TermHash {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H);
+          fn term_eq(&self, other: &Self) -> bool;
+      }
+      macro_rules! term_hash_by_value { ($($t:ty),*) => { $(impl TermHash for $t {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { std::hash::Hash::hash(self, h) }
+          fn term_eq(&self, other: &Self) -> bool { self == other }
+      })* } }
+      term_hash_by_value!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, usize, isize, bool, char, (), str, std::string::String);
+      // the canonical key of a float: one NaN, and `-0.0` folded into `0.0`
+      impl TermHash for f64 {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { let x = if self.is_nan() { f64::NAN } else if *self == 0.0 { 0.0 } else { *self }; std::hash::Hash::hash(&x.to_bits(), h) }
+          fn term_eq(&self, other: &Self) -> bool { (self.is_nan() && other.is_nan()) || self == other }
+      }
+      impl TermHash for f32 {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { (*self as f64).term_hash(h) }
+          fn term_eq(&self, other: &Self) -> bool { (*self as f64).term_eq(&(*other as f64)) }
+      }
+      impl<T: TermHash> TermHash for std::vec::Vec<T> {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { std::hash::Hash::hash(&self.len(), h); for x in self { x.term_hash(h) } }
+          fn term_eq(&self, other: &Self) -> bool { self.len() == other.len() && self.iter().zip(other).all(|(a, b)| a.term_eq(b)) }
+      }
+      impl<T: TermHash> TermHash for [T] {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { std::hash::Hash::hash(&self.len(), h); for x in self { x.term_hash(h) } }
+          fn term_eq(&self, other: &Self) -> bool { self.len() == other.len() && self.iter().zip(other).all(|(a, b)| a.term_eq(b)) }
+      }
+      impl<T: TermHash> TermHash for std::option::Option<T> {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { match self { std::option::Option::Some(x) => { std::hash::Hash::hash(&1u8, h); x.term_hash(h) } std::option::Option::None => std::hash::Hash::hash(&0u8, h) } }
+          fn term_eq(&self, other: &Self) -> bool { match (self, other) { (std::option::Option::Some(a), std::option::Option::Some(b)) => a.term_eq(b), (std::option::Option::None, std::option::Option::None) => true, _ => false } }
+      }
+      impl<T: TermHash + ?Sized> TermHash for std::rc::Rc<T> {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { (**self).term_hash(h) }
+          fn term_eq(&self, other: &Self) -> bool { std::rc::Rc::ptr_eq(self, other) || (**self).term_eq(&**other) }
+      }
+      thread_local! {
+          static __TERM_HASH_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+      }
+      impl<T: TermHash + ?Sized> TermHash for std::cell::RefCell<T> {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) {
+              let depth = __TERM_HASH_DEPTH.with(|d| d.get());
+              if depth >= 64 {
+                  std::hash::Hash::hash(&0u8, h);
+                  return;
+              }
+              __TERM_HASH_DEPTH.with(|d| d.set(depth + 1));
+              if let Ok(guard) = self.try_borrow() {
+                  guard.term_hash(h);
+              } else {
+                  std::hash::Hash::hash(&(self as *const std::cell::RefCell<T> as *const () as usize), h);
+              }
+              __TERM_HASH_DEPTH.with(|d| d.set(depth));
+          }
+          fn term_eq(&self, other: &Self) -> bool {
+              if std::ptr::eq(self, other) { return true; }
+              let depth = __TERM_HASH_DEPTH.with(|d| d.get());
+              if depth >= 64 {
+                  return std::ptr::eq(self, other);
+              }
+              __TERM_HASH_DEPTH.with(|d| d.set(depth + 1));
+              let same = match (self.try_borrow(), other.try_borrow()) {
+                  (Ok(a), Ok(b)) => a.term_eq(&*b),
+                  _ => false,
+              };
+              __TERM_HASH_DEPTH.with(|d| d.set(depth));
+              same
+          }
+      }
+      impl<T: TermHash + ?Sized> TermHash for std::boxed::Box<T> {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { (**self).term_hash(h) }
+          fn term_eq(&self, other: &Self) -> bool { (**self).term_eq(&**other) }
+      }
+      impl<A: TermHash, B: TermHash> TermHash for (A, B) {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { self.0.term_hash(h); self.1.term_hash(h) }
+          fn term_eq(&self, other: &Self) -> bool { self.0.term_eq(&other.0) && self.1.term_eq(&other.1) }
+      }
+
+# a value of a `mark shared` form: one object, compared and
+# hashed by identity
+task term-shared-text, mark private
+  take with-hash, like boolean
+  like text
+
+  flex parts, make list
+  firm head
+    role rust
+      // A value of a `mark shared` form: one object, compared and hashed by pointer identity
+      #[allow(dead_code)]
+      pub struct TermShared<T>(pub std::rc::Rc<std::cell::RefCell<T>>);
+      #[allow(dead_code)]
+      impl<T> TermShared<T> { pub fn new(value: T) -> Self { TermShared(std::rc::Rc::new(std::cell::RefCell::new(value))) } }
+      impl<T> Clone for TermShared<T> { fn clone(&self) -> Self { TermShared(self.0.clone()) } }
+      impl<T> PartialEq for TermShared<T> { fn eq(&self, other: &Self) -> bool { std::rc::Rc::ptr_eq(&self.0, &other.0) } }
+      impl<T> Eq for TermShared<T> {}
+
+  parts.push(head)
+
+  case with-hash
+    firm hash-impl
+      role rust
+        impl<T> TermHash for TermShared<T> {
+            fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { std::hash::Hash::hash(&(std::rc::Rc::as_ptr(&self.0) as *const () as usize), h) }
+            fn term_eq(&self, other: &Self) -> bool { std::rc::Rc::ptr_eq(&self.0, &other.0) }
+        }
+
+    parts.push(hash-impl)
+
+  firm tail
+    role rust
+      impl<T> std::hash::Hash for TermShared<T> {
+          fn hash<H: std::hash::Hasher>(&self, state: &mut H) { (std::rc::Rc::as_ptr(&self.0) as *const () as usize).hash(state) }
+      }
+      impl<T> std::ops::Deref for TermShared<T> { type Target = std::cell::RefCell<T>; fn deref(&self) -> &Self::Target { &self.0 } }
+
+  parts.push(tail)
+  back join-texts(parts, '\n')
+
+# a code point of a text read through its cursor
+task term-cursor-text, mark private
+  like text
+
+  back
+    role rust
+      // a code point read through a cursor, the code-point index and byte offset of the last read: the byte offset of code
+      // point i, stepped forward or back from the last, or from the start when that is nearer, the end past the last
+      #[allow(dead_code)]
+      pub fn term_cursor_to(h: &str, i: usize, c: &mut (usize, usize)) -> usize {
+          let b = h.as_bytes();
+          if i < c.0 {
+              if i <= c.0 - i {
+                  *c = (0, 0);
+              } else {
+                  let back = c.0 - i;
+                  if c.1 >= back && b[c.1 - back..c.1].is_ascii() {
+                      *c = (i, c.1 - back);
+                      return c.1;
+                  }
+                  while c.0 > i {
+                      c.1 -= 1;
+                      while b[c.1] & 0xC0 == 0x80 { c.1 -= 1; }
+                      c.0 -= 1;
+                  }
+              }
+          }
+          if c.0 < i {
+              let delta = i - c.0;
+              let target = c.1.saturating_add(delta);
+              if target <= b.len() {
+                  if b[c.1..target].is_ascii() {
+                      *c = (i, target);
+                      return target;
+                  }
+              } else if c.1 <= b.len() && b[c.1..].is_ascii() {
+                  *c = (c.0 + (b.len() - c.1), b.len());
+                  return b.len();
+              }
+          }
+          while c.0 < i {
+              if c.1 >= b.len() { return b.len(); }
+              c.1 += term_width(b[c.1]);
+              c.0 += 1;
+          }
+          c.1
+      }
+      // the UTF-8 width of a code point from its first byte
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_width(x: u8) -> usize { if x < 0x80 { 1 } else if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 } }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_cursor(h: &str, i: i64, c: &mut (usize, usize)) -> Option<char> {
+          if i < 0 { return None; }
+          let idx = i as usize;
+          let o = term_cursor_to(h, idx, c);
+          let b = h.as_bytes();
+          if o >= b.len() { return None; }
+          if b[o] < 0x80 { return Some(b[o] as char); }
+          h[o..].chars().next()
+      }
+      // the code points from a to e through the cursor, both clamped to the text and swapped when reversed (the Term
+      // meaning): the cursor moves to the start, and the end is counted on from it
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_cursor_slice(h: &str, a: i64, e: i64, c: &mut (usize, usize)) -> String {
+          let (x, y) = if a <= e { (a, e) } else { (e, a) };
+          let (x, y) = (x.max(0) as usize, y.max(0) as usize);
+          let b = h.as_bytes();
+          let from = term_cursor_to(h, x, c);
+          let delta = y - x;
+          let target = from.saturating_add(delta).min(b.len());
+          if b[from..target].is_ascii() {
+              return h[from..target].to_string();
+          }
+          let mut to = from;
+          let mut k = x;
+          while k < y && to < b.len() {
+              to += term_width(b[to]);
+              k += 1;
+          }
+          h[from..to].to_string()
+      }
+
+# O(1) amortized ASCII + UTF-8 cursor-cached string helpers in 100%
+# safe Rust (zero unsafe, 4-slot thread-local cache keyed by pointer,
+# byte length, and sampled 40-byte content fingerprint)
+task term-text-fast-text, mark private
+  like text
+
+  back
+    role rust
+      #[derive(Clone, Copy)]
+      struct TermStrSlot {
+          ptr: usize,
+          len: usize,
+          sig: u64,
+          is_ascii: bool,
+          rune_len: usize,
+          last_rune: usize,
+          last_byte: usize,
+      }
+      impl TermStrSlot {
+          const EMPTY: Self = Self {
+              ptr: 0,
+              len: 0,
+              sig: 0,
+              is_ascii: false,
+              rune_len: usize::MAX,
+              last_rune: 0,
+              last_byte: 0,
+          };
+      }
+      struct TermStrCache {
+          slots: [TermStrSlot; 4],
+          next: usize,
+      }
+      thread_local! {
+          static TERM_STR_CACHE: std::cell::RefCell<TermStrCache> = std::cell::RefCell::new(TermStrCache {
+              slots: [TermStrSlot::EMPTY; 4],
+              next: 0,
+          });
+      }
+      #[inline(always)]
+      fn term_str_word(b: &[u8], at: usize) -> u64 {
+          let mut buf = [0u8; 8];
+          buf.copy_from_slice(&b[at..at + 8]);
+          u64::from_ne_bytes(buf)
+      }
+      #[inline(always)]
+      fn term_str_sig(s: &str) -> u64 {
+          let b = s.as_bytes();
+          let n = b.len();
+          let a = term_str_word(b, 0);
+          let c = term_str_word(b, n >> 1);
+          let d = term_str_word(b, n - 8);
+          let q1 = term_str_word(b, n >> 2);
+          let q3 = term_str_word(b, n - (n >> 2) - 8);
+          a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+              ^ c.rotate_left(17).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+              ^ d.rotate_left(31).wrapping_mul(0x94D0_49BB_1331_11EB)
+              ^ q1.rotate_left(11)
+              ^ q3.rotate_left(43)
+      }
+      #[inline(always)]
+      fn term_str_slot(cache: &mut TermStrCache, s: &str) -> usize {
+          let ptr = s.as_ptr() as usize;
+          let len = s.len();
+          let sig = term_str_sig(s);
+          for idx in 0..4 {
+              let slot = &cache.slots[idx];
+              if slot.ptr == ptr && slot.len == len && slot.sig == sig {
+                  return idx;
+              }
+          }
+          let idx = cache.next & 3;
+          cache.next = (idx + 1) & 3;
+          let is_ascii = s.is_ascii();
+          cache.slots[idx] = TermStrSlot {
+              ptr,
+              len,
+              sig,
+              is_ascii,
+              rune_len: if is_ascii { len } else { usize::MAX },
+              last_rune: 0,
+              last_byte: 0,
+          };
+          idx
+      }
+      #[inline]
+      fn term_str_seek_byte(s: &str, slot: &mut TermStrSlot, target: usize) -> usize {
+          let len = s.len();
+          if target == 0 {
+              slot.last_rune = 0;
+              slot.last_byte = 0;
+              return 0;
+          }
+          if slot.rune_len != usize::MAX && target >= slot.rune_len {
+              return len;
+          }
+          let mut cur_rune = slot.last_rune;
+          let mut cur_byte = slot.last_byte;
+          if cur_byte > len || !s.is_char_boundary(cur_byte) {
+              cur_rune = 0;
+              cur_byte = 0;
+          }
+          if target == cur_rune {
+              return cur_byte;
+          }
+          if target > cur_rune {
+              let steps = target - cur_rune;
+              if let Some((rel, _)) = s[cur_byte..].char_indices().nth(steps) {
+                  let b = cur_byte + rel;
+                  slot.last_rune = target;
+                  slot.last_byte = b;
+                  return b;
+              }
+              let extra = s[cur_byte..].chars().count();
+              slot.rune_len = cur_rune + extra;
+              slot.last_rune = slot.rune_len;
+              slot.last_byte = len;
+              return len;
+          }
+          let back = cur_rune - target;
+          if back <= target {
+              if let Some((b, _)) = s[..cur_byte].char_indices().rev().nth(back - 1) {
+                  slot.last_rune = target;
+                  slot.last_byte = b;
+                  return b;
+              }
+          }
+          if let Some((b, _)) = s.char_indices().nth(target) {
+              slot.last_rune = target;
+              slot.last_byte = b;
+              return b;
+          }
+          len
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_length(s: &str) -> i64 {
+          if s.len() <= 64 {
+              return if s.is_ascii() { s.len() as i64 } else { s.chars().count() as i64 };
+          }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[idx];
+              if slot.is_ascii {
+                  return s.len() as i64;
+              }
+              if slot.rune_len == usize::MAX {
+                  slot.rune_len = s.chars().count();
+              }
+              slot.rune_len as i64
+          })
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_rune_at(s: &str, i: i64) -> String {
+          if i < 0 { return String::new(); }
+          let idx = i as usize;
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  return s.as_bytes().get(idx).map(|&b| (b as char).to_string()).unwrap_or_default();
+              }
+              return s.chars().nth(idx).map(|c| c.to_string()).unwrap_or_default();
+          }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  if let Some(&b) = s.as_bytes().get(idx) {
+                      if b < 128 { return (b as char).to_string(); }
+                      slot.is_ascii = false;
+                  } else {
+                      return String::new();
+                  }
+              }
+              let byte_off = term_str_seek_byte(s, slot, idx);
+              if byte_off >= s.len() { return String::new(); }
+              s[byte_off..].chars().next().map(|c| c.to_string()).unwrap_or_default()
+          })
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_rune_code_at(s: &str, i: i64) -> i64 {
+          if i < 0 { return -1; }
+          let idx = i as usize;
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  return s.as_bytes().get(idx).map(|&b| b as i64).unwrap_or(-1);
+              }
+              return s.chars().nth(idx).map(|c| c as i64).unwrap_or(-1);
+          }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  if let Some(&b) = s.as_bytes().get(idx) {
+                      if b < 128 { return b as i64; }
+                      slot.is_ascii = false;
+                  } else {
+                      return -1;
+                  }
+              }
+              let byte_off = term_str_seek_byte(s, slot, idx);
+              if byte_off >= s.len() { return -1; }
+              s[byte_off..].chars().next().map(|c| c as i64).unwrap_or(-1)
+          })
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_substring(s: &str, a: i64, e: i64) -> String {
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  let n = s.len() as i64;
+                  let x = a.max(0).min(n);
+                  let y = e.max(0).min(n);
+                  let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
+                  return s[from..to].to_string();
+              }
+              let n = s.chars().count() as i64;
+              let x = a.max(0).min(n);
+              let y = e.max(0).min(n);
+              let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
+              return s.chars().skip(from).take(to - from).collect::<String>();
+          }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  let n = s.len() as i64;
+                  let x = a.max(0).min(n);
+                  let y = e.max(0).min(n);
+                  let (from, to) = if x <= y { (x as usize, y as usize) } else { (y as usize, x as usize) };
+                  if to <= s.len() && s.is_char_boundary(from) && s.is_char_boundary(to) {
+                      return s[from..to].to_string();
+                  }
+                  slot.is_ascii = false;
+              }
+              let x = a.max(0) as usize;
+              let y = e.max(0) as usize;
+              let (from, to) = if x <= y { (x, y) } else { (y, x) };
+              if from == to { return String::new(); }
+              let from_b = term_str_seek_byte(s, slot, from);
+              if from_b >= s.len() { return String::new(); }
+              let to_b = term_str_seek_byte(s, slot, to);
+              if from_b <= to_b && to_b <= s.len() && s.is_char_boundary(from_b) && s.is_char_boundary(to_b) {
+                  return s[from_b..to_b].to_string();
+              }
+              String::new()
+          })
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_slice(s: &str, a: i64, e: i64) -> String {
+          term_str_substring(s, a, e)
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_index_of(s: &str, needle: &str, from: i64) -> i64 {
+          let start_cp = from.max(0) as usize;
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  if start_cp > s.len() { return -1; }
+                  return match s[start_cp..].find(needle) { Some(b) => (start_cp + b) as i64, None => -1 };
+              }
+              let start = s.char_indices().nth(start_cp).map(|(b, _)| b).unwrap_or(s.len());
+              return match s[start..].find(needle) { Some(b) => s[..start + b].chars().count() as i64, None => -1 };
+          }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  if start_cp > s.len() { return -1; }
+                  if s.is_char_boundary(start_cp) {
+                      return match s[start_cp..].find(needle) { Some(b) => (start_cp + b) as i64, None => -1 };
+                  }
+                  slot.is_ascii = false;
+              }
+              let start_b = term_str_seek_byte(s, slot, start_cp);
+              if start_b >= s.len() {
+                  if needle.is_empty() {
+                      if slot.rune_len == usize::MAX { slot.rune_len = s.chars().count(); }
+                      return slot.rune_len as i64;
+                  }
+                  return -1;
+              }
+              match s[start_b..].find(needle) {
+                  Some(rel) => {
+                      let hit_b = start_b + rel;
+                      let delta = s[start_b..hit_b].chars().count();
+                      let hit_cp = start_cp + delta;
+                      slot.last_rune = hit_cp;
+                      slot.last_byte = hit_b;
+                      hit_cp as i64
+                  }
+                  None => -1,
+              }
+          })
+      }
+      #[allow(dead_code)]
+      #[inline(always)]
+      pub fn term_str_last_index_of(s: &str, needle: &str) -> i64 {
+          if s.len() <= 64 {
+              if s.is_ascii() {
+                  return match s.rfind(needle) { Some(b) => b as i64, None => -1 };
+              }
+              return match s.rfind(needle) { Some(b) => s[..b].chars().count() as i64, None => -1 };
+          }
+          TERM_STR_CACHE.with(|cell| {
+              let mut cache = cell.borrow_mut();
+              let slot_idx = term_str_slot(&mut cache, s);
+              let slot = &mut cache.slots[slot_idx];
+              if slot.is_ascii {
+                  return match s.rfind(needle) { Some(b) => b as i64, None => -1 };
+              }
+              match s.rfind(needle) {
+                  Some(b) => s[..b].chars().count() as i64,
+                  None => -1,
+              }
+          })
+      }
+
+# UAX #29 extended grapheme cluster helpers for `text.graphemes()`
+# and `text.grapheme-count()` with zero external crate dependencies.
+task term-grapheme-text, mark private
+  like text
+
+  flex lines, make list
+
+  lines.push('fn term_str_grapheme_class(c: u32) -> u8 \{')
+  lines.push('  if c == 13 \{ return 1; \}')
+  lines.push('  if c == 10 \{ return 2; \}')
+  lines.push('  if c == 8205 \{ return 5; \}')
+  lines.push
+    '  if c <= 31 || (c >= 127 && c <= 159) || c == 173 || c == 8203 || c == 8232 || c == 8233 || c == 65279 \{ return 3; \}'
+  lines.push('  if c >= 127462 && c <= 127487 \{ return 6; \}')
+  lines.push
+    '  if (c >= 768 && c <= 879) || (c >= 1425 && c <= 1469) || (c >= 1611 && c <= 1631) || (c >= 2304 && c <= 2307) || (c >= 2364 && c <= 2383) || (c >= 3633 && c <= 3642) || (c >= 3655 && c <= 3662) || (c >= 6832 && c <= 6911) || (c >= 7616 && c <= 7679) || (c >= 8400 && c <= 8447) || (c >= 65024 && c <= 65039) || (c >= 65056 && c <= 65071) || (c >= 127995 && c <= 127999) || (c >= 917760 && c <= 917999) \{ return 4; \}'
+  lines.push('  if (c >= 4352 && c <= 4447) || (c >= 43360 && c <= 43388) \{ return 7; \}')
+  lines.push('  if (c >= 4448 && c <= 4519) || (c >= 55216 && c <= 55238) \{ return 8; \}')
+  lines.push('  if (c >= 4520 && c <= 4607) || (c >= 55243 && c <= 55291) \{ return 9; \}')
+  lines.push('  if c >= 44032 && c <= 55203 \{ return if (c - 44032) % 28 == 0 \{ 10 \} else \{ 11 \}; \}')
+  lines.push
+    '  if (c >= 8252 && c <= 8265) || (c >= 9728 && c <= 10239) || (c >= 126976 && c <= 129791) \{ return 12; \}'
+  lines.push('  0')
+  lines.push('\}')
+  lines.push
+    'fn term_str_grapheme_break(prev: u8, next: u8, ri_run: usize, in_pict: bool) -> bool \{'
+  lines.push('  if prev == 1 && next == 2 \{ return false; \}')
+  lines.push
+    '  if prev == 1 || prev == 2 || prev == 3 || next == 1 || next == 2 || next == 3 \{ return true; \}'
+  lines.push('  if next == 4 || next == 5 \{ return false; \}')
+  lines.push('  if prev == 5 && next == 12 && in_pict \{ return false; \}')
+  lines.push('  if prev == 6 && next == 6 && (ri_run % 2) == 1 \{ return false; \}')
+  lines.push
+    '  if prev == 7 && (next == 7 || next == 8 || next == 10 || next == 11) \{ return false; \}'
+  lines.push('  if (prev == 10 || prev == 8) && (next == 8 || next == 9) \{ return false; \}')
+  lines.push('  if (prev == 11 || prev == 9) && next == 9 \{ return false; \}')
+  lines.push('  true')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('pub fn term_str_graphemes(s: &str) -> Vec<String> \{')
+  lines.push('  let mut out: Vec<String> = Vec::new();')
+  lines.push('  let mut iter = s.char_indices();')
+  lines.push
+    '  let (mut start, first) = match iter.next() \{ Some(pair) => pair, None => return out \};'
+  lines.push('  let mut prev = term_str_grapheme_class(first as u32);')
+  lines.push('  let mut ri_run: usize = if prev == 6 \{ 1 \} else \{ 0 \};')
+  lines.push('  let mut in_pict = prev == 12;')
+  lines.push('  for (off, ch) in iter \{')
+  lines.push('    let next = term_str_grapheme_class(ch as u32);')
+  lines.push('    let brk = term_str_grapheme_break(prev, next, ri_run, in_pict);')
+  lines.push('    if brk \{')
+  lines.push('      out.push(s[start..off].to_string());')
+  lines.push('      start = off;')
+  lines.push('    \}')
+  lines.push('    if next == 6 \{ ri_run = if brk \{ 1 \} else \{ ri_run + 1 \}; in_pict = false; \}')
+  lines.push('    else if next == 12 \{ ri_run = 0; in_pict = true; \}')
+  lines.push('    else if next == 4 || next == 5 \{ ri_run = 0; \}')
+  lines.push('    else \{ ri_run = 0; in_pict = false; \}')
+  lines.push('    prev = next;')
+  lines.push('  \}')
+  lines.push('  out.push(s[start..].to_string());')
+  lines.push('  out')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('pub fn term_str_grapheme_count(s: &str) -> i64 \{')
+  lines.push('  let mut iter = s.chars();')
+  lines.push('  let first = match iter.next() \{ Some(ch) => ch, None => return 0 \};')
+  lines.push('  let mut count: i64 = 1;')
+  lines.push('  let mut prev = term_str_grapheme_class(first as u32);')
+  lines.push('  let mut ri_run: usize = if prev == 6 \{ 1 \} else \{ 0 \};')
+  lines.push('  let mut in_pict = prev == 12;')
+  lines.push('  for ch in iter \{')
+  lines.push('    let next = term_str_grapheme_class(ch as u32);')
+  lines.push('    let brk = term_str_grapheme_break(prev, next, ri_run, in_pict);')
+  lines.push('    if brk \{ count += 1; \}')
+  lines.push('    if next == 6 \{ ri_run = if brk \{ 1 \} else \{ ri_run + 1 \}; in_pict = false; \}')
+  lines.push('    else if next == 12 \{ ri_run = 0; in_pict = true; \}')
+  lines.push('    else if next == 4 || next == 5 \{ ri_run = 0; \}')
+  lines.push('    else \{ ri_run = 0; in_pict = false; \}')
+  lines.push('    prev = next;')
+  lines.push('  \}')
+  lines.push('  count')
+  lines.push('\}')
+
+  back lines.join('\n')
+
+# a float as text, ECMAScript's layout over the shortest
+# round-trip digits
+task term-number-text, mark private
+  like text
+
+  back
+    role rust
+      // a float as text, ECMAScript's layout over the shortest round-trip digits
+      #[allow(dead_code)]
+      pub fn term_number(x: f64) -> String {
+          if x.is_nan() { return "NaN".to_string(); }
+          if x.is_infinite() { return if x > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }; }
+          if x == 0.0 { return "0".to_string(); }
+          let shortest = format!("{:e}", x.abs());
+          let (mantissa, exponent) = shortest.split_once('e').unwrap_or((shortest.as_str(), "0"));
+          let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+          let digits = digits.trim_end_matches('0').to_string();
+          let digits = if digits.is_empty() { "0".to_string() } else { digits };
+          let k = digits.len() as i64;
+          let n = exponent.parse::<i64>().unwrap_or(0) + 1;
+          let body = if k <= n && n <= 21 {
+              format!("{}{}", digits, "0".repeat((n - k) as usize))
+          } else if 0 < n && n <= 21 {
+              format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+          } else if -6 < n && n <= 0 {
+              format!("0.{}{}", "0".repeat((-n) as usize), digits)
+          } else {
+              let e = n - 1;
+              let sign = if e < 0 { "-" } else { "+" };
+              if k == 1 { format!("{}e{}{}", digits, sign, e.abs()) } else { format!("{}.{}e{}{}", &digits[..1], &digits[1..], sign, e.abs()) }
+          };
+          if x < 0.0 { format!("-{}", body) } else { body }
+      }
+
+# a boxed dynamic value rendered as text, delegating floats to
+# `term_number`
+task term-any-text-text, mark private
+  like text
+
+  back
+    role rust
+      #[allow(dead_code)]
+      pub fn term_any_text(value: &dyn std::any::Any) -> String {
+          let value: &dyn std::any::Any = match value.downcast_ref::<std::rc::Rc<dyn std::any::Any>>() {
+              Some(boxed) => boxed.as_ref(),
+              None => value,
+          };
+          if let Some(s) = value.downcast_ref::<String>() { return s.clone(); }
+          if let Some(s) = value.downcast_ref::<&'static str>() { return (*s).to_string(); }
+          if let Some(n) = value.downcast_ref::<i64>() { return n.to_string(); }
+          if let Some(n) = value.downcast_ref::<i32>() { return n.to_string(); }
+          if let Some(f) = value.downcast_ref::<f64>() { return term_number(*f); }
+          if let Some(b) = value.downcast_ref::<bool>() { return b.to_string(); }
+          String::new()
+      }
+
+# exact numerical comparison between i64 and f64 (no precision
+# loss past 2^53)
+task term-int-float-text, mark private
+  like text
+
+  flex out
+    role rust
+      #[allow(dead_code)]
+      #[inline]
+      pub fn term_cmp_int_float(a: i64, b: f64) -> Option<std::cmp::Ordering> {
+          if b.is_nan() {
+              return None;
+          }
+          const MIN_I64_F64: f64 = -9223372036854775808.0;
+          const MAX_EXCLUSIVE_F64: f64 = 9223372036854775808.0;
+          if b < MIN_I64_F64 {
+              return Some(std::cmp::Ordering::Greater);
+          }
+          if b >= MAX_EXCLUSIVE_F64 {
+              return Some(std::cmp::Ordering::Less);
+          }
+          let truncated = b.trunc();
+          let whole = truncated as i64;
+          match a.cmp(&whole) {
+              std::cmp::Ordering::Equal => {
+                  let frac = b - truncated;
+                  if frac > 0.0 {
+                      Some(std::cmp::Ordering::Less)
+                  } else if frac < 0.0 {
+                      Some(std::cmp::Ordering::Greater)
+                  } else {
+                      Some(std::cmp::Ordering::Equal)
+                  }
+              }
+              other => Some(other),
+          }
+      }
+      #[allow(dead_code)]
+      #[inline]
+      pub fn term_eq_int_float(a: i64, b: f64) -> bool {
+          term_cmp_int_float(a, b) == Some(std::cmp::Ordering::Equal)
+      }
+
+  back out
+
+# the self-contained portion of the exception carrier: exported
+# by `term_runtime` so Cargo workspace builds compile it once
+# and reuse it across incremental edits
+task carrier-core-text, mark private
+  like text
+
+  flex parts, make list
+
+  parts.push('#[allow(dead_code)]')
+  parts.push('pub const TERM_FRAME_LIMIT: usize = {frame-limit()};')
+
+  firm body
+    text
+      // Unified exception carrier for Term programs on Rust. Its fields
+      // are boxed, so the carrier is one pointer and every `Result` a raising task answers stays the size of its value: the
+      // fields inline made each `Ok` 136 bytes, copied on every return (clippy's result_large_err). Read through Deref
+      #[allow(dead_code)]
+      pub fn __term_no_kink_prop(_: &dyn std::any::Any, _: &str) -> std::option::Option<std::rc::Rc<dyn std::any::Any>> \{ std::option::Option::None \}
+      #[derive(Clone)]
+      pub struct TermException(pub Box<TermRaised>);
+      #[derive(Clone)]
+      pub struct TermRaised \{ pub host: String, pub form: String, pub note: String, pub code: String, pub time: i64, pub mark: i64, pub link: std::rc::Rc<dyn std::any::Any>, pub base: std::rc::Rc<dyn std::any::Any>, pub flow: Vec<std::borrow::Cow<'static, str>>, pub kind: &'static str, pub prop_reader: fn(&dyn std::any::Any, &str) -> std::option::Option<std::rc::Rc<dyn std::any::Any>> \}
+      // `kind`: the raised form's identity, its declaring file's portable name and its written name, `""` for a raise that
+      // names no declared form. A fork case's arm matches on `form` and then on `kind`.
+      // Term call frames recorded as a raise unwinds: each call appends its site on `Err`,
+      // never on `Ok`. Inlined frames are split lazily in `frames()`, capped at TERM_FRAME_LIMIT.
+      impl TermException \{
+          #[allow(dead_code)]
+          #[cold]
+          #[inline(never)]
+          pub fn at(mut self, site: &'static str) -> TermException \{
+              if self.0.flow.len() < TERM_FRAME_LIMIT \{ self.0.flow.push(std::borrow::Cow::Borrowed(site)); \}
+              self
+          \}
+          #[allow(dead_code)]
+          pub fn frames(&self) -> Vec<&str> \{
+              self.0.flow.iter().flat_map(|text| text.as_ref().split('\\n')).take(TERM_FRAME_LIMIT).collect()
+          \}
+      \}
+      impl std::ops::Deref for TermException \{ type Target = TermRaised; fn deref(&self) -> &TermRaised \{ &self.0 \} \}
+      impl std::ops::DerefMut for TermException \{ fn deref_mut(&mut self) -> &mut TermRaised \{ &mut self.0 \} \}
+      impl std::fmt::Display for TermException \{ fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result \{ write!(f, "\{\}: \{\}", self.form, self.note) \} \}
+      impl std::fmt::Debug for TermException \{ fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result \{ write!(f, "\{\}: \{\}", self.form, self.note) \} \}
+      impl std::error::Error for TermException \{\}
+      // a text raised as `failure`, built out of line: the carrier's seven fields written at each raise kept the task that
+      // raises too large for LLVM to lay out its happy path tightly
+      #[allow(dead_code)]
+      #[cold]
+      #[inline(never)]
+      pub fn term_fail(note: impl Into<String>) -> TermException \{
+          TermException(Box::new(TermRaised \{ host: String::new(), form: "failure".to_string(), note: note.into(), code: String::new(), time: 0, mark: 500, link: std::rc::Rc::new(()), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "", prop_reader: __term_no_kink_prop \}))
+      \}
+      // Cold failure helper that drops task-local held values out of line so the raise path stays compact
+      #[allow(dead_code)]
+      #[cold]
+      #[inline(never)]
+      pub fn term_fail_with<T>(held: T, note: impl Into<String>) -> TermException \{
+          std::mem::drop(held);
+          term_fail(note)
+      \}
+      // a runtime bounds or empty-list defect raised out of line, matching TypeScript's `__termStop` semantics
+      #[allow(dead_code)]
+      #[cold]
+      #[inline(never)]
+      pub fn term_defect(thing: impl Into<String>) -> TermException \{
+          let thing: String = thing.into();
+          TermException(Box::new(TermRaised \{ host: "@fate/base".to_string(), form: "defect".to_string(), note: thing.clone(), code: String::new(), time: 0, mark: 400, link: std::rc::Rc::new(thing), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "", prop_reader: __term_no_kink_prop \}))
+      \}
+      // out-of-line bounds defect formatting so list read/write sites never inline `core::fmt` machinery
+      #[allow(dead_code)]
+      #[cold]
+      #[inline(never)]
+      pub fn term_defect_at(prefix: &'static str, index: i64, len: usize) -> TermException \{
+          term_defect(format!("\{\} \{\} of \{\}", prefix, index, len))
+      \}
+      // out-of-line integer zero-divisor defect so `/` and `%` sites never inline carrier construction
+      #[allow(dead_code)]
+      #[cold]
+      #[inline(never)]
+      pub fn term_defect_div_zero() -> TermException \{
+          TermException(Box::new(TermRaised \{ host: "@fate/base".to_string(), form: "defect".to_string(), note: "Invalid".to_string(), code: String::new(), time: 0, mark: 400, link: std::rc::Rc::new(()), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "", prop_reader: __term_no_kink_prop \}))
+      \}
+      // a raise nothing around it can carry outside any job: print its message and frames on stderr and exit 1
+      #[allow(dead_code)]
+      #[cold]
+      #[inline(never)]
+      pub fn __term_unhandled(raised: TermException) -> ! \{
+          let mut text = format!("\{\}\\n", raised);
+          for frame in raised.frames() \{ text.push_str("  at "); text.push_str(frame); text.push('\\n'); \}
+          eprint!("\{\}", text);
+          std::process::exit(1)
+      \}
+      // Send-safe detached exception carrier for worker-dispatch panic boundaries (no `!Send` Rc fields)
+      #[allow(dead_code)]
+      #[derive(Clone)]
+      pub struct TermSendRaised \{
+          pub host: String,
+          pub form: String,
+          pub note: String,
+          pub code: String,
+          pub time: i64,
+          pub mark: i64,
+          pub flow: Vec<std::borrow::Cow<'static, str>>,
+          pub kind: &'static str,
+      \}
+      #[allow(dead_code)]
+      #[derive(Clone)]
+      pub struct __TermUnwind(pub TermSendRaised);
+      impl From<TermException> for __TermUnwind \{
+          fn from(raised: TermException) -> Self \{
+              let inner = *raised.0;
+              __TermUnwind(TermSendRaised \{
+                  host: inner.host,
+                  form: inner.form,
+                  note: inner.note,
+                  code: inner.code,
+                  time: inner.time,
+                  mark: inner.mark,
+                  flow: inner.flow,
+                  kind: inner.kind,
+              \})
+          \}
+      \}
+      impl __TermUnwind \{
+          #[allow(dead_code)]
+          pub fn into_exception(self) -> TermException \{
+              let inner = self.0;
+              TermException(Box::new(TermRaised \{
+                  host: inner.host,
+                  form: inner.form,
+                  note: inner.note,
+                  code: inner.code,
+                  time: inner.time,
+                  mark: inner.mark,
+                  link: std::rc::Rc::new(()),
+                  base: std::rc::Rc::new(()),
+                  flow: inner.flow,
+                  kind: inner.kind,
+                  prop_reader: __term_no_kink_prop,
+              \}))
+          \}
+      \}
+
+  parts.push(body)
+  parts.push('#[allow(dead_code)]')
+  parts.push('#[inline(never)]')
+  parts.push('pub fn __term_at<T>(result: std::result::Result<T, TermException>, site: &\'static str) -> std::result::Result<T, TermException> \{')
+  parts.push('    match result \{')
+  parts.push('        std::result::Result::Ok(value) => std::result::Result::Ok(value),')
+  parts.push('        std::result::Result::Err(error) => std::result::Result::Err(error.at(site)),')
+  parts.push('    \}')
+  parts.push('\}')
+  parts.push('#[allow(dead_code)]')
+  parts.push('pub struct __TermFinally<F: FnMut()>(pub F);')
+  parts.push('impl<F: FnMut()> Drop for __TermFinally<F> \{')
+  parts.push('    fn drop(&mut self) \{')
+  parts.push('        (self.0)();')
+  parts.push('    \}')
+  parts.push('\}')
+  back join-texts(parts, '\n')
+
+# the cooperative job-raise future stays beside
+# `__TERM_CATCHING` in the binary crate
+task carrier-async-text, mark private
+  like text
+
+  back
+    role rust
+      // Cooperative job raise slot: inside a job (`__TERM_CATCHING`), an unhandled async raise records itself here and
+      // suspends so the job runtime settles the job as `failed` without stack unwinding (safe under `panic = "abort"`)
+      thread_local! { #[allow(dead_code)] static __TERM_JOB_RAISED: std::cell::RefCell<Option<TermException>> = const { std::cell::RefCell::new(None) }; }
+      #[allow(dead_code)]
+      struct __TermJobRaise(Option<TermException>);
+      impl std::future::Future for __TermJobRaise {
+          type Output = std::convert::Infallible;
+          fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+              let raised = self.0.take().unwrap();
+              if __TERM_CATCHING.with(|c| c.get()) {
+                  __TERM_JOB_RAISED.with(|slot| *slot.borrow_mut() = Some(raised));
+                  return std::task::Poll::Pending;
+              }
+              __term_unhandled(raised)
+          }
+      }
+      #[allow(dead_code)]
+      #[cold]
+      #[inline(never)]
+      fn __term_unhandled_async(raised: TermException) -> __TermJobRaise {
+          __TermJobRaise(Some(raised))
+      }
+
+# an async closure's future, boxed with its answer stated
+task boxed-text, mark private
+  like text
+
+  back
+    role rust
+      #[allow(dead_code)]
+      pub fn __term_boxed<T, F: std::future::Future<Output = T> + 'static>(work: F) -> std::pin::Pin<Box<dyn std::future::Future<Output = T>>> {
+          Box::pin(work)
+      }
+
+# hardware floating-point control register guard (MXCSR/FPCR)
+# shared across all workspace crates via `term_runtime`
+task term-float-state-guard-text
+  like text
+
+  back
+    text
+      #[allow(dead_code)]
+      pub struct TermFloatStateGuard \{
+          #[cfg(target_arch = "x86_64")]
+          saved_state: u32,
+          #[cfg(target_arch = "aarch64")]
+          saved_state: u64,
+      \}
+
+      impl TermFloatStateGuard \{
+          #[inline]
+          #[allow(dead_code)]
+          pub fn enter() -> Self \{
+              #[cfg(target_arch = "x86_64")]
+              \{
+                  let mut saved_state: u32 = 0;
+                  unsafe \{
+                      core::arch::asm!(
+                          "stmxcsr [\{\}]",
+                          in(reg) &mut saved_state,
+                          options(nostack, preserves_flags),
+                      );
+                  \}
+                  Self \{ saved_state \}
+              \}
+              #[cfg(target_arch = "aarch64")]
+              \{
+                  let saved_state: u64;
+                  unsafe \{
+                      core::arch::asm!(
+                          "mrs \{\}, fpcr",
+                          out(reg) saved_state,
+                          options(nomem, nostack, preserves_flags),
+                      );
+                  \}
+                  Self \{ saved_state \}
+              \}
+              #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+              \{
+                  Self \{\}
+              \}
+          \}
+      \}
+
+      impl Drop for TermFloatStateGuard \{
+          #[inline]
+          fn drop(&mut self) \{
+              #[cfg(target_arch = "x86_64")]
+              unsafe \{
+                  core::arch::asm!(
+                      "ldmxcsr [\{\}]",
+                      in(reg) &self.saved_state,
+                      options(nostack, preserves_flags),
+                  );
+              \}
+              #[cfg(target_arch = "aarch64")]
+              unsafe \{
+                  core::arch::asm!(
+                      "msr fpcr, \{\}",
+                      in(reg) self.saved_state,
+                      options(nomem, nostack, preserves_flags),
+                  );
+              \}
+          \}
+      \}
+
+# ---- two-layer Cargo workspace runtime crate ----
+# stable, zero-dependency Rust runtime library crate
+# (`term_runtime/src/lib.rs`) compiled once into the shared
+# Cargo target dir and re-exported into user crates via
+# `pub use term_runtime::*;`
+task rust-runtime-crate-source
+  like text
+
+  flex parts, make list
+
+  parts.push('#![allow(dead_code, unused_imports, unused_variables, clippy::all)]')
+  parts.push(term-map-text())
+  parts.push(term-hash-text())
+  parts.push(term-shared-text(true))
+  parts.push(term-cursor-text())
+  parts.push(term-text-fast-text())
+  parts.push(term-grapheme-text())
+  parts.push(term-number-text())
+  parts.push(term-any-text-text())
+  parts.push(term-int-float-text())
+  parts.push(term-key-text())
+  parts.push(carrier-core-text())
+  parts.push(term-float-state-guard-text())
+  parts.push(boxed-text())
+
+  back '{join-texts(parts, '\n\n')}\n'
+
+# Cargo.toml for the `term_runtime` library crate
+task rust-runtime-crate-manifest
+  like text
+
+  firm body
+    text
+      [package]
+      name = "term_runtime"
+      version = "0.1.0"
+      edition = "2021"
+
+      [lib]
+      path = "src/lib.rs"
+
+  back '{body}\n'
+
+# whether an emitted Rust source holds the delimited core
+# runtime block that can be offloaded to the precompiled
+# `term_runtime` workspace crate
+task has-rust-runtime-block
+  take source, like text
+  like boolean
+
+  firm start, index-of(source, '// __TERM_RUNTIME_START__', 0)
+
+  case is-below(start, 0)
+    back false
+
+  flex end, index-of(source, '// __TERM_RUNTIME_END__', start)
+  back is-above(end, start)
+
+# replace the inline core runtime block with
+# `pub use term_runtime::*;` so Cargo compiles the user crate
+# against the cached `term_runtime` library crate
+task strip-rust-runtime-for-crate
+  take source, like text
+  like text
+
+  firm start-marker, '// __TERM_RUNTIME_START__'
+  firm end-marker, '// __TERM_RUNTIME_END__'
+  firm start, index-of(source, start-marker, 0)
+
+  case is-below(start, 0)
+    back source
+
+  flex end, index-of(source, end-marker, start)
+
+  case is-maximum(end, start)
+    back source
+
+  firm after, add(end, end-marker.length)
+  firm before-text, substring(source, 0, start)
+  firm after-text, substring(source, after, source.length)
+
+  back '{before-text}#[allow(unused_imports)]\npub use term_runtime::*;{after-text}'
+
+# a map key that holds a short text in place
+task term-key-text, mark private
+  like text
+
+  back
+    role rust
+      // A map key that stores short text of up to 22 bytes inline and allocates only past that threshold.
+      // It hashes, compares and prints as the `str` it holds, so a map of them means what a map of `String`s does
+      #[derive(Clone)]
+      enum TermKeyInner { Inline(u8, [u8; 22]), Heap(Box<str>) }
+      #[derive(Clone)]
+      pub struct TermKey(TermKeyInner);
+      impl TermKey {
+          #[inline]
+          pub fn as_str(&self) -> &str {
+              match &self.0 {
+                  // SAFETY: TermKeyInner is private and only constructed from a valid `&str` with len <= 22
+                  TermKeyInner::Inline(len, bytes) => unsafe { std::str::from_utf8_unchecked(&bytes[..*len as usize]) },
+                  TermKeyInner::Heap(text) => text,
+              }
+          }
+      }
+      impl From<&str> for TermKey {
+          #[inline]
+          fn from(text: &str) -> Self {
+              if text.len() <= 22 {
+                  let mut bytes = [0u8; 22];
+                  bytes[..text.len()].copy_from_slice(text.as_bytes());
+                  TermKey(TermKeyInner::Inline(text.len() as u8, bytes))
+              } else {
+                  TermKey(TermKeyInner::Heap(text.into()))
+              }
+          }
+      }
+      // a key built by formatting (`TermKey::from(&(format!(..)))`) is a `&String`, which trait lookup does not deref to a `&str`
+      impl From<&String> for TermKey {
+          #[inline]
+          fn from(text: &String) -> Self { TermKey::from(text.as_str()) }
+      }
+      impl std::borrow::Borrow<str> for TermKey { fn borrow(&self) -> &str { self.as_str() } }
+      impl PartialEq for TermKey { fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() } }
+      impl Eq for TermKey {}
+      impl std::hash::Hash for TermKey { fn hash<H: std::hash::Hasher>(&self, state: &mut H) { self.as_str().hash(state) } }
+      // hashed as the `str` it holds, so a `TermKey` key is found by a `&str` lookup (TermMap's `get_text`)
+      impl TermHash for TermKey {
+          fn term_hash<H: std::hash::Hasher>(&self, h: &mut H) { self.as_str().term_hash(h) }
+          fn term_eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
+      }
+      impl std::fmt::Display for TermKey { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Display::fmt(self.as_str(), f) } }
+      impl std::fmt::Debug for TermKey { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { std::fmt::Debug::fmt(self.as_str(), f) } }
+
+# THE PARALLEL WALK ON RUST (decision 021 sections 6 to 8 and 10
+# of term/self-host/change/001): self-contained canonical
+# tree/code bytes (__term_to_code / __term_from_code),
+# thread-local worker guard, TERM_THREADS / TERM_THREADS_TRACE
+# helpers, and std::thread::scope runner with main-entry's stack
+# size. Emitted only when a program holds a parallel walk.
+task rust-parallel-prelude, mark private
+  take has-data, like boolean
+  like text
+
+  flex lines, make list
+
+  case not(has-data)
+    lines.push('#[allow(dead_code)]')
+    lines.push('#[derive(Clone, PartialEq)]')
+    lines.push('pub enum Data \{')
+    lines.push
+      '    Hash \{ list: std::rc::Rc<std::cell::RefCell<Vec<DataEntry>>> \},'
+    lines.push('    Array \{ list: std::rc::Rc<std::cell::RefCell<Vec<Data>>> \},')
+    lines.push('    Text \{ value: String \},')
+    lines.push('    Number \{ value: i64 \},')
+    lines.push('    Decimal \{ value: f64 \},')
+    lines.push('    Flag \{ value: bool \},')
+    lines.push('    Blank,')
+    lines.push('    Graft \{ name: String \},')
+    lines.push('\}')
+    lines.push('#[allow(dead_code)]')
+    lines.push('#[derive(Clone, PartialEq)]')
+    lines.push('pub struct DataEntry \{ pub name: String, pub base: Data \}')
+
+  lines.push
+    'thread_local! \{ static __TERM_PARALLEL_WORKER: std::cell::Cell<bool> = const \{ std::cell::Cell::new(false) \}; \}'
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_parallel_width(count: usize) -> usize \{')
+  lines.push('    if count <= 1 \{ return count; \}')
+  lines.push
+    '    let threads = std::env::var("TERM_THREADS").ok().and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));'
+  lines.push('    threads.min(count)')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_parallel_trace_on() -> bool \{')
+  lines.push
+    '    std::env::var("TERM_THREADS_TRACE").map(|v| !v.is_empty()).unwrap_or(false)'
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_put_varint(out: &mut Vec<u8>, mut n: u64) \{')
+  lines.push('    while n >= 128 \{ out.push(((n & 127) as u8) | 128); n >>= 7; \}')
+  lines.push('    out.push(n as u8);')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_put_head(out: &mut Vec<u8>, major: u8, n: u64) \{')
+  lines.push('    if n < 28 \{ out.push((major << 5) | (n as u8)); return; \}')
+  lines.push('    out.push((major << 5) | 28);')
+  lines.push('    __term_put_varint(out, n - 28);')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_put_int(out: &mut Vec<u8>, n: i64) \{')
+  lines.push
+    '    if n >= 0 \{ __term_put_head(out, 0, n as u64); \} else \{ __term_put_head(out, 1, (-1i128 - (n as i128)) as u64); \}'
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push
+    'fn __term_put_text(out: &mut Vec<u8>, s: &str, texts: &mut std::collections::HashMap<String, usize>) \{'
+  lines.push
+    '    if !s.is_empty() \{ if let Some(&idx) = texts.get(s) \{ __term_put_head(out, 3, idx as u64); return; \} \}'
+  lines.push('    let raw = s.as_bytes();')
+  lines.push('    __term_put_head(out, 2, raw.len() as u64);')
+  lines.push('    out.extend_from_slice(raw);')
+  lines.push
+    '    if !s.is_empty() \{ let idx = texts.len(); texts.insert(s.to_string(), idx); \}'
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push
+    'fn __term_put_data(out: &mut Vec<u8>, val: &Data, texts: &mut std::collections::HashMap<String, usize>, shapes: &mut std::collections::HashMap<String, usize>) \{'
+  lines.push('    match val \{')
+  lines.push('        Data::Number \{ value \} => __term_put_int(out, *value),')
+  lines.push('        Data::Decimal \{ value \} => \{')
+  lines.push('            let d = *value;')
+  lines.push('            let neg_zero = d == 0.0 && d.is_sign_negative();')
+  lines.push
+    '            if !neg_zero && d.is_finite() && d.trunc() == d && d.abs() < 9007199254740992.0 \{'
+  lines.push('                out.push(229); __term_put_int(out, d as i64);')
+  lines.push
+    '            \} else if !neg_zero && d.is_finite() && ((d as f32) as f64) == d \{'
+  lines.push
+    '                out.push(228); out.extend_from_slice(&(d as f32).to_be_bytes());'
+  lines.push('            \} else \{')
+  lines.push('                out.push(227); out.extend_from_slice(&d.to_be_bytes());')
+  lines.push('            \}')
+  lines.push('        \}')
+  lines.push('        Data::Text \{ value \} => __term_put_text(out, value, texts),')
+  lines.push
+    '        Data::Flag \{ value \} => out.push(if *value \{ 225 \} else \{ 224 \}),'
+  lines.push('        Data::Blank | Data::Graft \{ .. \} => out.push(226),')
+  lines.push('        Data::Array \{ list \} => \{')
+  lines.push('            if let Ok(items) = list.try_borrow() \{')
+  lines.push('                __term_put_head(out, 4, items.len() as u64);')
+  lines.push
+    '                for one in items.iter() \{ __term_put_data(out, one, texts, shapes); \}'
+  lines.push('            \} else \{ out.push(226); \}')
+  lines.push('        \}')
+  lines.push('        Data::Hash \{ list \} => \{')
+  lines.push('            if let Ok(entries) = list.try_borrow() \{')
+  lines.push('                let mut key = entries.len().to_string();')
+  lines.push
+    '                for e in entries.iter() \{ key.push(\'|\'); key.push_str(&e.name.len().to_string()); key.push(\':\'); key.push_str(&e.name); \}'
+  lines.push('                if let Some(&idx) = shapes.get(&key) \{')
+  lines.push('                    __term_put_head(out, 6, idx as u64);')
+  lines.push('                \} else \{')
+  lines.push('                    __term_put_head(out, 5, entries.len() as u64);')
+  lines.push
+    '                    for e in entries.iter() \{ __term_put_text(out, &e.name, texts); \}'
+  lines.push('                    let idx = shapes.len(); shapes.insert(key, idx);')
+  lines.push('                \}')
+  lines.push
+    '                for e in entries.iter() \{ __term_put_data(out, &e.base, texts, shapes); \}'
+  lines.push('            \} else \{ out.push(226); \}')
+  lines.push('        \}')
+  lines.push('    \}')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_to_code(val: &Data) -> Vec<u8> \{')
+  lines.push('    let mut body: Vec<u8> = Vec::new();')
+  lines.push
+    '    let mut texts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();'
+  lines.push
+    '    let mut shapes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();'
+  lines.push('    __term_put_data(&mut body, val, &mut texts, &mut shapes);')
+  lines.push('    let mut out: Vec<u8> = vec![211, 84, 82, 1, 1];')
+  lines.push('    __term_put_varint(&mut out, body.len() as u64);')
+  lines.push('    out.extend_from_slice(&body);')
+  lines.push('    out')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_read_varint(bytes: &[u8], at: &mut usize) -> u64 \{')
+  lines.push('    let mut v: u64 = 0; let mut shift: u32 = 0;')
+  lines.push
+    '    loop \{ if *at >= bytes.len() || shift >= 64 \{ return v; \} let b = bytes[*at]; *at += 1; v |= ((b & 127) as u64) << shift; if b < 128 \{ return v; \} shift += 7; \}'
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_read_head(bytes: &[u8], at: &mut usize, minor: u8) -> u64 \{')
+  lines.push
+    '    if minor < 28 \{ minor as u64 \} else \{ 28u64.saturating_add(__term_read_varint(bytes, at)) \}'
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push
+    'fn __term_read_text(bytes: &[u8], at: &mut usize, major: u8, minor: u8, texts: &mut Vec<String>) -> String \{'
+  lines.push('    let n = __term_read_head(bytes, at, minor) as usize;')
+  lines.push
+    '    if major == 3 \{ return texts.get(n).cloned().unwrap_or_default(); \}'
+  lines.push
+    '    if n > bytes.len().saturating_sub(*at) \{ *at = bytes.len(); return String::new(); \}'
+  lines.push('    let s = String::from_utf8_lossy(&bytes[*at..*at + n]).into_owned();')
+  lines.push('    *at += n;')
+  lines.push('    if !s.is_empty() \{ texts.push(s.clone()); \}')
+  lines.push('    s')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push
+    'fn __term_read_data(bytes: &[u8], at: &mut usize, texts: &mut Vec<String>, shapes: &mut Vec<Vec<String>>) -> Data \{'
+  lines.push('    if *at >= bytes.len() \{ return Data::Blank; \}')
+  lines.push('    let tag = bytes[*at]; *at += 1;')
+  lines.push('    let major = tag >> 5; let minor = tag & 31;')
+  lines.push('    match major \{')
+  lines.push
+    '        0 => Data::Number \{ value: __term_read_head(bytes, at, minor) as i64 \},'
+  lines.push
+    '        1 => Data::Number \{ value: (-1i128 - (__term_read_head(bytes, at, minor) as i128)) as i64 \},'
+  lines.push
+    '        2 | 3 => Data::Text \{ value: __term_read_text(bytes, at, major, minor, texts) \},'
+  lines.push('        4 => \{')
+  lines.push
+    '            let n = (__term_read_head(bytes, at, minor) as usize).min(bytes.len().saturating_sub(*at));'
+  lines.push('            let mut list: Vec<Data> = Vec::with_capacity(n);')
+  lines.push
+    '            for _ in 0..n \{ list.push(__term_read_data(bytes, at, texts, shapes)); \}'
+  lines.push
+    '            Data::Array \{ list: std::rc::Rc::new(std::cell::RefCell::new(list)) \}'
+  lines.push('        \}')
+  lines.push('        5 | 6 => \{')
+  lines.push('            let keys: Vec<String> = if major == 5 \{')
+  lines.push
+    '                let n = (__term_read_head(bytes, at, minor) as usize).min(bytes.len().saturating_sub(*at));'
+  lines.push('                let mut ks: Vec<String> = Vec::with_capacity(n);')
+  lines.push
+    '                for _ in 0..n \{ if *at >= bytes.len() \{ break; \} let kt = bytes[*at]; *at += 1; ks.push(__term_read_text(bytes, at, kt >> 5, kt & 31, texts)); \}'
+  lines.push('                shapes.push(ks.clone());')
+  lines.push('                ks')
+  lines.push('            \} else \{')
+  lines.push
+    '                shapes.get(__term_read_head(bytes, at, minor) as usize).cloned().unwrap_or_default()'
+  lines.push('            \};')
+  lines.push
+    '            let mut list: Vec<DataEntry> = Vec::with_capacity(keys.len());'
+  lines.push
+    '            for name in keys \{ list.push(DataEntry \{ name, base: __term_read_data(bytes, at, texts, shapes) \}); \}'
+  lines.push
+    '            Data::Hash \{ list: std::rc::Rc::new(std::cell::RefCell::new(list)) \}'
+  lines.push('        \}')
+  lines.push('        _ => match minor \{')
+  lines.push('            0 => Data::Flag \{ value: false \},')
+  lines.push('            1 => Data::Flag \{ value: true \},')
+  lines.push('            2 => Data::Blank,')
+  lines.push
+    '            3 => \{ if bytes.len().saturating_sub(*at) < 8 \{ return Data::Blank; \} let mut b = [0u8; 8]; b.copy_from_slice(&bytes[*at..*at + 8]); *at += 8; Data::Decimal \{ value: f64::from_be_bytes(b) \} \},'
+  lines.push
+    '            4 => \{ if bytes.len().saturating_sub(*at) < 4 \{ return Data::Blank; \} let mut b = [0u8; 4]; b.copy_from_slice(&bytes[*at..*at + 4]); *at += 4; Data::Decimal \{ value: f32::from_be_bytes(b) as f64 \} \},'
+  lines.push
+    '            5 => match __term_read_data(bytes, at, texts, shapes) \{ Data::Number \{ value \} => Data::Decimal \{ value: value as f64 \}, _ => Data::Decimal \{ value: 0.0 \} \},'
+  lines.push('            _ => Data::Blank,')
+  lines.push('        \}')
+  lines.push('    \}')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push('fn __term_from_code(bytes: &[u8]) -> Data \{')
+  lines.push('    if bytes.len() < 5 \{ return Data::Blank; \}')
+  lines.push('    let mut at: usize = 5;')
+  lines.push('    let _len = __term_read_varint(bytes, &mut at);')
+  lines.push('    let mut texts: Vec<String> = Vec::new();')
+  lines.push('    let mut shapes: Vec<Vec<String>> = Vec::new();')
+  lines.push('    __term_read_data(bytes, &mut at, &mut texts, &mut shapes)')
+  lines.push('\}')
+  lines.push('#[allow(dead_code)]')
+  lines.push
+    'static __TERM_PARALLEL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);'
+  lines.push('#[allow(dead_code)]')
+  lines.push('#[allow(clippy::type_complexity)]')
+  lines.push
+    'fn __term_parallel_run(key: &\'static str, width: usize, items: &[Vec<u8>], captures: &[u8], turn: fn(&[u8], i64, &[u8], u64) -> std::result::Result<Vec<(u32, Vec<u8>)>, (String, Vec<u8>)>) -> (Vec<Option<Vec<(u32, Vec<u8>)>>>, Option<(usize, String, Vec<u8>)>) \{'
+  lines.push('    let n = items.len();')
+  lines.push('    let trace = __term_parallel_trace_on();')
+  lines.push
+    '    let walk_generation = __TERM_PARALLEL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);'
+  lines.push('    let next = std::sync::atomic::AtomicUsize::new(0);')
+  lines.push('    let stop = std::sync::atomic::AtomicBool::new(false);')
+  lines.push('    let stop_at = std::sync::atomic::AtomicUsize::new(usize::MAX);')
+  lines.push
+    '    let answers: std::sync::Mutex<Vec<Option<std::result::Result<Vec<(u32, Vec<u8>)>, (String, Vec<u8>)>>>> = std::sync::Mutex::new(vec![None; n]);'
+  lines.push('    let mut worker_panic: Option<Box<dyn std::any::Any + Send>> = None;')
+  lines.push('    struct __TermParallelWorkerGuard;')
+  lines.push
+    '    impl Drop for __TermParallelWorkerGuard \{ fn drop(&mut self) \{ __TERM_PARALLEL_WORKER.with(|f| f.set(false)); \} \}'
+  lines.push('    std::thread::scope(|s| \{')
+  lines.push('        let make_worker = |thread_id: usize| \{')
+  lines.push('            let next = &next;')
+  lines.push('            let stop = &stop;')
+  lines.push('            let stop_at = &stop_at;')
+  lines.push('            let answers = &answers;')
+  lines.push('            move || \{')
+  lines.push('                __TERM_PARALLEL_WORKER.with(|f| f.set(true));')
+  lines.push('                let _guard = __TermParallelWorkerGuard;')
+  lines.push('                loop \{')
+  lines.push
+    '                    if stop.load(std::sync::atomic::Ordering::Acquire) \{ break; \}'
+  lines.push
+    '                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);'
+  lines.push
+    '                    if i >= n || i >= stop_at.load(std::sync::atomic::Ordering::Acquire) \{ break; \}'
+  lines.push
+    '                    if trace \{ eprintln!("parallel \{\} turn \{\} thread \{\}", key, i, thread_id); \}'
+  lines.push
+    '                    let out = turn(&items[i], i as i64, captures, walk_generation);'
+  lines.push('                    if out.is_err() \{')
+  lines.push
+    '                        stop_at.fetch_min(i, std::sync::atomic::Ordering::Release);'
+  lines.push
+    '                        stop.store(true, std::sync::atomic::Ordering::Release);'
+  lines.push('                    \}')
+  lines.push
+    '                    answers.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(out);'
+  lines.push('                \}')
+  lines.push('            \}')
+  lines.push('        \};')
+  lines.push('        let mut handles = Vec::with_capacity(width);')
+  lines.push('        for thread_id in 1..=width \{')
+  lines.push
+    '            let handle = std::thread::Builder::new().stack_size({entry-stack-bytes()}).spawn_scoped(s, make_worker(thread_id)).or_else(|_| std::thread::Builder::new().spawn_scoped(s, make_worker(thread_id))).expect("failed to spawn parallel worker");'
+  lines.push('            handles.push(handle);')
+  lines.push('        \}')
+  lines.push('        for handle in handles \{')
+  lines.push('            if let Err(payload) = handle.join() \{')
+  lines.push
+    '                if worker_panic.is_none() \{ worker_panic = Some(payload); \}'
+  lines.push('            \}')
+  lines.push('        \}')
+  lines.push('    \});')
+  lines.push
+    '    if let Some(payload) = worker_panic \{ std::panic::resume_unwind(payload); \}'
+  lines.push
+    '    let mut locked = answers.into_inner().unwrap_or_else(|e| e.into_inner());'
+  lines.push('    let mut first_err: Option<(usize, String, Vec<u8>)> = None;')
+  lines.push('    for (i, slot) in locked.iter().enumerate() \{')
+  lines.push
+    '        if let Some(Err((form, bytes))) = slot \{ first_err = Some((i, form.clone(), bytes.clone())); break; \}'
+  lines.push('    \}')
+  lines.push('    let limit = first_err.as_ref().map(|(i, _, _)| *i).unwrap_or(n);')
+  lines.push
+    '    let mut oks: Vec<Option<Vec<(u32, Vec<u8>)>>> = Vec::with_capacity(limit);'
+  lines.push('    for slot in locked.iter_mut().take(limit) \{')
+  lines.push
+    '        match slot.take() \{ Some(Ok(w)) => oks.push(Some(w)), _ => oks.push(None) \}'
+  lines.push('    \}')
+  lines.push('    (oks, first_err)')
+  lines.push('\}')
+
+  back join-texts(lines, '\n')

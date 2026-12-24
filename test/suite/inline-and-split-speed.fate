@@ -1,0 +1,342 @@
+# Speed and exact-parity invariants for:
+#
+# - `term/hash` (`hash-text`): zero-allocation cyrb53 parity over
+#   empty, ASCII, BMP, supplementary Unicode, and large strings
+# - `compile/unit/split` (`mark-unit`, `unmarked`, `split-units`,
+#   `scan-marked-segments`): fast-path no-marker, escaped PUA
+#   runes, triple/quadruple newline collapse, and large multi-unit
+#   partitioning
+# - `ir/inline-statements` (`inline-statements`): O(1) lookup,
+#   zero-clone skip for untouched functions, chained multi-round
+#   inlining, recursive-caller guard, and zero-recursive-form
+#   early exit
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find multiply-32
+
+load @fate/base/list
+  find get
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/templates
+  find expand-templates
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+
+load @fate/compiler/compile/node/walk
+  find expressions-in
+
+load @fate/compiler/check/checker-switches
+  find checker-switches
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/term/hash
+  find hash-text
+  find seed-one
+  find seed-two
+  find shift-32
+  find to-base-36
+
+load @fate/compiler/compile/unit/split
+  find mark-unit
+  find scan-marked-segments
+  find split-units
+  find unmarked
+
+load @fate/compiler/ir/inline-statements
+  find inline-statements
+
+# Pure-Term reference cyrb53 over Unicode code points used to
+# prove bit-for-bit parity with the zero-allocation `hash-text`.
+task reference-cyrb53, mark private
+  take input, like text
+  like text
+
+  flex one, seed-one
+  flex two, seed-two
+
+  walk to-runes(input)
+    take code
+    save one, multiply-32(bitwise-exclusive-or(one, code), 2654435761)
+    save two, multiply-32(bitwise-exclusive-or(two, code), 1597334677)
+
+  firm one-mixed
+    bitwise-exclusive-or
+      multiply-32
+        bitwise-exclusive-or(one, shift-32(one, 16))
+        2246822507
+      multiply-32
+        bitwise-exclusive-or(two, shift-32(two, 13))
+        3266489909
+
+  firm two-mixed
+    bitwise-exclusive-or
+      multiply-32
+        bitwise-exclusive-or(two, shift-32(two, 16))
+        2246822507
+      multiply-32
+        bitwise-exclusive-or(one-mixed, shift-32(one-mixed, 13))
+        3266489909
+
+  firm high, bitwise-and(two-mixed, 2097151)
+  firm low, shift-32(one-mixed, 0)
+
+  back to-base-36(add(multiply(4294967296, high), low))
+
+task has-text-item, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task typecheck-source, mark private
+  take file-path, like text
+  take source-text, like text
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+  flex no-templates, make hash
+  flex no-enums, make hash
+  flex no-problems, make list
+  firm expanded, expand-templates(parsed.tree, no-templates, no-enums, no-problems)
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(expanded, file-path, no-role, false)
+  firm program, built.program
+  flex no-groups, make hash
+  firm no-scope, make none
+  firm no-only, make none
+
+  resolve-program(program, file-path, no-groups, no-scope, no-only)
+
+  firm switches
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+  firm no-profile, make none
+  flex infer-groups, make hash
+
+  infer-program program
+    file-path
+    false
+    no-only
+    switches
+    no-profile
+    infer-groups
+
+  back program
+
+task direct-callees-of, mark private
+  take program, like list, like statement
+  take owner, like text
+  like list, like text
+
+  flex found, like list, like text
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        case is-unequal(name, owner)
+          turn next
+
+        walk expressions-in(body)
+          take expr
+
+          sift expr
+            case call
+              sift callee
+                case variable
+                  found.push(name)
+                miss turn next
+            miss turn next
+
+      miss turn next
+
+  back found
+
+test 'hash-text matches reference cyrb53 bit-for-bit across ASCII, BMP, and astral Unicode'
+  flex samples, like list, like text
+    make list
+
+  samples.push('')
+  samples.push('a')
+  samples.push('task one')
+  samples.push('é')
+  samples.push('𝔸😀')
+  samples.push('नमस्ते 世界 שלום مرحبا 𝄞🚀')
+  samples.push('fn main() -> i64 \{ let mut total = 0; total + 42 \}\n')
+
+  walk samples
+    take sample
+    want, is-equal(hash-text(sample), reference-cyrb53(sample))
+
+  want, is-equal(hash-text(''), 'wvjl67o803')
+  want, is-equal(hash-text('a'), '262p94epp1d')
+  want, is-equal(hash-text('task one'), '9c02gd7uz9')
+  want, is-equal(hash-text('é'), '2dw1k5a5uc5')
+  want, is-equal(hash-text('𝔸😀'), '175rr1747zv')
+
+test 'hash-text matches reference cyrb53 on a large multi-kilobyte Rust payload'
+  flex lines, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, 1200)
+    lines.push('pub fn generated_unit_step_{index}(value: i64) -> i64 \{ value.wrapping_add({index}) \} // é 𝔸')
+
+    save index, add(index, 1)
+
+  firm large, join(lines, '\n')
+  firm fast, hash-text(large)
+  firm expected, reference-cyrb53(large)
+
+  want, is-equal(fast, expected)
+
+test 'split-units fast-paths unmarked text and collapses long newline runs cleanly'
+  firm plain, '// head\n\n\n\n\n\n// mid\n\n\n// tail\n\n\n\n'
+  firm cut, split-units(plain)
+
+  want, is-equal(cut.units.length, 0)
+  want, is-equal(contains(cut.shared, '\n\n\n'), false)
+  want, is-equal(cut.shared, '// head\n\n// mid\n\n// tail\n\n')
+  want, is-equal(unmarked(plain), plain)
+
+test 'split-units and unmarked round-trip escaped private-use marker runes verbatim'
+  firm open, rune-to-text(57344)
+  firm close, rune-to-text(57345)
+  firm end, rune-to-text(57346)
+  firm escape, rune-to-text(57347)
+  firm payload, 'let markers = "{open}{close}{end}{escape}";'
+  firm marked, mark-unit('code/pua.term', payload)
+  firm whole, '// pre\n\n{marked}\n\n// post\n'
+  firm cut, split-units(whole)
+
+  want, is-equal(cut.units.length, 1)
+  want, is-equal(cut.units.get(0).file, 'code/pua.term')
+  want, is-equal(cut.units.get(0).text, '{payload}\n')
+  want, is-equal(unmarked(whole), '// pre\n\n{payload}\n\n// post\n')
+
+test 'split-units partitions 500 interleaved statements across 25 modules linearly'
+  flex chunks, like list, like text
+    make list
+
+  chunks.push('// shared prelude')
+
+  flex index, 0
+
+  walk case, is-below(index, 500)
+    firm module-number, modulo(index, 25)
+    firm body, 'pub fn item_{index}(x: i64) -> i64 \{ x + {index} \}'
+
+    chunks.push(mark-unit('code/module-{module-number}.term', body))
+
+    save index, add(index, 1)
+
+  chunks.push('// shared epilogue')
+
+  firm whole, join(chunks, '\n\n')
+  firm cut, split-units(whole)
+  firm segments, scan-marked-segments(whole)
+
+  want, is-equal(cut.units.length, 25)
+  want, is-equal(contains(cut.shared, '\n\n\n'), false)
+  want, is-equal(contains(cut.shared, '// shared prelude'), true)
+  want, is-equal(contains(cut.shared, '// shared epilogue'), true)
+  want, is-equal(contains(cut.units.get(0).text, 'pub fn item_0('), true)
+  want, is-equal(contains(cut.units.get(0).text, 'pub fn item_475('), true)
+  want, is-equal(is-above(segments.length, 500), true)
+
+test 'inline-statements skips programs without reusable recursive forms immediately'
+  firm source
+    role fate
+      task add-one
+        take value, like number
+        like number
+        back add(value, 1)
+
+      task caller
+        take value, like number
+        like number
+        flex stepped, add-one(value)
+        back stepped
+
+  firm program, typecheck-source('no-rec.term', source)
+  firm result, inline-statements(program)
+
+  want, is-equal(result.inlined.length, 0)
+  want, is-equal(has-text-item(direct-callees-of(result.program, 'caller'), 'add-one'), true)
+
+test 'inline-statements inlines chained recursive-form helpers while skipping untouched functions and self-recursive callers'
+  flex parts, like list, like text
+    make list
+
+  parts.push('form stack\n  case empty\n  case node\n    link size, like number\n    link below, like stack\n')
+  parts.push('task bump\n  take value, like number\n  like number\n  back add(value, 1)\n')
+  parts.push('task peek-size\n  take pile, like stack\n  like number\n  sift pile\n    case node\n      back size\n    case empty\n      back 0\n')
+  parts.push('task peek-plus\n  take pile, like stack\n  take delta, like number\n  like number\n  flex top, peek-size(pile)\n  back add(top, delta)\n')
+  parts.push('task caller\n  take pile, like stack\n  like number\n  flex total, peek-plus(pile, 3)\n  back total\n')
+  parts.push('task recursive-caller\n  take pile, like stack\n  take count, like number\n  like number\n  fork test, is-maximum(count, 0)\n    hold back 0\n  flex top, peek-size(pile)\n  back add(top, recursive-caller(pile, subtract(count, 1)))\n')
+
+  flex filler, 0
+
+  walk case, is-below(filler, 80)
+    parts.push('task untouched-{filler}\n  take value, like number\n  like number\n  back add(bump(value), {filler})\n')
+
+    save filler, add(filler, 1)
+
+  firm source, join(parts, '\n')
+  firm program, typecheck-source('chained-inline.term', source)
+  firm result, inline-statements(program)
+
+  want, is-equal(has-text-item(result.inlined, 'peek-size'), true)
+  want, is-equal(has-text-item(result.inlined, 'peek-plus'), true)
+  want, is-equal(has-text-item(direct-callees-of(result.program, 'caller'), 'peek-plus'), false)
+  want, is-equal(has-text-item(direct-callees-of(result.program, 'caller'), 'peek-size'), false)
+  want, is-equal(has-text-item(direct-callees-of(result.program, 'recursive-caller'), 'peek-size'), true)
+  want, is-equal(has-text-item(direct-callees-of(result.program, 'untouched-79'), 'bump'), true)

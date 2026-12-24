@@ -1,0 +1,1534 @@
+# Unimported reference migration library: probes whether a deck
+# describes a host (`@fate/platform`), compiles candidate `find`
+# placements, verifies type-only equivalence with pure-Term TypeScript
+# type erasure (`strip-types`), chooses definers across platform trees
+# (`choose-definer`), and splices `find` lines into existing or new
+# `load` blocks (`with-find`).
+#
+# Pure Term port of task/fate/find-migrate.ts (retiring the dead
+# `./scope-census` dependency and Node `typescript` transpile call).
+
+load @fate/base/environment
+  find directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find resolve-real
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find sort, name sort-list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/path
+  find directory, name path-directory
+  find is-absolute
+  find join, name path-join
+  find relative-path
+
+load @fate/base/pattern
+  find find-match
+  find matches
+  find pattern
+  find replace-matches
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @fate/base/text/unicode
+  find from-runes
+  find to-runes
+
+load @fate/command/work/build/deck-finding
+  find make-deck-finder
+
+load @fate/command/work/build/project/compiling
+  find project-request-for
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+  find resolve-in-project
+
+load @fate/command/work/build/role-reading
+  find make-role-reader
+
+load @fate/compiler/compile/loading
+  find load-how, name module-load-how
+  find source, name module-source
+  find walked-module
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @fate/compiler/compile/memory-sources
+  find memory-source
+
+load @fate/compiler/compile/node
+  find statement
+  find twin
+
+load @fate/compiler/compile/program/entry
+  find caller-hands
+  find compile-text
+  find emit-typescript
+  find text-request
+
+load @fate/compiler/compile/rolling
+  find roll-deck
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/compiler/compile/program/warnings
+  find wake-group
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse-result
+
+load @/task/lib/root
+  find term-root
+
+form emit-context
+  link host, like boolean
+    fall false
+  link deck-name, like text
+    fall ''
+  link deck-root, like text
+    fall ''
+  link environment-name, like text
+    fall 'node'
+  link memory-sources, like list, like memory-source
+    fall make list
+  link overlay
+    like hash
+      like text
+      like text
+    fall make hash
+
+form emit-outcome
+  link ok, like boolean
+  link typescript, like text
+  link rust, like text
+  link notes, like list, like text
+  link why, like text
+
+form definer-choice
+  link ok, like boolean
+  link definer, like text
+  link why, like text
+
+form find-placement
+  link ok, like boolean
+  link text, like text
+  link why, like text
+
+form load-block
+  link line, like number
+  link end, like number
+  link path, like text
+
+firm host-description-memo
+  like hash
+    like text
+    like boolean
+  make hash
+
+task default-emit-context
+  like emit-context
+
+  flex empty-sources, like list, like memory-source
+    make list
+  flex empty-overlay
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make emit-context
+      bind host, false
+      bind deck-name, ''
+      bind deck-root, ''
+      bind environment-name, 'node'
+      bind memory-sources, empty-sources
+      bind overlay, empty-overlay
+
+task real-path-or-given
+  mark private
+  take file-path, like text
+  like text
+
+  fork
+    mark unsafe
+    back resolve-real(file-path)
+
+  halt take
+    take ignored
+    back file-path
+
+task deck-name-at
+  mark private
+  take folder-path, like text
+  like maybe, like text
+
+  flex manifest-path, path-join(folder-path, 'deck.term')
+
+  case not(path-exists(manifest-path))
+    save manifest-path, path-join(folder-path, 'deck.tree')
+
+  case not(path-exists(manifest-path))
+    back make none
+
+  firm content, read-file(manifest-path)
+  firm header-pattern
+    make pattern
+      bind text, '^deck\\s+(\\S+)'
+
+  walk split(content, '\n')
+    take line
+
+    sift find-match(header-pattern, line)
+      case some
+        take matched
+
+        case is-above(matched.groups.length, 0)
+          back make some, bind value, matched.groups.get(0)
+      case none
+        firm ignored, 0
+
+  back make none
+
+task root-of-file
+  mark private
+  take file-path, like text
+  like text
+
+  flex current, path-directory(file-path)
+  flex steps, 0
+
+  walk case, is-below(steps, 64)
+    hold is-minimum(steps, 0)
+    fall subtract(65, steps)
+
+    sift deck-name-at(current)
+      case some
+        take ignored-name
+        back current
+      case none
+        firm parent, path-directory(current)
+
+        case is-equal(parent, current)
+          halt
+
+        save current, parent
+
+    save steps, add(steps, 1)
+
+  back path-directory(file-path)
+
+# Normalize compiler-generated line-numbered identifiers and `.tree:<line>` frames.
+task positionless
+  take content, like text
+  like text
+
+  firm camel-walk
+    make pattern
+      bind text, '\\bwalkHead\\d+\\b'
+  firm snake-walk
+    make pattern
+      bind text, '\\bwalk_head_\\d+_\\d+\\b'
+  firm tree-frame
+    make pattern
+      bind text, '\\.tree:\\d+'
+  firm term-frame
+    make pattern
+      bind text, '\\.term:\\d+'
+  firm step-one
+    replace-matches
+      bind value, camel-walk
+      bind input, content
+      bind replacement, 'walkHead#'
+  firm step-two
+    replace-matches
+      bind value, snake-walk
+      bind input, step-one
+      bind replacement, 'walk_head_#'
+  firm step-three
+    replace-matches
+      bind value, tree-frame
+      bind input, step-two
+      bind replacement, '.tree:#'
+
+  back
+    replace-matches
+      bind value, term-frame
+      bind input, step-three
+      bind replacement, '.term:#'
+
+task diagnostic-file-of
+  mark private
+  take entry, like diagnostic
+  take fallback-file, like text
+  like text
+
+  case is-present(entry.file)
+    back entry.file
+
+  sift entry.span.file
+    case some
+      take span-file
+      back span-file
+    case none
+      back fallback-file
+
+task own-notes-of
+  mark private
+  take warnings, like list, like diagnostic
+  take entry-file, like text
+  like list, like text
+
+  flex collected, like list, like text
+    make list
+
+  walk warnings
+    take item
+
+    firm owner, diagnostic-file-of(item, entry-file)
+
+    case is-equal(owner, entry-file)
+      collected.push(positionless('{item.name}|{item.message}'))
+
+  back sort-list(collected, from-texts)
+
+task rust-emit-abort
+  mark private
+  take reason, like text
+  like boolean
+
+  back false
+
+task emit-rust-safe
+  mark private
+  take statements, like list, like statement
+  like text
+
+  fork
+    mark unsafe
+
+    flex empty-wake, like list, like wake-group
+      make list
+
+    back
+      emit-rust
+        bind handed, statements
+        bind wake, empty-wake
+        bind units, false
+        bind fail, rust-emit-abort
+
+  halt take
+    take ignored
+    back 'rust: does not build'
+
+# Probe the compiler to determine whether a deck describes a host
+# (`@fate/platform`): an unknown type builds with an `unknown-name`
+# warning only in host-description decks.
+task describes-host
+  take deck, like text
+  like boolean
+
+  case host-description-memo.has(deck)
+    back host-description-memo.get(deck)
+
+  firm repository-root, term-root()
+  firm probe-file, path-join(repository-root, 'find-migrate-probe.tree')
+  firm probe-text, 'task probe\n  take x, like no-such-type-anywhere\n'
+  firm request, text-request(probe-file, probe-text)
+  firm deck-lookup
+    task
+      take target-file, like text
+      like maybe, like roll-deck
+
+      firm deck-record
+        make roll-deck
+          bind name, deck
+          bind root, repository-root
+
+      back make some, bind value, deck-record
+
+  save request.deck-of, deck-lookup
+
+  firm compiled, compile-text(request)
+  flex has-unknown-warning, false
+
+  case compiled.ok
+    walk compiled.warnings
+      take item
+
+      case is-equal(item.name, 'unknown-name')
+        save has-unknown-warning, true
+        halt
+
+  host-description-memo.set(deck, has-unknown-warning)
+  back has-unknown-warning
+
+task make-overlay-hands
+  mark private
+  take project-root, like text
+  take environment-name, like text
+  take overlay
+    like hash
+      like text
+      like text
+  like caller-hands
+
+  firm resolver, make-project-resolver(project-root, environment-name)
+  firm memo, fresh-parse-memo(2048)
+  firm resolve-task
+    task
+      take import-path, like text
+      take from-file, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+
+      fork
+        mark unsafe
+
+        firm resolved
+          resolve-in-project
+            bind resolver, resolver
+            bind import-path, import-path
+            bind from-file, from-file
+            bind how, make none
+
+        sift resolved
+          case some
+            take found
+
+            firm canonical, real-path-or-given(found.file)
+            flex body-text, found.text
+
+            case overlay.has(canonical)
+              save body-text, overlay.get(canonical)
+
+            firm source-record
+              make module-source
+                bind file, found.file
+                bind text, body-text
+
+            back make some, bind value, source-record
+
+          case none
+            back make none
+
+      halt take
+        take ignored
+        back make none
+
+  firm parse-task
+    task
+      take unit, like token-source
+      like parse-result
+
+      firm source-record
+        make module-source
+          bind file, unit.file
+          bind text, unit.text
+
+      back parse-remembered(memo, source-record)
+
+  firm adjust-task
+    task
+      take twins, like list, like twin
+      like list, like twin
+
+      back twins
+
+  firm clean-task
+    task
+      take target-file, like text
+      like boolean
+
+      back true
+
+  firm load-task
+    task
+      take target-file, like text
+      take graph, like dynamic
+      like boolean
+
+      back true
+
+  flex empty-walked
+    like hash
+      like text
+      like walked-module
+    make hash
+
+  firm memo-maybe
+    make some
+      bind value, memo
+
+  back
+    make caller-hands
+      bind has-resolve, true
+      bind resolve, resolve-task
+      bind parse, parse-task
+      bind walked, empty-walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust-task
+      bind clean, clean-task
+      bind on-load, load-task
+      bind parse-memo, memo-maybe
+
+task compile-with-context
+  mark private
+  take file, like text
+  take source-text, like text
+  take context, like emit-context
+  take environment-name, like text
+  like emit-outcome
+
+  flex empty-notes, like list, like text
+    make list
+
+  fork
+    mark unsafe
+
+    flex project-root, directory()
+
+    case is-present(context.deck-root)
+      case is-unequal(context.deck-root, '/')
+        save project-root, context.deck-root
+
+    case is-absent(context.deck-root)
+      firm found-root, root-of-file(file)
+
+      case is-present(found-root)
+        save project-root, found-root
+
+    firm resolver, make-project-resolver(project-root, environment-name)
+    firm reader, make-role-reader(project-root)
+    firm finder, make-deck-finder()
+    firm request
+      project-request-for
+        bind file, file
+        bind text, source-text
+        bind resolver, resolver
+        bind reader, reader
+        bind env, environment-name
+        bind finder, finder
+
+    case is-above(context.memory-sources.length, 0)
+      save request.sources, context.memory-sources
+
+    case is-above(context.overlay.keys().length, 0)
+      firm overlay-hands
+        make-overlay-hands
+          bind project-root, project-root
+          bind environment-name, environment-name
+          bind overlay, context.overlay
+
+      save request.hands
+        make some
+          bind value, overlay-hands
+
+    case is-present(context.deck-name)
+      flex effective-root, context.deck-root
+
+      case is-absent(effective-root)
+        save effective-root, project-root
+
+      firm override-deck
+        task
+          take target-file, like text
+          like maybe, like roll-deck
+
+          firm deck-record
+            make roll-deck
+              bind name, context.deck-name
+              bind root, effective-root
+
+          back make some, bind value, deck-record
+
+      save request.deck-of, override-deck
+
+    firm compiled, compile-text(request)
+
+    case not(compiled.ok)
+      flex reason-text, '?: compile failed'
+
+      case is-above(compiled.diagnostics.length, 0)
+        firm first-error, compiled.diagnostics.get(0)
+        flex detail, first-error.message
+
+        case is-above(detail.length, 160)
+          save detail
+            substring
+              bind value, detail
+              bind start-index, 0
+              bind end-index, 160
+
+        save reason-text, '{first-error.name}: {detail}'
+
+      back
+        make emit-outcome
+          bind ok, false
+          bind typescript, ''
+          bind rust, ''
+          bind notes, empty-notes
+          bind why, reason-text
+
+    firm typescript-text, emit-typescript(compiled)
+    firm notes, own-notes-of(compiled.warnings, file)
+    flex rust-text, ''
+
+    case is-equal(environment-name, 'rust')
+      save rust-text, emit-rust-safe(compiled.program)
+
+    back
+      make emit-outcome
+        bind ok, true
+        bind typescript, typescript-text
+        bind rust, rust-text
+        bind notes, notes
+        bind why, ''
+
+  halt take
+    take failure
+    flex reason-line, failure.note
+
+    case is-above(reason-line.length, 160)
+      save reason-line
+        substring
+          bind value, reason-line
+          bind start-index, 0
+          bind end-index, 160
+
+    back
+      make emit-outcome
+        bind ok, false
+        bind typescript, ''
+        bind rust, ''
+        bind notes, empty-notes
+        bind why, 'threw: {reason-line}'
+
+# Compile a file under `context` (host description TypeScript-only or
+# dual Node + Rust emit) and capture its normalized own diagnostics.
+task emit
+  take file, like text
+  take source-text, like text
+  take context, like emit-context
+    fall default-emit-context()
+  like emit-outcome
+
+  firm node-outcome
+    compile-with-context
+      bind file, file
+      bind source-text, source-text
+      bind context, context
+      bind environment-name, context.environment-name
+
+  case not(node-outcome.ok)
+    back node-outcome
+
+  case context.host
+    back node-outcome
+
+  firm rust-outcome
+    compile-with-context
+      bind file, file
+      bind source-text, source-text
+      bind context, context
+      bind environment-name, 'rust'
+
+  flex rust-code, 'rust: does not build'
+
+  case rust-outcome.ok
+    save rust-code, rust-outcome.rust
+
+  back
+    make emit-outcome
+      bind ok, true
+      bind typescript, node-outcome.typescript
+      bind rust, rust-code
+      bind notes, node-outcome.notes
+      bind why, ''
+
+task is-type-only-header
+  mark private
+  take trimmed-line, like text
+  like boolean
+
+  back
+    or
+      starts-with(trimmed-line, 'import type ')
+      starts-with(trimmed-line, 'export type ')
+      starts-with(trimmed-line, 'type ')
+      starts-with(trimmed-line, 'export interface ')
+      starts-with(trimmed-line, 'interface ')
+      starts-with(trimmed-line, 'export declare ')
+      starts-with(trimmed-line, 'declare ')
+
+task brace-delta
+  mark private
+  take line-text, like text
+  like number
+
+  firm runes, to-runes(line-text)
+  flex delta, 0
+
+  walk runes
+    take code
+
+    case is-equal(code, 123)
+      save delta, add(delta, 1)
+    case is-equal(code, 125)
+      save delta, subtract(delta, 1)
+
+  back delta
+
+task is-identifier-rune
+  mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code, 97), is-maximum(code, 122))
+      and(is-minimum(code, 65), is-maximum(code, 90))
+      and(is-minimum(code, 48), is-maximum(code, 57))
+      is-equal(code, 95)
+      is-equal(code, 36)
+
+task strip-signature-annotations
+  mark private
+  take line-text, like text
+  like text
+
+  firm is-function-header
+    or
+      starts-with(trim(line-text), 'export function ')
+      starts-with(trim(line-text), 'export async function ')
+      starts-with(trim(line-text), 'function ')
+      starts-with(trim(line-text), 'async function ')
+
+  case not(is-function-header)
+    back line-text
+
+  firm runes, to-runes(line-text)
+  flex output, like list, like number
+    make list
+  flex index, 0
+  flex paren-depth, 0
+  flex in-type, false
+  flex angle-depth, 0
+  flex bracket-depth, 0
+  flex brace-depth, 0
+
+  walk case, is-below(index, runes.length)
+    hold is-minimum(index, 0)
+    fall subtract(add(runes.length, 1), index)
+
+    firm code, runes.get(index)
+
+    fork
+      case in-type
+        case is-equal(code, 60)
+          save angle-depth, add(angle-depth, 1)
+        case is-equal(code, 62)
+          case is-above(angle-depth, 0)
+            save angle-depth, subtract(angle-depth, 1)
+        case is-equal(code, 91)
+          save bracket-depth, add(bracket-depth, 1)
+        case is-equal(code, 93)
+          case is-above(bracket-depth, 0)
+            save bracket-depth, subtract(bracket-depth, 1)
+        case is-equal(code, 123)
+          firm at-body-start
+            and
+              is-equal(paren-depth, 0)
+              is-equal(angle-depth, 0)
+              is-equal(bracket-depth, 0)
+              is-equal(brace-depth, 0)
+
+          fork
+            case at-body-start
+              save in-type, false
+              output.push(32)
+              output.push(code)
+            miss
+              save brace-depth, add(brace-depth, 1)
+        case is-equal(code, 125)
+          case is-above(brace-depth, 0)
+            save brace-depth, subtract(brace-depth, 1)
+        case is-equal(code, 44)
+          firm ends-param-type
+            and
+              is-equal(paren-depth, 1)
+              is-equal(angle-depth, 0)
+              is-equal(bracket-depth, 0)
+              is-equal(brace-depth, 0)
+
+          case ends-param-type
+            save in-type, false
+            output.push(code)
+        case is-equal(code, 61)
+          firm ends-default-type
+            and
+              is-equal(paren-depth, 1)
+              is-equal(angle-depth, 0)
+              is-equal(bracket-depth, 0)
+              is-equal(brace-depth, 0)
+
+          case ends-default-type
+            save in-type, false
+            output.push(32)
+            output.push(code)
+        case is-equal(code, 41)
+          firm ends-param-list
+            and
+              is-equal(paren-depth, 1)
+              is-equal(angle-depth, 0)
+              is-equal(bracket-depth, 0)
+              is-equal(brace-depth, 0)
+
+          case ends-param-list
+            save in-type, false
+            save paren-depth, 0
+            output.push(code)
+        case is-equal(code, 59)
+          firm ends-decl
+            and
+              is-equal(paren-depth, 0)
+              is-equal(angle-depth, 0)
+              is-equal(bracket-depth, 0)
+              is-equal(brace-depth, 0)
+
+          case ends-decl
+            save in-type, false
+            output.push(code)
+      miss
+        fork
+          case is-equal(code, 40)
+            save paren-depth, add(paren-depth, 1)
+            output.push(code)
+          case is-equal(code, 41)
+            case is-above(paren-depth, 0)
+              save paren-depth, subtract(paren-depth, 1)
+            output.push(code)
+          case is-equal(code, 58)
+            save in-type, true
+            save angle-depth, 0
+            save bracket-depth, 0
+            save brace-depth, 0
+          miss
+            output.push(code)
+
+    save index, add(index, 1)
+
+  back from-runes(output)
+
+# Pure Term TypeScript type erasure for emitted modules: drops
+# `import type`, `interface`, `type`, and `declare` blocks plus
+# function parameter/return type annotations, then normalizes
+# compiler-generated position suffixes.
+task strip-types
+  take typescript-source, like text
+  like text
+
+  firm lines, split(typescript-source, '\n')
+  flex kept, like list, like text
+    make list
+  flex skip-depth, 0
+  flex skipping-block, false
+
+  walk lines
+    take raw-line
+
+    firm trimmed, trim(raw-line)
+
+    case skipping-block
+      save skip-depth, add(skip-depth, brace-delta(raw-line))
+
+      case is-maximum(skip-depth, 0)
+        save skipping-block, false
+        save skip-depth, 0
+
+      turn next
+
+    case is-absent(trimmed)
+      turn next
+
+    case is-type-only-header(trimmed)
+      firm delta, brace-delta(raw-line)
+
+      case is-above(delta, 0)
+        save skipping-block, true
+        save skip-depth, delta
+
+      turn next
+
+    firm stripped, trim(strip-signature-annotations(raw-line))
+
+    case is-present(stripped)
+      kept.push(stripped)
+
+  back positionless(kept.join('\n'))
+
+task answered-by
+  mark private
+  take note, like text
+  take found-names, like list, like text
+  take match-any, like boolean
+  like boolean
+
+  case not(starts-with(note, 'unknown-name|'))
+    back false
+
+  case match-any
+    back true
+
+  walk found-names
+    take name
+
+    case text-contains(note, '"{name}"')
+      back true
+
+  back false
+
+task check-type-only
+  mark private
+  # roam-reason: drains map-derived diagnostic remainder counts down to zero
+  mark roam
+  take before, like emit-outcome
+  take after, like emit-outcome
+  take found-names, like list, like text
+  take match-any, like boolean
+  like maybe, like text
+
+  case not(before.ok)
+    back make some, bind value, 'does not build before ({before.why})'
+
+  case not(after.ok)
+    back make some, bind value, 'does not build after ({after.why})'
+
+  flex remaining
+    like hash
+      like text
+      like number
+    make hash
+
+  walk before.notes
+    take note
+
+    remaining.set(note, add(remaining.get-or(note, 0), 1))
+
+  walk after.notes
+    take note
+
+    firm count, remaining.get-or(note, 0)
+
+    case is-equal(count, 0)
+      flex preview, note
+
+      case is-above(preview.length, 160)
+        save preview
+          substring
+            bind value, preview
+            bind start-index, 0
+            bind end-index, 160
+
+      back make some, bind value, 'a new diagnostic: {preview}'
+
+    remaining.set(note, subtract(count, 1))
+
+  flex gone, like list, like text
+    make list
+
+  walk remaining.keys()
+    take note
+
+    flex leftover, remaining.get-or(note, 0)
+
+    walk case, is-above(leftover, 0)
+      gone.push(note)
+      save leftover, subtract(leftover, 1)
+
+  walk gone
+    take note
+
+    firm is-answered
+      answered-by
+        bind note, note
+        bind found-names, found-names
+        bind match-any, match-any
+
+    case not(is-answered)
+      flex preview, note
+
+      case is-above(preview.length, 160)
+        save preview
+          substring
+            bind value, preview
+            bind start-index, 0
+            bind end-index, 160
+
+      back make some, bind value, 'a diagnostic went that no find answers: {preview}'
+
+  case not(match-any)
+    flex owed, 0
+
+    walk before.notes
+      take note
+
+      firm is-owed
+        answered-by
+          bind note, note
+          bind found-names, found-names
+          bind match-any, false
+
+      case is-owed
+        save owed, add(owed, 1)
+
+    case is-unequal(gone.length, owed)
+      firm staying, subtract(owed, gone.length)
+      back make some, bind value, '{staying} unknown-name warnings of the found names stay'
+
+  case is-unequal(strip-types(before.typescript), strip-types(after.typescript))
+    back make some, bind value, 'the TypeScript with types stripped differs'
+
+  back make none
+
+# Decision 002 rule 1: returns `none` when `after` is a type-only
+# change of `before` answering exactly the `unknown-name` warnings of
+# `found`, else `some(reason)`.
+task type-only
+  take before, like emit-outcome
+  take after, like emit-outcome
+  take found, like list, like text
+  like maybe, like text
+
+  back
+    check-type-only
+      bind before, before
+      bind after, after
+      bind found-names, found
+      bind match-any, false
+
+# Wildcard variant of `type-only` (answering any `unknown-name` warning).
+task type-only-all
+  take before, like emit-outcome
+  take after, like emit-outcome
+  like maybe, like text
+
+  flex empty-names, like list, like text
+    make list
+
+  back
+    check-type-only
+      bind before, before
+      bind after, after
+      bind found-names, empty-names
+      bind match-any, true
+
+# The platform tree a file belongs to (first directory segment under
+# `code-root`, stripping `.tree`/`.term`), or `none` outside the package.
+task tree-of
+  take code-root, like text
+  take file, like text
+  like maybe, like text
+
+  firm relative, relative-path(real-path-or-given(code-root), real-path-or-given(file))
+
+  case or(starts-with(relative, '..'), is-absolute(relative))
+    back make none
+
+  firm segments, split(relative, '/')
+
+  case is-equal(segments.length, 0)
+    back make none
+
+  flex first-segment, segments.get(0)
+
+  case ends-with(first-segment, '.tree')
+    save first-segment, substring(first-segment, 0, subtract(rune-count(first-segment), 5))
+  case ends-with(first-segment, '.term')
+    save first-segment, substring(first-segment, 0, subtract(rune-count(first-segment), 5))
+
+  back make some, bind value, first-segment
+
+task matches-tree
+  mark private
+  take candidate, like maybe, like text
+  take target, like maybe, like text
+  like boolean
+
+  sift candidate
+    case none
+      sift target
+        case none
+          back true
+        case some
+          take ignored
+          back false
+    case some
+      take left-tree
+
+      sift target
+        case none
+          back false
+        case some
+          take right-tree
+          back is-equal(left-tree, right-tree)
+
+task is-tree-named
+  mark private
+  take candidate, like maybe, like text
+  take expected, like text
+  like boolean
+
+  sift candidate
+    case none
+      back false
+    case some
+      take value
+      back is-equal(value, expected)
+
+task is-tree-absent
+  mark private
+  take candidate, like maybe, like text
+  like boolean
+
+  sift candidate
+    case none
+      back true
+    case some
+      take ignored
+      back false
+
+# Decision 002 rule 2: single definer wins; otherwise own platform tree,
+# then `shared/`, then outside the package; ties go by hand.
+task choose-definer
+  take code-root, like text
+  take file, like text
+  take definers, like list, like text
+  like definer-choice
+
+  case is-equal(definers.length, 1)
+    back
+      make definer-choice
+        bind ok, true
+        bind definer, definers.get(0)
+        bind why, ''
+
+  firm own-tree, tree-of(code-root, file)
+  flex own-matches, like list, like text
+    make list
+  flex shared-matches, like list, like text
+    make list
+  flex outside-matches, like list, like text
+    make list
+
+  walk definers
+    take candidate
+
+    firm candidate-tree, tree-of(code-root, candidate)
+
+    case matches-tree(candidate-tree, own-tree)
+      own-matches.push(candidate)
+    case is-tree-named(candidate-tree, 'shared')
+      shared-matches.push(candidate)
+    case is-tree-absent(candidate-tree)
+      outside-matches.push(candidate)
+
+  case is-equal(own-matches.length, 1)
+    back
+      make definer-choice
+        bind ok, true
+        bind definer, own-matches.get(0)
+        bind why, ''
+
+  case is-above(own-matches.length, 1)
+    back
+      make definer-choice
+        bind ok, false
+        bind definer, ''
+        bind why, '{own-matches.length} definers in own tree: {own-matches.join(', ')}'
+
+  case is-equal(shared-matches.length, 1)
+    back
+      make definer-choice
+        bind ok, true
+        bind definer, shared-matches.get(0)
+        bind why, ''
+
+  case is-above(shared-matches.length, 1)
+    back
+      make definer-choice
+        bind ok, false
+        bind definer, ''
+        bind why, '{shared-matches.length} definers in shared: {shared-matches.join(', ')}'
+
+  case is-equal(outside-matches.length, 1)
+    back
+      make definer-choice
+        bind ok, true
+        bind definer, outside-matches.get(0)
+        bind why, ''
+
+  case is-above(outside-matches.length, 1)
+    back
+      make definer-choice
+        bind ok, false
+        bind definer, ''
+        bind why, '{outside-matches.length} definers outside the package: {outside-matches.join(', ')}'
+
+  back
+    make definer-choice
+      bind ok, false
+      bind definer, ''
+      bind why, '{definers.length} definers, none uniquely matched: {definers.join(', ')}'
+
+task indent-width
+  mark private
+  take line, like text
+  like number
+
+  firm runes, to-runes(line)
+  flex count, 0
+
+  walk runes
+    take code
+
+    case is-equal(code, 32)
+      save count, add(count, 1)
+      turn next
+
+    halt
+
+  back count
+
+task load-blocks
+  # roam-reason: scans load-block line ranges with nested cursor advancement
+  mark roam
+  take lines, like list, like text
+  like list, like load-block
+
+  firm load-pattern
+    make pattern
+      bind text, '^load\\s+([^\\s<,]+)\\s*$'
+  flex blocks, like list, like load-block
+    make list
+  flex index, 0
+
+  walk case, is-below(index, lines.length)
+    sift find-match(load-pattern, lines.get(index))
+      case some
+        take matched
+
+        case is-above(matched.groups.length, 0)
+          flex end-line, index
+          flex cursor, add(index, 1)
+
+          walk case, is-below(cursor, lines.length)
+            firm next-line, lines.get(cursor)
+
+            case or(is-absent(trim(next-line)), is-equal(indent-width(next-line), 0))
+              halt
+
+            save end-line, cursor
+            save cursor, add(cursor, 1)
+
+          firm entry
+            make load-block
+              bind line, index
+              bind end, end-line
+              bind path, matched.groups.get(0)
+
+          blocks.push(entry)
+      case none
+        firm ignored, 0
+
+    save index, add(index, 1)
+
+  back blocks
+
+task strip-source-suffix
+  mark private
+  take file-path, like text
+  like text
+
+  case ends-with(file-path, '.term')
+    back substring(file-path, 0, subtract(rune-count(file-path), 5))
+  case ends-with(file-path, '.tree')
+    back substring(file-path, 0, subtract(rune-count(file-path), 5))
+
+  back file-path
+
+task load-paths
+  take file, like text
+  take definer, like text
+  like list, like text
+
+  firm own-root, root-of-file(file)
+  firm their-root, root-of-file(definer)
+  firm bare, strip-source-suffix(definer)
+  flex targets, like list, like text
+    make list
+
+  case or(ends-with(bare, '/base'), ends-with(bare, '/note'))
+    targets.push(substring(bare, 0, subtract(rune-count(bare), 5)))
+
+  targets.push(bare)
+
+  firm is-stdlib
+    and
+      is-equal(own-root, their-root)
+      is-tree-named(deck-name-at(own-root), '@fate/base')
+
+  flex candidates, like list, like text
+    make list
+
+  walk targets
+    take target
+
+    fork
+      case and(is-equal(own-root, their-root), not(is-stdlib))
+        firm relative, relative-path(path-directory(file), target)
+
+        fork
+          case starts-with(relative, '.')
+            candidates.push(relative)
+          miss
+            candidates.push('./{relative}')
+      miss
+        sift deck-name-at(their-root)
+          case some
+            take package-name
+
+            firm code-prefix, '{path-join(their-root, 'code')}/'
+
+            case starts-with(target, code-prefix)
+              candidates.push('{package-name}/{relative-path(path-join(their-root, 'code'), target)}')
+
+            candidates.push('{package-name}/{relative-path(their-root, target)}')
+          case none
+            firm ignored, 0
+
+  back candidates
+
+task insert-lines-at
+  mark private
+  # roam-reason: copies source lines by index up to lines.length
+  mark roam
+  take lines, like list, like text
+  take position, like number
+  take additions, like list, like text
+  like list, like text
+
+  flex rebuilt, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, lines.length)
+    case is-equal(index, position)
+      walk additions
+        take item
+        rebuilt.push(item)
+
+    rebuilt.push(lines.get(index))
+    save index, add(index, 1)
+
+  case is-minimum(position, lines.length)
+    walk additions
+      take item
+      rebuilt.push(item)
+
+  back rebuilt
+
+task reaches-definer
+  mark private
+  take import-path, like text
+  take from-file, like text
+  take canonical-target, like text
+  like boolean
+
+  firm project-root, root-of-file(from-file)
+  firm resolver, make-project-resolver(project-root, 'node')
+
+  fork
+    mark unsafe
+
+    firm resolved
+      resolve-in-project
+        bind resolver, resolver
+        bind import-path, import-path
+        bind from-file, from-file
+        bind how, make none
+
+    sift resolved
+      case some
+        take found
+        back is-equal(real-path-or-given(found.file), canonical-target)
+      case none
+        back false
+
+  halt take
+    take ignored
+    back false
+
+# Splice `find <name>` under the matching `load` block or insert a new
+# `load` block resolving to `definer`.
+task with-find
+  # roam-reason: scans bounded load-block and file preamble line spans
+  mark roam
+  take file, like text
+  take source-text, like text
+  take name, like text
+  take definer, like text
+  like find-placement
+
+  firm lines, split(source-text, '\n')
+  firm blocks, load-blocks(lines)
+  firm target, real-path-or-given(definer)
+
+  walk blocks
+    take block
+
+    firm block-reaches
+      reaches-definer
+        bind import-path, block.path
+        bind from-file, file
+        bind canonical-target, target
+
+    case block-reaches
+      flex has-base, false
+      flex check-line, add(block.line, 1)
+
+      walk case, is-maximum(check-line, block.end)
+        case starts-with(trim(lines.get(check-line)), 'base ')
+          save has-base, true
+          halt
+
+        save check-line, add(check-line, 1)
+
+      case has-base
+        turn next
+
+      flex additions, like list, like text
+        make list
+
+      additions.push('  find {name}')
+
+      firm updated
+        insert-lines-at
+          bind lines, lines
+          bind position, add(block.end, 1)
+          bind additions, additions
+
+      back
+        make find-placement
+          bind ok, true
+          bind text, updated.join('\n')
+          bind why, ''
+
+  flex chosen-path, ''
+
+  walk load-paths(file, definer)
+    take candidate
+
+    firm candidate-reaches
+      reaches-definer
+        bind import-path, candidate
+        bind from-file, file
+        bind canonical-target, target
+
+    case candidate-reaches
+      save chosen-path, candidate
+      halt
+
+  case is-absent(chosen-path)
+    back
+      make find-placement
+        bind ok, false
+        bind text, ''
+        bind why, 'no load path from this file resolves to {definer}'
+
+  flex additions, like list, like text
+    make list
+
+  fork
+    case is-above(blocks.length, 0)
+      firm last-block, blocks.get(subtract(blocks.length, 1))
+
+      additions.push('')
+      additions.push('load {chosen-path}')
+      additions.push('  find {name}')
+
+      firm updated
+        insert-lines-at
+          bind lines, lines
+          bind position, add(last-block.end, 1)
+          bind additions, additions
+
+      back
+        make find-placement
+          bind ok, true
+          bind text, updated.join('\n')
+          bind why, ''
+    miss
+      flex insert-at, 0
+
+      walk case, is-below(insert-at, lines.length)
+        firm trimmed, trim(lines.get(insert-at))
+        firm is-preamble
+          or
+            is-absent(trimmed)
+            starts-with(trimmed, '#')
+            starts-with(trimmed, 'mark ')
+
+        case not(is-preamble)
+          halt
+
+        save insert-at, add(insert-at, 1)
+
+      additions.push('load {chosen-path}')
+      additions.push('  find {name}')
+      additions.push('')
+
+      firm updated
+        insert-lines-at
+          bind lines, lines
+          bind position, insert-at
+          bind additions, additions
+
+      back
+        make find-placement
+          bind ok, true
+          bind text, updated.join('\n')
+          bind why, ''

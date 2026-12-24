@@ -1,0 +1,813 @@
+# Embeddable WebAssembly host wrapper for Layer 1
+# `@fate/runtime`. Wraps the host WebAssembly runtime on Node
+# and Browser, with cross-backend adapter hooks for Rust
+# (Wasmtime), Swift (WasmKit/JS), and Kotlin (Chicory/Wasmtime).
+# Enforces module size caps, magic-header checks, and
+# per-instance fuel budgets.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-byte-list
+  find from-text, name wasm-host-bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find push
+
+load @fate/base/network/http
+  find cancel-exchange, name wasm-host-cancel-exchange
+  find open-exchange, name wasm-host-open-exchange
+  find read-exchange, name wasm-host-read-exchange
+
+load @fate/base/result
+  find result
+
+# Resource limits enforced when compiling and running a
+# WebAssembly module.
+form wasm-limits
+  link maximum-memory-pages, like number
+  link maximum-table-elements, like number
+  link fuel-budget, like number
+  link maximum-module-bytes, like number
+
+# Structured error returned by WebAssembly compilation,
+# instantiation, or calls.
+form wasm-error
+  case invalid-binary
+    link message, like text
+  case limit-exceeded
+    link limit-name, like text
+    link actual, like number
+    link allowed, like number
+  case instantiation-failed
+    link message, like text
+  case export-not-found
+    link export-name, like text
+  case invocation-failed
+    link export-name, like text
+    link message, like text
+  case unsupported-backend
+    link backend-name, like text
+    link reason, like text
+
+# Compiled WebAssembly module handle with validated export
+# metadata.
+form wasm-module, mark shared
+  link name, like text
+  link byte-length, like number
+  link export-names, like list, like text
+  link limits, like wasm-limits
+  link handle, like dynamic
+
+# Live WebAssembly instance handle with fuel metering.
+form wasm-instance, mark shared
+  link module-name, like text
+  link limits, like wasm-limits
+  link fuel-remaining, like number
+  link handle, like dynamic
+
+# Return conservative default WebAssembly limits (16 MiB memory,
+# 1024 table elements, 1,000,000 fuel, 16 MiB binary cap).
+task default-wasm-limits
+  like wasm-limits
+
+  back
+    make wasm-limits
+      bind maximum-memory-pages, 256
+      bind maximum-table-elements, 1024
+      bind fuel-budget, 1000000
+      bind maximum-module-bytes, 16777216
+
+# Verify the 8-byte WebAssembly binary magic header (`\0asm` +
+# version 1).
+task has-wasm-magic
+  take source, like bytes
+  like boolean
+
+  case is-below(bytes-length(source), 8)
+    back false
+
+  back
+    and
+      is-equal(byte-at-or(source, 0, -1), 0)
+      is-equal(byte-at-or(source, 1, -1), 97)
+      is-equal(byte-at-or(source, 2, -1), 115)
+      is-equal(byte-at-or(source, 3, -1), 109)
+      is-equal(byte-at-or(source, 4, -1), 1)
+      is-equal(byte-at-or(source, 5, -1), 0)
+      is-equal(byte-at-or(source, 6, -1), 0)
+      is-equal(byte-at-or(source, 7, -1), 0)
+
+# Build a minimal valid WebAssembly module exporting
+# `add(i32, i32) -> i32`.
+task build-minimal-add-wasm
+  like bytes
+
+  flex octets, make list
+
+  # Magic `\0asm` and version 1.
+  octets.push(0)
+  octets.push(97)
+  octets.push(115)
+  octets.push(109)
+  octets.push(1)
+  octets.push(0)
+  octets.push(0)
+  octets.push(0)
+
+  # Type section: (param i32 i32) (result i32).
+  octets.push(1)
+  octets.push(7)
+  octets.push(1)
+  octets.push(96)
+  octets.push(2)
+  octets.push(127)
+  octets.push(127)
+  octets.push(1)
+  octets.push(127)
+
+  # Function section: 1 function using type 0.
+  octets.push(3)
+  octets.push(2)
+  octets.push(1)
+  octets.push(0)
+
+  # Export section: export "add" -> func 0.
+  octets.push(7)
+  octets.push(7)
+  octets.push(1)
+  octets.push(3)
+  octets.push(97)
+  octets.push(100)
+  octets.push(100)
+  octets.push(0)
+  octets.push(0)
+
+  # Code section: local.get 0, local.get 1, i32.add, end.
+  octets.push(10)
+  octets.push(9)
+  octets.push(1)
+  octets.push(7)
+  octets.push(0)
+  octets.push(32)
+  octets.push(0)
+  octets.push(32)
+  octets.push(1)
+  octets.push(106)
+  octets.push(11)
+
+  back from-byte-list(octets)
+
+# Build a minimal valid WebAssembly module exporting
+# `multiply(i32, i32) -> i32`.
+task build-minimal-multiply-wasm
+  like bytes
+
+  flex octets, make list
+
+  # Magic `\0asm` and version 1.
+  octets.push(0)
+  octets.push(97)
+  octets.push(115)
+  octets.push(109)
+  octets.push(1)
+  octets.push(0)
+  octets.push(0)
+  octets.push(0)
+
+  # Type section: (param i32 i32) (result i32).
+  octets.push(1)
+  octets.push(7)
+  octets.push(1)
+  octets.push(96)
+  octets.push(2)
+  octets.push(127)
+  octets.push(127)
+  octets.push(1)
+  octets.push(127)
+
+  # Function section: 1 function using type 0.
+  octets.push(3)
+  octets.push(2)
+  octets.push(1)
+  octets.push(0)
+
+  # Export section: export "multiply" -> func 0.
+  octets.push(7)
+  octets.push(12)
+  octets.push(1)
+  octets.push(8)
+  octets.push(109)
+  octets.push(117)
+  octets.push(108)
+  octets.push(116)
+  octets.push(105)
+  octets.push(112)
+  octets.push(108)
+  octets.push(121)
+  octets.push(0)
+  octets.push(0)
+
+  # Code section: local.get 0, local.get 1, i32.mul, end.
+  octets.push(10)
+  octets.push(9)
+  octets.push(1)
+  octets.push(7)
+  octets.push(0)
+  octets.push(32)
+  octets.push(0)
+  octets.push(32)
+  octets.push(1)
+  octets.push(108)
+  octets.push(11)
+
+  back from-byte-list(octets)
+
+# Internal host capability check: Node and Browser provide
+# built-in `WebAssembly`; native targets require a linked
+# adapter.
+bind host-wasm-supported
+  mark private
+  like boolean
+
+  case node
+    text 'true'
+  case browser
+    text 'true'
+  case rust
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        { true }
+        #[cfg(not(feature = "wasmtime"))]
+        { false }
+      }
+  case swift
+    role swift
+      ({ () -> Bool in
+        #if canImport(WasmKit)
+        return true
+        #else
+        return false
+        #endif
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          Class.forName("com.dylibso.chicory.runtime.Store")
+          true
+        } catch (_: Throwable) {
+          false
+        }
+      }
+
+bind host-wasm-unsupported-message
+  mark private
+  like text
+
+  case node
+    text '""'
+  case browser
+    text '""'
+  case rust
+    role rust
+      String::from("rust-wasmtime-feature-not-enabled")
+  case swift
+    role swift
+      "swift-wasmkit-module-not-linked"
+  case kotlin
+    role kotlin
+      "kotlin-chicory-runtime-not-on-classpath"
+
+# Internal 1-line WebAssembly intrinsics (all error handling,
+# validation, and fuel metering run in pure Term below).
+bind host-wasm-compile-raw
+  mark private
+  take source, like bytes
+  like dynamic
+
+  case node
+    role typescript
+      new WebAssembly.Module({source})
+  case browser
+    role typescript
+      new WebAssembly.Module({source})
+  case rust
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          let engine = wasmtime::Engine::default();
+          match wasmtime::Module::new(&engine, &({source})) {
+            Ok(module) => std::rc::Rc::new((engine, module)) as std::rc::Rc<dyn std::any::Any>,
+            Err(err) => panic!("wasmtime compile failed: {}", err),
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = &({source});
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
+  case swift
+    role swift
+      try ({ () throws -> Any in
+        #if canImport(WasmKit)
+        return try WasmKit.parseWasm(bytes: Array({source})) as Any
+        #else
+        _ = {source}
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          val parser = Class.forName("com.dylibso.chicory.wasm.Parser")
+          val parseMethod = parser.getMethod("parse", ByteArray::class.java)
+          parseMethod.invoke(null, ({source})) as Any
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-compile-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
+
+bind host-wasm-export-names
+  mark private
+  take compiled, like dynamic
+  like list, like text
+
+  case node
+    role typescript
+      WebAssembly.Module.exports({compiled} as WebAssembly.Module).map((entry) => entry.name)
+  case browser
+    role typescript
+      WebAssembly.Module.exports({compiled} as WebAssembly.Module).map((entry) => entry.name)
+  case rust
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          let names: Vec<String> = match ({compiled}).downcast_ref::<(wasmtime::Engine, wasmtime::Module)>() {
+            Some((_, module)) => module.exports().map(|exp| exp.name().to_string()).collect(),
+            None => Vec::new(),
+          };
+          std::rc::Rc::new(std::cell::RefCell::new(names))
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = &({compiled});
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
+  case swift
+    role swift
+      try ({ () throws -> SeedList<String> in
+        #if canImport(WasmKit)
+        if let mod = ({compiled}) as? WasmKit.Module {
+          return SeedList<String>(mod.exports.map { $0.name })
+        }
+        throw NSError(domain: "term.wasm", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid WasmKit module handle"])
+        #else
+        _ = {compiled}
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          val mod = {compiled}
+          val exportSection = mod.javaClass.getMethod("exportSection").invoke(mod)
+          val count = exportSection.javaClass.getMethod("exportCount").invoke(exportSection) as Int
+          val getExport = exportSection.javaClass.getMethod("getExport", Int::class.javaPrimitiveType)
+          val names = mutableListOf<String>()
+          for (i in 0 until count) {
+            val exp = getExport.invoke(exportSection, i)
+            val name = exp.javaClass.getMethod("name").invoke(exp) as String
+            names.add(name)
+          }
+          names
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-exports-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
+
+bind host-wasm-instantiate-raw
+  mark private
+  take compiled, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      new WebAssembly.Instance({compiled} as WebAssembly.Module, {})
+  case browser
+    role typescript
+      new WebAssembly.Instance({compiled} as WebAssembly.Module, {})
+  case rust
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          match ({compiled}).downcast_ref::<(wasmtime::Engine, wasmtime::Module)>() {
+            Some((engine, module)) => {
+              let mut store = wasmtime::Store::new(engine, ());
+              match wasmtime::Instance::new(&mut store, module, &[]) {
+                Ok(instance) => std::rc::Rc::new(std::cell::RefCell::new((store, instance))) as std::rc::Rc<dyn std::any::Any>,
+                Err(err) => panic!("wasmtime instantiate failed: {}", err),
+              }
+            }
+            None => panic!("invalid wasmtime module handle"),
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = &({compiled});
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
+  case swift
+    role swift
+      try ({ () throws -> Any in
+        #if canImport(WasmKit)
+        guard let mod = ({compiled}) as? WasmKit.Module else {
+          throw NSError(domain: "term.wasm", code: 2, userInfo: [NSLocalizedDescriptionKey: "invalid WasmKit module handle"])
+        }
+        let engine = WasmKit.Engine()
+        let store = WasmKit.Store(engine: engine)
+        let instance = try mod.instantiate(store: store)
+        return (store, instance) as Any
+        #else
+        _ = {compiled}
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          val storeClass = Class.forName("com.dylibso.chicory.runtime.Store")
+          val store = storeClass.getDeclaredConstructor().newInstance()
+          val modClass = Class.forName("com.dylibso.chicory.wasm.WasmModule")
+          val instantiateMethod = storeClass.getMethod("instantiate", String::class.java, modClass)
+          instantiateMethod.invoke(store, "module", ({compiled})) as Any
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-instantiate-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
+
+bind host-wasm-has-export
+  mark private
+  take instance-handle, like dynamic
+  take export-name, like text
+  like boolean
+
+  case node
+    role typescript
+      (typeof (({instance-handle} as WebAssembly.Instance).exports as Record<string, unknown>)[{export-name}] === "function")
+  case browser
+    role typescript
+      (typeof (({instance-handle} as WebAssembly.Instance).exports as Record<string, unknown>)[{export-name}] === "function")
+  case rust
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          match ({instance-handle}).downcast_ref::<std::cell::RefCell<(wasmtime::Store<()>, wasmtime::Instance)>>() {
+            Some(cell) => {
+              let mut guard = cell.borrow_mut();
+              let (ref mut store, ref instance) = *guard;
+              instance.get_func(store, ({export-name}).as_str()).is_some()
+            }
+            None => false,
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = (&({instance-handle}), &({export-name}));
+          false
+        }
+      }
+  case swift
+    role swift
+      ({ () -> Bool in
+        #if canImport(WasmKit)
+        if let pair = ({instance-handle}) as? (WasmKit.Store, WasmKit.Instance) {
+          return pair.1.exports[function: {export-name}] != nil
+        }
+        return false
+        #else
+        _ = ({instance-handle}, {export-name})
+        return false
+        #endif
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          val inst = {instance-handle}
+          inst.javaClass.getMethod("export", String::class.java).invoke(inst, ({export-name})) != null
+        } catch (_: Throwable) {
+          false
+        }
+      }
+
+bind host-wasm-invoke-raw
+  mark private
+  take instance-handle, like dynamic
+  take export-name, like text
+  take arguments, like list, like number
+  like number
+
+  case node
+    role typescript
+      Number(((({instance-handle} as WebAssembly.Instance).exports as Record<string, unknown>)[{export-name}] as (...args: number[]) => unknown)(...{arguments}) ?? 0)
+  case browser
+    role typescript
+      Number(((({instance-handle} as WebAssembly.Instance).exports as Record<string, unknown>)[{export-name}] as (...args: number[]) => unknown)(...{arguments}) ?? 0)
+  case rust
+    role rust
+      {
+        #[cfg(feature = "wasmtime")]
+        {
+          match ({instance-handle}).downcast_ref::<std::cell::RefCell<(wasmtime::Store<()>, wasmtime::Instance)>>() {
+            Some(cell) => {
+              let mut guard = cell.borrow_mut();
+              let (ref mut store, ref instance) = *guard;
+              let func = instance
+                .get_func(&mut *store, ({export-name}).as_str())
+                .unwrap_or_else(|| panic!("wasmtime export not found: {}", {export-name}));
+              let vals: Vec<wasmtime::Val> = ({arguments}).borrow().iter().map(|v| wasmtime::Val::I32(*v as i32)).collect();
+              let mut results = vec![wasmtime::Val::I32(0); func.ty(&*store).results().len()];
+              func.call(&mut *store, &vals, &mut results).unwrap_or_else(|err| panic!("wasmtime invoke failed: {}", err));
+              match results.first() {
+                Some(wasmtime::Val::I32(n)) => *n as i64,
+                Some(wasmtime::Val::I64(n)) => *n,
+                Some(wasmtime::Val::F32(bits)) => f32::from_bits(*bits) as i64,
+                Some(wasmtime::Val::F64(bits)) => f64::from_bits(*bits) as i64,
+                _ => 0_i64,
+              }
+            }
+            None => panic!("invalid wasmtime instance handle"),
+          }
+        }
+        #[cfg(not(feature = "wasmtime"))]
+        {
+          let _ = (&({instance-handle}), &({export-name}), &({arguments}));
+          panic!("rust-wasmtime-feature-not-enabled")
+        }
+      }
+  case swift
+    role swift
+      try ({ () throws -> Int in
+        #if canImport(WasmKit)
+        guard let pair = ({instance-handle}) as? (WasmKit.Store, WasmKit.Instance),
+              let fn = pair.1.exports[function: {export-name}] else {
+          throw NSError(domain: "term.wasm", code: 3, userInfo: [NSLocalizedDescriptionKey: "WasmKit export not found: \({export-name})"])
+        }
+        let args = ({arguments}).data.map { WasmKit.Value.i32(UInt32(bitPattern: Int32(truncatingIfNeeded: $0))) }
+        let results = try fn.invoke(args)
+        if let first = results.first {
+          switch first {
+          case .i32(let n): return Int(Int32(bitPattern: n))
+          case .i64(let n): return Int(Int64(bitPattern: n))
+          default: return 0
+          }
+        }
+        return 0
+        #else
+        _ = ({instance-handle}, {export-name}, {arguments})
+        throw NSError(domain: "term.wasm", code: 1, userInfo: [NSLocalizedDescriptionKey: "swift-wasmkit-module-not-linked"])
+        #endif
+      })()
+  case kotlin
+    role kotlin
+      kotlin.run {
+        try {
+          val inst = {instance-handle}
+          val expFunc = inst.javaClass.getMethod("export", String::class.java).invoke(inst, ({export-name}))
+          val longArgs = ({arguments}).map { it.toLong() }.toLongArray()
+          val applyMethod = expFunc.javaClass.getMethod("apply", LongArray::class.java)
+          val result = applyMethod.invoke(expFunc, longArgs) as LongArray
+          if (result.isNotEmpty()) result[0] else 0L
+        } catch (err: Throwable) {
+          throw IllegalStateException("kotlin-chicory-invoke-failed: " + (err.cause?.message ?: err.message ?: err.toString()), err)
+        }
+      }
+
+# Validate and compile raw WebAssembly bytes under `limits`.
+task compile-wasm-bytes
+  take name, like text
+  take source, like bytes
+  take limits, like wasm-limits
+  like result
+    like wasm-module
+    like wasm-error
+
+  firm size, bytes-length(source)
+
+  case is-above(size, limits.maximum-module-bytes)
+    back
+      make error
+        bind value
+          make wasm-error.limit-exceeded
+            bind limit-name, 'maximum-module-bytes'
+            bind actual, size
+            bind allowed, limits.maximum-module-bytes
+  case not(has-wasm-magic(source))
+    back
+      make error
+        bind value
+          make wasm-error.invalid-binary
+            bind message, 'missing WebAssembly binary magic header'
+  case not(host-wasm-supported())
+    back
+      make error
+        bind value
+          make wasm-error.invalid-binary
+            bind message, host-wasm-unsupported-message()
+
+  fork
+    mark unsafe
+    firm compiled-handle, host-wasm-compile-raw(source)
+    firm exports, host-wasm-export-names(compiled-handle)
+    back
+      make okay
+        bind value
+          make wasm-module
+            bind name, name
+            bind byte-length, size
+            bind export-names, exports
+            bind limits, limits
+            bind handle, compiled-handle
+
+  halt take
+    take problem
+    back
+      make error, bind value, make wasm-error.invalid-binary, bind message, problem.note
+
+# Instantiate a compiled `wasm-module` with its configured fuel
+# budget.
+task instantiate-wasm
+  take module, like wasm-module
+  like result
+    like wasm-instance
+    like wasm-error
+
+  case not(host-wasm-supported())
+    back
+      make error
+        bind value
+          make wasm-error.instantiation-failed
+            bind message, host-wasm-unsupported-message()
+
+  fork
+    mark unsafe
+    firm instance-handle, host-wasm-instantiate-raw(module.handle)
+    back
+      make okay
+        bind value
+          make wasm-instance
+            bind module-name, module.name
+            bind limits, module.limits
+            bind fuel-remaining, module.limits.fuel-budget
+            bind handle, instance-handle
+
+  halt take
+    take problem
+    back
+      make error
+        bind value, make wasm-error.instantiation-failed, bind message, problem.note
+
+# Stream a WebAssembly binary from `url` over HTTP(S), enforce
+# `limits.maximum-module-bytes` before buffering the payload,
+# verify the magic header, compile, and instantiate with the
+# configured fuel budget.
+task instantiate-wasm-streaming, mark async
+  take name, like text
+  take url, like text
+  take limits, like wasm-limits
+  like result
+    like wasm-instance
+    like wasm-error
+
+  case not(host-wasm-supported())
+    back
+      make error
+        bind value
+          make wasm-error.instantiation-failed
+            bind message, host-wasm-unsupported-message()
+
+  case is-absent(url)
+    back
+      make error
+        bind value
+          make wasm-error.instantiation-failed
+            bind message, 'WebAssembly streaming URL must not be empty'
+
+  flex empty-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+
+    firm exchange
+      wasm-host-open-exchange
+        bind method, 'GET'
+        bind url, url
+        bind body, wasm-host-bytes-from-text('')
+        bind header, empty-headers
+        bind timeout, 30000
+        bind redirect, 'follow'
+        wait true
+
+    case or(is-below(exchange.status, 200), is-minimum(exchange.status, 300))
+      wasm-host-cancel-exchange(exchange)
+
+      back
+        make error
+          bind value
+            make wasm-error.instantiation-failed
+              bind message
+                'HTTP {exchange.status} fetching WebAssembly module from {url}'
+
+    firm payload
+      wasm-host-read-exchange(exchange, limits.maximum-module-bytes, wait true)
+
+    firm compiled, compile-wasm-bytes(name, payload, limits)
+
+    sift compiled
+      case okay
+        take module
+        back instantiate-wasm(module)
+      case error
+        take problem
+        back make error, bind value, problem
+
+  halt take
+    take problem
+
+    back
+      make error
+        bind value
+          make wasm-error.instantiation-failed
+            bind message, problem.note
+
+# Invoke an exported numeric function on a live `wasm-instance`,
+# debiting fuel fail-closed before executing.
+task call-wasm-export
+  take instance, like wasm-instance
+  take export-name, like text
+  take arguments, like list, like number
+  like result
+    like number
+    like wasm-error
+
+  case is-maximum(instance.fuel-remaining, 0)
+    back
+      make error
+        bind value
+          make wasm-error.limit-exceeded
+            bind limit-name, 'fuel-budget'
+            bind actual, add(instance.limits.fuel-budget, 1)
+            bind allowed, instance.limits.fuel-budget
+
+  save instance.fuel-remaining, subtract(instance.fuel-remaining, 1)
+
+  case not(host-wasm-supported())
+    back
+      make error
+        bind value
+          make wasm-error.invocation-failed
+            bind export-name, export-name
+            bind message, host-wasm-unsupported-message()
+  case not(host-wasm-has-export(instance.handle, export-name))
+    back
+      make error
+        bind value, make wasm-error.export-not-found, bind export-name, export-name
+
+  fork
+    mark unsafe
+    firm output
+      host-wasm-invoke-raw
+        bind instance-handle, instance.handle
+        bind export-name, export-name
+        bind arguments, arguments
+    back make okay, bind value, output
+
+  halt take
+    take problem
+    back
+      make error
+        bind value
+          make wasm-error.invocation-failed
+            bind export-name, export-name
+            bind message, problem.note

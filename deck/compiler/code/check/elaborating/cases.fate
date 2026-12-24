@@ -1,0 +1,1447 @@
+# Elaboration, part three: what the kernel decides about a value
+# of a form by running its eliminator. Which case a value is
+# (`constructor-index`) and its fields (`constructor-fields`),
+# no-confusion at any depth (`absurd-at-type`,
+# `equation-absurd`), the truth table over the atoms of a goal
+# of a form whose cases hold nothing (`truth-table`), and an
+# induction case read as ring arithmetic or as an order over its
+# atoms (`ring-case`, `order-case`).
+#
+# Ported from check/elaborate.ts (self-hosting, 2026-10-06),
+# whose closures these were. The decisions:
+#
+# - the kernel is called directly, on the face's one `judge-state`. Where the
+# original caught a kernel error it goes through `attempt`,
+# which puts the unfold fuel back as judge.ts's `kernel()` did
+# at each call and answers none. A raise nothing here catches
+# reaches the face, which gives it the original's class
+#
+# - the original's `absurdAtType` read `.tag` off a field type that did not read
+# (`null`) and threw, which `equationAbsurd` caught as `false`.
+# Here such a field type raises `failure`, and `equation-absurd`
+# catches it alike
+#
+# - the truth table's per-term memo was keyed by the term object. It is keyed by the
+# printed term, which the answer depends on alone, so it asks
+# the kernel no more often than the shared subterms did
+#
+# - the counterexample the table finds, and the case of the fold being closed, are
+# one `case-state` the face holds
+#
+# - `Number(digits)` and `Number.isSafeInteger` are the host's, as the original read
+# a literal's digits
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find substring
+
+load @fate/compiler/compile/node
+  find expression
+  find binary-op
+  find span
+
+load @fate/compiler/check/judging
+  find meta-mark
+  find meta-undo
+  find judge-state
+  find kernel-term
+  find kernel-value
+  find context
+  find evaluate
+  find quote
+  find whnf
+  find infer
+  find are-convertible
+  find normal-term
+  find neutral-var
+  find show-term
+  find show-named
+
+load ./data
+  find elaboration-data
+  find field-info
+  find constant
+  find variable
+  find lambdas
+  find apply-term
+  find type-zero
+  find ctor-key
+
+load ./rewrite
+  find rewrite-rule
+  find rewrite-with-lemmas
+
+load @fate/compiler/check/ring
+  find equation, name ring-equation
+  find ring-equal-by-equations
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/exception
+  find compiler-elaboration-defect
+
+# ---- the host's numbers ----
+bind number-of-digits
+  take digits, like text
+  like number
+
+  case node
+    role typescript
+      Number({digits})
+  case browser
+    role typescript
+      Number({digits})
+  case rust
+    role rust
+      {digits}.parse::<i64>().unwrap_or(i64::MIN)
+  case swift
+    role swift
+      (Double({digits}) ?? Double.nan)
+  case kotlin
+    role kotlin
+      ({digits}.toDoubleOrNull() ?: Double.NaN)
+
+bind is-safe-integer
+  take value, like number
+  like boolean
+
+  case node
+    role typescript
+      Number.isSafeInteger({value})
+  case browser
+    role typescript
+      Number.isSafeInteger({value})
+  case rust
+    role rust
+      ({value} >= -9007199254740991i64 && {value} <= 9007199254740991i64)
+  case swift
+    role swift
+      ({value}.rounded() == {value} && abs({value}) <= 9007199254740991.0)
+  case kotlin
+    role kotlin
+      ({value} % 1.0 == 0.0 && Math.abs({value}) <= 9007199254740991.0)
+
+# ---- a kernel step whose failure is an answer ----
+# run a step and answer its value, none on ANY raise, the unfold
+# fuel put back first: the original's bare `catch` around calls
+# the face's `kernel()` had already put the fuel back for
+task attempt
+  take st, like judge-state
+  take step
+    like task
+      like unknown
+      halt failure
+      halt compiler-elaboration-defect
+  like maybe, like unknown
+
+  firm fuel, st.unfold-fuel
+  firm metas, meta-mark(st)
+
+  fork
+    mark unsafe
+    firm value, step()
+    back make some, value
+
+  halt take
+    take problem
+    save st.unfold-fuel, fuel
+
+    meta-undo(st, metas)
+    back make none
+
+  back make none
+
+# `attempt` for a step answering a term, a boolean
+task attempt-term
+  take st, like judge-state
+  take step
+    like task
+      like kernel-term
+      halt failure
+      halt compiler-elaboration-defect
+  like maybe, like kernel-term
+
+  firm fuel, st.unfold-fuel
+  firm metas, meta-mark(st)
+
+  fork
+    mark unsafe
+    firm value, step()
+    back make some, value
+
+  halt take
+    take problem
+    save st.unfold-fuel, fuel
+
+    meta-undo(st, metas)
+    back make none
+
+  back make none
+
+task attempt-boolean
+  take st, like judge-state
+  take step
+    like task
+      like boolean
+      halt failure
+      halt compiler-elaboration-defect
+  like boolean
+
+  firm fuel, st.unfold-fuel
+  firm metas, meta-mark(st)
+
+  fork
+    mark unsafe
+    back step()
+
+  halt take
+    take problem
+    save st.unfold-fuel, fuel
+
+    meta-undo(st, metas)
+    back false
+
+  back false
+
+# ---- what the face reads back ----
+form counterexample
+  link at, like maybe, like text
+  link text, like text
+  link given, like boolean
+  link sides, like list, like text
+
+form case-state, mark shared
+  # the case of the `fold` being closed
+  link fold-case, like maybe, like text
+  # the first counterexample the truth table found, which the
+  # fold's refusal names
+  link counterexample, like maybe, like counterexample
+
+task new-case-state
+  like case-state
+
+  back
+    make case-state
+      bind fold-case, make none
+      bind counterexample, make none
+
+# the identity environment at `level`: each binder its own
+# neutral, the innermost first
+task identity-env, mark private
+  take level, like number
+  like list, like kernel-value
+
+  flex env, make list
+  flex l, subtract(level, 1)
+
+  walk case, is-minimum(l, 0)
+    env.push(neutral-var(l))
+
+    save l, subtract(l, 1)
+
+  back env
+
+task variant-fields, mark private
+  take data, like elaboration-data
+  take key, like text
+  like list, like field-info
+
+  case data.variant-field-info.has(key)
+    back data.variant-field-info.get(key)
+
+  flex none, make list
+  back none
+
+task former-arity, mark private
+  take data, like elaboration-data
+  take name, like text
+  like number
+
+  case data.type-former-arity.has(name)
+    back data.type-former-arity.get(name)
+
+  back 0
+
+# `match__T` applied to its erased witnesses (any closed type),
+# the motive, the subject and the branches
+task matched, mark private
+  take st, like judge-state
+  take data, like elaboration-data
+  take level, like number
+  take value, like kernel-value
+  take enum-name, like text
+  take branches, like list, like kernel-term
+  like kernel-term
+
+  flex term, constant('match__{enum-name}')
+  flex p, 0
+  firm arity, former-arity(data, enum-name)
+
+  walk case, is-below(p, arity)
+    save term, apply-term(term, type-zero())
+    save p, add(p, 1)
+
+  save term, apply-term(term, type-zero())
+  save term, apply-term(term, quote(st, level, value))
+
+  walk branches
+    take branch
+    save term, apply-term(term, branch)
+
+  back term
+
+# which constructor, by declaration index, a value of an enum
+# reduces to, none when it is not a manifest constructor. The
+# enum's eliminator runs with branch i answering the i-th of n
+# distinct separators
+task constructor-index
+  take st, like judge-state
+  take data, like elaboration-data
+  take level, like number
+  take value, like kernel-value
+  take enum-name, like text
+  like maybe, like number
+
+  case is-equal(data.variant-names.has(enum-name), false)
+    back make none
+
+  firm order, data.variant-names.get(enum-name)
+  firm n, order.length
+
+  flex separators, make list
+  flex no-env, make list
+
+  walk order
+    take variant
+    take i
+    separators.push
+      evaluate(st, no-env, lambdas(n, variable(subtract(subtract(n, 1), i))))
+
+  flex branches, make list
+
+  walk order
+    take variant
+    take i
+    firm field-count, variant-fields(data, ctor-key(enum-name, variant)).length
+
+    branches.push(lambdas(add(field-count, n), variable(subtract(subtract(n, 1), i))))
+
+  firm discriminated
+    evaluate st
+      identity-env(level)
+      matched(st, data, level, value, enum-name, branches)
+  flex i, 0
+
+  walk case, is-below(i, n)
+    case are-convertible(st, level, discriminated, get(separators, i))
+      firm found, i
+      back make some, found
+
+    save i, add(i, 1)
+
+  back make none
+
+# the field values of a constructor value, field j by a match
+# whose target branch answers it
+task constructor-fields
+  take st, like judge-state
+  take data, like elaboration-data
+  take level, like number
+  take value, like kernel-value
+  take enum-name, like text
+  take variant-index, like number
+  take field-count, like number
+  like list, like kernel-value
+
+  flex fields, make list
+
+  case is-equal(data.variant-names.has(enum-name), false)
+    back fields
+
+  firm order, data.variant-names.get(enum-name)
+  firm env, identity-env(level)
+  flex j, 0
+
+  walk case, is-below(j, field-count)
+    flex branches, make list
+
+    walk order
+      take variant
+      take m
+      firm fc, variant-fields(data, ctor-key(enum-name, variant)).length
+      flex body, constant('unitValue')
+
+      case is-equal(m, variant-index)
+        save body, variable(subtract(subtract(fc, 1), j))
+
+      branches.push(lambdas(fc, body))
+
+    fields.push
+      evaluate(st, env, matched(st, data, level, value, enum-name, branches))
+
+    save j, add(j, 1)
+
+  back fields
+
+# a field's kernel type, or the original's crash reading `.tag`
+# off a `null` one, as a raise
+task field-type, mark private
+  take type, like maybe, like kernel-term
+  like kernel-term
+
+  sift type
+    case some
+      take found
+      back found
+    case none
+      halt compiler-elaboration-defect
+        bind stage, 'cases'
+        bind detail, 'Cannot read properties of null (reading \'tag\')'
+
+# whether a bare de Bruijn variable `target-index` occurs
+# strictly underneath a chain of inductive constructors (acyclic
+# inductive well-foundedness: `x = C(... x ...)` is absurd)
+task var-occurs-in-constructor-term, mark private
+  take data, like elaboration-data
+  take target-index, like number
+  take term, like kernel-term
+  take under-constructor, like boolean
+  take depth, like number
+  like boolean
+
+  case is-maximum(depth, 0)
+    back false
+
+  sift term
+    case var
+      take index
+      back
+        and
+          under-constructor
+          is-equal(index, target-index)
+
+    miss firm check-spine, 0
+
+  flex head, term
+  flex reversed-args, make list
+
+  walk case, is-app(head)
+    reversed-args.push(app-arg(head))
+
+    save head, app-fun(head)
+
+  sift head
+    case const
+      take ctor-name
+
+      case data.variant-field-info.has(ctor-name)
+        firm field-count, data.variant-field-info.get(ctor-name).length
+        firm total-args, reversed-args.length
+
+        case is-minimum(total-args, field-count)
+          flex fi, 0
+
+          walk case, is-below(fi, field-count)
+            # reversed-args[0] is the last app argument
+            firm arg-term, get(reversed-args, fi)
+
+            case
+              var-occurs-in-constructor-term data
+                target-index
+                arg-term
+                true
+                subtract(depth, 1)
+
+              back true
+
+            save fi, add(fi, 1)
+
+      back false
+
+    miss back false
+
+# NO-CONFUSION and CONSTRUCTOR ACYCLICITY at any depth: absurd
+# when the two values are distinct constructors of the enum,
+# share one and a field pair is itself absurd, or form an
+# impossible constructor cycle `v == C(... v ...)`. A struct's
+# fields are read through its projections
+task absurd-at-type
+  take st, like judge-state
+  take data, like elaboration-data
+  take level, like number
+  take type-maybe, like maybe, like kernel-term
+  take left, like kernel-value
+  take right, like kernel-value
+  take depth, like number
+  like boolean
+
+  case is-maximum(depth, 0)
+    back false
+
+  firm quoted-left, quote(st, level, left)
+  firm quoted-right, quote(st, level, right)
+
+  sift quoted-left
+    case var
+      take left-var-index
+
+      case var-occurs-in-constructor-term(data, left-var-index, quoted-right, false, depth)
+        back true
+    miss firm check-right-cycle, 0
+
+  sift quoted-right
+    case var
+      take right-var-index
+
+      case var-occurs-in-constructor-term(data, right-var-index, quoted-left, false, depth)
+        back true
+    miss firm check-constructors, 0
+
+  firm type-term, field-type(type-maybe)
+
+  sift type-term
+    case const
+      take name
+
+      case data.record-field-info.has(name)
+        firm env, identity-env(level)
+
+        walk data.record-field-info.get(name)
+          take field
+          firm projection, constant('{name}__{field.name}')
+          firm left-field
+            evaluate(st, env, apply-term(projection, quote(st, level, left)))
+          firm right-field
+            evaluate(st, env, apply-term(projection, quote(st, level, right)))
+
+          case
+            absurd-at-type st
+              data
+              level
+              field.type
+              left-field
+              right-field
+              subtract(depth, 1)
+
+            back true
+
+        back false
+
+      case is-equal(data.variant-names.has(name), false)
+        back false
+
+      firm at-left, constructor-index(st, data, level, left, name)
+      firm at-right, constructor-index(st, data, level, right, name)
+
+      sift at-left
+        case some
+          take i-left
+
+          sift at-right
+            case some
+              take i-right
+
+              case is-unequal(i-left, i-right)
+                back true
+
+              firm order, data.variant-names.get(name)
+              firm infos, variant-fields(data, ctor-key(name, get(order, i-left)))
+              firm k, infos.length
+
+              case is-equal(k, 0)
+                back false
+
+              firm lf, constructor-fields(st, data, level, left, name, i-left, k)
+              firm rf, constructor-fields(st, data, level, right, name, i-left, k)
+              flex j, 0
+
+              walk case, is-below(j, k)
+                case
+                  absurd-at-type st
+                    data
+                    level
+                    get(infos, j).type
+                    get(lf, j)
+                    get(rf, j)
+                    subtract(depth, 1)
+
+                  back true
+
+                save j, add(j, 1)
+
+              back false
+
+            case none
+              back false
+
+        case none
+          back false
+
+    miss back false
+
+# is an equation hypothesis impossible by constructor
+# disjointness or injectivity? Any raise answers no
+task equation-absurd
+  take st, like judge-state
+  take data, like elaboration-data
+  take ctx, like context
+  take left-term, like kernel-term
+  take left, like kernel-value
+  take right, like kernel-value
+  like boolean
+
+  firm step
+    task
+      like boolean
+
+      firm type, quote(st, ctx.level, infer(st, ctx, left-term).type)
+
+      back
+        absurd-at-type st
+          data
+          ctx.level
+          make some, type
+          left
+          right
+          64
+
+  back attempt-boolean(st, step)
+
+# ---- the truth table ----
+# a term as its source writes it: `evaluate(v, a)`, where
+# `show-named` prints `((evaluate v) a)`
+task surface-of
+  take term, like kernel-term
+  take names, like list, like text
+  like text
+
+  flex args, make list
+  flex head, term
+
+  walk case, is-app(head)
+    save args, prepended(app-arg(head), args)
+    save head, app-fun(head)
+
+  firm name, show-named(head, names)
+
+  case is-equal(args.length, 0)
+    back name
+
+  flex parts, make list
+  walk args
+    take arg
+    parts.push(surface-of(arg, names))
+
+  back '{name}({join(parts, ', ')})'
+
+task is-app, mark private
+  take term, like kernel-term
+  like boolean
+
+  sift term
+    case app
+      back true
+    miss back false
+
+task app-fun, mark private
+  take term, like kernel-term
+  like kernel-term
+
+  sift term
+    case app
+      take fun
+      back fun
+    miss back term
+
+task app-arg, mark private
+  take term, like kernel-term
+  like kernel-term
+
+  sift term
+    case app
+      take fun
+      take arg
+      back arg
+    miss back term
+
+task prepended, mark private
+  take first, like kernel-term
+  take rest, like list, like kernel-term
+  like list, like kernel-term
+
+  flex out, make list
+  out.push(first)
+
+  walk rest
+    take one
+    out.push(one)
+
+  back out
+
+task never-opaque, mark private
+  take name, like text
+  like boolean
+
+  back false
+
+task normal-of, mark private
+  take st, like judge-state
+  take level, like number
+  take value, like kernel-value
+  like kernel-term
+
+  back normal-term(st, level, value, never-opaque, 0)
+
+# the names of the context's binders as an error prints them,
+# `x<n>` where the source gave none
+task binder-names, mark private
+  take ctx, like context
+  like list, like text
+
+  flex out, make list
+
+  walk ctx.names
+    take name
+    take index
+
+    fork
+      case is-present(name)
+        out.push(name)
+      miss
+        out.push('x{subtract(subtract(ctx.level, 1), index)}')
+
+  back out
+
+# an atom of the truth table: an open value with no open value
+# inside it, and its form's cases
+form atom
+  link term, like kernel-term
+  link cases, like list, like kernel-term
+
+form table, mark shared
+  link st, like judge-state
+  link data, like elaboration-data
+  link ctx, like context
+  link level, like number
+  # each term's cases asked once, by its printed form: present
+  # with none where it is not open
+  link opened
+    like hash
+      like text
+      like maybe, like list, like kernel-term
+  link atoms
+    like hash
+      like text
+      like atom
+  link choice
+    like hash
+      like text
+      like kernel-term
+  link case-names
+    like hash
+      like text
+      like boolean
+  link given, like list, like kernel-term
+  link goal-left, like kernel-term
+  link goal-right, like kernel-term
+  link written
+    like hash
+      like text
+      like boolean
+  link order, like list, like text
+  link visited, like number
+  link exhausted, like boolean
+
+# the cases of a term's form, when every case of it holds
+# nothing and the form takes no type
+task cases-of, mark private
+  take tb, like table
+  take term, like kernel-term
+  like maybe, like list, like kernel-term
+
+  firm st, tb.st
+  firm step
+    task
+      like kernel-term
+
+      back quote(st, tb.level, whnf(st, infer(st, tb.ctx, term).type))
+
+  sift attempt-term(st, step)
+    case some
+      take found
+      firm type, found
+
+      sift type
+        case const
+          take name
+
+          case is-above(former-arity(tb.data, name), 0)
+            back make none
+          case is-equal(tb.data.variant-names.has(name), false)
+            back make none
+
+          firm variants, tb.data.variant-names.get(name)
+          flex cases, make list
+
+          walk variants
+            take v
+
+            case is-above(variant-fields(tb.data, ctor-key(name, v)).length, 0)
+              back make none
+
+            cases.push(constant(ctor-key(name, v)))
+
+          back make some, cases
+
+        miss back make none
+
+    case none
+      back make none
+
+task open-cases, mark private
+  take tb, like table
+  take term, like kernel-term
+  like maybe, like list, like kernel-term
+
+  sift term
+    case lam
+      back make none
+    miss firm printed, show-term(term)
+
+  firm printed, show-term(term)
+
+  case is-equal(tb.opened.has(printed), false)
+    flex answer, make none
+
+    sift cases-of(tb, term)
+      case some
+        take cases
+        flex closed, false
+
+        walk cases
+          take c
+
+          case is-equal(show-term(c), printed)
+            save closed, true
+
+        case is-equal(closed, false)
+          save answer, make some, cases
+
+      case none
+        save answer, make none
+
+    tb.opened.set(printed, answer)
+
+  back tb.opened.get(printed)
+
+task open-inside, mark private
+  take tb, like table
+  take term, like kernel-term
+  like boolean
+
+  sift term
+    case app
+      take fun
+      take arg
+
+      sift open-cases(tb, fun)
+        case some
+          back true
+        case none
+          case open-inside(tb, fun)
+            back true
+
+      sift open-cases(tb, arg)
+        case some
+          back true
+        case none
+          back open-inside(tb, arg)
+
+    miss back false
+
+task collect-atoms, mark private
+  take tb, like table
+  take term, like kernel-term
+
+  sift term
+    case lam
+      back
+    miss save term, term
+
+  sift open-cases(tb, term)
+    case some
+      take cases
+
+      case is-equal(open-inside(tb, term), false)
+        firm found
+          make atom
+            bind term, term
+            bind cases, cases
+
+        tb.atoms.set(show-term(term), found)
+        back
+
+    case none
+      save term, term
+
+  sift term
+    case app
+      take fun
+      take arg
+      collect-atoms(tb, fun)
+      collect-atoms(tb, arg)
+    miss back
+
+task replaced, mark private
+  take tb, like table
+  take term, like kernel-term
+  like kernel-term
+
+  firm printed, show-term(term)
+
+  case tb.choice.has(printed)
+    back tb.choice.get(printed)
+
+  sift term
+    case app
+      take fun
+      take arg
+      back
+        make app
+          bind fun, replaced(tb, fun)
+          bind arg, replaced(tb, arg)
+
+    miss back term
+
+task chosen-value, mark private
+  take tb, like table
+  take term, like kernel-term
+  like kernel-value
+
+  back evaluate(tb.st, tb.ctx.env, replaced(tb, term))
+
+# a hypothesis is FALSE under the choice so far only when its
+# two sides compute to two different cases
+task refuted, mark private
+  take tb, like table
+  like boolean
+
+  flex i, 0
+
+  walk case, is-below(i, tb.given.length)
+    firm a, show-term(normal-of(tb.st, tb.level, chosen-value(tb, get(tb.given, i))))
+    firm b
+      show-term normal-of(tb.st, tb.level, chosen-value(tb, get(tb.given, add(i, 1))))
+
+    case
+      and
+        is-unequal(a, b)
+        tb.case-names.has(a)
+        tb.case-names.has(b)
+
+      back true
+
+    save i, add(i, 2)
+
+  back false
+
+task held, mark private
+  take tb, like table
+  like boolean
+
+  flex i, 0
+
+  walk case, is-below(i, tb.given.length)
+    case
+      is-equal
+        are-convertible(tb.st, tb.level, chosen-value(tb, get(tb.given, i)), chosen-value(tb, get(tb.given, add(i, 1))))
+        false
+
+      back false
+
+    save i, add(i, 2)
+
+  back true
+
+# THE SEARCH: the atoms chosen one at a time, the written ones
+# first, a branch closed as soon as a hypothesis is refuted or
+# the goal's sides agree. Bounded by 16,384 branches visited,
+# past which the goal is left undecided
+task table-holds, mark private
+  take tb, like table
+  take cs, like case-state
+  take at, like number
+  like boolean
+
+  save tb.visited, add(tb.visited, 1)
+
+  case is-above(tb.visited, 16384)
+    save tb.exhausted, true
+    back false
+
+  case refuted(tb)
+    back true
+  case
+    are-convertible tb.st
+      tb.level
+      chosen-value(tb, tb.goal-left)
+      chosen-value(tb, tb.goal-right)
+
+    back true
+
+  case is-equal(at, tb.order.length)
+    # a COUNTEREXAMPLE, said only when it is one: every
+    # hypothesis shown to hold, the sides two different cases
+    firm left-side
+      show-term(normal-of(tb.st, tb.level, chosen-value(tb, tb.goal-left)))
+    firm right-side
+      show-term(normal-of(tb.st, tb.level, chosen-value(tb, tb.goal-right)))
+    firm all-held, held(tb)
+
+    case
+      and
+        all-held
+        is-unequal(left-side, right-side)
+        tb.case-names.has(left-side)
+        tb.case-names.has(right-side)
+
+      sift cs.counterexample
+        case none
+          firm names, binder-names(tb.ctx)
+          flex parts, make list
+
+          walk tb.order
+            take printed
+
+            case tb.written.has(printed)
+              parts.push
+                '{surface-of(tb.atoms.get(printed).term, names)} is {surface-of(tb.choice.get(printed), names)}'
+
+          flex no-sides, make list
+          firm found
+            make counterexample
+              bind at, cs.fold-case
+              bind text, join(parts, ', ')
+              bind given, is-above(tb.given.length, 0)
+              bind sides, no-sides
+          save cs.counterexample, make some, found
+
+        case some
+          save at, at
+
+    back false
+
+  firm printed, get(tb.order, at)
+
+  walk tb.atoms.get(printed).cases
+    take one
+    tb.choice.set(printed, one)
+
+    case is-equal(table-holds(tb, cs, add(at, 1)), false)
+      back false
+
+  tb.choice.delete(printed)
+  back true
+
+task spelled, mark private
+  take tb, like table
+  take c, like kernel-term
+  like text
+
+  back show-term(normal-of(tb.st, tb.level, evaluate(tb.st, tb.ctx.env, c)))
+
+# THE TRUTH TABLE: a goal built from values of a form whose
+# cases hold nothing, decided by trying every case for each atom
+# wherever the hypotheses are not shown false. `stated` is how
+# many hypotheses were WRITTEN, so a counterexample names only
+# the atoms a reader wrote down
+task truth-table
+  take st, like judge-state
+  take data, like elaboration-data
+  take cs, like case-state
+  take ctx, like context
+  take left, like kernel-value
+  take right, like kernel-value
+  take hypotheses, like list, like kernel-value
+  take stated, like number
+  like boolean
+
+  firm level, ctx.level
+  flex terms, make list
+
+  terms.push(normal-of(st, level, left))
+  terms.push(normal-of(st, level, right))
+
+  walk hypotheses
+    take one
+    terms.push(normal-of(st, level, one))
+
+  flex rest, make list
+
+  walk terms
+    take term
+    take i
+
+    case is-above(i, 1)
+      rest.push(term)
+
+  firm tb
+    make table
+      bind st, st
+      bind data, data
+      bind ctx, ctx
+      bind level, level
+      bind opened, make hash
+      bind atoms, make hash
+      bind choice, make hash
+      bind case-names, make hash
+      bind given, rest
+      bind goal-left, get(terms, 0)
+      bind goal-right, get(terms, 1)
+      bind written, make hash
+      bind order, make list
+      bind visited, 0
+      bind exhausted, false
+
+  # only a goal that is itself a truth value
+  flex goal-cases, make list
+
+  sift cases-of(tb, get(terms, 0))
+    case some
+      take cases
+      save goal-cases, cases
+    case none
+      back false
+
+  walk terms
+    take term
+    take i
+
+    case is-below(i, add(2, multiply(2, stated)))
+      collect-atoms(tb, term)
+
+  walk tb.atoms.keys()
+    take printed
+    tb.written.set(printed, true)
+
+  walk terms
+    take term
+    collect-atoms(tb, term)
+
+  walk tb.atoms.keys()
+    take printed
+    tb.order.push(printed)
+
+  # NO ATOMS: the two sides are what they are. Two different
+  # cases, with nothing assumed, is a false law
+  case is-equal(tb.order.length, 0)
+    flex l, show-term(get(terms, 0))
+    firm r, show-term(get(terms, 1))
+    flex known, make hash
+
+    walk goal-cases
+      take c
+      known.set(spelled(tb, c), true)
+
+    case
+      and
+        is-equal(hypotheses.length, 0)
+        is-unequal(l, r)
+        known.has(l)
+        known.has(r)
+
+      sift cs.counterexample
+        case none
+          firm names, binder-names(ctx)
+          flex sides, make list
+
+          sides.push(surface-of(get(terms, 0), names))
+          sides.push(surface-of(get(terms, 1), names))
+
+          firm found
+            make counterexample
+              bind at, cs.fold-case
+              bind text, ''
+              bind given, false
+              bind sides, sides
+          save cs.counterexample, make some, found
+
+        case some
+          save l, l
+
+    back false
+
+  walk goal-cases
+    take c
+    tb.case-names.set(spelled(tb, c), true)
+
+  walk tb.order
+    take printed
+
+    walk tb.atoms.get(printed).cases
+      take c
+      tb.case-names.set(spelled(tb, c), true)
+
+  flex answer, table-holds(tb, cs, 0)
+  back and(answer, is-equal(tb.exhausted, false))
+
+# ---- arithmetic over atoms ----
+# the kernel's terms as the ring's expressions: `add`, `sub`,
+# `mul`, `neg` and integer literals are the ring, every other
+# term an atom, one per spelling. A task over `natural-number`
+# stays folded, an atom
+form arithmetic-reader, mark shared
+  link ring
+    like hash
+      like text
+      like boolean
+  link atoms
+    like hash
+      like text
+      like text
+  link names, like list, like text
+  # the span every expression it builds carries, the face's
+  # `NO_SPAN` (an offset the parser's position has no field for)
+  link span, like span
+
+task new-arithmetic-reader
+  take truncating, like list, like text
+  take no-span, like span
+  like arithmetic-reader
+
+  flex ring, make hash
+
+  ring.set('add', true)
+  ring.set('sub', true)
+  ring.set('mul', true)
+  ring.set('neg', true)
+
+  walk truncating
+    take name
+    ring.set(name, true)
+
+  back
+    make arithmetic-reader
+      bind ring, ring
+      bind atoms, make hash
+      bind names, make list
+      bind span, no-span
+
+task binary-of
+  take reader, like arithmetic-reader
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind span, reader.span
+
+task arithmetic-expression, mark private
+  take reader, like arithmetic-reader
+  take term, like kernel-term
+  like expression
+
+  flex args, make list
+  flex head, term
+
+  walk case, is-app(head)
+    save args, prepended(app-arg(head), args)
+    save head, app-fun(head)
+
+  sift head
+    case const
+      take name
+
+      case reader.ring.has(name)
+        case
+          and
+            is-equal(name, 'neg')
+            is-equal(args.length, 1)
+
+          firm zero
+            make integer
+              bind value, 0
+              bind span, reader.span
+          firm negated, arithmetic-expression(reader, get(args, 0))
+          firm minus, make binary-op.minus
+
+          back binary-of(reader, minus, zero, negated)
+
+        case
+          and
+            is-unequal(name, 'neg')
+            is-equal(args.length, 2)
+
+          firm left, arithmetic-expression(reader, get(args, 0))
+          firm right, arithmetic-expression(reader, get(args, 1))
+          flex op, make binary-op.times
+
+          case is-equal(name, 'add')
+            save op, make binary-op.plus
+
+          case is-equal(name, 'sub')
+            save op, make binary-op.minus
+
+          back binary-of(reader, op, left, right)
+
+      case
+        and
+          is-equal(args.length, 0)
+          starts-with(name, 'numberValue#')
+
+        firm value, number-of-digits(substring(name, 12, name.length))
+
+        case is-safe-integer(value)
+          back
+            make integer
+              bind value, value
+              bind span, reader.span
+
+    miss save head, head
+
+  firm printed, show-term(term)
+
+  case is-equal(reader.atoms.has(printed), false)
+    firm atom-name, 'atom_{reader.names.length}'
+
+    reader.atoms.set(printed, atom-name)
+    reader.names.push(atom-name)
+
+  back
+    make variable
+      bind name, reader.atoms.get(printed)
+      bind span, reader.span
+
+# a value as the ring reads it, after the definitions are
+# unfolded (the ring's own operations kept) and the cited rules
+# rewritten with
+task read-arithmetic
+  take st, like judge-state
+  take reader, like arithmetic-reader
+  take level, like number
+  take rules, like list, like rewrite-rule
+  take value, like kernel-value
+  like expression
+
+  firm ring, reader.ring
+  firm opaque
+    task
+      take name, like text
+      like boolean
+
+      back ring.has(name)
+
+  back
+    arithmetic-expression reader
+      rewrite-with-lemmas(normal-term(st, level, value, opaque, 0), rules, 64)
+
+# AN INDUCTION CASE THAT IS ARITHMETIC: a ring identity modulo
+# the hypotheses, in atoms the kernel cannot compute. Any raise
+# answers no
+task ring-case
+  take st, like judge-state
+  take truncating, like list, like text
+  take no-span, like span
+  take level, like number
+  take left, like kernel-value
+  take right, like kernel-value
+  take hypotheses, like list, like kernel-value
+  take rules, like list, like rewrite-rule
+  like boolean
+
+  firm reader, new-arithmetic-reader(truncating, no-span)
+  firm step
+    task
+      like boolean
+
+      flex equations, make list
+      flex i, 0
+
+      walk case, is-below(i, hypotheses.length)
+        firm equation
+          make ring-equation
+            bind left, read-arithmetic(st, reader, level, rules, get(hypotheses, i))
+            bind right
+              read-arithmetic(st, reader, level, rules, get(hypotheses, add(i, 1)))
+
+        equations.push(equation)
+
+        save i, add(i, 2)
+
+      flex l, read-arithmetic(st, reader, level, rules, left)
+      firm r, read-arithmetic(st, reader, level, rules, right)
+
+      back ring-equal-by-equations(l, r, equations, reader.names)
+
+  back attempt-boolean(st, step)
+
+# AN INDUCTION CASE THAT IS AN ORDER: linear arithmetic over the
+# same atoms, by the hold checker's `orderFollows`, handed in.
+# `ordered` are the induction hypotheses (the goal's relation at
+# a field) and `equal` the case's equations, each as consecutive
+# pairs. Any raise answers no
+task order-case
+  take st, like judge-state
+  take truncating, like list, like text
+  take no-span, like span
+  take level, like number
+  take op, like binary-op
+  take left, like kernel-value
+  take right, like kernel-value
+  take ordered, like list, like kernel-value
+  take equal, like list, like kernel-value
+  take rules, like list, like rewrite-rule
+  take order-follows
+    like task
+      take goal, like expression
+      take facts, like list, like expression
+      like boolean
+  like boolean
+
+  firm reader, new-arithmetic-reader(truncating, no-span)
+  firm step
+    task
+      like boolean
+
+      firm goal-left, read-arithmetic(st, reader, level, rules, left)
+      firm goal-right, read-arithmetic(st, reader, level, rules, right)
+      firm goal, binary-of(reader, op, goal-left, goal-right)
+
+      flex facts, make list
+      flex i, 0
+
+      walk case, is-below(i, ordered.length)
+        flex l, read-arithmetic(st, reader, level, rules, get(ordered, i))
+        firm r, read-arithmetic(st, reader, level, rules, get(ordered, add(i, 1)))
+
+        facts.push(binary-of(reader, op, l, r))
+
+        save i, add(i, 2)
+
+      firm equals, make binary-op.equal
+      save i, 0
+
+      walk case, is-below(i, equal.length)
+        flex l, read-arithmetic(st, reader, level, rules, get(equal, i))
+        firm r, read-arithmetic(st, reader, level, rules, get(equal, add(i, 1)))
+
+        facts.push(binary-of(reader, equals, l, r))
+
+        save i, add(i, 2)
+
+      back order-follows(goal, facts)
+
+  back attempt-boolean(st, step)

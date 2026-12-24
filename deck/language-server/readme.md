@@ -1,67 +1,72 @@
-# Term for VS Code
+# Fate for VS Code
 
-The official VS Code extension for the Term programming language. It brings `.term` and `.tree` syntax highlighting, markdown code block highlighting (`term` and `tree`), lean-syntax snippets, the bundled Term language server, an interactive Proof View, integrated terminal runners for `term run` and `term test`, a status bar indicator, a `$term` problem matcher, and an opt-in `.term`/`.tree` file icon theme.
+The official VS Code extension for the Fate programming language. It brings `.fate` syntax highlighting, Markdown `fate` code block highlighting, snippets, the bundled Fate language server, an interactive Proof View, generated-code previews, integrated terminal runners for `fate run` and `fate test`, a status bar health indicator, a `$fate` problem matcher, and an opt-in file icon theme.
 
 ## Install
 
-Install from the [Visual Studio Code Marketplace](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code) or from the command line:
+Install from the [Visual Studio Code Marketplace](https://marketplace.visualstudio.com/items?itemName=cluesurf.fate-code) or from the command line:
 
 ```bash
-code --install-extension cluesurf.term-code
+code --install-extension cluesurf.fate-code
 ```
 
-To run and test `.term` or `.tree` files from the editor, install the Term CLI from [term.surf](https://term.surf):
+To run and test `.fate` files from the editor, install the Fate CLI from [fate.surf](https://fate.surf):
 
 ```bash
-term --version
+fate --version
 ```
 
 ## Features
 
-- Syntax highlighting for `.term` and `.tree` files and fenced `term` or `tree` code blocks inside Markdown documents
+- Syntax highlighting for `.fate` files and fenced `fate` code blocks inside Markdown documents
 - Auto-indent, off-side folding, bracket matching, and `#` line comments
 - Full language server support: live diagnostics, hover signatures, completion, go-to-definition, type definition, implementation lookup, references, rename, document symbols, folding ranges, selection ranges, semantic tokens, inlay hints, CodeLens, formatting, and quick-fix code actions
-- Interactive Proof View displaying proved, refuted, and open verification `rule` blocks beside the editor with pin, pause, refresh, jump-to-line, and copy actions
-- Clickable CodeLens actions on `task boot` (`Run`), `test` blocks (`Run test` via `term test <file> --case <name>`), and `rule` blocks (`Show Proof`)
-- Built-in lean-syntax snippets: `task`, `atask`, `form`, `formc`, `sift`, `fork`, `walk`, `test`, `rule`, `view`, `look`, `hook`, `hookc`, `mine`, `mint`, `mask`, `wear`, `load`, `dock`, and `deck`
-- Opt-in `Tree` file icon theme and `$term` problem matcher for build and test tasks
+- Interactive Proof View displaying proved, refuted, and open verification `rule` blocks beside the editor with pin, pause, refresh, jump-to-line, copy, and audit actions
+- Clickable CodeLens actions on `task boot` (`Run`) and `rule` blocks (`Show Proof`), plus Test Explorer integration for `test` blocks via `fate test <file> --case <name>`
+- Built-in snippets: `task`, `atask`, `taskc`, `form`, `formc`, `mold`, `sift`, `case`, `fork`, `risk`, `walk`, `walkc`, `test`, `rule`, `ruleb`, `lace`, `lace-block`, `book`, `plot`, `algebra`, `view`, `look`, `firm`, `flex`, `hook`, `hookc`, `mine`, `mint`, `mask`, `wear`, `load`, `dock`, and `deck`
+- Opt-in `Fate` file icon theme and `$fate` problem matcher for build and test tasks
 
 ## Commands and shortcuts
 
-- `Cmd+Shift+Enter` (`Ctrl+Shift+Enter` on Linux and Windows): `Term: Toggle Proof View` (`term.toggleProof`), also available from the editor title bar and status bar indicator
-- `Term: Show Proof` (`term.showProof`): open or reveal the Proof View beside the editor without stealing focus
-- `Term: Restart Language Server` (`term.restartServer`): restart the bundled language server cleanly
-- `Term: Show Language Server Output` (`term.showOutput`): open the `Term Language Server` output channel
-- `Term: Run File` (`term.runBoot`): run `term run <file>` in the integrated `Term` terminal
-- `Term: Run Test` (`term.runTest`): run `term test <file>` (or `term test <file> --case <name>` from a test CodeLens) in the integrated `Term` terminal
+- `Cmd+Shift+Enter` (`Ctrl+Shift+Enter` on Linux and Windows): `Fate: Toggle Proof View` (`fate.toggleProof`), also available from the editor title bar and status bar indicator
+- `Fate: Show Proof` (`fate.showProof`): open or reveal the Proof View beside the editor without stealing focus
+- `Fate: Run Proof Audit & Oracle` (`fate.proveAuditOracle`): run proof audit checks for the active Fate file inside Proof View
+- `Fate: Show Generated Code` (`fate.showGeneratedCode`): preview emitted TypeScript, Rust, Swift, or Kotlin beside the active editor
+- `Fate: Fix File` (`fate.fixFile`) and `Fate: Fix Workspace` (`fate.fixWorkspace`): apply guided syntax fixes
+- `Fate: Show Workspace Status` (`fate.showStatus`): display workspace health metrics in the `Fate Status` output channel
+- `Fate: Restart Language Server` (`fate.restartServer`): restart the Fate language server cleanly
+- `Fate: Show Language Server Output` (`fate.showOutput`): open the `Fate Language Server` output channel
+- `Fate: Run File` (`fate.runBoot`): run `fate run <file>` in the integrated `Fate` terminal
+- `Fate: Run Test` (`fate.runTest`): run `fate test <file>` (or `fate test <file> --case <name>`) in the integrated `Fate` terminal
 
 ## CLI integration
 
-Terminal actions run from the nearest `deck.term` or `deck.tree` package root using the unified Term CLI:
+Terminal actions run from the nearest `deck.fate` package root using the unified Fate CLI:
 
 ```bash
-term run code/main.term
-term test test/main.term
-term test test/main.term --case "parses input"
-term check
-term format
-term build
-term install
-term use 3.0.0
-term upgrade
+fate create
+fate run code/main.fate
+fate test test/main.fate
+fate test test/main.fate --case "parses input"
+fate check
+fate format
+fate build
+fate install
+fate use 0.4.0
+fate upgrade
 ```
 
 ## Settings
 
-All extension settings live under `term.*`:
+All extension settings live under `fate.*`:
 
-- `term.inlayHints.types` and `term.inlayHints.parameters`: toggle inferred type and parameter name inlay hints
-- `term.lint.enable`, `term.lint.lineLength`, and `term.lint.layout`: control lint diagnostics (`L019` line length and `L044` layout are off by default)
-- `term.codeLens.enable` and `term.format.enable`: toggle CodeLens annotations and document formatting
-- `term.proofView.autoOpen`, `term.proofView.debounceMs`, and `term.proofView.style`: control Proof View auto-open, cursor refresh debounce, and custom CSS
-- `term.server.path` and `term.trace.server`: configure a custom language server executable or script and LSP message tracing
+- `fate.inlayHints.types` and `fate.inlayHints.parameters`: toggle inferred type and parameter name inlay hints
+- `fate.lint.enable`, `fate.lint.lineLength`, and `fate.lint.layout`: control lint diagnostics (`L019` line length and `L044` layout are off by default)
+- `fate.codeLens.enable`, `fate.format.enable`, `fate.draftDecorations.enable`, and `fate.statusBar.health`: toggle CodeLens annotations, document formatting, inline draft-hole hints, and workspace health status
+- `fate.proofView.autoOpen`, `fate.proofView.debounceMs`, and `fate.proofView.style`: control Proof View auto-open, cursor refresh debounce, and custom CSS
+- `fate.server.mode`, `fate.server.path`, and `fate.trace.server`: configure native vs bundled server launch mode, custom server path, and LSP message tracing
 
 ## Links
 
-- Documentation and guides: [term.surf](https://term.surf)
-- Source code and issue tracker: [github.com/cluesurf/term](https://github.com/cluesurf/term)
+- Documentation and guides: [fate.surf](https://fate.surf)
+- Source code and issue tracker: [github.com/cluesurf/fate](https://github.com/cluesurf/fate)

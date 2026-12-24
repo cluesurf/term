@@ -1,0 +1,206 @@
+# obligation-store: the memory and disk stores keep, count,
+# write and read back a verdict
+
+# The stores of deck/test/code/obligation/store.tree on their
+# own (test/demo/demo-hold-cache.tree reaches them only through
+# hold-incremental): the file the disk store writes, byte for
+# byte, a reopened store with every field of a verdict, a save
+# with nothing changed, a corrupt file, an entry of the wrong
+# shape, and the temporary file gone. The store loads nothing
+# but @fate/base, so this suite runs on node, rust, swift and
+# kotlin (items term-self-host-001-1768 and 1766). Each case's
+# folder is new under the system's temporary directory, left for
+# it to clear (as deck/base/test/file/failure.tree): nothing
+# here removes a file.
+load @fate/test/obligation/store
+  find obligation-cache
+  find hold-verdict
+  find backend-verdict
+  find memory-obligation-cache
+  find disk-obligation-cache
+
+load @fate/base/file/blocking
+  find write-path
+  find read, name read-path
+  find exists, name path-exists
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/current
+  find read, name read-current
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+# a store folder, `<name>/hold` inside a new temporary folder
+# removed at process exit, not made yet
+task fixture-folder
+  take name, like text
+  like text
+
+  back path-join(path-join(temp-folder('obligation-store-'), name), 'hold')
+
+task verdict-of
+  take ok, like boolean
+  take label, like text
+  like hold-verdict
+
+  flex backends, make list
+
+  case ok
+    backends.push
+      make backend-verdict
+        bind name, 'typescript'
+        bind ok, true
+    backends.push
+      make backend-verdict
+        bind name, 'rust'
+        bind ok, false
+
+  back
+    make hold-verdict
+      bind ok, ok
+      bind label, label
+      bind backends, backends
+
+# a verdict as one line, `none` for a key never set
+task shown
+  take store, like obligation-cache
+  take key, like text
+  like text
+
+  firm getter, store.get
+  firm got, getter(key)
+
+  sift got
+    case some
+      take verdict
+      flex parts, make list
+      walk verdict.backends
+        take backend
+        parts.push('{backend.name}={backend.ok}')
+
+      back '{verdict.ok} {verdict.label} [{join(parts, ' ')}]'
+
+    case none
+      back 'none'
+
+task put
+  take store, like obligation-cache
+  take key, like text
+  take verdict, like hold-verdict
+  like void
+
+  firm setter, store.set
+
+  setter(key, verdict)
+
+task saved
+  take store, like obligation-cache
+  like void
+
+  firm saver, store.save
+
+  saver()
+
+task size-of
+  take store, like obligation-cache
+  like number
+
+  firm sizer, store.size
+  back sizer()
+
+test 'a memory store keeps a verdict, counts it, and reads a key never set as none'
+  firm store, memory-obligation-cache()
+
+  want is-equal(size-of(store), 0)
+  want is-equal(shown(store, 'k1'), 'none')
+
+  put(store, 'k1', verdict-of(true, 'a.tree'))
+  put(store, 'k2', verdict-of(false, 'b.tree'))
+  put(store, 'k1', verdict-of(true, 'c.tree'))
+
+  want is-equal(size-of(store), 2)
+  want is-equal(shown(store, 'k1'), 'true c.tree [typescript=true rust=false]')
+  want is-equal(shown(store, 'k2'), 'false b.tree []')
+  want is-equal(shown(store, 'k9'), 'none')
+
+test 'a disk store writes the whole map as one JSON object, in the order the keys were set'
+  firm folder, fixture-folder('first')
+  firm store, disk-obligation-cache(folder)
+
+  put(store, 'k2', verdict-of(false, 'b.tree'))
+  put(store, 'k1', verdict-of(true, 'a.tree'))
+  saved(store)
+
+  firm file, path-join(folder, 'obligations.json')
+
+  want path-exists(file)
+  want
+    is-equal read-path(file)
+      '\{"k2":\{"ok":false,"label":"b.tree","backends":[]\},"k1":\{"ok":true,"label":"a.tree","backends":[\{"name":"typescript","ok":true\},\{"name":"rust","ok":false\}]\}\}'
+
+  firm info, read-current()
+
+  want not(path-exists('{file}.{info.id}.tmp'))
+
+test 'a disk store opened again reads back every field the earlier one saved'
+  firm folder, fixture-folder('second')
+  firm first, disk-obligation-cache(folder)
+
+  put(first, 'k1', verdict-of(true, 'a.tree'))
+  put(first, 'k2', verdict-of(false, 'b.tree'))
+  saved(first)
+
+  firm again, disk-obligation-cache(folder)
+
+  want is-equal(size-of(again), 2)
+  want is-equal(shown(again, 'k1'), 'true a.tree [typescript=true rust=false]')
+  want is-equal(shown(again, 'k2'), 'false b.tree []')
+  want is-equal(shown(again, 'k3'), 'none')
+
+test 'a disk store with nothing set writes no file'
+  firm folder, fixture-folder('third')
+  firm store, disk-obligation-cache(folder)
+
+  saved(store)
+
+  want not(path-exists(path-join(folder, 'obligations.json')))
+
+test 'a corrupt file is an empty store, and the next save replaces it'
+  firm folder, fixture-folder('fourth')
+
+  make-folder(folder)
+  write-path(path-join(folder, 'obligations.json'), '\{not json')
+
+  firm store, disk-obligation-cache(folder)
+
+  want is-equal(size-of(store), 0)
+
+  put(store, 'k1', verdict-of(true, 'a.tree'))
+  saved(store)
+
+  firm again, disk-obligation-cache(folder)
+
+  want is-equal(size-of(again), 1)
+
+test 'a file holding an entry of the wrong shape is an empty store'
+  firm folder, fixture-folder('fifth')
+
+  make-folder(folder)
+  write-path path-join(folder, 'obligations.json')
+    '\{"k1":\{"ok":true,"label":"a.tree","backends":[]\},"k2":\{"ok":"yes","label":"b.tree"\}\}'
+
+  firm store, disk-obligation-cache(folder)
+
+  want is-equal(size-of(store), 0)

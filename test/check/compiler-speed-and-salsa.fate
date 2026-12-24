@@ -1,0 +1,959 @@
+# Regression tests for compiler analysis speedups (`T001`,
+# `T003`, `T009`, `T019`), Red-Green Salsa incremental
+# soundness, one-shot parse fast paths, and clean public
+# diagnostic wording.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+  find diagnostic-name
+  find diagnostic-input
+  find diagnose
+  find diagnostic-names
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+  find parse-result
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+  find type
+  find function-param
+  find number-type
+  find string-type
+  find boolean-type
+
+load @fate/compiler/check/effects
+  find lent-facts-of
+
+load @fate/compiler/check/substitution
+  find new-substitution
+  find fresh-type
+  find unify-types
+  find resolve-type
+  find occurs-in
+  find snapshot-substitution
+  find commit-substitution
+  find rollback-substitution
+
+load @fate/compiler/compile/query-engine
+  find query-database
+  find make-query-database
+  find set-query-input
+  find read-query-input
+  find query-memo
+  find query-entry-of
+  find memo-decl-signature
+  find memo-decl-body
+  find read-decl-cst
+  find read-decl-signature
+  find read-decl-body
+  find declaration-key
+  find declaration-identity
+  find deleted-declaration-hash
+
+load @fate/compiler/compile/separate-units
+  find record-source-cst
+
+load @fate/compiler/compile/loading
+  find source
+
+load @fate/compiler/compile/loading-parses
+  find fresh-one-shot-parse-memo
+  find parse-remembered
+
+task make-line-span
+  take line-number, like number
+  like span
+
+  firm point
+    make position
+      bind line, line-number
+      bind column, 0
+
+  back
+    make span
+      bind start, point
+      bind end, point
+      bind file, make some, 'sample.term'
+
+task handle-type
+  like type
+
+  back make type.named, bind name, 'handle'
+
+task handle-parameter
+  take parameter-name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, parameter-name
+      bind type, make some, handle-type()
+
+task handle-variable-expression
+  take variable-name, like text
+  take line-number, like number
+  like expression
+
+  back
+    make expression.variable
+      bind name, variable-name
+      bind span, make-line-span(line-number)
+      bind type, make some, handle-type()
+
+task call-statement
+  take callee-name, like text
+  take argument-name, like text
+  take line-number, like number
+  like statement
+
+  firm callee-expression
+    make expression.variable
+      bind name, callee-name
+      bind span, make-line-span(line-number)
+  flex argument-list, make list
+
+  argument-list.push(handle-variable-expression(argument-name, line-number))
+
+  firm call-expression
+    make expression.call
+      bind callee, callee-expression
+      bind args, argument-list
+      bind span, make-line-span(line-number)
+
+  back
+    make statement.expression
+      bind expr, call-expression
+      bind span, make-line-span(line-number)
+
+task return-handle-statement
+  take variable-name, like text
+  take line-number, like number
+  like statement
+
+  firm returned, handle-variable-expression(variable-name, line-number)
+
+  back
+    make statement.return
+      bind value, make some, returned
+      bind span, make-line-span(line-number)
+
+task make-lending-function
+  take task-name, like text
+  take parameter-name, like text
+  take body-statements, like list, like statement
+  take line-number, like number
+  like statement
+
+  flex parameters, make list
+
+  parameters.push(handle-parameter(parameter-name))
+
+  back
+    make statement.function
+      bind name, task-name
+      bind params, parameters
+      bind body, body-statements
+      bind generics, make list
+      bind span, make-line-span(line-number)
+
+task make-waiting-stub
+  take task-name, like text
+  take parameter-name, like text
+  like statement
+
+  flex parameters, make list
+
+  parameters.push(handle-parameter(parameter-name))
+
+  flex facts, make list
+  facts.push('lent wait')
+
+  back
+    make statement.function
+      bind name, task-name
+      bind params, parameters
+      bind body, make list
+      bind generics, make list
+      bind stub, true
+      bind stub-raises, make some, facts
+      bind span, make-line-span(0)
+
+task hash-dynamic-text
+  take computed, like dynamic
+  like text
+
+  back '{computed}'
+
+task parse-source-text
+  take file, like text
+  take content, like text
+  like parse-result
+
+  back
+    parse
+      make token-source
+        bind file, file
+        bind text, content
+
+form execution-counter, mark shared
+  link query-b, like number
+  link query-c, like number
+  link query-d, like number
+
+form single-run-counter, mark shared
+  link count, like number
+
+# ---- T001: Deep chain effect propagation (`lent-wait`) ----
+test 'lent-facts-of propagates waits across deep forward and reverse chains, stubs, and cycles'
+  flex chain-length, 80
+  flex program, make list
+  flex places
+    like hash
+      like text
+      like number
+    make hash
+  flex handle-waits
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # Imported stub that waits on its lent parameter.
+  flex stub-name, 'imported-waiter'
+  save places.{stub-name}, program.length
+
+  program.push(make-waiting-stub(stub-name, 'job'))
+
+  # Forward-ordered chain: stage-0 -> stage-1 -> ... ->
+  # stage-(N-1) -> imported-waiter.
+  flex index, 0
+
+  walk test
+    hook test, is-below(index, chain-length)
+    hook hold
+      flex current-name, 'stage-{index}'
+      flex next-name, stub-name
+
+      case is-below(add(index, 1), chain-length)
+        save next-name, 'stage-{add(index, 1)}'
+
+      flex body, make list
+
+      body.push(call-statement(next-name, 'job', add(index, 1)))
+
+      save places.{current-name}, program.length
+
+      program.push(make-lending-function(current-name, 'job', body, add(index, 1)))
+
+      save index, add(index, 1)
+
+  # Direct waiting leaf and reverse-ordered chain: rev-0 <-
+  # rev-1 <- ... <- rev-(N-1).
+  flex direct-wait-call, 'wait-job'
+  save handle-waits.{direct-wait-call}, true
+  flex leaf-body, make list
+
+  push(leaf-body, call-statement(direct-wait-call, 'job', 200))
+  places.set('rev-0', program.length)
+  push(program, make-lending-function('rev-0', 'job', leaf-body, 200))
+
+  flex reverse-index, 1
+
+  walk test
+    hook test, is-below(reverse-index, chain-length)
+    hook hold
+      flex current-name, 'rev-{reverse-index}'
+      flex previous-name, 'rev-{subtract(reverse-index, 1)}'
+      flex body, make list
+
+      body.push(call-statement(previous-name, 'job', add(200, reverse-index)))
+
+      save places.{current-name}, program.length
+
+      push program
+        make-lending-function(current-name, 'job', body, add(200, reverse-index))
+
+      save reverse-index, add(reverse-index, 1)
+
+  # Unseeded mutual cycle: neither task waits directly, so
+  # neither may be marked waiting.
+  flex cycle-a-body, make list
+
+  push(cycle-a-body, call-statement('cycle-b', 'job', 400))
+  places.set('cycle-a', program.length)
+  push(program, make-lending-function('cycle-a', 'job', cycle-a-body, 400))
+
+  flex cycle-b-body, make list
+
+  push(cycle-b-body, call-statement('cycle-a', 'job', 401))
+  places.set('cycle-b', program.length)
+  push(program, make-lending-function('cycle-b', 'job', cycle-b-body, 401))
+
+  flex table, lent-facts-of(program, places, handle-waits)
+
+  want table.waits.has('imported-waiter')
+  want table.waits.has('stage-0')
+  want table.waits.has('stage-40')
+  want table.waits.has('stage-79')
+  want table.waits.has('rev-0')
+  want table.waits.has('rev-40')
+  want table.waits.has('rev-79')
+  want not(table.waits.has('cycle-a'))
+  want not(table.waits.has('cycle-b'))
+
+# ---- T009: Dependency-tracked `lent-keep` worklist and witness line preservation ----
+test 'lent-facts-of keeps exact witness lines across chains, mutual recursion, and unrelated tasks'
+  flex program, make list
+  flex places
+    like hash
+      like text
+      like number
+    make hash
+  flex handle-waits
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # caller-outer (defined BEFORE inner) forwards `h` at line 10
+  # (0-based 9) to caller-mid.
+  flex outer-body, make list
+
+  push(outer-body, call-statement('caller-mid', 'h', 9))
+  places.set('caller-outer', program.length)
+  push(program, make-lending-function('caller-outer', 'h', outer-body, 8))
+
+  # caller-mid forwards `h` at line 20 (0-based 19) to
+  # keeper-leaf.
+  flex mid-body, make list
+
+  push(mid-body, call-statement('keeper-leaf', 'h', 19))
+  places.set('caller-mid', program.length)
+  push(program, make-lending-function('caller-mid', 'h', mid-body, 18))
+
+  # keeper-leaf returns `h` at line 30 (0-based 29), keeping it.
+  flex leaf-body, make list
+
+  leaf-body.push(return-handle-statement('h', 29))
+  places.set('keeper-leaf', program.length)
+  push(program, make-lending-function('keeper-leaf', 'h', leaf-body, 28))
+
+  # Mutual recursion where mutual-a calls mutual-b (line 40) and
+  # mutual-b returns h (line 50).
+  flex mutual-a-body, make list
+
+  push(mutual-a-body, call-statement('mutual-b', 'h', 39))
+  places.set('mutual-a', program.length)
+  push(program, make-lending-function('mutual-a', 'h', mutual-a-body, 38))
+
+  flex mutual-b-body, make list
+
+  push(mutual-b-body, call-statement('mutual-a', 'h', 48))
+  mutual-b-body.push(return-handle-statement('h', 49))
+  places.set('mutual-b', program.length)
+  push(program, make-lending-function('mutual-b', 'h', mutual-b-body, 47))
+
+  # Unrelated task that only calls another non-keeping helper.
+  flex benign-body, make list
+
+  push(benign-body, call-statement('benign-leaf', 'h', 60))
+  places.set('benign-caller', program.length)
+  push(program, make-lending-function('benign-caller', 'h', benign-body, 59))
+
+  flex benign-leaf-body, make list
+
+  push(benign-leaf-body, call-statement('handle_alive', 'h', 70))
+  places.set('benign-leaf', program.length)
+  push(program, make-lending-function('benign-leaf', 'h', benign-leaf-body, 69))
+
+  flex table, lent-facts-of(program, places, handle-waits)
+
+  want table.keeps.has('keeper-leaf')
+  want
+    is-equal
+      table.keeps.get('keeper-leaf').get('h')
+      '30'
+  want table.keeps.has('caller-mid')
+  want
+    is-equal
+      table.keeps.get('caller-mid').get('h')
+      '20'
+  want table.keeps.has('caller-outer')
+  want
+    is-equal
+      table.keeps.get('caller-outer').get('h')
+      '10'
+  want table.keeps.has('mutual-a')
+  want
+    is-equal
+      table.keeps.get('mutual-a').get('h')
+      '40'
+  want table.keeps.has('mutual-b')
+  want
+    is-equal
+      table.keeps.get('mutual-b').get('h')
+      '50'
+  want not(table.keeps.has('benign-caller'))
+  want not(table.keeps.has('benign-leaf'))
+
+# ---- T003: 0/1/N-hop substitution resolution, compression, and transactional rollback ----
+test 'resolve-type handles concrete, 0-hop, 1-hop, N-hop compression, and speculative rollback'
+  flex sub, new-substitution()
+
+  # Concrete type fast path.
+  flex concrete, resolve-type(sub, number-type())
+
+  want is-equal(concrete.kind, 'number')
+  want is-equal(sub.bindings.length(), 0)
+
+  # 0-hop unbound variable fast path.
+  flex v0, fresh-type(sub)
+  flex resolved-v0, resolve-type(sub, v0)
+
+  want is-equal(resolved-v0.kind, 'variable')
+  want is-equal(sub.bindings.length(), 0)
+
+  # 1-hop bound variable fast path.
+  flex v1, fresh-type(sub)
+
+  want unify-types(sub, v1, boolean-type())
+  want is-equal(resolve-type(sub, v1).kind, 'boolean')
+
+  # Build a deep 32-hop chain: c0 -> c1 -> ... -> c32.
+  flex chain, make list
+  flex step, 0
+
+  walk test
+    hook test, is-maximum(step, 32)
+    hook hold
+      chain.push(fresh-type(sub))
+
+      save step, add(step, 1)
+
+  flex link-index, 0
+
+  walk case, is-below(link-index, 32)
+    flex from-variable, chain.get(link-index)
+    flex to-variable, chain.get(add(link-index, 1))
+
+    sift from-variable
+      case variable
+        take from-id
+        save sub.bindings.{from-id}, to-variable
+      miss flex ignored, 0
+
+    save link-index, add(link-index, 1)
+
+  flex head-variable, chain.get(0)
+  flex tail-variable, chain.get(32)
+  flex head-id, -1
+
+  sift head-variable
+    case variable
+      take id
+      save head-id, id
+    miss save head-id, -1
+
+  flex second-id, -1
+
+  sift chain.get(1)
+    case variable
+      take id
+      save second-id, id
+    miss save second-id, -1
+
+  # Under a speculative snapshot: resolve follows all 32 hops
+  # without compressing `sub.bindings`, and rollback cleanly
+  # restores bindings AND pending obligations.
+  flex snap, snapshot-substitution(sub)
+
+  want unify-types(sub, tail-variable, number-type())
+
+  sub.pending-index-obligations.push('speculative-obligation')
+
+  want is-equal(resolve-type(sub, head-variable).kind, 'number')
+
+  # Path compression must NOT have overwritten `head-id` while
+  # inside snapshot.
+  flex stored-during-snap, sub.bindings.get(head-id)
+  flex preserved-target-id, -1
+
+  sift stored-during-snap
+    case variable
+      take target-id
+      save preserved-target-id, target-id
+    miss save preserved-target-id, -1
+
+  want is-equal(preserved-target-id, second-id)
+
+  rollback-substitution(sub, snap)
+
+  want is-equal(sub.pending-index-obligations.length, 0)
+  want is-equal(resolve-type(sub, tail-variable).kind, 'variable')
+
+  # Bind tail to string inside a committed snapshot and verify
+  # full path compression.
+  flex commit-snapshot, snapshot-substitution(sub)
+
+  want unify-types(sub, tail-variable, string-type())
+
+  commit-substitution(sub, commit-snapshot)
+
+  want is-equal(resolve-type(sub, head-variable).kind, 'string')
+  want is-equal(sub.bindings.get(head-id).kind, 'string')
+  want is-equal(sub.bindings.get(second-id).kind, 'string')
+
+  # Occurs check fast paths on leaf, self variable, and compound
+  # array type.
+  flex fresh-variable, fresh-type(sub)
+  flex fresh-id, -1
+
+  sift fresh-variable
+    case variable
+      take id
+      save fresh-id, id
+    miss save fresh-id, -1
+
+  flex array-of-fresh, make type.array, bind element, fresh-variable
+
+  want not(occurs-in(sub, fresh-id, number-type()))
+  want occurs-in(sub, fresh-id, fresh-variable)
+  want occurs-in(sub, fresh-id, array-of-fresh)
+
+# ---- Red-Green Salsa: transitive invalidation, backdating, deletion, revision ordering, exceptions, T019 ----
+test 'Red-Green Salsa validates transitive chains, revision bump ordering, deletion, and exception safety'
+  flex database, make-query-database()
+  flex counts
+    make execution-counter
+      bind query-b, 0
+      bind query-c, 0
+      bind query-d, 0
+
+  set-query-input(database, 'input-a', 'v1', 'v1')
+
+  flex compute-b
+    task
+      take state, like query-database
+      like dynamic
+
+      save counts.query-b, add(counts.query-b, 1)
+
+      sift read-query-input(state, 'input-a')
+        case some
+          take entry
+          back 'b:{entry.value}'
+        case none
+          back 'b:none'
+  flex compute-c
+    task
+      take state, like query-database
+      like dynamic
+
+      save counts.query-c, add(counts.query-c, 1)
+      flex upstream, query-memo(state, 'query-b', compute-b, hash-dynamic-text)
+
+      back 'c:{upstream.value}'
+  flex compute-d
+    task
+      take state, like query-database
+      like dynamic
+
+      save counts.query-d, add(counts.query-d, 1)
+      flex upstream, query-memo(state, 'query-c', compute-c, hash-dynamic-text)
+
+      back 'd:{upstream.value}'
+  flex first-d, query-memo(database, 'query-d', compute-d, hash-dynamic-text)
+
+  want is-equal('{first-d.value}', 'd:c:b:v1')
+
+  # Edit input-a and query D directly without touching B or C
+  # first.
+  set-query-input(database, 'input-a', 'v2', 'v2')
+
+  flex second-d, query-memo(database, 'query-d', compute-d, hash-dynamic-text)
+
+  want not(second-d.reused)
+  want is-equal('{second-d.value}', 'd:c:b:v2')
+  want is-equal(counts.query-b, 2)
+  want is-equal(counts.query-c, 2)
+  want is-equal(counts.query-d, 2)
+
+  # Revision bump ordering + declaration deletion invalidation.
+  flex decl-db, make-query-database()
+  flex initial-source
+    role fate
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 2)
+  flex beta-edited-source
+    role fate
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 7)
+  flex beta-deleted-source
+    role fate
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+  flex beta-id, declaration-identity('task', 'beta', 0)
+  flex beta-cst-key, declaration-key('decl-cst', 'mod.term', beta-id)
+  flex rev-before-1, decl-db.revision
+
+  record-source-cst(decl-db, 'mod.term', parse-source-text('mod.term', initial-source))
+
+  want is-equal(decl-db.revision, add(rev-before-1, 1))
+
+  flex beta-runs, make single-run-counter, bind count, 0
+  flex compute-beta-body
+    task
+      take state, like query-database
+      like dynamic
+
+      save beta-runs.count, add(beta-runs.count, 1)
+
+      sift read-decl-cst(state, 'mod.term', beta-id)
+        case some
+          take entry
+          back 'present:{entry.value-hash}'
+        case none
+          back 'absent'
+  flex signature-1
+    memo-decl-signature decl-db, 'mod.term', beta-id
+      task
+        take state, like query-database
+        like dynamic
+
+        sift read-decl-cst(state, 'mod.term', beta-id)
+          case some
+            back 'sig:beta(number)->number'
+          case none
+            back 'sig:absent'
+      hash-dynamic-text
+
+  want is-equal('{signature-1.value}', 'sig:beta(number)->number')
+
+  flex body-1
+    memo-decl-body(decl-db, 'mod.term', beta-id, compute-beta-body, hash-dynamic-text)
+
+  want contains('{body-1.value}', 'present:')
+  want is-equal(beta-runs.count, 1)
+
+  # Edit beta: revision must bump BEFORE stamping beta's
+  # decl-cst so body invalidates!
+  flex rev-before-2, decl-db.revision
+
+  record-source-cst decl-db
+    'mod.term'
+    parse-source-text('mod.term', beta-edited-source)
+
+  want is-equal(decl-db.revision, add(rev-before-2, 1))
+
+  flex beta-changed-at, -1
+
+  sift query-entry-of(decl-db, beta-cst-key)
+    case some
+      take cst-entry
+      save beta-changed-at, cst-entry.changed-at
+    case none
+      save beta-changed-at, -1
+
+  want is-equal(beta-changed-at, decl-db.revision)
+
+  flex body-2
+    memo-decl-body(decl-db, 'mod.term', beta-id, compute-beta-body, hash-dynamic-text)
+
+  want not(body-2.reused)
+  want is-equal(beta-runs.count, 2)
+
+  # Delete beta: decl-cst becomes tombstone and downstream query
+  # observes absence.
+  flex consumer-runs, make single-run-counter, bind count, 0
+  flex compute-consumer
+    task
+      take state, like query-database
+      like dynamic
+
+      save consumer-runs.count, add(consumer-runs.count, 1)
+      flex sig-found, ''
+
+      sift read-decl-signature(state, 'mod.term', beta-id)
+        case some
+          take sig-entry
+          save sig-found, '{sig-entry.value}'
+        case none
+          save sig-found, 'none'
+
+      sift read-decl-body(state, 'mod.term', beta-id)
+        case some
+          take entry
+          back 'uses:{sig-found}:{entry.value}'
+        case none
+          back 'deleted:{sig-found}'
+  flex consumer-1, query-memo(decl-db, 'uses-beta', compute-consumer, hash-dynamic-text)
+
+  want contains('{consumer-1.value}', 'uses:')
+
+  record-source-cst decl-db
+    'mod.term'
+    parse-source-text('mod.term', beta-deleted-source)
+
+  flex deleted-hash-seen, ''
+
+  sift query-entry-of(decl-db, beta-cst-key)
+    case some
+      take tombstone
+      save deleted-hash-seen, tombstone.value-hash
+    case none
+      save deleted-hash-seen, ''
+
+  want is-equal(deleted-hash-seen, deleted-declaration-hash)
+
+  flex consumer-2, query-memo(decl-db, 'uses-beta', compute-consumer, hash-dynamic-text)
+
+  want not(consumer-2.reused)
+  want is-equal('{consumer-2.value}', 'deleted:none')
+  want is-equal(consumer-runs.count, 2)
+
+  # Exception safety: throwing in compute clears `active-stack`
+  # and `active-keys`.
+  flex throw-db, make-query-database()
+  flex caught, false
+
+  fork
+    mark unsafe
+    query-memo throw-db, 'exploding'
+      task
+        take state, like query-database
+        like dynamic
+
+        halt 'boom'
+      hash-dynamic-text
+
+  halt take
+    take problem
+    save caught, true
+
+  want caught
+  want is-equal(throw-db.active-stack.length, 0)
+  want not(throw-db.active-keys.has('exploding'))
+
+  flex recovered
+    query-memo throw-db, 'exploding'
+      task
+        take state, like query-database
+        like dynamic
+
+        back 'recovered'
+      hash-dynamic-text
+
+  want not(recovered.cycle-detected)
+  want is-equal('{recovered.value}', 'recovered')
+
+# ---- T019: Encounter-order dependency deduplication and missing-input negative lookup ----
+test 'query-engine deduplicates reads in encounter order and invalidates missing-input lookups'
+  flex database, make-query-database()
+
+  set-query-input(database, 'alpha', '1', '1')
+  set-query-input(database, 'beta', '2', '2')
+  set-query-input(database, 'gamma', '3', '3')
+
+  flex outcome
+    query-memo database, 'dedup-query'
+      task
+        take state, like query-database
+        like dynamic
+
+        read-query-input(state, 'alpha')
+        read-query-input(state, 'beta')
+        read-query-input(state, 'alpha')
+        read-query-input(state, 'gamma')
+        read-query-input(state, 'beta')
+
+        back 'ok'
+      hash-dynamic-text
+
+  want is-equal('{outcome.value}', 'ok')
+
+  flex dependency-count, -1
+  flex first-dependency, ''
+  flex second-dependency, ''
+  flex third-dependency, ''
+
+  sift query-entry-of(database, 'dedup-query')
+    case some
+      take entry
+      save dependency-count, entry.dependencies.length
+
+      case is-above(entry.dependencies.length, 2)
+        save first-dependency, entry.dependencies.get(0).key
+        save second-dependency, entry.dependencies.get(1).key
+        save third-dependency, entry.dependencies.get(2).key
+
+    case none
+      save dependency-count, -1
+
+  want is-equal(dependency-count, 3)
+  want is-equal(first-dependency, 'alpha')
+  want is-equal(second-dependency, 'beta')
+  want is-equal(third-dependency, 'gamma')
+
+  # Missing input lookup must invalidate once that input is
+  # later added.
+  flex option-runs, make single-run-counter, bind count, 0
+  flex read-late-option
+    task
+      take state, like query-database
+      like dynamic
+
+      save option-runs.count, add(option-runs.count, 1)
+
+      sift read-query-input(state, 'late-option')
+        case some
+          take entry
+          back 'set:{entry.value}'
+        case none
+          back 'missing'
+  flex before-add
+    query-memo(database, 'late-opt-query', read-late-option, hash-dynamic-text)
+
+  want is-equal('{before-add.value}', 'missing')
+  want is-equal(option-runs.count, 1)
+
+  set-query-input(database, 'late-option', 'enabled', 'enabled')
+
+  flex after-add
+    query-memo(database, 'late-opt-query', read-late-option, hash-dynamic-text)
+
+  want not(after-add.reused)
+  want is-equal('{after-add.value}', 'set:enabled')
+  want is-equal(option-runs.count, 2)
+
+# ---- Cold one-shot parse fast path and incremental upgrade on repeated edit ----
+test 'fresh-one-shot-parse-memo bypasses incremental block splitting on cold parse and upgrades on edit'
+  flex memo, fresh-one-shot-parse-memo(16)
+  flex v1
+    role fate
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 2)
+  flex v2
+    role fate
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 9)
+  flex v3
+    role fate
+      task alpha
+        take x, like number
+        like number
+        back add(x, 1)
+
+      task beta
+        take y, like number
+        like number
+        back multiply(y, 42)
+  flex source-v1
+    make source
+      bind file, 'one.term'
+      bind text, v1
+  flex source-v2
+    make source
+      bind file, 'one.term'
+      bind text, v2
+  flex source-v3
+    make source
+      bind file, 'one.term'
+      bind text, v3
+  flex first, parse-remembered(memo, source-v1)
+
+  want first.ok
+  want is-equal(memo.parsed-blocks, 0)
+  want is-equal(memo.reused-blocks, 0)
+
+  # Identical text hits `memo.kept` with zero incremental block
+  # work.
+  flex repeat, parse-remembered(memo, source-v1)
+
+  want repeat.ok
+  want is-equal(memo.parsed-blocks, 0)
+
+  # Second edit upgrades to incremental parsing and caches
+  # blocks for the third edit.
+  flex second, parse-remembered(memo, source-v2)
+
+  want second.ok
+  want is-equal(memo.parsed-blocks, 2)
+
+  flex third, parse-remembered(memo, source-v3)
+
+  want third.ok
+  want is-equal(memo.reused-blocks, 1)
+
+# ---- Private workspace path scrub in compiler diagnostics ----
+test 'compiler diagnostic catalog contains zero private workspace path references'
+  flex sample-span, make-line-span(0)
+  flex input
+    make diagnostic-input
+      bind file, 'check.term'
+      bind span, sample-span
+  flex has-private-path, false
+
+  walk diagnostic-names()
+    take diagnostic-kind
+    flex built, diagnose(diagnostic-kind, input)
+    fork test
+      or contains(built.message, 'note/project/'), contains(built.hint, 'note/project/')
+      hold
+        save has-private-path, true
+
+  want not(has-private-path)
+
+  flex ease-kind, make ease-unknown
+  flex ease-diagnostic, diagnose(ease-kind, input)
+
+  want
+    is-equal ease-diagnostic.hint, 'the relaxations are `float-order` and `float-fused`'

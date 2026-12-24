@@ -1,0 +1,708 @@
+# LCF-style untrusted metaprogramming context (`meta-context`) and
+# proof state (`proof-state`) with O(delta) LIFO transactional
+# `checkpoint` / `rollback` and per-line snapshots for LSP
+# `$/term/proofGoal` inside `show` proof blocks.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/compiler/check/kernel/arena
+  find quantity
+  find transparency-mode
+  find kernel-node
+  find kernel-arena
+  find kernel-environment
+  find get-node
+  find get-string
+  find has-metavariable
+  find intern-node
+  find make-free-node
+  find make-metavariable-node
+  find make-application-node
+  find make-lambda-node
+  find make-pi-node
+  find make-let-node
+  find make-projection-node
+  find fresh-free-variable-id
+  find instantiate
+  find abstract-free-variable
+  find weak-head-normal-form
+  find is-definitionally-equal
+  find infer-kernel-type
+
+load @fate/compiler/check/index/registry
+  find rule-registry
+  find make-rule-registry
+
+form local-entry
+  link free-id, like number
+  link name, like text
+  link type-id, like number
+  link value-id
+    like maybe
+      like number
+  link binder-quantity, like quantity
+
+form goal-handle
+  link metavariable-id, like number
+
+form metavariable-entry, mark shared
+  link meta-id, like number
+  link locals, like list, like local-entry
+  link type-id, like number
+  link assignment
+    like maybe
+      like number
+  link abstract-free-id
+    like maybe
+      like number
+  link tag, like text
+
+form undo-entry
+  case undo-assign
+    link meta-id, like number
+    link previous-assignment
+      like maybe
+        like number
+  case undo-create
+    link meta-id, like number
+  case undo-trace-length
+    link previous-length, like number
+
+form tactic-trace
+  link line-number, like number
+  link tactic-name, like text
+  link goals-before, like number
+  link goals-after, like number
+  link active-goal-type, like number
+  link detail, like text
+
+form line-snapshot
+  link line-number, like number
+  link active-goal-type
+    like maybe
+      like number
+  link active-locals, like list, like local-entry
+  link remaining-goals, like number
+  link trace-count, like number
+
+form meta-context, mark shared
+  link environment, like kernel-environment
+  link arena, like kernel-arena
+  link metavariables, like list, like metavariable-entry
+  link undo-trail, like list, like undo-entry
+  link transparency, like transparency-mode
+  link rules, like rule-registry
+  link trace, like list, like tactic-trace
+  link line-snapshots
+    like hash
+      like number
+      like line-snapshot
+
+form proof-state, mark shared
+  link context, like meta-context
+  link root-goal, like goal-handle
+  link expected-type-id, like number
+  link goals, like list, like goal-handle
+
+form proof-failure
+  link failure-code, like text
+  link message, like text
+  link goal
+    like maybe
+      like goal-handle
+
+form checkpoint-mark
+  link trail-index, like number
+  link saved-goals, like list, like goal-handle
+  link saved-trace-length, like number
+
+task make-proof-failure
+  take failure-code, like text
+  take message, like text
+  take goal
+    like maybe
+      like goal-handle
+  like proof-failure
+
+  back
+    make proof-failure
+      bind failure-code, failure-code
+      bind message, message
+      bind goal, goal
+
+task make-meta-context
+  take environment, like kernel-environment
+  take arena, like kernel-arena
+  take rules, like rule-registry
+  like meta-context
+
+  flex empty-metas, like list, like metavariable-entry
+    make list
+  flex empty-trail, like list, like undo-entry
+    make list
+  flex empty-trace, like list, like tactic-trace
+    make list
+  flex empty-snapshots
+    like hash
+      like number
+      like line-snapshot
+    make hash
+
+  back
+    make meta-context
+      bind environment, environment
+      bind arena, arena
+      bind metavariables, empty-metas
+      bind undo-trail, empty-trail
+      bind transparency, make semireducible
+      bind rules, rules
+      bind trace, empty-trace
+      bind line-snapshots, empty-snapshots
+
+task start-proof-state
+  take context, like meta-context
+  take expected-type-id, like number
+  like proof-state
+
+  flex empty-locals, like list, like local-entry
+    make list
+  firm root-goal, fresh-metavariable(context, empty-locals, expected-type-id, 'root')
+  flex goals, like list, like goal-handle
+    make list
+  goals.push root-goal
+
+  back
+    make proof-state
+      bind context, context
+      bind root-goal, root-goal
+      bind expected-type-id, expected-type-id
+      bind goals, goals
+
+# ---- metavariable creation, inspection, assignment, and occurs check ----
+
+task fresh-metavariable
+  take context, like meta-context
+  take locals, like list, like local-entry
+  take type-id, like number
+  take tag, like text, fall 'goal'
+  like goal-handle
+
+  firm meta-id, context.metavariables.length
+  flex initial-assignment
+    like maybe
+      like number
+    make none
+  flex no-abstract
+    like maybe
+      like number
+    make none
+
+  firm entry
+    make metavariable-entry
+      bind meta-id, meta-id
+      bind locals, locals.copy()
+      bind type-id, type-id
+      bind assignment, initial-assignment
+      bind abstract-free-id, no-abstract
+      bind tag, tag
+
+  context.metavariables.push entry
+  context.undo-trail.push make undo-create, bind meta-id, meta-id
+  back make goal-handle, bind metavariable-id, meta-id
+
+task set-metavariable-abstraction
+  take context, like meta-context
+  take meta-id, like number
+  take free-id, like number
+  like void
+
+  sift get-metavariable-entry(context, meta-id)
+    case some
+      save value.abstract-free-id, make some, bind value, free-id
+    case none
+      save context.metavariables, context.metavariables
+
+task get-metavariable-entry
+  take context, like meta-context
+  take meta-id, like number
+  like maybe, like metavariable-entry
+
+  case
+    and
+      is-minimum(meta-id, 0)
+      is-below(meta-id, context.metavariables.length)
+
+    back make some, bind value, context.metavariables.get(meta-id)
+
+  back make none
+
+task is-metavariable-assigned
+  take context, like meta-context
+  take meta-id, like number
+  like boolean
+
+  sift get-metavariable-entry(context, meta-id)
+    case none
+      back false
+    case some
+      sift value.assignment
+        case some
+          back true
+        case none
+          back false
+
+task get-metavariable-assignment
+  take context, like meta-context
+  take meta-id, like number
+  like maybe, like number
+
+  sift get-metavariable-entry(context, meta-id)
+    case none
+      back make none
+    case some
+      back value.assignment
+
+task metavariable-occurs-in, mark roam
+  take context, like meta-context
+  take target-meta-id, like number
+  take term-id, like number
+  like boolean
+
+  case not(has-metavariable(context.arena, term-id))
+    back false
+
+  sift get-node(context.arena, term-id)
+    case metavariable
+      case is-equal(meta-id, target-meta-id)
+        back true
+
+      sift get-metavariable-assignment(context, meta-id)
+        case some
+          back metavariable-occurs-in(context, target-meta-id, value)
+        case none
+          back false
+    case application
+      back
+        or
+          metavariable-occurs-in(context, target-meta-id, function-id)
+          metavariable-occurs-in(context, target-meta-id, argument-id)
+    case lambda
+      back
+        or
+          metavariable-occurs-in(context, target-meta-id, domain-id)
+          metavariable-occurs-in(context, target-meta-id, body-id)
+    case pi
+      back
+        or
+          metavariable-occurs-in(context, target-meta-id, domain-id)
+          metavariable-occurs-in(context, target-meta-id, body-id)
+    case let-bind
+      back
+        or
+          metavariable-occurs-in(context, target-meta-id, type-id)
+          metavariable-occurs-in(context, target-meta-id, value-id)
+          metavariable-occurs-in(context, target-meta-id, body-id)
+    case projection
+      back metavariable-occurs-in(context, target-meta-id, structure-id)
+    miss
+      back false
+
+task assign-metavariable
+  take context, like meta-context
+  take meta-id, like number
+  take value-id, like number
+  like boolean
+
+  case metavariable-occurs-in(context, meta-id, value-id)
+    back false
+
+  sift get-metavariable-entry(context, meta-id)
+    case none
+      back false
+    case some
+      take value, name entry
+      context.undo-trail.push
+        make undo-assign
+          bind meta-id, meta-id
+          bind previous-assignment, entry.assignment
+      save entry.assignment, make some, bind value, value-id
+      back true
+
+# Recursively substitutes all assigned metavariables to produce the
+# assembled kernel proof term handed to `kernel-verify`.
+task instantiate-metavariables, mark roam
+  take context, like meta-context
+  take term-id, like number
+  like number
+
+  case not(has-metavariable(context.arena, term-id))
+    back term-id
+
+  sift get-node(context.arena, term-id)
+    case metavariable
+      sift get-metavariable-entry(context, meta-id)
+        case none
+          back term-id
+        case some
+          take value, name meta-entry
+
+          sift meta-entry.assignment
+            case none
+              back term-id
+            case some
+              take value, name assigned-id
+              firm expanded, instantiate-metavariables(context, assigned-id)
+
+              sift meta-entry.abstract-free-id
+                case none
+                  back expanded
+                case some
+                  take value, name free-to-abstract
+                  back abstract-free-variable(context.arena, expanded, free-to-abstract, 0)
+    case application
+      firm next-fun, instantiate-metavariables(context, function-id)
+      firm next-arg, instantiate-metavariables(context, argument-id)
+
+      case
+        and
+          is-equal(next-fun, function-id)
+          is-equal(next-arg, argument-id)
+
+        back term-id
+
+      back make-application-node(context.arena, next-fun, next-arg)
+    case lambda
+      firm next-dom, instantiate-metavariables(context, domain-id)
+      firm next-body, instantiate-metavariables(context, body-id)
+
+      case
+        and
+          is-equal(next-dom, domain-id)
+          is-equal(next-body, body-id)
+
+        back term-id
+
+      firm rebuilt
+        make lambda
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+      back intern-node(context.arena, rebuilt)
+    case pi
+      firm next-dom, instantiate-metavariables(context, domain-id)
+      firm next-body, instantiate-metavariables(context, body-id)
+
+      case
+        and
+          is-equal(next-dom, domain-id)
+          is-equal(next-body, body-id)
+
+        back term-id
+
+      firm rebuilt
+        make pi
+          bind binder-name, binder-name
+          bind domain-id, next-dom
+          bind body-id, next-body
+          bind binder-quantity, binder-quantity
+      back intern-node(context.arena, rebuilt)
+    case let-bind
+      firm next-type, instantiate-metavariables(context, type-id)
+      firm next-val, instantiate-metavariables(context, value-id)
+      firm next-body, instantiate-metavariables(context, body-id)
+
+      case
+        and
+          is-equal(next-type, type-id)
+          is-equal(next-val, value-id)
+          is-equal(next-body, body-id)
+
+        back term-id
+
+      firm rebuilt
+        make let-bind
+          bind binder-name, binder-name
+          bind type-id, next-type
+          bind value-id, next-val
+          bind body-id, next-body
+      back intern-node(context.arena, rebuilt)
+    case projection
+      firm next-struct, instantiate-metavariables(context, structure-id)
+
+      case is-equal(next-struct, structure-id)
+        back term-id
+
+      firm rebuilt
+        make projection
+          bind form-name, form-name
+          bind field-index, field-index
+          bind structure-id, next-struct
+      back intern-node(context.arena, rebuilt)
+    miss
+      back term-id
+
+# ---- goal inspection helpers ----
+
+task current-goal
+  take state, like proof-state
+  like maybe, like goal-handle
+
+  case is-above(state.goals.length, 0)
+    back make some, bind value, state.goals.get(0)
+
+  back make none
+
+task goal-type
+  take state, like proof-state
+  take goal, like goal-handle
+  like maybe, like number
+
+  sift get-metavariable-entry(state.context, goal.metavariable-id)
+    case none
+      back make none
+    case some
+      back make some, bind value, instantiate-metavariables(state.context, value.type-id)
+
+task goal-locals
+  take state, like proof-state
+  take goal, like goal-handle
+  like list, like local-entry
+
+  sift get-metavariable-entry(state.context, goal.metavariable-id)
+    case none
+      flex empty, like list, like local-entry
+        make list
+      back empty
+    case some
+      back value.locals.copy()
+
+task remaining-goal-count
+  take state, like proof-state
+  like number
+
+  back state.goals.length
+
+task local-types-hash
+  take locals, like list, like local-entry
+  like hash
+    like number
+    like number
+
+  flex table
+    like hash
+      like number
+      like number
+    make hash
+  flex idx, 0
+  firm count, locals.length
+
+  walk case, is-below(idx, count)
+    firm entry, locals.get(idx)
+    table.set entry.free-id, entry.type-id
+    save idx, add(idx, 1)
+
+  back table
+
+task replace-front-goal
+  take state, like proof-state
+  take replacement-goals, like list, like goal-handle
+  like void
+
+  flex next-goals, like list, like goal-handle
+    make list
+  flex rep-idx, 0
+  firm rep-count, replacement-goals.length
+
+  walk case, is-below(rep-idx, rep-count)
+    next-goals.push replacement-goals.get(rep-idx)
+    save rep-idx, add(rep-idx, 1)
+
+  flex tail-idx, 1
+  firm old-count, state.goals.length
+
+  walk case, is-below(tail-idx, old-count)
+    next-goals.push state.goals.get(tail-idx)
+    save tail-idx, add(tail-idx, 1)
+
+  save state.goals, next-goals
+
+# ---- O(delta) LIFO transactional checkpoint & rollback ----
+
+task checkpoint
+  take state, like proof-state
+  like checkpoint-mark
+
+  back
+    make checkpoint-mark
+      bind trail-index, state.context.undo-trail.length
+      bind saved-goals, state.goals.copy()
+      bind saved-trace-length, state.context.trace.length
+
+task rollback
+  take state, like proof-state
+  take mark, like checkpoint-mark
+  like void
+
+  walk case, is-above(state.context.undo-trail.length, mark.trail-index)
+    firm action, state.context.undo-trail.pop()
+
+    sift action
+      case undo-assign
+        sift get-metavariable-entry(state.context, meta-id)
+          case some
+            save value.assignment, previous-assignment
+          case none
+            save state.goals, state.goals
+      case undo-create
+        case is-above(state.context.metavariables.length, meta-id)
+          state.context.metavariables.pop()
+      case undo-trace-length
+        walk case, is-above(state.context.trace.length, previous-length)
+          state.context.trace.pop()
+
+  walk case, is-above(state.context.trace.length, mark.saved-trace-length)
+    state.context.trace.pop()
+
+  save state.goals, mark.saved-goals.copy()
+
+# ---- LSP $/term/proofGoal line snapshot recording (for `show` proof blocks) ----
+
+task record-line-snapshot
+  take state, like proof-state
+  take line-number, like number
+  take tactic-name, like text
+  take goals-before, like number
+  take detail, like text
+  like line-snapshot
+
+  flex active-type
+    like maybe
+      like number
+    make none
+  flex active-locals, like list, like local-entry
+    make list
+  flex trace-type-id, -1
+
+  sift current-goal(state)
+    case some
+      save active-type, goal-type(state, value)
+      save active-locals, goal-locals(state, value)
+
+      sift active-type
+        case some
+          take value, name resolved-type
+          save trace-type-id, resolved-type
+        case none
+          save trace-type-id, -1
+    case none
+      save trace-type-id, -1
+
+  state.context.trace.push
+    make tactic-trace
+      bind line-number, line-number
+      bind tactic-name, tactic-name
+      bind goals-before, goals-before
+      bind goals-after, state.goals.length
+      bind active-goal-type, trace-type-id
+      bind detail, detail
+
+  firm snapshot
+    make line-snapshot
+      bind line-number, line-number
+      bind active-goal-type, active-type
+      bind active-locals, active-locals
+      bind remaining-goals, state.goals.length
+      bind trace-count, state.context.trace.length
+
+  state.context.line-snapshots.set line-number, snapshot
+  back snapshot
+
+task get-line-snapshot
+  take state, like proof-state
+  take line-number, like number
+  like maybe, like line-snapshot
+
+  case state.context.line-snapshots.has(line-number)
+    back make some, bind value, state.context.line-snapshots.get(line-number)
+
+  back make none
+
+# ---- reduction, defeq, and metavariable unification ----
+
+task whnf-in-context
+  take context, like meta-context
+  take term-id, like number
+  like number
+
+  firm resolved, instantiate-metavariables(context, term-id)
+  back
+    weak-head-normal-form
+      bind environment, context.environment
+      bind arena, context.arena
+      bind term-id, resolved
+      bind mode, context.transparency
+      bind fuel, 4096
+
+task is-defeq-in-context
+  take context, like meta-context
+  take left-id, like number
+  take right-id, like number
+  like boolean
+
+  firm left-resolved, instantiate-metavariables(context, left-id)
+  firm right-resolved, instantiate-metavariables(context, right-id)
+  back
+    is-definitionally-equal
+      bind environment, context.environment
+      bind arena, context.arena
+      bind left-id, left-resolved
+      bind right-id, right-resolved
+      bind mode, context.transparency
+      bind fuel, 4096
+
+task unify-terms, mark roam
+  take context, like meta-context
+  take left-id, like number
+  take right-id, like number
+  like boolean
+
+  firm left-resolved, whnf-in-context(context, left-id)
+  firm right-resolved, whnf-in-context(context, right-id)
+
+  case is-equal(left-resolved, right-resolved)
+    back true
+
+  sift get-node(context.arena, left-resolved)
+    case metavariable
+      back assign-metavariable(context, meta-id, right-resolved)
+    miss
+      sift get-node(context.arena, right-resolved)
+        case metavariable
+          back assign-metavariable(context, meta-id, left-resolved)
+        miss
+          sift get-node(context.arena, left-resolved)
+            case application
+              take function-id, name left-fun
+              take argument-id, name left-arg
+
+              sift get-node(context.arena, right-resolved)
+                case application
+                  back
+                    and
+                      unify-terms(context, left-fun, function-id)
+                      unify-terms(context, left-arg, argument-id)
+                miss
+                  back is-defeq-in-context(context, left-resolved, right-resolved)
+            miss
+              back is-defeq-in-context(context, left-resolved, right-resolved)

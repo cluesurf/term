@@ -1,0 +1,1382 @@
+# Fortran-Grade `noalias` and Disjoint Memory-Region Analysis
+# for `@fate/machine` Region-SSA TIR and Term AST.
+#
+# Computes strict non-overlapping memory-region guarantees from
+# Term's ownership semantics:
+#
+# - `mark sole` affine single-owner types (cannot alias any
+#   other live value or parameter).
+# - Exclusive `loan` borrows (`loan-exclusive`: `&mut` / Fortran
+#   `INTENT(OUT)` / `INTENT(INOUT)` disjointness).
+# - Immutable values, `loan-readonly` borrows, and `.rodata`
+#   blobs (never written; safe to hoist loads across writes to
+#   proven-disjoint regions).
+# - Fresh stack (`alloca`) and arena (`arena-alloc`) allocations
+#   with fail-closed escape tracking (an escaped local pointer
+#   never falsely claims `noalias` against opaque parameters or
+#   call results).
+# - Constant-offset `gep` interval disjointness for distinct
+#   fields/slots within the same aggregate.
+#
+# Feeds TIR LICM (`noalias-load-is-loop-invariant`), loop
+# auto-vectorization (`noalias-loop-is-vectorizable`), and LLVM
+# `noalias` parameter attribute propagation.
+
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-function
+  find tir-instruction
+  find tir-op
+  find tir-terminator
+  find tir-type
+  find tir-type-byte-size
+
+# ---- Public Fortran `noalias` and region forms ----
+
+form noalias-param-mode
+  mark tag, name kind
+  case sole-exclusive
+  case loan-exclusive
+  case loan-readonly
+  case immutable-value
+  case may-alias
+
+form noalias-region-kind
+  mark tag, name kind
+  case stack-alloca
+    link allocation-id, like number
+  case arena-allocation
+    link arena-id, like number
+    link allocation-id, like number
+  case rodata-blob
+    link blob-index, like number
+  case param-region
+    link param-index, like number
+    link param-name, like text
+    link mode, like noalias-param-mode
+  case unknown-region
+
+form noalias-provenance
+  link value-id, like number
+  link region, like noalias-region-kind
+  link has-constant-offset, like boolean
+  link byte-offset, like number
+  link access-byte-size, like number
+  link escaped, like boolean
+  link is-readonly, like boolean
+
+form noalias-relation
+  mark tag, name kind
+  case must-disjoint
+  case must-alias
+  case may-alias
+
+form noalias-disjoint-pair
+  link left-value-id, like number
+  link right-value-id, like number
+  link reason, like text
+
+form noalias-param-contract
+  link param-index, like number
+  link param-name, like text
+  link value-id, like number
+  link mode, like noalias-param-mode
+  link is-noalias, like boolean
+  link is-readonly, like boolean
+  link reason, like text
+
+form noalias-function-analysis
+  link function-name, like text
+
+  link provenance
+    like hash
+      like text
+      like noalias-provenance
+
+  link param-contracts, like list, like noalias-param-contract
+  link disjoint-pairs, like list, like noalias-disjoint-pair
+  link escaped-regions, like list, like text
+  link noalias-param-count, like number
+
+form noalias-ast-param-info
+  link function-name, like text
+  link parameter-name, like text
+  link mode, like noalias-param-mode
+  link is-noalias, like boolean
+  link is-readonly, like boolean
+  link reason, like text
+
+# ---- Private helpers ----
+
+task noalias-value-key, mark private
+  take value-id, like number
+  like text
+
+  back '{value-id}'
+
+task noalias-region-key, mark private
+  take region, like noalias-region-kind
+  like text
+
+  sift region
+    case stack-alloca
+      take allocation-id
+      back 'stack:{allocation-id}'
+    case arena-allocation
+      take arena-id
+      take allocation-id
+      back 'arena:{arena-id}:{allocation-id}'
+    case rodata-blob
+      take blob-index
+      back 'rodata:{blob-index}'
+    case param-region
+      take param-index
+      back 'param:{param-index}'
+    case unknown-region
+      back 'unknown'
+
+task noalias-mode-is-exclusive, mark private
+  take mode, like noalias-param-mode
+  like boolean
+
+  sift mode
+    case sole-exclusive
+      back true
+    case loan-exclusive
+      back true
+    miss back false
+
+task noalias-mode-is-readonly, mark private
+  take mode, like noalias-param-mode
+  like boolean
+
+  sift mode
+    case loan-readonly
+      back true
+    case immutable-value
+      back true
+    miss back false
+
+task noalias-type-is-pointer-like, mark private
+  take given, like tir-type
+  like boolean
+
+  sift given
+    case ptr
+      back true
+    case span
+      back true
+    miss back false
+
+task noalias-unknown-provenance, mark private
+  take value-id, like number
+  like noalias-provenance
+
+  back
+    make noalias-provenance
+      bind value-id, value-id
+      bind region, make noalias-region-kind.unknown-region
+      bind has-constant-offset, false
+      bind byte-offset, 0
+      bind access-byte-size, 0
+      bind escaped, true
+      bind is-readonly, false
+
+form noalias-escape-state, mark shared
+  link escaped
+    like hash
+      like text
+      like boolean
+
+form noalias-incoming-state, mark shared
+  link edges
+    like hash
+      like text
+      like list, like number
+
+task noalias-mark-escaped, mark private
+  take value-id, like number
+  take provenance-map
+    like hash
+      like text
+      like noalias-provenance
+  take escape-state, like noalias-escape-state
+  like void
+
+  firm key, noalias-value-key(value-id)
+
+  case provenance-map.has(key)
+    firm entry, provenance-map.get(key)
+    firm rkey, noalias-region-key(entry.region)
+
+    case is-unequal(rkey, 'unknown')
+      escape-state.escaped.set(rkey, true)
+
+task noalias-record-incoming-edge, mark private
+  take target-block-id, like number
+  take arguments, like list, like number
+  take incoming-state, like noalias-incoming-state
+  like void
+
+  flex index, 0
+
+  walk arguments
+    take arg-id
+
+    firm slot-key, '{target-block-id}:{index}'
+
+    case not(incoming-state.edges.has(slot-key))
+      flex bucket, like list, like number
+        make list
+
+      incoming-state.edges.set(slot-key, bucket)
+
+    firm bucket, incoming-state.edges.get(slot-key)
+
+    bucket.push(arg-id)
+
+    save index, add(index, 1)
+
+task noalias-join-provenance, mark private
+  take param-id, like number
+  take incoming-ids, like list, like number
+  take provenance-map
+    like hash
+      like text
+      like noalias-provenance
+  like noalias-provenance
+
+  case is-equal(incoming-ids.length, 0)
+    back noalias-unknown-provenance(param-id)
+
+  flex have-first, false
+  flex first-entry, noalias-unknown-provenance(param-id)
+  flex same-region, true
+  flex same-offset, true
+
+  walk incoming-ids
+    take src-id
+
+    case is-equal(src-id, param-id)
+      turn next
+
+    firm src-key, noalias-value-key(src-id)
+
+    case not(provenance-map.has(src-key))
+      back noalias-unknown-provenance(param-id)
+
+    firm entry, provenance-map.get(src-key)
+    firm rkey, noalias-region-key(entry.region)
+
+    case is-equal(rkey, 'unknown')
+      back noalias-unknown-provenance(param-id)
+
+    fork
+      case not(have-first)
+        save have-first, true
+        save first-entry, entry
+      miss
+        firm first-key, noalias-region-key(first-entry.region)
+
+        case is-unequal(first-key, rkey)
+          save same-region, false
+
+        case
+          or
+            not(first-entry.has-constant-offset)
+            not(entry.has-constant-offset)
+            is-unequal(first-entry.byte-offset, entry.byte-offset)
+
+          save same-offset, false
+
+  case or(not(have-first), not(same-region))
+    back noalias-unknown-provenance(param-id)
+
+  back
+    make noalias-provenance
+      bind value-id, param-id
+      bind region, first-entry.region
+      bind has-constant-offset, and(first-entry.has-constant-offset, same-offset)
+      bind byte-offset, first-entry.byte-offset
+      bind access-byte-size, first-entry.access-byte-size
+      bind escaped, first-entry.escaped
+      bind is-readonly, first-entry.is-readonly
+
+# ---- 1. TIR Function `noalias` and Disjointness Analysis ----
+
+# Analyze a `tir-function` given optional per-parameter ownership
+# modes (`param-modes` keyed by parameter name). Any parameter
+# absent from `param-modes` defaults fail-closed to `may-alias`.
+task noalias-analyze-tir-function, mark roam
+  take function, like tir-function
+  take param-modes
+    like hash
+      like text
+      like noalias-param-mode
+  like noalias-function-analysis
+
+  flex provenance-map
+    like hash
+      like text
+      like noalias-provenance
+    make hash
+
+  flex const-ints
+    like hash
+      like text
+      like number
+    make hash
+
+  flex pointer-value-ids, like list, like number
+    make list
+
+  flex pointer-seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  # Seed function parameters.
+  flex param-index, 0
+
+  walk function.parameters
+    take param
+
+    firm default-mode, make noalias-param-mode.may-alias
+    firm mode, param-modes.get-or(param.name, default-mode)
+
+    firm entry
+      make noalias-provenance
+        bind value-id, param.value-id
+        bind region
+          make noalias-region-kind.param-region
+            bind param-index, param-index
+            bind param-name, param.name
+            bind mode, mode
+        bind has-constant-offset, true
+        bind byte-offset, 0
+        bind access-byte-size, 0
+        bind escaped, false
+        bind is-readonly, noalias-mode-is-readonly(mode)
+
+    firm pkey, noalias-value-key(param.value-id)
+
+    provenance-map.set(pkey, entry)
+
+    case
+      and
+        noalias-type-is-pointer-like(param.param-type)
+        not(pointer-seen.has(pkey))
+
+      pointer-seen.set(pkey, true)
+      pointer-value-ids.push(param.value-id)
+
+    save param-index, add(param-index, 1)
+
+  # Collect incoming block-parameter edges across terminators.
+  firm incoming-state
+    make noalias-incoming-state
+      bind edges, make hash
+
+  walk function.blocks
+    take block
+
+    sift block.terminator
+      case jump
+        take target
+        take arguments
+
+        noalias-record-incoming-edge(target, arguments, incoming-state)
+
+      case branch
+        take then-target
+        take then-arguments
+        take else-target
+        take else-arguments
+
+        noalias-record-incoming-edge(then-target, then-arguments, incoming-state)
+        noalias-record-incoming-edge(else-target, else-arguments, incoming-state)
+
+      case switch
+        take arms
+        take default-target
+        take default-arguments
+
+        walk arms
+          take arm
+
+          noalias-record-incoming-edge
+            bind target-block-id, arm.target-block
+            bind arguments, arm.target-arguments
+            bind incoming-state, incoming-state
+
+        noalias-record-incoming-edge
+          bind target-block-id, default-target
+          bind arguments, default-arguments
+          bind incoming-state, incoming-state
+
+      miss turn next
+
+  # Fixed-point provenance propagation across blocks (bounded).
+  flex pass-number, 0
+
+  walk case, is-below(pass-number, 4)
+    walk function.blocks
+      take block
+
+      # Propagate block parameters (SSA phis).
+      flex block-param-index, 0
+
+      walk block.parameters
+        take block-param
+
+        firm slot-key, '{block.id}:{block-param-index}'
+        firm bkey, noalias-value-key(block-param.value-id)
+
+        case incoming-state.edges.has(slot-key)
+          firm joined
+            noalias-join-provenance
+              bind param-id, block-param.value-id
+              bind incoming-ids, incoming-state.edges.get(slot-key)
+              bind provenance-map, provenance-map
+
+          provenance-map.set(bkey, joined)
+
+        case
+          and
+            noalias-type-is-pointer-like(block-param.param-type)
+            not(pointer-seen.has(bkey))
+
+          pointer-seen.set(bkey, true)
+          pointer-value-ids.push(block-param.value-id)
+
+        save block-param-index, add(block-param-index, 1)
+
+      walk block.instructions
+        take inst
+
+        firm rkey, noalias-value-key(inst.result)
+
+        case
+          and
+            is-minimum(inst.result, 0)
+            noalias-type-is-pointer-like(inst.result-type)
+            not(pointer-seen.has(rkey))
+
+          pointer-seen.set(rkey, true)
+          pointer-value-ids.push(inst.result)
+
+        sift inst.op
+          case const-int
+            take value
+            const-ints.set(rkey, value)
+
+          case const-rodata
+            take blob-index
+            take byte-length
+
+            provenance-map.set rkey
+              make noalias-provenance
+                bind value-id, inst.result
+                bind region
+                  make noalias-region-kind.rodata-blob
+                    bind blob-index, blob-index
+                bind has-constant-offset, true
+                bind byte-offset, 0
+                bind access-byte-size, byte-length
+                bind escaped, false
+                bind is-readonly, true
+
+          case alloca
+            take byte-size
+
+            provenance-map.set rkey
+              make noalias-provenance
+                bind value-id, inst.result
+                bind region
+                  make noalias-region-kind.stack-alloca
+                    bind allocation-id, inst.result
+                bind has-constant-offset, true
+                bind byte-offset, 0
+                bind access-byte-size, byte-size
+                bind escaped, false
+                bind is-readonly, false
+
+          case arena-alloc
+            take arena-id
+            take byte-size
+
+            provenance-map.set rkey
+              make noalias-provenance
+                bind value-id, inst.result
+                bind region
+                  make noalias-region-kind.arena-allocation
+                    bind arena-id, arena-id
+                    bind allocation-id, inst.result
+                bind has-constant-offset, true
+                bind byte-offset, 0
+                bind access-byte-size, byte-size
+                bind escaped, false
+                bind is-readonly, false
+
+          case gep
+            take base
+            take index
+            take stride
+            take field-offset
+
+            firm base-key, noalias-value-key(base)
+            firm idx-key, noalias-value-key(index)
+
+            fork
+              case provenance-map.has(base-key)
+                firm base-entry, provenance-map.get(base-key)
+                flex next-const, false
+                flex next-offset, 0
+
+                case
+                  and
+                    base-entry.has-constant-offset
+                    or(is-below(index, 0), const-ints.has(idx-key))
+
+                  flex idx-value, 0
+
+                  case const-ints.has(idx-key)
+                    save idx-value, const-ints.get(idx-key)
+
+                  save next-const, true
+
+                  save next-offset
+                    add base-entry.byte-offset
+                      add(multiply(idx-value, stride), field-offset)
+
+                provenance-map.set rkey
+                  make noalias-provenance
+                    bind value-id, inst.result
+                    bind region, base-entry.region
+                    bind has-constant-offset, next-const
+                    bind byte-offset, next-offset
+                    bind access-byte-size, base-entry.access-byte-size
+                    bind escaped, base-entry.escaped
+                    bind is-readonly, base-entry.is-readonly
+              miss
+                provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          case bitcast
+            take operand
+
+            firm op-key, noalias-value-key(operand)
+
+            fork
+              case provenance-map.has(op-key)
+                firm base-entry, provenance-map.get(op-key)
+
+                provenance-map.set rkey
+                  make noalias-provenance
+                    bind value-id, inst.result
+                    bind region, base-entry.region
+                    bind has-constant-offset, base-entry.has-constant-offset
+                    bind byte-offset, base-entry.byte-offset
+                    bind access-byte-size, base-entry.access-byte-size
+                    bind escaped, base-entry.escaped
+                    bind is-readonly, base-entry.is-readonly
+              miss
+                provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          case copy
+            take source
+
+            firm src-key, noalias-value-key(source)
+
+            case provenance-map.has(src-key)
+              firm base-entry, provenance-map.get(src-key)
+
+              provenance-map.set rkey
+                make noalias-provenance
+                  bind value-id, inst.result
+                  bind region, base-entry.region
+                  bind has-constant-offset, base-entry.has-constant-offset
+                  bind byte-offset, base-entry.byte-offset
+                  bind access-byte-size, base-entry.access-byte-size
+                  bind escaped, base-entry.escaped
+                  bind is-readonly, base-entry.is-readonly
+
+          case span-make
+            take pointer
+
+            firm ptr-key, noalias-value-key(pointer)
+
+            fork
+              case provenance-map.has(ptr-key)
+                firm base-entry, provenance-map.get(ptr-key)
+
+                provenance-map.set rkey
+                  make noalias-provenance
+                    bind value-id, inst.result
+                    bind region, base-entry.region
+                    bind has-constant-offset, base-entry.has-constant-offset
+                    bind byte-offset, base-entry.byte-offset
+                    bind access-byte-size, base-entry.access-byte-size
+                    bind escaped, base-entry.escaped
+                    bind is-readonly, base-entry.is-readonly
+              miss
+                provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          case span-ptr
+            take span-value
+
+            firm span-key, noalias-value-key(span-value)
+
+            fork
+              case provenance-map.has(span-key)
+                firm base-entry, provenance-map.get(span-key)
+
+                provenance-map.set rkey
+                  make noalias-provenance
+                    bind value-id, inst.result
+                    bind region, base-entry.region
+                    bind has-constant-offset, base-entry.has-constant-offset
+                    bind byte-offset, base-entry.byte-offset
+                    bind access-byte-size, base-entry.access-byte-size
+                    bind escaped, base-entry.escaped
+                    bind is-readonly, base-entry.is-readonly
+              miss
+                provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          case int-to-ptr
+            provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          case call
+            case
+              and
+                is-minimum(inst.result, 0)
+                noalias-type-is-pointer-like(inst.result-type)
+
+              provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          case call-indirect
+            case
+              and
+                is-minimum(inst.result, 0)
+                noalias-type-is-pointer-like(inst.result-type)
+
+              provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          case load
+            case
+              and
+                is-minimum(inst.result, 0)
+                noalias-type-is-pointer-like(inst.result-type)
+
+              provenance-map.set(rkey, noalias-unknown-provenance(inst.result))
+
+          miss turn next
+
+    save pass-number, add(pass-number, 1)
+
+  # Fail-closed escape analysis + write tracking.
+  firm escape-state
+    make noalias-escape-state
+      bind escaped, make hash
+
+  flex written-regions
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk function.blocks
+    take block
+
+    walk block.instructions
+      take inst
+
+      sift inst.op
+        case store
+          take address
+          take value
+          take value-type
+
+          firm addr-key, noalias-value-key(address)
+
+          case provenance-map.has(addr-key)
+            firm addr-entry, provenance-map.get(addr-key)
+            firm addr-rkey, noalias-region-key(addr-entry.region)
+
+            written-regions.set(addr-rkey, true)
+
+          case noalias-type-is-pointer-like(value-type)
+            noalias-mark-escaped(value, provenance-map, escape-state)
+
+        case simd-store-f32x4
+          take address
+
+          firm addr-key, noalias-value-key(address)
+
+          case provenance-map.has(addr-key)
+            firm addr-entry, provenance-map.get(addr-key)
+            firm addr-rkey, noalias-region-key(addr-entry.region)
+
+            written-regions.set(addr-rkey, true)
+
+        case call
+          take arguments
+
+          walk arguments
+            take arg-id
+
+            noalias-mark-escaped(arg-id, provenance-map, escape-state)
+
+        case call-indirect
+          take arguments
+
+          walk arguments
+            take arg-id
+
+            noalias-mark-escaped(arg-id, provenance-map, escape-state)
+
+        case tail-call
+          take arguments
+
+          walk arguments
+            take arg-id
+
+            noalias-mark-escaped(arg-id, provenance-map, escape-state)
+
+        case syscall
+          take arguments
+
+          walk arguments
+            take arg-id
+
+            noalias-mark-escaped(arg-id, provenance-map, escape-state)
+
+        miss turn next
+
+    sift block.terminator
+      case ret
+        take has-value
+        take value
+
+        case has-value
+          noalias-mark-escaped(value, provenance-map, escape-state)
+
+      miss turn next
+
+  # Propagate escaped flags back onto every provenance entry.
+  walk provenance-map.keys()
+    take key
+
+    firm entry, provenance-map.get(key)
+    firm rkey, noalias-region-key(entry.region)
+
+    case escape-state.escaped.has(rkey)
+      provenance-map.set key
+        make noalias-provenance
+          bind value-id, entry.value-id
+          bind region, entry.region
+          bind has-constant-offset, entry.has-constant-offset
+          bind byte-offset, entry.byte-offset
+          bind access-byte-size, entry.access-byte-size
+          bind escaped, true
+          bind is-readonly, entry.is-readonly
+
+  # Build per-parameter Fortran `noalias` contracts.
+  flex contracts, like list, like noalias-param-contract
+    make list
+
+  flex noalias-count, 0
+  flex contract-param-index, 0
+
+  walk function.parameters
+    take param
+
+    firm default-mode, make noalias-param-mode.may-alias
+    firm mode, param-modes.get-or(param.name, default-mode)
+    firm rkey, 'param:{contract-param-index}'
+    firm was-written, written-regions.has(rkey)
+    firm is-ptr, noalias-type-is-pointer-like(param.param-type)
+
+    flex is-noalias, false
+    flex is-readonly, false
+    flex reason, 'shared or non-pointer parameter (may-alias)'
+
+    case is-ptr
+      sift mode
+        case sole-exclusive
+          save is-noalias, true
+          save is-readonly, not(was-written)
+          save reason, 'mark sole single-owner exclusive parameter'
+        case loan-exclusive
+          save is-noalias, true
+          save is-readonly, not(was-written)
+          save reason, 'exclusive loan borrow parameter'
+        case loan-readonly
+          save is-noalias, false
+          save is-readonly, not(was-written)
+          save reason, 'shared read-only loan parameter'
+        case immutable-value
+          save is-noalias, false
+          save is-readonly, not(was-written)
+          save reason, 'immutable read-only parameter'
+        case may-alias
+          save is-noalias, false
+          save is-readonly, false
+          save reason, 'unannotated or shared parameter (fail-closed may-alias)'
+
+    case is-noalias
+      save noalias-count, add(noalias-count, 1)
+
+    contracts.push
+      make noalias-param-contract
+        bind param-index, contract-param-index
+        bind param-name, param.name
+        bind value-id, param.value-id
+        bind mode, mode
+        bind is-noalias, is-noalias
+        bind is-readonly, is-readonly
+        bind reason, reason
+
+    save contract-param-index, add(contract-param-index, 1)
+
+  flex escaped-list, like list, like text
+    make list
+
+  walk escape-state.escaped.keys()
+    take rkey
+
+    escaped-list.push(rkey)
+
+  # Build preliminary analysis to compute pairwise disjoint list.
+  flex empty-pairs, like list, like noalias-disjoint-pair
+    make list
+
+  firm base-analysis
+    make noalias-function-analysis
+      bind function-name, function.name
+      bind provenance, provenance-map
+      bind param-contracts, contracts
+      bind disjoint-pairs, empty-pairs
+      bind escaped-regions, escaped-list
+      bind noalias-param-count, noalias-count
+
+  flex pairs, like list, like noalias-disjoint-pair
+    make list
+
+  flex left-idx, 0
+
+  walk case, is-below(left-idx, pointer-value-ids.length)
+    firm left-id, pointer-value-ids.get(left-idx)
+    flex right-idx, add(left-idx, 1)
+
+    walk case, is-below(right-idx, pointer-value-ids.length)
+      firm right-id, pointer-value-ids.get(right-idx)
+
+      case noalias-are-disjoint(base-analysis, left-id, right-id)
+        pairs.push
+          make noalias-disjoint-pair
+            bind left-value-id, left-id
+            bind right-value-id, right-id
+            bind reason, 'proven non-overlapping memory regions'
+
+      save right-idx, add(right-idx, 1)
+
+    save left-idx, add(left-idx, 1)
+
+  back
+    make noalias-function-analysis
+      bind function-name, function.name
+      bind provenance, provenance-map
+      bind param-contracts, contracts
+      bind disjoint-pairs, pairs
+      bind escaped-regions, escaped-list
+      bind noalias-param-count, noalias-count
+
+# ---- 2. Pairwise Aliasing and Disjointness Queries ----
+
+task noalias-is-fresh-local, mark private
+  take region, like noalias-region-kind
+  like boolean
+
+  sift region
+    case stack-alloca
+      back true
+    case arena-allocation
+      back true
+    miss back false
+
+# Query exact aliasing relation between two TIR SSA pointer/span
+# values (`left-value-id` and `right-value-id`) with optional
+# access byte widths (`left-size`, `right-size`). Fail-closed:
+# returns `may-alias` whenever disjointness cannot be proven.
+task noalias-query-pair, mark roam
+  take analysis, like noalias-function-analysis
+  take left-value-id, like number
+  take right-value-id, like number
+  take left-size, like number
+    fall 8
+  take right-size, like number
+    fall 8
+  like noalias-relation
+
+  firm left-key, noalias-value-key(left-value-id)
+  firm right-key, noalias-value-key(right-value-id)
+
+  case
+    or
+      not(analysis.provenance.has(left-key))
+      not(analysis.provenance.has(right-key))
+
+    back make noalias-relation.may-alias
+
+  firm left-entry, analysis.provenance.get(left-key)
+  firm right-entry, analysis.provenance.get(right-key)
+  firm left-rkey, noalias-region-key(left-entry.region)
+  firm right-rkey, noalias-region-key(right-entry.region)
+
+  # Any unknown root is conservatively may-alias unless paired
+  # with an unescaped fresh local allocation or rodata blob.
+  case
+    or
+      is-equal(left-rkey, 'unknown')
+      is-equal(right-rkey, 'unknown')
+
+    firm left-fresh-safe
+      and
+        noalias-is-fresh-local(left-entry.region)
+        not(left-entry.escaped)
+
+    firm right-fresh-safe
+      and
+        noalias-is-fresh-local(right-entry.region)
+        not(right-entry.escaped)
+
+    case or(left-fresh-safe, right-fresh-safe)
+      back make noalias-relation.must-disjoint
+
+    back make noalias-relation.may-alias
+
+  # Same underlying memory region: check constant byte intervals.
+  case is-equal(left-rkey, right-rkey)
+    case
+      and
+        left-entry.has-constant-offset
+        right-entry.has-constant-offset
+
+      firm left-end, add(left-entry.byte-offset, left-size)
+      firm right-end, add(right-entry.byte-offset, right-size)
+
+      case
+        or
+          is-maximum(left-end, right-entry.byte-offset)
+          is-maximum(right-end, left-entry.byte-offset)
+
+        back make noalias-relation.must-disjoint
+
+      case is-equal(left-entry.byte-offset, right-entry.byte-offset)
+        back make noalias-relation.must-alias
+
+      back make noalias-relation.may-alias
+
+    back make noalias-relation.may-alias
+
+  # Distinct underlying memory regions.
+  # Case A: Both are fresh local allocations (stack or arena).
+  # Distinct allocations NEVER overlap even if one escaped.
+  case
+    and
+      noalias-is-fresh-local(left-entry.region)
+      noalias-is-fresh-local(right-entry.region)
+
+    back make noalias-relation.must-disjoint
+
+  # Case B: One is a fresh unescaped local allocation and the
+  # other is a parameter or rodata blob.
+  case
+    and
+      noalias-is-fresh-local(left-entry.region)
+      not(left-entry.escaped)
+
+    back make noalias-relation.must-disjoint
+
+  case
+    and
+      noalias-is-fresh-local(right-entry.region)
+      not(right-entry.escaped)
+
+    back make noalias-relation.must-disjoint
+
+  # Case C: Distinct rodata blobs, or rodata vs any exclusive
+  # writable region.
+  sift left-entry.region
+    case rodata-blob
+      sift right-entry.region
+        case rodata-blob
+          back make noalias-relation.must-disjoint
+        case param-region
+          take mode, name right-mode
+
+          case noalias-mode-is-exclusive(right-mode)
+            back make noalias-relation.must-disjoint
+
+          back make noalias-relation.may-alias
+        miss back make noalias-relation.may-alias
+
+    case param-region
+      take mode, name left-mode
+
+      sift right-entry.region
+        case rodata-blob
+          case noalias-mode-is-exclusive(left-mode)
+            back make noalias-relation.must-disjoint
+
+          back make noalias-relation.may-alias
+
+        case param-region
+          take mode, name right-mode
+
+          # Fortran-grade rule: if EITHER distinct parameter has
+          # exclusive ownership (`mark sole` or `loan-exclusive`),
+          # the two parameter regions CANNOT overlap!
+          case
+            or
+              noalias-mode-is-exclusive(left-mode)
+              noalias-mode-is-exclusive(right-mode)
+
+            back make noalias-relation.must-disjoint
+
+          back make noalias-relation.may-alias
+
+        miss back make noalias-relation.may-alias
+
+    miss back make noalias-relation.may-alias
+
+# True iff `left-value-id` and `right-value-id` are strictly
+# proven non-overlapping (`must-disjoint`).
+task noalias-are-disjoint, mark roam
+  take analysis, like noalias-function-analysis
+  take left-value-id, like number
+  take right-value-id, like number
+  like boolean
+
+  sift noalias-query-pair(analysis, left-value-id, right-value-id)
+    case must-disjoint
+      back true
+    miss back false
+
+# True iff `left-value-id` and `right-value-id` might alias
+# (conservatively true whenever not proven `must-disjoint`).
+task noalias-may-alias, mark roam
+  take analysis, like noalias-function-analysis
+  take left-value-id, like number
+  take right-value-id, like number
+  like boolean
+
+  back not(noalias-are-disjoint(analysis, left-value-id, right-value-id))
+
+# ---- 3. LICM and Auto-Vectorization Disjointness Predicates ----
+
+task noalias-is-rodata-region, mark private
+  take region, like noalias-region-kind
+  like boolean
+
+  sift region
+    case rodata-blob
+      back true
+    miss back false
+
+# True iff a loop load from `load-address-id` can be safely
+# hoisted out of a loop containing writes to every address in
+# `loop-store-address-ids`.
+task noalias-load-is-loop-invariant, mark roam
+  take analysis, like noalias-function-analysis
+  take load-address-id, like number
+  take loop-store-address-ids, like list, like number
+  like boolean
+
+  firm load-key, noalias-value-key(load-address-id)
+
+  # Loads from immutable rodata blobs are unconditionally
+  # invariant across all stores.
+  case analysis.provenance.has(load-key)
+    firm load-entry, analysis.provenance.get(load-key)
+
+    case noalias-is-rodata-region(load-entry.region)
+      back true
+
+  walk loop-store-address-ids
+    take store-id
+
+    case not(noalias-are-disjoint(analysis, load-address-id, store-id))
+      back false
+
+  back true
+
+# True iff every store in `write-address-ids` is proven disjoint
+# from every other store and from every read in
+# `read-address-ids`, enabling zero-alias-check SIMD
+# vectorization.
+task noalias-loop-is-vectorizable, mark roam
+  take analysis, like noalias-function-analysis
+  take read-address-ids, like list, like number
+  take write-address-ids, like list, like number
+  like boolean
+
+  flex write-idx, 0
+
+  walk case, is-below(write-idx, write-address-ids.length)
+    firm write-id, write-address-ids.get(write-idx)
+
+    # Disjoint from every other write target.
+    flex other-idx, add(write-idx, 1)
+
+    walk case, is-below(other-idx, write-address-ids.length)
+      firm other-write-id, write-address-ids.get(other-idx)
+
+      case not(noalias-are-disjoint(analysis, write-id, other-write-id))
+        back false
+
+      save other-idx, add(other-idx, 1)
+
+    # Disjoint from every read target.
+    walk read-address-ids
+      take read-id
+
+      case not(noalias-are-disjoint(analysis, write-id, read-id))
+        back false
+
+    save write-idx, add(write-idx, 1)
+
+  back true
+
+# ---- 4. Term AST Ownership-to-`noalias` Analyzer ----
+
+task noalias-ast-body-mutates-param
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take param-name, like text
+  like boolean
+
+  walk statements
+    take current
+
+    sift current
+      case assign
+        take target
+
+        sift target
+          case variable
+            take name, name target-name
+
+            case is-equal(target-name, param-name)
+              back true
+
+          case member
+            take target, name member-target
+
+            sift member-target
+              case variable
+                take name, name root-name
+
+                case is-equal(root-name, param-name)
+                  back true
+
+              miss turn next
+
+          miss turn next
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case noalias-ast-body-mutates-param(branch.body, param-name)
+            back true
+
+        sift otherwise
+          case some
+            take fallback
+
+            case noalias-ast-body-mutates-param(fallback, param-name)
+              back true
+
+          case none
+            turn next
+
+      case while
+        take body
+
+        case noalias-ast-body-mutates-param(body, param-name)
+          back true
+
+      case for-each
+        take body
+
+        case noalias-ast-body-mutates-param(body, param-name)
+          back true
+
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+
+          case noalias-ast-body-mutates-param(arm.body, param-name)
+            back true
+
+        sift otherwise
+          case some
+            take fallback
+
+            case noalias-ast-body-mutates-param(fallback, param-name)
+              back true
+
+          case none
+            turn next
+
+      miss turn next
+
+  back false
+
+# Derive Fortran-grade `noalias` parameter contracts directly
+# from a Term AST program (`mark sole` forms -> `sole-exclusive`
+# `noalias`, `mark shared` forms -> `may-alias`, immutable
+# value forms -> `immutable-value`).
+task noalias-analyze-ast-program, mark roam
+  take program, like list, like statement
+  like list, like noalias-ast-param-info
+
+  flex sole-forms
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex shared-forms
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex immutable-forms
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take top
+
+    sift top
+      case record-type
+        take name, name form-name
+        take sole
+        take shared
+        take fields
+
+        case sole
+          sole-forms.set(form-name, true)
+
+        case shared
+          shared-forms.set(form-name, true)
+
+        flex all-immutable, not(shared)
+
+        walk fields
+          take field
+
+          case field.mutable
+            save all-immutable, false
+
+        case all-immutable
+          immutable-forms.set(form-name, true)
+
+      miss turn next
+
+  flex results, like list, like noalias-ast-param-info
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        take name, name fn-name
+        take params
+        take body
+
+        walk params
+          take param
+
+          flex mode, make noalias-param-mode.may-alias
+          flex is-noalias, false
+          flex is-readonly, false
+          flex reason, 'scalar or unannotated parameter'
+          firm mutated, noalias-ast-body-mutates-param(body, param.name)
+
+          sift param.type
+            case some
+              take known-type
+
+              sift known-type
+                case named
+                  take name, name type-name
+
+                  fork
+                    case sole-forms.has(type-name)
+                      save mode, make noalias-param-mode.sole-exclusive
+                      save is-noalias, true
+                      save is-readonly, not(mutated)
+                      save reason, 'mark sole form guarantees exclusive non-aliasing ownership'
+                    case shared-forms.has(type-name)
+                      save mode, make noalias-param-mode.may-alias
+                      save is-noalias, false
+                      save is-readonly, false
+                      save reason, 'mark shared form may alias across parameters'
+                    case immutable-forms.has(type-name)
+                      save mode, make noalias-param-mode.immutable-value
+                      save is-noalias, false
+                      save is-readonly, not(mutated)
+                      save reason, 'immutable value form is read-only'
+                    miss
+                      save reason, 'named form without sole mark (may-alias)'
+
+                miss
+                  save reason, 'primitive or non-sole parameter'
+
+            case none
+              save reason, 'untyped parameter (fail-closed may-alias)'
+
+          results.push
+            make noalias-ast-param-info
+              bind function-name, fn-name
+              bind parameter-name, param.name
+              bind mode, mode
+              bind is-noalias, is-noalias
+              bind is-readonly, is-readonly
+              bind reason, reason
+
+      miss turn next
+
+  back results

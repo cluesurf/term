@@ -1,0 +1,726 @@
+# A `find` names something the module it loads defines.
+#
+# `find get` from `@fate/base/network/http` still compiled after
+# the module stopped defining a `get` of its own, and
+# `wait get(url)` built and failed at run time with
+# `ReferenceError: get is not defined` (guides:
+# applications/web/fetching, 2026-10-03). A stale import was the
+# same as no import, with no message, and the flat merge then
+# bound the name to whatever else in the program had it.
+#
+# For each `find` in the file being compiled: the name is
+# defined in one of the files the load resolved to, or in a file
+# one of those re-exports through `bear`. "Defined" is read two
+# ways, either enough: a top-level statement of the built
+# program (a task, a form or one of its variants, a bind, a
+# native alias, a mask, a view, a constant), or a top-level line
+# of the module's own source naming it (a `tree` or `fuse`
+# template expands before the program is built, so it is never a
+# statement).
+#
+# Ported from check/finds.ts (self-hosting, 2026-10-06). Reading
+# a module's source is the caller's IO, and the original read
+# one only when the program did not answer: the port asks for
+# the first source it needs and does not have (`wants`), the
+# caller reads it and asks again, so the same files are read in
+# the same order. compile.ts holds the loop.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-code-at
+  find split
+  find substring
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find statement-span
+
+load @fate/compiler/compile/import-scope
+  find file-scope
+  find scope-find
+  find scope-of
+  find targets-of
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find add-text-list, name add-text
+
+load @fate/compiler/compile/node/query
+  find file-of-statement, name file-of
+
+# a module's source as the caller read it: its text, none where
+# the file does not exist
+form read-source
+  link file, like text
+  link text, like maybe, like text
+    need false
+
+form finds-answer
+  link diagnostics, like list, like diagnostic
+  # the source the check needs next and was not handed, empty
+  # when it is done
+  link wants, like list, like text
+
+form finds-state, mark shared
+  link scopes, like list, like file-scope
+  link defined-files, like list, like text
+  link defined-names, like list, like list, like text
+  link sources, like list, like read-source
+  link source-files, like list, like text
+  link source-names, like list, like list, like text
+  link wanted, like text
+
+# the language's own type words, which a `find` may name and no
+# module defines, and the kind words a `find` may lead with
+# (`find tree checked-add`, `find form size-32`), where the
+# import scope records the kind and not the name
+task built-in, mark private
+  like list, like text
+
+  flex out, make list
+
+  walk
+    split 'tree fuse bind mask view rule text number integer float decimal boolean list hash bytes void unknown dynamic type task form'
+      ' '
+    take one
+    out.push(one)
+
+  back out
+
+task ends-with-text, mark private
+  take value, like text
+  take tail, like text
+  like boolean
+
+  case is-below(value.length, tail.length)
+    back false
+
+  back
+    is-equal(substring(value, subtract(value.length, tail.length), value.length), tail)
+
+task is-digits, mark private
+  take value, like text
+  like boolean
+
+  case is-absent(value)
+    back false
+
+  firm digits, split('0123456789', '')
+  firm chars, split(value, '')
+
+  walk chars
+    take char
+
+    case not(has-text(digits, char))
+      back false
+
+  back true
+
+# a name as it was written, before module scope split it by file
+# (`__in<g>_<k>`) and named a form apart from a case (`__form`
+# before it): the original's `/(?:__form)?(?:__in\d+_\d+)?$/`
+# removed
+task written-name, mark private
+  take name, like text
+  like text
+
+  flex out, name
+  firm chars, split(name, '')
+
+  # the last `__in`, followed by `digits_digits` to the end
+  flex at, -1
+  flex k, 0
+
+  walk case, is-below(add(k, 3), chars.length)
+    case is-equal(substring(name, k, add(k, 4)), '__in')
+      save at, k
+
+    save k, add(k, 1)
+
+  case is-minimum(at, 0)
+    firm rest, substring(name, add(at, 4), chars.length)
+    firm pieces, split(rest, '_')
+
+    case
+      and
+        is-equal(pieces.length, 2)
+        is-digits(get(pieces, 0))
+        is-digits(get(pieces, 1))
+
+      save out, substring(name, 0, at)
+
+  case ends-with-text(out, '__form')
+    save out, substring(out, 0, subtract(out.length, 6))
+
+  back out
+
+# a module's own name: its file's, or its directory's for a
+# `base.tree` or `note.tree` entry
+task module-name, mark private
+  take file, like text
+  like text
+
+  firm parts, split(file, '/')
+  flex leaf, get(parts, subtract(parts.length, 1))
+
+  case or(ends-with-text(leaf, '.term'), ends-with-text(leaf, '.tree'))
+    save leaf, substring(leaf, 0, subtract(leaf.length, 5))
+
+  case and(or(is-equal(leaf, 'base'), is-equal(leaf, 'note')), is-above(parts.length, 1))
+    back get(parts, subtract(parts.length, 2))
+
+  back leaf
+
+task add-defined, mark private
+  take state, like finds-state
+  take where, like text
+  take name, like text
+
+  case or(is-absent(where), is-absent(name))
+    back
+
+  flex at, -1
+
+  walk state.defined-files
+    take one
+    take k
+
+    case is-equal(one, where)
+      save at, k
+
+  flex names, make list
+
+  case is-minimum(at, 0)
+    save names, get(state.defined-names, at)
+
+  save names, add-text(names, name)
+
+  # a form or task two files define is split by file before this
+  # runs, and a form named like a case is renamed apart, so it
+  # is defined under the name it was written with too
+  save names, add-text(names, written-name(name))
+
+  fork
+    case is-minimum(at, 0)
+      set(state.defined-names, at, names)
+    miss
+      state.defined-files.push(where)
+      state.defined-names.push(names)
+
+# ---- a module's source, read for what is gone by the time the program is built
+# ----
+# the defining heads, each followed by blank space and the name
+# it defines
+task defining-heads, mark private
+  like list, like text
+
+  back
+    split 'task form bind host tree fuse mask view rule mill suit list mesh save mine mint'
+      ' '
+
+# JavaScript's `\s`: the ASCII blanks, and the Unicode spaces
+# and line and paragraph separators
+task is-blank, mark private
+  take char, like text
+  like boolean
+
+  firm code, rune-code-at(char, 0)
+
+  case or(and(is-minimum(code, 9), is-maximum(code, 13)), is-equal(code, 32))
+    back true
+  case
+    or
+      is-equal(code, 160)
+      is-equal(code, 5760)
+      and is-minimum(code, 8192), is-maximum(code, 8202)
+
+    back true
+
+  back
+    or
+      is-equal(code, 8232)
+      is-equal(code, 8233)
+      is-equal(code, 8239)
+      is-equal(code, 8287)
+      is-equal(code, 12288)
+      is-equal(code, 65279)
+
+# what `.` does not cross: a line or paragraph separator, `\n`
+# and `\r`
+task is-line-end, mark private
+  take char, like text
+  like boolean
+
+  firm code, rune-code-at(char, 0)
+
+  back
+    or
+      is-equal(code, 10)
+      is-equal(code, 13)
+      is-equal(code, 8232)
+      is-equal(code, 8233)
+
+# the run of characters from `at` up to blank space or a comma
+task name-from, mark private
+  take chars, like list, like text
+  take at, like number
+  like text
+
+  flex out, make list
+  flex k, at
+
+  walk case, is-below(k, chars.length)
+    firm char, get(chars, k)
+
+    case or(is-blank(char), is-equal(char, ','))
+      halt
+
+    out.push(char)
+
+    save k, add(k, 1)
+
+  back join(out, '')
+
+# `^(?:task|form|...)\s+([^\s,]+)`: a line that starts with a
+# defining head, then blank space, then the name
+task defined-on-line, mark private
+  take line, like text
+  like text
+
+  firm chars, split(line, '')
+
+  walk defining-heads()
+    take head
+    firm size, head.length
+    case and(is-above(chars.length, size), is-equal(substring(line, 0, size), head))
+      flex k, size
+
+      walk case, and(is-below(k, chars.length), is-blank(get(chars, k)))
+        save k, add(k, 1)
+
+      case is-above(k, size)
+        firm name, name-from(chars, k)
+
+        case is-present(name)
+          back name
+
+  back ''
+
+# `^\s+(?:load|find)\s.*,\s*name\s+([^\s,]+)`: an indented
+# `load` or `find` line, and the name after the LAST `, name `
+# on it (the `.*` is greedy)
+task alias-on-line, mark private
+  take line, like text
+  like text
+
+  firm chars, split(line, '')
+  flex k, 0
+
+  walk case, and(is-below(k, chars.length), is-blank(get(chars, k)))
+    save k, add(k, 1)
+
+  case is-equal(k, 0)
+    back ''
+
+  firm rest, substring(line, k, chars.length)
+  flex word-size, 0
+
+  case or(starts-with-word(rest, 'load'), starts-with-word(rest, 'find'))
+    save word-size, 4
+
+  case is-equal(word-size, 0)
+    back ''
+
+  # after the word, one blank character at least, then anything:
+  # the start of what the `.*` may cover
+  case not(and(is-below(add(k, 4), chars.length), is-blank(get(chars, add(k, 4)))))
+    back ''
+
+  firm from, add(k, 5)
+
+  # the last `,` at or after `from`, before any line end the
+  # `.*` cannot cross, that a `\s*name\s+` and a name follow
+  flex found, ''
+  flex at, from
+
+  walk case, and(is-below(at, chars.length), not(is-line-end(get(chars, at))))
+    case is-equal(get(chars, at), ',')
+      flex j, add(at, 1)
+
+      walk case, and(is-below(j, chars.length), is-blank(get(chars, j)))
+        save j, add(j, 1)
+
+      case
+        and
+          is-below(add(j, 3), chars.length)
+          is-equal(substring(line, j, add(j, 4)), 'name')
+
+        flex m, add(j, 4)
+        firm blank-start, m
+
+        walk case, and(is-below(m, chars.length), is-blank(get(chars, m)))
+          save m, add(m, 1)
+
+        case is-above(m, blank-start)
+          firm name, name-from(chars, m)
+
+          case is-present(name)
+            save found, name
+
+    save at, add(at, 1)
+
+  back found
+
+task starts-with-word, mark private
+  take value, like text
+  take word, like text
+  like boolean
+
+  case is-below(value.length, word.length)
+    back false
+
+  back is-equal(substring(value, 0, word.length), word)
+
+# the names a module's source defines on a line of its own, and
+# the aliases its loads and finds expose, each once
+task names-in-source
+  take text, like text
+  like list, like text
+
+  flex names, make list
+  firm lines, split(text, '\n')
+
+  walk lines
+    take line
+    firm defined, defined-on-line(line)
+    case is-present(defined)
+      save names, add-text(names, defined)
+
+    firm alias, alias-on-line(line)
+
+    case is-present(alias)
+      save names, add-text(names, alias)
+
+  back names
+
+# the names a target's source holds, read once; the empty list
+# and a want recorded where the caller has not read it
+task source-names-of, mark private
+  take state, like finds-state
+  take target, like text
+  like list, like text
+
+  walk state.source-files
+    take one
+    take k
+
+    case is-equal(one, target)
+      back get(state.source-names, k)
+
+  walk state.sources
+    take source
+
+    case is-equal(source.file, target)
+      flex names, make list
+
+      sift source.text
+        case some
+          take written
+          save names, names-in-source(written)
+        case none
+          firm nothing, 0
+
+      state.source-files.push(target)
+      state.source-names.push(names)
+
+      back names
+
+  case is-absent(state.wanted)
+    save state.wanted, target
+
+  flex none-read, make list
+  back none-read
+
+# a name is reachable from a file when it defines it, or a file
+# it bears does, or a file it re-finds the name from
+task reaches, mark private
+  take state, like finds-state
+  take target, like text
+  take name, like text
+  take seen, like list, like text
+  like boolean
+
+  case has-text(seen, target)
+    back false
+
+  seen.push(target)
+
+  walk state.defined-files
+    take one
+    take k
+
+    case and(is-equal(one, target), has-text(get(state.defined-names, k), name))
+      back true
+
+  firm from-source, source-names-of(state, target)
+
+  case is-present(state.wanted)
+    back false
+  case has-text(from-source, name)
+    back true
+
+  sift scope-of(state.scopes, target)
+    case some
+      take entry
+
+      walk entry.bears
+        take borne
+
+        case reaches(state, borne, name, seen)
+          back true
+        case is-present(state.wanted)
+          back false
+
+      sift targets-of(entry.finds, name)
+        case some
+          take founds
+
+          walk founds
+            take found
+
+            case reaches(state, found, name, seen)
+              back true
+            case is-present(state.wanted)
+              back false
+
+        case none
+          firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  back false
+
+task check-finds
+  take program, like list, like statement
+  take file, like text
+  take scopes, like list, like file-scope
+  # the sources the caller has read so far, at the check's
+  # asking
+  take sources, like list, like read-source
+  like finds-answer
+
+  flex diagnostics, make list
+  flex wants, make list
+  firm done
+    make finds-answer
+      bind diagnostics, diagnostics
+      bind wants, wants
+  firm own-maybe, scope-of(scopes, file)
+
+  sift own-maybe
+    case none
+      back done
+    case some
+      take own
+
+      case is-equal(own.finds.length, 0)
+        back done
+
+  firm state
+    make finds-state
+      bind scopes, scopes
+      bind defined-files, make list
+      bind defined-names, make list
+      bind sources, sources
+      bind source-files, make list
+      bind source-names, make list
+      bind wanted, ''
+
+  # what each file defines, from the program
+  walk program
+    take one
+    firm where, file-of(one)
+
+    sift one
+      case record-type
+        add-defined(state, where, name)
+
+        walk variants
+          take variant
+          add-defined(state, where, variant.name)
+      case native
+        add-defined(state, where, alias)
+      case let
+        add-defined(state, where, name)
+
+      case function
+        sift method
+          case some
+            take owner
+
+            # a form's method is found by its bare name:
+            # `find size` from list.tree reaches `form list`'s
+            # `task size`
+            add-defined(state, where, owner.name)
+            add-defined(state, where, name)
+          case none
+            add-defined(state, where, name)
+
+      miss add-defined(state, where, statement-name(one))
+
+  firm words, built-in()
+
+  sift own-maybe
+    case some
+      take own
+
+      walk own.finds
+        take entry
+        firm name, entry.name
+        firm targets, entry.targets
+
+        case or(has-text(words, name), is-equal(targets.length, 0))
+          turn next
+
+        flex reached, false
+
+        walk targets
+          take target
+
+          case is-equal(module-name(target), name)
+            save reached, true
+
+            halt
+
+          flex seen, make list
+
+          case reaches(state, target, name, seen)
+            save reached, true
+
+            halt
+
+          case is-present(state.wanted)
+            halt
+
+        case is-present(state.wanted)
+          wants.push(state.wanted)
+
+          back
+            make finds-answer
+              bind diagnostics, make list
+              bind wants, wants
+
+        case reached
+          turn next
+
+        diagnostics.push(refusal(program, file, entry, targets))
+
+    case none
+      firm nothing, 0
+
+  back
+    make finds-answer
+      bind diagnostics, diagnostics
+      bind wants, wants
+
+# a statement's name where it has one: a binding, a mask, a
+# view, a roll, a tell and the rest the original read `name` off
+task statement-name, mark private
+  take one, like statement
+  like text
+
+  sift one
+    case
+      bind
+      back name
+    case mask
+      back name
+    case view
+      back name
+    case roll
+      back name
+    case tell
+      back name
+    case hold
+      back read name
+    miss back ''
+
+task refusal, mark private
+  take program, like list, like statement
+  take file, like text
+  take entry, like scope-find
+  take targets, like list, like text
+  like diagnostic
+
+  flex at, fallback-span(program, file)
+
+  sift entry.at
+    case some
+      take given
+      save at, given
+    case none
+      firm nothing, 0
+
+  flex shown, make list
+
+  walk targets
+    take target
+    firm parts, split(target, '/')
+    fork
+      case is-above(parts.length, 1)
+        shown.push
+          '{get(parts, subtract(parts.length, 2))}/{get(parts, subtract(parts.length, 1))}'
+      miss
+        shown.push(target)
+
+  firm listed, join(shown, ', ')
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message
+        make some, '"{entry.name}" is found in {listed}, which does not define it'
+      bind hint
+        make some, 'remove the `find`, or load the module that defines the name now'
+  firm kind, make unknown-name
+
+  back diagnose(kind, input)
+
+# where a refusal points when the scope has no position for the
+# `find`: the first statement of the file, else the start of the
+# file
+task fallback-span, mark private
+  take program, like list, like statement
+  take file, like text
+  like span
+
+  walk program
+    take one
+
+    case is-equal(file-of(one), file)
+      back statement-span(one)
+
+  firm origin
+    make position
+      bind line, 0
+      bind column, 0
+
+  back
+    make span
+      bind file, make some, file
+      bind start, origin
+      bind end, origin

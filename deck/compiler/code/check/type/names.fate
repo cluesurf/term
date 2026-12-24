@@ -1,0 +1,1647 @@
+# Every type a task or form names is a type the program has.
+#
+# The seeding pass reads a name it does not know as a hole,
+# "infer it from usage rather than forcing a mismatch"
+# (check/type-seed.ts), so `take x, like widgett` built with no
+# message and `x` took the type of its first call (guides:
+# types, types/annotations, types/inference, 2026-10-03). A
+# misspelled type was a missing type, in silence.
+#
+# The seeder cannot report, since it has no span. This pass
+# reads the declared types where they are written (each task's
+# parameters and result, each form's fields) and refuses a named
+# type that is none of: a form, a mask, an opaque `dock type`, a
+# name the language gives (`list`, `hash`, `unknown`, `type`),
+# or a type parameter its task or form declares. It reads only
+# the file being compiled, so a dependency is held to it where
+# it is compiled itself.
+#
+# Ported from check/type-names.ts (self-hosting, 2026-10-05).
+# Its search for constructions walked a body by reflection; here
+# it reads compile/node-walk's expressions.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find ends-with
+  find substring
+  find index-of
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+  find nearest
+
+load @fate/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find declared-param
+  find declared-signature
+  find function-param
+  find form-field
+  find variant-field
+
+load @fate/compiler/compile/node/walk
+  find expressions-in
+  find statements-in
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+
+load @fate/compiler/parser/span-files
+  find file-of-span, name file-of
+
+load ./relations
+  find split-associated-projection
+
+# the names the seeder reads specially, and the language's own:
+# the same list as `PRIMITIVE_TYPE_NAMES` in check/infer.ts,
+# whose warning this refusal hardens. A type argument
+# (`like hash` over indented `like text` and `like number`)
+# stays a `named` type where a parameter's own `like text` is
+# already the primitive, so the primitives must be here too.
+# `decimal` is not among them since D4: it named the platform
+# float, and is refused, naming `like float`
+task given-names, mark private
+  like list, like text
+
+  back
+    split-words 'u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 integer number float f32 f64 dynamic json bytes buffer text boolean void unknown any unit never byte-index rune-index grapheme-index utf16-index list hash task string natural self type hold rank sort size _'
+
+task split-words, mark private
+  take words, like text
+  like list, like text
+
+  flex out, make list
+  firm count, words.length
+
+  flex start, 0
+  flex at, 0
+
+  walk case, is-maximum(at, count)
+    case
+      or
+        is-equal(at, count)
+        is-equal(substring(words, at, add(at, 1)), ' ')
+
+      case is-above(at, start)
+        out.push(substring(words, start, at))
+
+      save start, add(at, 1)
+
+    save at, add(at, 1)
+
+  back out
+
+# every name a type names, in order
+task named-in, mark private
+  take given, like maybe, like type
+  take out, like list, like text
+  like list, like text
+
+  sift given
+    case some
+      take one
+      back named-in-type(one, out)
+    case none
+      back out
+
+task named-in-type, mark private
+  take one, like type
+  take out, like list, like text
+  like list, like text
+
+  flex found, out
+
+  sift one
+    case named
+      found.push(name)
+
+      walk args
+        take arg
+        save found, named-in-type(arg, found)
+    case array
+      save found, named-in-type(element, found)
+    case map
+      save found, named-in-type(key, found)
+      save found, named-in-type(value, found)
+    case function
+      walk params
+        take param
+        save found, named-in-type(param, found)
+
+      save found, named-in-type(result, found)
+    miss back found
+
+  back found
+
+# does a type name the form `name` anywhere without type
+# arguments
+task bare-self, mark private
+  take one, like type
+  # not `name`: a named type's own field of that name would hide
+  # it inside the arm
+  take form-name, like text
+  like boolean
+
+  sift one
+    case named
+      case
+        and
+          is-equal(name, form-name)
+          is-equal(args.length, 0)
+
+        back true
+
+      walk args
+        take arg
+
+        case bare-self(arg, form-name)
+          back true
+
+      back false
+
+    case array
+      back bare-self(element, form-name)
+    case map
+      back
+        or
+          bare-self(key, form-name)
+          bare-self(value, form-name)
+
+    case function
+      walk params
+        take param
+
+        case bare-self(param, form-name)
+          back true
+
+      back bare-self(result, form-name)
+
+    miss back false
+
+# whether a type is a task to `type`, `hold`, or `sort`, the
+# shape of a type family or predicate
+task is-family-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take one
+
+      sift one
+        case function
+          sift result
+            case named
+              back
+                or
+                  is-equal(name, 'type')
+                  is-equal(name, 'hold')
+                  is-equal(name, 'sort')
+
+            miss back false
+
+        miss back false
+
+    case none
+      back false
+
+task is-named-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take one
+
+      sift one
+        case named
+          back
+            or
+              is-equal(name, 'type')
+              is-equal(name, 'hold')
+              is-equal(name, 'sort')
+
+        miss back false
+
+    case none
+      back false
+
+# the refusals so far, and the places already refused: a name is
+# refused once at a place
+form refusals, mark shared
+  link found, like list, like diagnostic
+  link keys, like list, like text
+  link form-parameters
+    like hash
+      like text
+      like list, like text
+
+task refuse, mark private
+  take out, like refusals
+  take file, like text
+  take name, like text
+  take at, like span
+  take where, like text
+  take known, like list, like text
+  like void
+
+  firm line, at.start.line
+  firm column, at.start.column
+  firm key, '{file}:{line}:{column}:{name}'
+
+  case has-text(out.keys, key)
+    back
+
+  out.keys.push(key)
+
+  # `decimal` named the platform float until D4, so it is
+  # refused by the name it has now
+  case is-equal(name, 'decimal')
+    out.found.push
+      refusal(file, at, '`like decimal` is the old name of `like float` ({where}): the platform float, which is not base 10', 'write `like float`, or `like big-decimal` from @fate/base/decimal for exact base 10. `pnpm term:decimal-migrate --commit` rewrites every one')
+
+    back
+
+  firm close, nearest(name, known)
+  flex hint-text
+    'name a form, a mask, or a type parameter the task or form declares with `suit` or `head`'
+
+  case is-present(close)
+    save hint-text
+      'did you mean `{close}`? Otherwise name a form, a mask, or a type parameter declared with `suit` or `head`'
+
+  out.found.push
+    refusal(file, at, 'the type "{name}" is not defined ({where}). A misspelled type used to be read as no type at all', hint-text)
+
+task duplicate-form-refusal, mark private
+  take file, like text
+  take at, like span
+  take name, like text
+  take first-line, like number
+  like diagnostic
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message
+        make some, '`{name}` is defined twice in this file, first on line {first-line}'
+      bind hint
+        make some
+          'remove one of the duplicate `form {name}` definitions, or rename one'
+  firm kind, make duplicate-definition
+
+  back diagnose(kind, input)
+
+task stray-head-of, mark private
+  take expr, like expression
+  like text
+
+  sift expr
+    case call
+      sift callee
+        case variable
+          back name
+        miss back ''
+    case variable
+      back name
+    miss back ''
+
+task stray-directive-refusal, mark private
+  take file, like text
+  take at, like span
+  take kind, like text
+  like diagnostic
+
+  flex msg, '`lock` belongs in `lock.fate` or `lock.term`, not inside a code file'
+  flex tip, '`lock.fate` (or `lock.term`) is managed at the package root, not inside a code file'
+
+  case is-equal(kind, 'role')
+    save msg
+      '`role` belongs in `role.fate`, `base/role.fate`, `role.term`, or `base/role.term`, not inside a code file'
+    save tip
+      'move `role` declarations into `base/role.fate` (or `role.fate`, `base/role.term`, `role.term`) at the folder root'
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, msg
+      bind hint, make some, tip
+
+  back
+    diagnose
+      make unexpected-node
+      input
+
+task refusal, mark private
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like text
+  like diagnostic
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+  firm kind, make unknown-name
+
+  back diagnose(kind, input)
+
+task is-valid-associated-projection, mark private
+  take name, like text
+  take known, like list, like text
+  take generics, like list, like text
+  take associated-members
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  sift split-associated-projection(name)
+    case some
+      take projection
+      firm owner-known
+        or
+          is-equal(projection.owner, 'self')
+          has-text(generics, projection.owner)
+          has-text(known, projection.owner)
+      firm member-known
+        or
+          associated-members.has(projection.member)
+          has-text(generics, projection.member)
+
+      back and(owner-known, member-known)
+
+    case none
+      back false
+
+task find-named-type-parameter-index, mark private
+  take target-parameters, like list, like text
+  take given-name, like text
+  take is-builtin-list, like boolean
+  take is-builtin-hash, like boolean
+  like number
+
+  case is-builtin-list
+    case
+      or
+        is-equal(given-name, 'item')
+        is-equal(given-name, 'element')
+        is-equal(given-name, 't')
+      back 0
+    back -1
+
+  case is-builtin-hash
+    case or(is-equal(given-name, 'key'), is-equal(given-name, 'k'))
+      back 0
+    case or(is-equal(given-name, 'value'), is-equal(given-name, 'v'))
+      back 1
+    back -1
+
+  flex index, 0
+
+  walk target-parameters
+    take parameter
+
+    case is-equal(parameter, given-name)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task refuse-type-argument, mark private
+  take out, like refusals
+  take file, like text
+  take at, like span
+  take key-tag, like text
+  take message, like text
+  take hint, like text
+  like void
+
+  firm key, '{file}:{at.start.line}:{at.start.column}:{key-tag}'
+
+  case has-text(out.keys, key)
+    back
+
+  out.keys.push(key)
+  out.found.push(refusal(file, at, message, hint))
+
+task check-named-type-arguments-in, mark private
+  take out, like refusals
+  take file, like text
+  take one, like type
+  take at, like span
+  take where, like text
+  like void
+
+  sift one
+    case named
+      walk args
+        take child-argument
+        check-named-type-arguments-in(out, file, child-argument, at, where)
+
+      case is-equal(arg-names.length, 0)
+        back
+
+      firm is-builtin-hash, and(is-equal(name, 'hash'), not(out.form-parameters.has(name)))
+      firm is-builtin-list, and(is-equal(name, 'list'), not(out.form-parameters.has(name)))
+      flex target-parameters, make list
+      flex has-target, false
+
+      fork
+        case is-builtin-hash
+          target-parameters.push('key')
+          target-parameters.push('value')
+          save has-target, true
+        case is-builtin-list
+          target-parameters.push('item')
+          save has-target, true
+        case out.form-parameters.has(name)
+          save target-parameters, out.form-parameters.get(name)
+          save has-target, true
+        miss
+          void
+
+      case not(has-target)
+        back
+
+      firm display-name, written-form-name(name)
+      flex listed, ''
+
+      case is-above(target-parameters.length, 0)
+        save listed, ' (it has {join(target-parameters, ', ')})'
+
+      flex seen-parameters
+        like hash
+          like text
+          like boolean
+        make hash
+      flex positional-slot, 0
+      flex argument-index, 0
+
+      walk case, is-below(argument-index, args.length)
+        flex bound-name, ''
+
+        case is-below(argument-index, arg-names.length)
+          save bound-name, arg-names.get(argument-index)
+
+        fork
+          case is-absent(bound-name)
+            fork
+              case is-minimum(positional-slot, target-parameters.length)
+                refuse-type-argument
+                  bind out, out
+                  bind file, file
+                  bind at, at
+                  bind key-tag, 'extra-type-arg:{display-name}:{argument-index}'
+                  bind message
+                    '"{display-name}" takes at most {target-parameters.length} type arguments{listed} ({where})'
+                  bind hint, 'pass one type argument per declared `suit` parameter'
+              miss
+                firm slot-name, target-parameters.get(positional-slot)
+
+                fork
+                  case seen-parameters.has(slot-name)
+                    refuse-type-argument
+                      bind out, out
+                      bind file, file
+                      bind at, at
+                      bind key-tag, 'dup-type-arg:{display-name}:{slot-name}'
+                      bind message
+                        'duplicate type argument "{slot-name}" for "{display-name}" ({where})'
+                      bind hint, 'bind each type parameter at most once'
+                  miss
+                    seen-parameters.set(slot-name, true)
+
+                save positional-slot, add(positional-slot, 1)
+
+          miss
+            firm slot-index
+              find-named-type-parameter-index
+                bind target-parameters, target-parameters
+                bind given-name, bound-name
+                bind is-builtin-list, is-builtin-list
+                bind is-builtin-hash, is-builtin-hash
+
+            fork
+              case is-below(slot-index, 0)
+                refuse-type-argument
+                  bind out, out
+                  bind file, file
+                  bind at, at
+                  bind key-tag, 'unknown-type-arg:{display-name}:{bound-name}'
+                  bind message
+                    '"{display-name}" has no type parameter "{bound-name}"{listed} ({where})'
+                  bind hint, 'use a `suit` parameter name declared on `{display-name}`'
+              miss
+                firm canonical-name, target-parameters.get(slot-index)
+
+                fork
+                  case seen-parameters.has(canonical-name)
+                    refuse-type-argument
+                      bind out, out
+                      bind file, file
+                      bind at, at
+                      bind key-tag, 'dup-type-arg:{display-name}:{canonical-name}'
+                      bind message
+                        'duplicate type argument "{canonical-name}" for "{display-name}" ({where})'
+                      bind hint, 'bind each type parameter at most once'
+                  miss
+                    seen-parameters.set(canonical-name, true)
+
+        save argument-index, add(argument-index, 1)
+
+    case array
+      check-named-type-arguments-in(out, file, element, at, where)
+    case map
+      check-named-type-arguments-in(out, file, key, at, where)
+      check-named-type-arguments-in(out, file, value, at, where)
+    case function
+      walk params
+        take param-type
+        check-named-type-arguments-in(out, file, param-type, at, where)
+      check-named-type-arguments-in(out, file, result, at, where)
+    miss void
+
+task check-type, mark private
+  take out, like refusals
+  take file, like text
+  take known, like list, like text
+  take given, like maybe, like type
+  take generics, like list, like text
+  take at, like span
+  take where, like text
+  take associated-members
+    like hash
+      like text
+      like boolean
+  like void
+
+  flex names, make list
+  save names, named-in(given, names)
+
+  walk names
+    take name
+
+    case
+      and
+        not(has-text(known, name))
+        not(has-text(generics, name))
+        not(is-valid-associated-projection(name, known, generics, associated-members))
+
+      refuse(out, file, name, at, where, known)
+
+  sift given
+    case some
+      take one-type
+      check-named-type-arguments-in(out, file, one-type, at, where)
+    case none
+      void
+
+task check-type-names
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  flex targets
+    like hash
+      like text
+      like boolean
+    make hash
+  save targets.{file}, true
+
+  back check-type-names-in(program, targets)
+
+task check-body-type-names, mark private
+  take out, like refusals
+  take file, like text
+  take known, like list, like text
+  take stmts, like list, like statement
+  take type-params, like list, like text
+  take where, like text
+  take associated-members
+    like hash
+      like text
+      like boolean
+
+  walk statements-in(stmts)
+    take inner-stmt
+
+    sift inner-stmt
+      case let
+        check-type out
+          file
+          known
+          inner-stmt.type
+          type-params
+          inner-stmt.span
+          where
+          associated-members
+
+      case guard
+        take catches
+
+        walk catches
+          take clause
+
+          sift clause.type
+            case some
+              take clause-type
+              flex is-builtin-catch, false
+
+              sift clause-type
+                case named
+                  take name, name clause-type-name
+
+                  case
+                    or
+                      is-equal(clause-type-name, 'exception')
+                      or(is-equal(clause-type-name, 'failure'), is-equal(clause-type-name, 'defect'))
+
+                    save is-builtin-catch, true
+                miss firm nothing, 0
+
+              case not(is-builtin-catch)
+                check-type out
+                  file
+                  known
+                  clause.type
+                  type-params
+                  clause.span
+                  where
+                  associated-members
+            case none
+              firm nothing, 0
+
+      miss turn next
+
+  walk expressions-in(stmts)
+    take inner-expr
+
+    sift inner-expr
+      case closure
+        walk inner-expr.params
+          take cparam
+          check-type out
+            file
+            known
+            cparam.type
+            type-params
+            inner-expr.span
+            where
+            associated-members
+
+        check-type out
+          file
+          known
+          inner-expr.result
+          type-params
+          inner-expr.span
+          where
+          associated-members
+
+      miss turn next
+
+task check-type-names-in
+  take program, like list, like statement
+  take target-files
+    like hash
+      like text
+      like boolean
+  like list, like diagnostic
+
+  firm known, given-names()
+  flex associated-members
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        known.push(name)
+
+        walk variants
+          take variant
+          known.push(variant.name)
+
+      case mask
+        known.push(name)
+
+        walk fields
+          take field
+          firm field-type-maybe, make some, field.type
+          case is-named-type(field-type-maybe)
+            save associated-members.{field.name}, true
+
+            known.push('{name}.{field.name}')
+
+        walk heads
+          take head-item
+
+          case
+            or
+              is-equal(head-item.mode, 'out')
+              is-equal(head-item.mode, 'semi-out')
+
+            save associated-members.{head-item.name}, true
+
+            known.push('{name}.{head-item.name}')
+
+      # a task to `type` is a type family, and
+      # `like pos / head / read s` names it
+      # (test/check/container.ts)
+      case function
+        flex written, result
+
+        sift declared
+          case some
+            take signature
+
+            sift signature.result
+              case some
+                take given
+                save written, make some, given
+              case none
+                save written, result
+
+          case none
+            save written, result
+
+        case is-named-type(written)
+          known.push(name)
+
+      # an opaque handle type
+      # (`dock type / load <Native>, name x`), and any other
+      # native declaration that names one
+      case native
+        case is-present(alias)
+          known.push(alias)
+      miss turn next
+
+  # the forms by name, the last of a name winning, for a
+  # method's owner, plus top-level value names so stray
+  # `role`/`lock` checks never fire on a file that defines its
+  # own `task role` or `task lock`
+  flex form-names, make list
+  flex form-params, make list
+  flex form-parameter-map
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex defined-values, make list
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        form-names.push(name)
+        form-params.push(params)
+        defined-values.push(name)
+        flex declared-parameters, make list
+
+        walk params
+          take param
+          declared-parameters.push(param)
+
+        flex leading-universe, true
+
+        walk indices
+          take index-item
+
+          case leading-universe
+            fork
+              case is-named-type(make some, index-item.type)
+                case not(has-text(declared-parameters, index-item.name))
+                  declared-parameters.push(index-item.name)
+              miss
+                save leading-universe, false
+
+        form-parameter-map.set(name, declared-parameters)
+      case function
+        defined-values.push(name)
+      case let
+        defined-values.push(name)
+      case
+        bind
+        defined-values.push(name)
+      case native
+        case is-present(alias)
+          defined-values.push(alias)
+      miss turn next
+
+  firm out
+    make refusals
+      bind found, make list
+      bind keys, make list
+      bind form-parameters, form-parameter-map
+
+  flex seen-forms
+    like hash
+      like text
+      like number
+    make hash
+
+  walk program
+    take one
+
+    sift one
+      case function
+        firm stmt-file, file-of(span)
+
+        case or(not(target-files.has(stmt-file)), stub)
+          turn next
+
+        firm task-span, span
+        firm task-params, params
+
+        # a method sees its form's type parameters as well as
+        # its own. Not `generics`: the task's own field of that
+        # name is what is read here
+        flex type-params, make list
+        walk generics
+          take generic
+          type-params.push(generic.name)
+
+        sift method
+          case some
+            take of
+            flex owner, -1
+
+            walk form-names
+              take seen
+              take index
+
+              case is-equal(seen, of.form)
+                save owner, index
+
+            case is-minimum(owner, 0)
+              walk get(form-params, owner)
+                take param
+                type-params.push(param)
+
+            # a `suit` for a form the build does not have is
+            # refused once, at the suit, below: not once per
+            # task, at each task's `self`
+            case not(has-text(known, of.form))
+              turn next
+
+          case none
+            flex owner, -1
+
+        # the types as written: the declared signature, or the
+        # parameters' and the result's own
+        flex written-params, make list
+        flex written-result, result
+
+        sift declared
+          case some
+            take signature
+
+            walk signature.params
+              take param
+              written-params.push(param.type)
+
+            save written-result, signature.result
+
+          case none
+            walk task-params
+              take param
+              written-params.push(param.type)
+
+        # and a TYPE FAMILY is a parameter that is a task to
+        # `type`, used as a type
+        # (`take p / like task / ... / like type`, then `like p
+        # / head / read x`): the proof library's substitution
+        # and its convoy are built on one
+        walk task-params
+          take param
+          take index
+          flex param-type, param.type
+
+          case is-below(index, written-params.length)
+            firm from-signature, get(written-params, index)
+
+            sift from-signature
+              case some
+                save param-type, from-signature
+              case none
+                save param-type, param.type
+
+          case is-family-type(param-type)
+            type-params.push(param.name)
+
+        flex shown, name
+
+        sift method
+          case some
+            take of
+            save shown, of.name
+          case none
+            save shown, name
+
+        firm where, 'in `{shown}`'
+
+        # each parameter at its own `take` line, the result at
+        # the task
+        walk written-params
+          take param-type
+          take index
+          flex at, task-span
+
+          case is-below(index, task-params.length)
+            firm param, get(task-params, index)
+
+            sift param.span
+              case some
+                take given
+                save at, given
+              case none
+                save at, task-span
+
+          check-type out
+            stmt-file
+            known
+            param-type
+            type-params
+            at
+            where
+            associated-members
+
+        check-type out
+          stmt-file
+          known
+          written-result
+          type-params
+          task-span
+          where
+          associated-members
+
+        # also check declared type annotations on `let` bindings
+        # and closure parameters/results inside the body
+        check-body-type-names out
+          stmt-file
+          known
+          body
+          type-params
+          where
+          associated-members
+
+      # top-level `host`/`save` binding and any closure inside
+      # its initializer
+      case let
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        flex no-params, make list
+        firm let-where, 'in `{name}`'
+
+        check-type out
+          stmt-file
+          known
+          type
+          no-params
+          span
+          let-where
+          associated-members
+
+        flex single, make list
+
+        single.push(one)
+        check-body-type-names out
+          stmt-file
+          known
+          single
+          no-params
+          let-where
+          associated-members
+
+      # `mask` task signatures and fields (including associated
+      # type members and projections)
+      case mask
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        flex mask-params, make list
+
+        walk heads
+          take head-item
+          mask-params.push(head-item.name)
+          mask-params.push('self.{head-item.name}')
+
+        firm mask-where, 'in the mask `{name}`'
+
+        walk fields
+          take field
+          firm mask-field-type, make some, field.type
+
+          check-type out
+            stmt-file
+            known
+            mask-field-type
+            mask-params
+            field-span(field.span, span)
+            mask-where
+            associated-members
+
+          case is-named-type(mask-field-type)
+            mask-params.push(field.name)
+            mask-params.push('self.{field.name}')
+
+        walk tasks
+          take mtask
+
+          walk mtask.signature.params
+            take mparam
+            check-type out
+              stmt-file
+              known
+              mparam.type
+              mask-params
+              span
+              mask-where
+              associated-members
+
+          check-type out
+            stmt-file
+            known
+            mtask.signature.result
+            mask-params
+            span
+            mask-where
+            associated-members
+
+      # native `bind` declaration parameter and result types
+      case
+        bind
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        flex bind-params, make list
+        walk generics
+          take generic
+          bind-params.push(generic.name)
+
+        firm bind-where, 'in `{name}`'
+
+        walk params
+          take bparam
+          check-type out
+            stmt-file
+            known
+            bparam.type
+            bind-params
+            span
+            bind-where
+            associated-members
+
+        check-type out
+          stmt-file
+          known
+          result
+          bind-params
+          span
+          bind-where
+          associated-members
+
+      # `view` component parameters
+      case view
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        flex no-params, make list
+        firm view-where, 'in `{name}`'
+
+        walk params
+          take vparam
+          check-type out
+            stmt-file
+            known
+            vparam.type
+            no-params
+            span
+            view-where
+            associated-members
+
+      # `suit <form>` wears a mask for a form declared apart
+      # from it, so the form must exist somewhere in the build
+      case instance
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        case not(has-text(known, target))
+          out.found.push
+            refusal(stmt-file, span, '`suit {target}` wears "{mask}" for the form "{target}", which this build does not have', 'declare `form {target}`, or load the file that does')
+
+          turn next
+
+        flex instance-params, make list
+        walk generics
+          take generic-item
+          instance-params.push(generic-item.name)
+
+        firm instance-where, 'in `suit {target}` wearing `{mask}`'
+
+        walk target-args
+          take target-argument
+          check-type out
+            stmt-file
+            known
+            make some, target-argument
+            instance-params
+            span
+            instance-where
+            associated-members
+
+        walk mask-args
+          take mask-argument
+          check-type out
+            stmt-file
+            known
+            make some, mask-argument
+            instance-params
+            span
+            instance-where
+            associated-members
+
+      case record-type
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        firm form-span, span
+        firm form-name, name
+        firm written-name, written-form-name(form-name)
+
+        case
+          and
+            is-absent(stub-export)
+            not
+              or
+                ends-with(stmt-file, '/css/form.fate')
+                ends-with(stmt-file, '/css/form.term')
+                ends-with(stmt-file, '/css/form.tree')
+
+          firm form-key, '{stmt-file}:{form-name}'
+
+          fork
+            case seen-forms.has(form-key)
+              out.found.push
+                duplicate-form-refusal(stmt-file, form-span, written-name, seen-forms.get(form-key))
+            miss
+              save seen-forms.{form-key}, add(form-span.start.line, 1)
+
+        firm where, 'in the form `{form-name}`'
+
+        # a form's type-level parameters: bare `head` params
+        # plus any `head` whose type is a universe or type
+        # family (`head p, like hold`, `head a, like, rank u`,
+        # `head p, like task ... like hold`)
+        flex form-type-params, make list
+        walk params
+          take p
+          form-type-params.push(p)
+
+        walk indices
+          take ix
+          firm ix-type, make some, ix.type
+          case
+            or
+              is-named-type(ix-type)
+              is-family-type(ix-type)
+
+            form-type-params.push(ix.name)
+
+        # each field at its own `link` line; a universe-typed
+        # field (`link object, like, rank
+        # u`) is in scope as a type for subsequent fields in the
+        # same form (`link hom / take a, like object`)
+        flex any-bare, false
+
+        walk fields
+          take field
+          check-type out
+            stmt-file
+            known
+            make some, field.type
+            form-type-params
+            field-span(field.span, form-span)
+            where
+            associated-members
+
+          firm f-type, make some, field.type
+
+          case
+            or
+              is-named-type(f-type)
+              is-family-type(f-type)
+
+            form-type-params.push(field.name)
+
+          case bare-self(field.type, form-name)
+            save any-bare, true
+
+        walk variants
+          take variant
+          flex var-type-params, make list
+          walk form-type-params
+            take p
+            var-type-params.push(p)
+
+          walk variant.fields
+            take field
+            check-type out
+              stmt-file
+              known
+              make some, field.type
+              var-type-params
+              field-span(field.span, form-span)
+              where
+              associated-members
+
+            firm f-type, make some, field.type
+
+            case
+              or
+                is-named-type(f-type)
+                is-family-type(f-type)
+
+              var-type-params.push(field.name)
+
+            case bare-self(field.type, form-name)
+              save any-bare, true
+
+        # a generic form that names ITSELF without its
+        # parameter: `link rest, like chain` in `form chain /
+        # head t` built, and each native backend filled the
+        # missing argument its own way, `i64` on Rust and `Any`
+        # on Swift and Kotlin, so the rest of a chain of text
+        # held numbers on Rust (guides: types/annotations,
+        # 2026-10-04)
+        case and(is-above(params.length, 0), any-bare)
+          out.found.push
+            self-without-parameters(stmt-file, form-span, form-name, params)
+
+      # stray `role` or `lock` directive pasted into a code file
+      # even when compiled without a module resolver
+      case expression
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        firm stray-word, stray-head-of(expr)
+
+        case
+          and
+            or(is-equal(stray-word, 'role'), is-equal(stray-word, 'lock'))
+            not(has-text(defined-values, stray-word))
+
+          out.found.push(stray-directive-refusal(stmt-file, span, stray-word))
+
+      miss turn next
+
+  # a CONSTRUCTION is held to the same rule: `make unit` (no
+  # such form) built a `{}` on TypeScript wherever the slot was
+  # `like unknown`, and only the native compilers refused it, as
+  # `Unit {}` naming nothing (the compile/memo port,
+  # 2026-10-04). A construction names a form, a case of one
+  # (`make red`, or `make light/red`), or the native empty
+  # `make hash` / `make list`. `make list(1, 2)` and its kin are
+  # the native collections too. `make void` is the language's
+  # empty value: `@fate/base/void` declares the form, and the
+  # program carries it as the primitive
+  flex constructible, make list
+
+  constructible.push('hash')
+  constructible.push('list')
+  constructible.push('void')
+
+  # a `make hash` reaches here as a record only when it has
+  # `bind` fields: the native map takes `save` entries and is
+  # built as a map by the mill. So a record `hash` is the
+  # program's own form or case, or a mistake
+  flex own-hash, false
+
+  # and a `make list` with `bind` fields is a record too: the
+  # native list takes items, so without a form or case of its
+  # own it built `{ k: "a" }` typed as a list, `List(k: "a")` on
+  # Swift and Kotlin (item 0819)
+  flex own-list, false
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        case is-equal(name, 'hash')
+          save own-hash, true
+
+        case is-equal(name, 'list')
+          save own-list, true
+
+        constructible.push(name)
+
+        # a form named like a case of another (`expression`,
+        # beside `statement`'s case `expression`) is renamed
+        # `expression__form` to keep the two kinds apart, and
+        # its qualified constructions are still written by the
+        # name the author gave it
+        flex written, name
+
+        case ends-with(name, '__form')
+          save written, substring(name, 0, subtract(name.length, 6))
+
+        walk variants
+          take variant
+
+          case is-equal(variant.name, 'hash')
+            save own-hash, true
+
+          case is-equal(variant.name, 'list')
+            save own-list, true
+
+          constructible.push(variant.name)
+          constructible.push('{name}.{variant.name}')
+          constructible.push('{written}.{variant.name}')
+
+      miss turn next
+
+  # AN EXCEPTION VALUE IS A RAISED OCCURRENCE (decision 087 of
+  # term/self-host/change/001). A declared exception form (its
+  # like-chain holds `exception`) is made only as the value
+  # directly under a `halt`, where the raise fills its `host`,
+  # `form`, `code`, `time` and `link`. A record made anywhere
+  # else read those as text never filled, and passed where
+  # `exception` is expected it failed as "expected exception,
+  # found <form>". A name that is also a case is left to the
+  # case: the form is renamed apart from it before here
+  # (check/scope)
+  flex exception-forms, make list
+  flex case-names, make list
+
+  walk program
+    take one
+
+    sift one
+      case record-type
+        walk variants
+          take variant
+          case-names.push(variant.name)
+
+        case has-text(chain, 'exception')
+          exception-forms.push(name)
+
+      miss turn next
+
+  walk program
+    take one
+
+    sift one
+      case function
+        firm stmt-file, file-of(span)
+
+        case or(not(target-files.has(stmt-file)), stub)
+          turn next
+
+        flex shown, name
+
+        sift method
+          case some
+            take of
+            save shown, of.name
+          case none
+            save shown, name
+
+        refuse-made-exceptions out
+          stmt-file
+          body
+          'in `{shown}`'
+          exception-forms
+          case-names
+
+      case let
+        firm stmt-file, file-of(span)
+
+        case not(target-files.has(stmt-file))
+          turn next
+
+        flex top, make list
+
+        top.push(one)
+        refuse-made-exceptions out
+          stmt-file
+          top
+          'at the top level'
+          exception-forms
+          case-names
+
+      miss turn next
+
+  walk program
+    take one
+
+    sift one
+      case function
+        firm stmt-file, file-of(span)
+
+        case or(not(target-files.has(stmt-file)), stub)
+          turn next
+
+        firm task-span, span
+        flex shown, name
+
+        sift method
+          case some
+            take of
+            save shown, of.name
+          case none
+            save shown, name
+
+        walk expressions-in(body)
+          take expression
+
+          sift expression
+            case record
+              firm made, name
+
+              case and(is-equal(made, 'hash'), not(own-hash))
+                out.found.push
+                  refusal(stmt-file, span, 'a `make hash` entry is a `save <key>, <value>` line, not a `bind` (in `{shown}`)', 'write each entry as `save <key>, <value>` under `make hash`')
+
+                turn next
+
+              case and(is-equal(made, 'list'), not(own-list))
+                out.found.push
+                  refusal(stmt-file, span, 'a `make list` item is a value under or beside the name, not a `bind` (in `{shown}`)', 'write the items as `make list(a, b)` or `make list, a, b`. For entries by key write `make hash`')
+
+                turn next
+
+              case not(has-text(constructible, made))
+                out.found.push
+                  refusal(stmt-file, span, '`make {made}` names no form (in `{shown}`). It built an empty record on TypeScript and nothing on a native backend', 'name a form or one of its cases, or `make hash` / `make list`')
+
+            miss turn next
+
+      miss turn next
+
+  back out.found
+
+# refuse each `make` of an exception form in these statements
+# that is not the value directly under a `halt`. A raise's
+# record is keyed by where it starts and the form it names,
+# which no other construction shares
+task refuse-made-exceptions, mark private
+  take out, like refusals
+  take file, like text
+  take statements, like list, like statement
+  take where, like text
+  take exception-forms, like list, like text
+  take case-names, like list, like text
+  like void
+
+  case is-equal(exception-forms.length, 0)
+    back
+
+  flex raised, make list
+
+  walk statements-in(statements)
+    take one
+
+    sift one
+      case throw
+        sift value
+          case record
+            raised.push(made-key(name, span))
+          miss turn next
+      miss turn next
+
+  walk expressions-in(statements)
+    take expression
+
+    sift expression
+      case record
+        case
+          or
+            not(has-text(exception-forms, name))
+            has-text(case-names, name)
+
+          turn next
+        case has-text(raised, made-key(name, span))
+          turn next
+
+        flex written, written-form-name(name)
+
+        out.found.push
+          made-refusal(file, span, '"{written}" is an exception form, made here outside a `halt` ({where}). An exception value is a raised occurrence: `halt {written}` raises it, and a guard catches it', 'raise it with `halt {written}` and catch it with a guard to hold the value, or make a record of a form that is not an exception')
+
+      miss turn next
+
+task made-refusal, mark private
+  take file, like text
+  take at, like span
+  take message, like text
+  take hint, like text
+  like diagnostic
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+  firm kind, make made-exception
+
+  back diagnose(kind, input)
+
+task made-key, mark private
+  take name, like text
+  take at, like span
+  like text
+
+  back '{at.start.line}:{at.start.column}:{name}'
+
+# a form's name as written: a form split by file is
+# `name__in<g>_<k>`, one renamed apart from a case `name__form`
+task written-form-name, mark private
+  take name, like text
+  like text
+
+  flex at, index-of(name, '__', 0)
+
+  case is-below(at, 0)
+    back name
+
+  back substring(name, 0, at)
+
+task field-span, mark private
+  take given, like maybe, like span
+  take fallback, like span
+  like span
+
+  sift given
+    case some
+      take at
+      back at
+    case none
+      back fallback
+
+task self-without-parameters, mark private
+  take file, like text
+  take at, like span
+  take name, like text
+  take params, like list, like text
+  like diagnostic
+
+  flex which, 'parameters'
+  flex their, 'parameters'
+
+  case is-equal(params.length, 1)
+    save which, 'parameter'
+    save their, 'parameter'
+
+  firm joined, join(params, ' ')
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message
+        make some
+          'the form `{name}` names itself without its {which}: write `like {name} {joined}`'
+      bind hint
+        make some
+          'a generic form passes its own {their} on where it names itself, or each backend fills the gap differently'
+  firm kind, make type-mismatch
+
+  back diagnose(kind, input)

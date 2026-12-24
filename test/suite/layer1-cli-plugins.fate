@@ -1,0 +1,663 @@
+# Comprehensive end-to-end test suite for CLI verb plugin
+# discovery, manifest parsing, built-in verb protection,
+# same-tier collision detection, qualified disambiguation,
+# Extensions help formatting, mtime-keyed cache invalidation,
+# and PATH executable execution with exit-code pass-through.
+
+load @fate/base/file/blocking
+  find exists, name blocking-exists
+  find read, name blocking-read
+  find write-path, name blocking-write
+
+load @fate/base/file/directory
+  find make, name make-directory
+  find remove, name remove-directory
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/file/temporary
+  find make, name make-temporary
+
+load @fate/base/list
+  find list
+  find get, name list-get
+  find length, name list-length
+
+load @fate/base/maybe
+  find maybe
+  find some
+  find none
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+
+load @fate/command/work/help
+  find append-help-section
+
+load @fate/command/work/plugin/verbs
+  find default-builtin-verbs
+  find is-builtin-verb
+  find manifest-plugin-declarations
+  find parse-manifest-plugins
+  find parse-qualified-verb
+  find plugin-catalog
+  find qualified-verb
+  find verb-conflict
+  find verb-plugin
+
+load @fate/command/work/plugin/discovery
+  find discover-verb-plugins
+  find discover-verb-plugins-with-cache-status
+  find plugin-cache-file-path
+  find plugin-discovery-options
+  find plugin-discovery-result
+
+load @fate/command/work/plugin/dispatch
+  find execute-plugin-verb
+  find format-plugin-conflict-message
+  find plugin-conflict-next-command
+  find plugin-resolution
+  find render-plugin-help-section
+  find resolve-plugin-verb
+
+# Helper to look up a plugin by verb and package name inside a
+# catalog.
+task find-plugin-entry, mark private
+  take catalog, like plugin-catalog
+  take verb-name, like text
+  take package-name, like text
+  like maybe, like verb-plugin
+
+  walk catalog.plugins
+    take plugin
+
+    case
+      and
+        is-equal(plugin.verb, verb-name)
+        is-equal(plugin.package-name, package-name)
+
+      back make some, bind value, plugin
+
+  back make none
+
+# Helper to create a directory and write a text file inside it.
+task write-fixture-file, mark private
+  take file-path, like text
+  take content, like text
+  like void
+
+  blocking-write(file-path, content)
+
+# ---- 1. Pure manifest parser, qualified verb parser, and built-in guard ----
+
+test 'cli plugins: manifest parser reads verb comments, inline notes, line dirs, links, and decks'
+  firm sample-manifest
+    text
+      deck @tool/web
+        mark '0.1.0'
+        link @tool/farm, mark '0.1.x'
+        deck ./deck/*
+        line ./code/line
+        # Start the live web development server
+        verb serve, ./code/serve.term
+        verb deploy, './code/deploy.term', note 'Deploy web bundle to production'
+        verb preview, ./code/preview.term
+          note 'Preview production build locally'
+
+  firm parsed
+    parse-manifest-plugins
+      bind manifest-text, sample-manifest
+      bind package-directory, '/workspace/web'
+      bind source-kind, 'project'
+
+  want is-equal(parsed.package-name, '@tool/web')
+  want hold, is-equal(list-length(parsed.verbs), 3)
+  want hold, is-equal(list-length(parsed.line-directories), 1)
+  want hold, is-equal(list-length(parsed.dependencies), 1)
+  want hold, is-equal(list-length(parsed.workspace-decks), 1)
+
+  firm first-verb, list-get(parsed.verbs, 0)
+  want is-equal(first-verb.verb, 'serve')
+  want is-equal(first-verb.package-name, '@tool/web')
+  want is-equal(first-verb.entry-path, '/workspace/web/code/serve.term')
+  want is-equal(first-verb.summary, 'Start the live web development server')
+  want is-equal(first-verb.source-kind, 'project')
+
+  firm second-verb, list-get(parsed.verbs, 1)
+  want is-equal(second-verb.verb, 'deploy')
+  want is-equal(second-verb.entry-path, '/workspace/web/code/deploy.term')
+  want is-equal(second-verb.summary, 'Deploy web bundle to production')
+
+  firm third-verb, list-get(parsed.verbs, 2)
+  want is-equal(third-verb.verb, 'preview')
+  want is-equal(third-verb.summary, 'Preview production build locally')
+
+  want is-equal(list-get(parsed.line-directories, 0), '/workspace/web/code/line')
+  want is-equal(list-get(parsed.dependencies, 0), '@tool/farm')
+  want is-equal(list-get(parsed.workspace-decks, 0), './deck/*')
+
+  # Qualified verb parser.
+  sift parse-qualified-verb('@tool/web:serve')
+    case some
+      take value, name qualified
+      want is-equal(qualified.package, '@tool/web')
+      want is-equal(qualified.verb, 'serve')
+    case none
+      want false
+
+  sift parse-qualified-verb('serve')
+    case some
+      want false
+    case none
+      want true
+
+  # Built-in verb guard.
+  want is-builtin-verb('build')
+  want is-builtin-verb('test')
+  want not(is-builtin-verb('irrigate'))
+
+# ---- 2. Project-local Tier 1 discovery (@tool/web + @tool/farm) ----
+
+test 'cli plugins: project-local @tool/web and @tool/farm decks are discovered cleanly'
+  firm root-directory, make-temporary('directory', 'term-plugin-project-', '', wait true)
+  firm project-directory, path-join(root-directory, 'project')
+  firm empty-global, path-join(root-directory, 'global-base')
+  firm web-directory, path-join(project-directory, 'link/@tool/web')
+  firm web-code-directory, path-join(web-directory, 'code')
+  firm farm-directory, path-join(project-directory, 'deck/farm')
+  firm farm-code-directory, path-join(farm-directory, 'code')
+
+  make-directory(web-code-directory)
+  make-directory(farm-code-directory)
+  make-directory(empty-global)
+
+  write-fixture-file
+    path-join(project-directory, 'deck.term')
+    text
+      deck my-app
+        mark '0.1.0'
+        link @tool/web, mark '0.1.x'
+        deck ./deck/*
+
+  write-fixture-file
+    path-join(web-directory, 'deck.term')
+    text
+      deck @tool/web
+        mark '0.1.0'
+        # Launch the web application server
+        verb serve, ./code/serve.term
+
+  write-fixture-file(path-join(web-code-directory, 'serve.term'), 'task run\n  back 0\n')
+
+  write-fixture-file
+    path-join(farm-directory, 'deck.term')
+    text
+      deck @tool/farm
+        mark '0.1.0'
+        verb irrigate, ./code/irrigate.term, note 'Run automated field irrigation schedule'
+
+  write-fixture-file(path-join(farm-code-directory, 'irrigate.term'), 'task run\n  back 0\n')
+
+  firm options
+    make plugin-discovery-options
+      bind project-directory, project-directory
+      bind user-base-directory, empty-global
+      bind path-variable, ''
+      bind use-cache, false
+
+  firm catalog, discover-verb-plugins(options, wait true)
+
+  want hold, is-equal(list-length(catalog.plugins), 2)
+  want hold, is-equal(list-length(catalog.conflicts), 0)
+
+  sift find-plugin-entry(catalog, 'serve', '@tool/web')
+    case some
+      take value, name web-plugin
+      want is-equal(web-plugin.source-kind, 'project')
+      want is-equal(web-plugin.summary, 'Launch the web application server')
+      want ends-with(web-plugin.entry-path, '/link/@tool/web/code/serve.term')
+    case none
+      want false
+
+  sift find-plugin-entry(catalog, 'irrigate', '@tool/farm')
+    case some
+      take value, name farm-plugin
+      want is-equal(farm-plugin.source-kind, 'project')
+      want is-equal(farm-plugin.summary, 'Run automated field irrigation schedule')
+      want ends-with(farm-plugin.entry-path, '/deck/farm/code/irrigate.term')
+    case none
+      want false
+
+  remove-directory(root-directory)
+
+# ---- 3. Global Tier 2 discovery (~/.base/@tool/database) ----
+
+test 'cli plugins: global ~/.base/@tool/database deck is discovered cleanly'
+  firm root-directory, make-temporary('directory', 'term-plugin-global-', '', wait true)
+  firm project-directory, path-join(root-directory, 'project')
+  firm global-base, path-join(root-directory, 'user-base')
+  firm database-directory, path-join(global-base, '@tool/database')
+  firm database-code-directory, path-join(database-directory, 'code')
+
+  make-directory(project-directory)
+  make-directory(database-code-directory)
+
+  write-fixture-file
+    path-join(global-base, 'deck.term')
+    text
+      deck global
+        mark '0.0.0'
+        link @tool/database, mark '0.1.0'
+
+  write-fixture-file
+    path-join(database-directory, 'deck.term')
+    text
+      deck @tool/database
+        mark '0.1.0'
+        # Apply pending schema migrations
+        verb migrate, ./code/migrate.term
+
+  write-fixture-file(path-join(database-code-directory, 'migrate.term'), 'task run\n  back 0\n')
+
+  firm options
+    make plugin-discovery-options
+      bind project-directory, project-directory
+      bind user-base-directory, global-base
+      bind path-variable, ''
+      bind use-cache, false
+
+  firm catalog, discover-verb-plugins(options, wait true)
+
+  want hold, is-equal(list-length(catalog.plugins), 1)
+  want hold, is-equal(list-length(catalog.conflicts), 0)
+
+  sift find-plugin-entry(catalog, 'migrate', '@tool/database')
+    case some
+      take value, name database-plugin
+      want is-equal(database-plugin.source-kind, 'global')
+      want is-equal(database-plugin.summary, 'Apply pending schema migrations')
+      want ends-with(database-plugin.entry-path, '/@tool/database/code/migrate.term')
+    case none
+      want false
+
+  remove-directory(root-directory)
+
+# ---- 4. Tier 3 PATH executable discovery and exit-code pass-through ----
+
+test 'cli plugins: executable term-greet on PATH is discovered and executed with exit code pass-through'
+  firm root-directory, make-temporary('directory', 'term-plugin-path-', '', wait true)
+  firm project-directory, path-join(root-directory, 'project')
+  firm global-base, path-join(root-directory, 'user-base')
+  firm binary-directory, path-join(root-directory, 'bin')
+  firm greet-binary, path-join(binary-directory, 'term-greet')
+  firm disabled-binary, path-join(binary-directory, 'term-disabled')
+  firm marker-file, path-join(root-directory, 'greet-marker.txt')
+
+  make-directory(project-directory)
+  make-directory(global-base)
+  make-directory(binary-directory)
+
+  write-fixture-file
+    greet-binary
+    text
+      #!/bin/sh
+      printf '%s:%s' "$1" "$2" > "$3"
+      exit "$4"
+
+  # 493 decimal == 0o755 (executable); 420 decimal == 0o644 (not executable).
+  write-permission(greet-binary, 493, wait true)
+
+  write-fixture-file(disabled-binary, '#!/bin/sh\nexit 0\n')
+  write-permission(disabled-binary, 420, wait true)
+
+  firm options
+    make plugin-discovery-options
+      bind project-directory, project-directory
+      bind user-base-directory, global-base
+      bind path-variable, binary-directory
+      bind use-cache, false
+
+  firm catalog, discover-verb-plugins(options, wait true)
+
+  want hold, is-equal(list-length(catalog.plugins), 1)
+  want hold, is-equal(list-length(catalog.conflicts), 0)
+
+  firm greet-plugin, list-get(catalog.plugins, 0)
+  want is-equal(greet-plugin.verb, 'greet')
+  want is-equal(greet-plugin.source-kind, 'path')
+  want is-equal(greet-plugin.entry-path, greet-binary)
+
+  # Execute with exit code 0 and verify forwarded arguments.
+  flex zero-arguments
+    like list, like text
+    make list
+  zero-arguments.push('hello')
+  zero-arguments.push('world')
+  zero-arguments.push(marker-file)
+  zero-arguments.push('0')
+
+  firm zero-exit
+    execute-plugin-verb
+      bind plugin, greet-plugin
+      bind argument-list, zero-arguments
+      bind working-directory, project-directory
+      wait true
+
+  want is-equal(zero-exit, 0)
+  want is-equal(blocking-read(marker-file), 'hello:world')
+
+  # Execute with custom exit code 42 and verify pass-through.
+  flex fail-arguments
+    like list, like text
+    make list
+  fail-arguments.push('status')
+  fail-arguments.push('forty-two')
+  fail-arguments.push(marker-file)
+  fail-arguments.push('42')
+
+  firm custom-exit
+    execute-plugin-verb
+      bind plugin, greet-plugin
+      bind argument-list, fail-arguments
+      bind working-directory, project-directory
+      wait true
+
+  want is-equal(custom-exit, 42)
+  want is-equal(blocking-read(marker-file), 'status:forty-two')
+
+  remove-directory(root-directory)
+
+# ---- 5. Built-in verb protection ----
+
+test 'cli plugins: built-in verb build cannot be hijacked by any plugin'
+  firm root-directory, make-temporary('directory', 'term-plugin-builtin-', '', wait true)
+  firm project-directory, path-join(root-directory, 'project')
+  firm global-base, path-join(root-directory, 'user-base')
+  firm hijack-directory, path-join(project-directory, 'link/@custom/hijack')
+
+  make-directory(hijack-directory)
+  make-directory(global-base)
+
+  write-fixture-file
+    path-join(project-directory, 'deck.term')
+    text
+      deck app
+        mark '0.1.0'
+        link @custom/hijack, mark '0.1.0'
+
+  write-fixture-file
+    path-join(hijack-directory, 'deck.term')
+    text
+      deck @custom/hijack
+        mark '0.1.0'
+        verb build, ./code/fake-build.term, note 'Attempt to hijack build'
+
+  firm options
+    make plugin-discovery-options
+      bind project-directory, project-directory
+      bind user-base-directory, global-base
+      bind path-variable, ''
+      bind use-cache, false
+
+  firm catalog, discover-verb-plugins(options, wait true)
+  firm resolution
+    resolve-plugin-verb
+      bind catalog, catalog
+      bind raw-verb, 'build'
+      bind builtin-verbs, default-builtin-verbs()
+
+  sift resolution
+    case plugin-resolution-builtin
+      want true
+    miss
+      want false
+
+  remove-directory(root-directory)
+
+# ---- 6. Same-tier collision fail-closed and @tool/web:serve disambiguation ----
+
+test 'cli plugins: same-tier collision fails closed and qualified @tool/web:serve disambiguates'
+  firm root-directory, make-temporary('directory', 'term-plugin-conflict-', '', wait true)
+  firm project-directory, path-join(root-directory, 'project')
+  firm global-base, path-join(root-directory, 'user-base')
+  firm tree-web-directory, path-join(project-directory, 'link/@tool/web')
+  firm other-web-directory, path-join(project-directory, 'link/@other/web')
+
+  make-directory(tree-web-directory)
+  make-directory(other-web-directory)
+  make-directory(global-base)
+
+  write-fixture-file
+    path-join(project-directory, 'deck.term')
+    text
+      deck app
+        mark '0.1.0'
+        link @tool/web, mark '0.1.0'
+        link @other/web, mark '0.1.0'
+
+  write-fixture-file
+    path-join(tree-web-directory, 'deck.term')
+    text
+      deck @tool/web
+        mark '0.1.0'
+        verb serve, ./code/tree-serve.term, note 'Serve Tree web application'
+
+  write-fixture-file
+    path-join(other-web-directory, 'deck.term')
+    text
+      deck @other/web
+        mark '0.1.0'
+        verb serve, ./code/other-serve.term, note 'Serve alternate web application'
+
+  firm options
+    make plugin-discovery-options
+      bind project-directory, project-directory
+      bind user-base-directory, global-base
+      bind path-variable, ''
+      bind use-cache, false
+
+  firm catalog, discover-verb-plugins(options, wait true)
+
+  want hold, is-equal(list-length(catalog.plugins), 2)
+  want hold, is-equal(list-length(catalog.conflicts), 1)
+
+  firm conflict, list-get(catalog.conflicts, 0)
+  want is-equal(conflict.verb, 'serve')
+  want hold, is-equal(list-length(conflict.packages), 2)
+
+  # Use a minimal built-in set without `serve` to verify bare
+  # collision fail-closed behavior directly.
+  flex minimal-builtins
+    like list, like text
+    make list
+  minimal-builtins.push('build')
+  minimal-builtins.push('test')
+
+  firm bare-resolution
+    resolve-plugin-verb
+      bind catalog, catalog
+      bind raw-verb, 'serve'
+      bind builtin-verbs, minimal-builtins
+
+  sift bare-resolution
+    case plugin-resolution-conflict
+      take conflict, name found-conflict
+      firm message, format-plugin-conflict-message(found-conflict)
+      firm next-command, plugin-conflict-next-command(found-conflict)
+      want text-contains(message, '@tool/web')
+      want text-contains(message, '@other/web')
+      want text-contains(message, 'term @tool/web:serve')
+      want text-contains(next-command, ':serve')
+    miss
+      want false
+
+  # Qualified invocation `@tool/web:serve` disambiguates cleanly
+  # even against the full default built-in list.
+  firm tree-resolution
+    resolve-plugin-verb
+      bind catalog, catalog
+      bind raw-verb, '@tool/web:serve'
+      bind builtin-verbs, default-builtin-verbs()
+
+  sift tree-resolution
+    case plugin-resolution-found
+      take plugin, name matched-tree
+      want is-equal(matched-tree.package-name, '@tool/web')
+      want ends-with(matched-tree.entry-path, '/code/tree-serve.term')
+    miss
+      want false
+
+  firm other-resolution
+    resolve-plugin-verb
+      bind catalog, catalog
+      bind raw-verb, '@other/web:serve'
+      bind builtin-verbs, default-builtin-verbs()
+
+  sift other-resolution
+    case plugin-resolution-found
+      take plugin, name matched-other
+      want is-equal(matched-other.package-name, '@other/web')
+      want ends-with(matched-other.entry-path, '/code/other-serve.term')
+    miss
+      want false
+
+  remove-directory(root-directory)
+
+# ---- 7. Extensions help section formatting ----
+
+test 'cli plugins: render-plugin-help-section formats clean Extensions block and inserts before footer'
+  flex empty-plugins
+    like list, like verb-plugin
+    make list
+  flex empty-conflicts
+    like list, like verb-conflict
+    make list
+  firm empty-catalog
+    make plugin-catalog
+      bind plugins, empty-plugins
+      bind conflicts, empty-conflicts
+
+  want is-absent(render-plugin-help-section(empty-catalog))
+
+  flex sample-plugins
+    like list, like verb-plugin
+    make list
+  sample-plugins.push
+    make verb-plugin
+      bind verb, 'serve'
+      bind package-name, '@tool/web'
+      bind entry-path, '/project/link/@tool/web/code/serve.term'
+      bind summary, 'Start the web development server'
+      bind source-kind, 'project'
+  sample-plugins.push
+    make verb-plugin
+      bind verb, 'irrigate'
+      bind package-name, '@tool/farm'
+      bind entry-path, '/project/link/@tool/farm/code/irrigate.term'
+      bind summary, 'Run irrigation schedule'
+      bind source-kind, 'project'
+
+  firm catalog
+    make plugin-catalog
+      bind plugins, sample-plugins
+      bind conflicts, empty-conflicts
+
+  firm rendered, render-plugin-help-section(catalog)
+
+  want text-contains(rendered, '  Extensions')
+  want text-contains(rendered, 'serve')
+  want text-contains(rendered, 'Start the web development server (@tool/web)')
+  want text-contains(rendered, 'irrigate')
+  want text-contains(rendered, 'Run irrigation schedule (@tool/farm)')
+
+  firm base-help
+    text
+      Usage: term <command> [arguments] [options]
+
+        Options
+          -h, --help  Show help
+
+        Run term <command> --help for command options.
+
+  firm combined, append-help-section(base-help, rendered)
+
+  want text-contains(combined, '  Extensions')
+  want text-contains(combined, 'Run term <command> --help for command options.')
+  want ends-with(combined, 'Run term <command> --help for command options.')
+
+# ---- 8. Cache hit and mtime invalidation ----
+
+test 'cli plugins: discovery caches to .base/@fate/code/verb-plugins.json and invalidates on manifest edit'
+  firm root-directory, make-temporary('directory', 'term-plugin-cache-', '', wait true)
+  firm project-directory, path-join(root-directory, 'project')
+  firm global-base, path-join(root-directory, 'user-base')
+  firm farm-directory, path-join(project-directory, 'link/@tool/farm')
+  firm farm-manifest-path, path-join(farm-directory, 'deck.term')
+
+  make-directory(farm-directory)
+  make-directory(global-base)
+
+  write-fixture-file
+    path-join(project-directory, 'deck.term')
+    text
+      deck app
+        mark '0.1.0'
+        link @tool/farm, mark '0.1.0'
+
+  write-fixture-file
+    farm-manifest-path
+    text
+      deck @tool/farm
+        mark '0.1.0'
+        verb irrigate, ./code/irrigate.term, note 'Irrigate fields'
+
+  firm options
+    make plugin-discovery-options
+      bind project-directory, project-directory
+      bind user-base-directory, global-base
+      bind path-variable, ''
+      bind use-cache, true
+
+  firm first-run, discover-verb-plugins-with-cache-status(options, wait true)
+  want not(first-run.from-cache)
+  want hold, is-equal(list-length(first-run.catalog.plugins), 1)
+  want is-equal(first-run.cache-path, plugin-cache-file-path(project-directory))
+  want blocking-exists(first-run.cache-path)
+
+  # Second run with unchanged files must hit cache cleanly.
+  firm second-run, discover-verb-plugins-with-cache-status(options, wait true)
+  want second-run.from-cache
+  want hold, is-equal(list-length(second-run.catalog.plugins), 1)
+
+  # Edit the package manifest to add a second verb; cache must
+  # invalidate and re-discover both verbs.
+  write-fixture-file
+    farm-manifest-path
+    text
+      deck @tool/farm
+        mark '0.1.0'
+        verb irrigate, ./code/irrigate.term, note 'Irrigate fields'
+        verb harvest, ./code/harvest.term, note 'Collect yield telemetry'
+
+  firm third-run, discover-verb-plugins-with-cache-status(options, wait true)
+  want not(third-run.from-cache)
+  want hold, is-equal(list-length(third-run.catalog.plugins), 2)
+
+  sift find-plugin-entry(third-run.catalog, 'harvest', '@tool/farm')
+    case some
+      take value, name harvest-plugin
+      want is-equal(harvest-plugin.summary, 'Collect yield telemetry')
+    case none
+      want false
+
+  # Fourth run after cache refresh must hit cache again with 2 verbs.
+  firm fourth-run, discover-verb-plugins-with-cache-status(options, wait true)
+  want fourth-run.from-cache
+  want hold, is-equal(list-length(fourth-run.catalog.plugins), 2)
+
+  remove-directory(root-directory)

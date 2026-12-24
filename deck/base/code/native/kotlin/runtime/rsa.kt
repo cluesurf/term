@@ -1,6 +1,6 @@
 // RSA over java.security and javax.crypto (2048/3072/4096-bit keys; RSASSA-PSS, OAEP-SHA256, PKCS#1 v1.5).
 // Enforces a 2048-bit minimum modulus fail-closed. Fully qualified (no top-level imports).
-// Reached only through @term/base/cryptography/rsa.
+// Reached only through @fate/base/cryptography/rsa.
 object rsa {
     private fun decodePem(pem: String): ByteArray {
         val body = pem.lines().filter { !it.startsWith("-----") && it.isNotBlank() }.joinToString("")

@@ -1,5 +1,5 @@
-// Thin Rust exception downcast shim for `@term/base/error`.
-// Label formatting and cycle checks run in pure Term (`@term/base/error/inspect`).
+// Thin Rust exception downcast shim for `@fate/base/error`.
+// Label formatting and cycle checks run in pure Term (`@fate/base/error/inspect`).
 mod error {
     use std::any::Any;
     use std::rc::Rc;

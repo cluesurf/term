@@ -1,5 +1,5 @@
 // RSA over node:crypto (2048/3072/4096-bit keys; RSA-PSS, RSA-OAEP-SHA256, PKCS#1 v1.5).
-// Enforces a 2048-bit minimum modulus fail-closed. Reached only through @term/base/cryptography/rsa.
+// Enforces a 2048-bit minimum modulus fail-closed. Reached only through @fate/base/cryptography/rsa.
 import * as rsaNodeCrypto from 'node:crypto'
 
 const rsa = (() => {

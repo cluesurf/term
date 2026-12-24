@@ -1,6 +1,6 @@
 // Swift Multicast DNS (RFC 6762) transport runtime compatible with Apple
 // `Network.framework` / `NWBrowser` DNS-SD. Reached only through
-// `@term/base/network/mdns`.
+// `@fate/base/network/mdns`.
 import Foundation
 
 enum networkMdns {

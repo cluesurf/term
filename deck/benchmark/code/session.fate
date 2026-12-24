@@ -1,0 +1,462 @@
+# A session: one `term mark` run on one machine, written as ONE
+# JSON export afterwards, exactly in the format of
+# note/project/term/bench/database.md ("The export"), under the
+# Term repository's `.base/@cluesurf/fate/mark/session/`.
+# Samples only, never summaries: every metric of every timed
+# round is a whole number in its unit, and a median, a ratio or
+# an interval is computed from them when asked for, here or by
+# `pnpm mark:save`'s readers.
+load @fate/base/process/run
+  find run, name run-process
+  find run-result
+
+load @fate/base/json
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+  find make-null
+  find is-null
+  find format, name format-json
+
+load @fate/base/list
+  find list
+  find push
+  find get
+  find length
+  find join
+
+load @fate/base/text
+  find trim
+  find split
+  find contains, name text-contains
+  find replace-all
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/time
+  find now-instant
+
+load @fate/base/calendar
+  find format
+
+load ./host
+  find platform-name
+  find arch-name
+  find processor-model
+  find core-count
+  find memory-bytes
+  find system-name
+
+load ./digest
+  find tone-of-text
+  find tone-of-file
+
+load ./disk
+  find file-text
+  find file-present
+
+load ./case
+  find case
+
+load ./time
+  find sample
+
+form machine
+  link digest, like text
+  # the cohort a number may be compared within: `macos-arm64`,
+  # `linux-x64`, `linux-arm64`, `windows-x64`
+  link label, like text
+  link model, like text
+  link chip, like text
+  link core-count, like number
+  link memory, like number
+  # `mains`, `battery` or `unknown`
+  link power, like text
+  link system, like text
+  link version, like text
+
+form session
+  link commit, like text
+  link dirty, like boolean
+  link compiler-version, like text
+  link compiler-digest, like text
+  link runner-version, like text
+  # `headline`, `diagnostic` or `development`
+  link purpose, like text
+  link machine, like machine
+  link warmup-count, like number
+  link round-count, like number
+  link start, like text
+
+# what a command printed, trimmed, or empty when it failed
+task output-of, mark async
+  take command, like text
+  take words, like list, like text
+  like text
+
+  firm found, run-process(command, words, wait true)
+
+  case is-unequal(found.code, 0)
+    back ''
+
+  back trim(found.output)
+
+task words
+  take line, like text
+  like list, like text
+
+  back split(line, ' ')
+
+# the cohort, from the platform and the processor
+task machine-label
+  like text
+
+  flex system, platform-name()
+  flex kind, system
+
+  case is-equal(system, 'darwin')
+    save kind, 'macos'
+
+  case is-equal(system, 'win32')
+    save kind, 'windows'
+
+  firm arch, arch-name()
+  back '{kind}-{arch}'
+
+task power-source, mark async
+  like text
+
+  case is-unequal(platform-name(), 'darwin')
+    back 'unknown'
+
+  firm said, output-of('pmset', words('-g batt'))
+
+  case text-contains(said, 'AC Power')
+    back 'mains'
+  case text-contains(said, 'Battery Power')
+    back 'battery'
+
+  back 'unknown'
+
+# the machine, and its digest: the sha256 in tone of the stable
+# JSON of the other fields, keys in sorted order
+task read-machine, mark async
+  take label, like text
+  like machine
+
+  flex chosen, label
+
+  case is-absent(chosen)
+    save chosen, machine-label()
+
+  flex model, 'unknown'
+  flex system, system-name()
+  flex version, ''
+
+  fork
+    case is-equal(platform-name(), 'darwin')
+      save model, output-of('sysctl', words('-n hw.model'))
+      save system, output-of('sw_vers', words('-productName'))
+      save version, output-of('sw_vers', words('-productVersion'))
+    miss
+      flex named, ''
+      firm product, '/sys/devices/virtual/dmi/id/product_name'
+
+      case file-present(product)
+        save named, trim(file-text(product))
+
+      case is-present(named)
+        save model, named
+
+      firm parts, words(system)
+      save system, get(parts, 0)
+      save version, get(parts, 1)
+
+  firm chip, processor-model()
+  firm cores, core-count()
+  firm memory, memory-bytes()
+  firm power, power-source()
+  firm stable, make-object()
+
+  set-field(stable, 'chip', from-text(chip))
+  set-field(stable, 'core_count', from-number(to-decimal(cores)))
+  set-field(stable, 'label', from-text(chosen))
+  set-field(stable, 'memory', from-number(to-decimal(memory)))
+  set-field(stable, 'model', from-text(model))
+  set-field(stable, 'power', from-text(power))
+
+  back
+    make machine
+      bind digest, tone-of-text(format-json(stable))
+      bind label, chosen
+      bind model, model
+      bind chip, chip
+      bind core-count, cores
+      bind memory, memory
+      bind power, power
+      bind system, system
+      bind version, version
+
+# the runner's own version, the `code <x>` line of
+# mark/deck.tree
+task runner-version, mark async
+  take mark-root, like text
+  like text
+
+  flex manifest, '{mark-root}/deck.term'
+
+  case and(not(file-present(manifest)), file-present('{mark-root}/deck.tree'))
+    save manifest, '{mark-root}/deck.tree'
+
+  firm body, file-text(manifest)
+
+  walk split(body, '\n')
+    take site, name raw
+    firm line, trim(raw)
+    firm parts, words(line)
+
+    case and(is-equal(length(parts), 2), is-equal(get(parts, 0), 'code'))
+      back replace-all(replace-all(get(parts, 1), '\<', ''), '\>', '')
+
+  back 'unknown'
+
+# the compiler's version, from the CLI package's manifest
+task compiler-version, mark async
+  take term-root, like text
+  like text
+
+  firm body, file-text('{term-root}/package.json')
+
+  walk split(body, '\n')
+    take site, name raw
+    firm line, trim(raw)
+    case text-contains(line, '"version":')
+      firm parts, split(line, '"')
+      back get(parts, 3)
+
+  back 'unknown'
+
+task read-session, mark async
+  take term-root, like text
+  take mark-root, like text
+  take purpose, like text
+  take label, like text
+  take warmups, like number
+  take rounds, like number
+  like session
+
+  firm commit, output-of('git', words('-C {term-root} rev-parse HEAD'))
+  firm changes, output-of('git', words('-C {term-root} status --porcelain -- .'))
+
+  back
+    make session
+      bind commit, commit
+      bind dirty, is-present(changes)
+      bind compiler-version, compiler-version(term-root)
+      bind compiler-digest, tone-of-file('{term-root}/host/line.js')
+      bind runner-version, runner-version(mark-root)
+      bind purpose, purpose
+      bind machine, read-machine(label)
+      bind warmup-count, warmups
+      bind round-count, rounds
+      bind start, format(now-instant().to-epoch-milliseconds())
+
+task text-or-null
+  take value, like text
+  like dynamic
+
+  case is-absent(value)
+    back make-null()
+
+  back from-text(value)
+
+task whole
+  take value, like number
+  like dynamic
+
+  back from-number(to-decimal(value))
+
+# one metric of a case, every sample's value. Absent (no object
+# at all) when any sample did not count it
+task measurement-of
+  take samples, like list, like sample
+  take metric, like text
+  take unit, like text
+  take collector, like text
+  like dynamic
+
+  firm values, make-array()
+  flex counted, true
+
+  walk samples
+    take site, name one
+    flex value, one.wall
+    case is-equal(metric, 'user')
+      save value, one.user
+
+    case is-equal(metric, 'system')
+      save value, one.system
+
+    case is-equal(metric, 'rss')
+      save value, one.rss
+
+    case is-equal(metric, 'footprint')
+      save value, one.footprint
+
+    case is-equal(metric, 'instructions')
+      save value, one.instructions
+
+    case is-equal(metric, 'cycles')
+      save value, one.cycles
+
+    case is-equal(metric, 'switches')
+      save value, one.switches
+
+    case is-below(value, 0)
+      save counted, false
+
+    push-item(values, whole(value))
+
+  case or(is-equal(counted, false), is-equal(length(samples), 0))
+    back make-null()
+
+  firm out, make-object()
+
+  set-field(out, 'metric', from-text(metric))
+  set-field(out, 'unit', from-text(unit))
+  set-field(out, 'collector', from-text(collector))
+  set-field(out, 'values', values)
+
+  back out
+
+# a case as the export writes it
+task case-object
+  take one, like case
+  like dynamic
+
+  firm out, make-object()
+  firm size, make-object()
+
+  set-field(read(size), 'name', from-text(one.size-name))
+  set-field(read(size), 'value', whole(one.size-value))
+
+  firm correctness, get(one.correctness, 0)
+  firm note, get(one.note, 0)
+
+  set-field(out, 'program', from-text(one.program))
+  set-field(out, 'program_digest', from-text(one.program-digest))
+  set-field(out, 'implementation', from-text(one.implementation))
+  set-field(out, 'language', from-text(one.language))
+  set-field(out, 'track', from-text(one.track))
+  set-field(out, 'target', from-text(one.target))
+  set-field(out, 'boundary', from-text(one.boundary))
+  set-field(out, 'size', read size)
+  set-field(out, 'expect_digest', from-text(one.expect-digest))
+  set-field(out, 'correctness', from-text(correctness))
+  set-field
+    bind value, out
+    bind key, 'correctness_note'
+    bind field, text-or-null(note)
+  set-field(out, 'toolchain', text-or-null(one.toolchain))
+  set-field(out, 'build', text-or-null(one.line))
+  set-field(out, 'source', from-text(one.source))
+  set-field(out, 'source_commit', text-or-null(one.commit))
+  set-field(out, 'license', from-text(one.license))
+
+  firm measurements, make-array()
+
+  walk
+    split 'wall:nanosecond:clock user:nanosecond:time system:nanosecond:time rss:byte:time footprint:byte:time instructions:count:time cycles:count:time switches:count:time'
+      ' '
+    take site, name spec
+    firm parts, split(spec, ':')
+    firm metric
+      measurement-of(one.samples, get(parts, 0), get(parts, 1), get(parts, 2))
+
+    case is-equal(is-null(metric), false)
+      push-item(measurements, metric)
+
+  case is-above(one.artifact, 0)
+    firm sizes, make-array()
+
+    push-item(sizes, whole(one.artifact))
+
+    firm built, make-object()
+
+    set-field(built, 'metric', from-text('size'))
+    set-field(built, 'unit', from-text('byte'))
+    set-field(built, 'collector', from-text('build'))
+    set-field(built, 'values', sizes)
+    push-item(measurements, built)
+
+  set-field(out, 'measurements', measurements)
+  back out
+
+# the whole export, as JSON text
+task export-text
+  take session, like session
+  take cases, like list, like case
+  take finish, like text
+  like text
+
+  firm repository, make-object()
+
+  set-field(repository, 'commit', from-text(session.commit))
+  set-field(repository, 'dirty', from-boolean(session.dirty))
+
+  firm compiler, make-object()
+
+  set-field(compiler, 'version', from-text(session.compiler-version))
+  set-field(compiler, 'digest', from-text(session.compiler-digest))
+
+  firm runner, make-object()
+
+  set-field(runner, 'version', from-text(session.runner-version))
+
+  firm gear, session.machine
+  firm machine, make-object()
+
+  set-field(machine, 'digest', from-text(gear.digest))
+  set-field(machine, 'label', from-text(gear.label))
+  set-field(machine, 'model', from-text(gear.model))
+  set-field(machine, 'chip', from-text(gear.chip))
+  set-field(machine, 'core_count', whole(gear.core-count))
+  set-field(machine, 'memory', whole(gear.memory))
+  set-field(machine, 'power', from-text(gear.power))
+
+  flex system, make-object()
+
+  set-field(system, 'name', from-text(gear.system))
+  set-field(system, 'version', from-text(gear.version))
+
+  firm block, make-object()
+
+  set-field(block, 'repository', repository)
+  set-field(block, 'compiler', compiler)
+  set-field(block, 'runner', runner)
+  set-field(block, 'purpose', from-text(session.purpose))
+  set-field(block, 'machine', machine)
+  set-field(block, 'operating_system', system)
+  set-field(block, 'warmup_count', whole(session.warmup-count))
+  set-field(block, 'round_count', whole(session.round-count))
+  set-field(block, 'start', from-text(session.start))
+  set-field(block, 'finish', from-text(finish))
+
+  firm all, make-array()
+
+  walk cases
+    take site, name one
+    push-item(all, case-object(one))
+
+  firm out, make-object()
+
+  set-field(out, 'version', whole(1))
+  set-field(out, 'session', block)
+  set-field(out, 'cases', all)
+
+  back format-json(out)

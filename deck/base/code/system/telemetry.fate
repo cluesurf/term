@@ -1,0 +1,231 @@
+# OS hardware telemetry contract (`hardware-snapshot`,
+# `cpu-topology`, `memory-stats`, `load-average`,
+# `disk-telemetry`, `thermal-reading`) with an injectable
+# `telemetry-provider` and deterministic mock provider for
+# reproducible testing.
+mark stable
+
+load @fate/base/duration
+  find duration
+  find from-seconds
+
+load @fate/base/list
+  find get
+  find list
+
+form operating-system
+  case macos
+  case linux
+  case windows
+  case ios
+  case android
+  case browser
+  case unknown
+
+  task label
+    take self
+    like text
+
+    sift self
+      case macos
+        back 'macos'
+      case linux
+        back 'linux'
+      case windows
+        back 'windows'
+      case ios
+        back 'ios'
+      case android
+        back 'android'
+      case browser
+        back 'browser'
+      case unknown
+        back 'unknown'
+
+form cpu-architecture
+  case aarch64
+  case x86-64
+  case wasm32
+  case riscv64
+  case unknown
+
+  task label
+    take self
+    like text
+
+    sift self
+      case aarch64
+        back 'aarch64'
+      case x86-64
+        back 'x86-64'
+      case wasm32
+        back 'wasm32'
+      case riscv64
+        back 'riscv64'
+      case unknown
+        back 'unknown'
+
+form cpu-topology
+  link architecture, like cpu-architecture
+  link logical-cores, like number
+  link physical-cores, like number
+  link performance-cores, like number
+  link efficiency-cores, like number
+  link cache-line-bytes, like number
+
+form memory-stats
+  link total-bytes, like number
+  link available-bytes, like number
+  link used-bytes, like number
+  link swap-total-bytes, like number
+  link swap-used-bytes, like number
+
+form load-average
+  link one-minute, like float
+  link five-minutes, like float
+  link fifteen-minutes, like float
+
+form disk-telemetry
+  link mount-path, like text
+  link total-bytes, like number
+  link available-bytes, like number
+  link read-only, like boolean
+
+form thermal-reading
+  link sensor-name, like text
+  link celsius, like float
+  link throttled, like boolean
+
+form hardware-snapshot
+  link operating-system, like operating-system
+  link hostname, like text
+  link uptime, like duration
+  link cpu, like cpu-topology
+  link memory, like memory-stats
+  link load, like load-average
+  link disks, like list, like disk-telemetry
+  link thermals, like list, like thermal-reading
+
+form telemetry-provider
+  link read-snapshot
+    like task
+      like hardware-snapshot
+
+# Build a deterministic injectable provider that returns a
+# fixed `hardware-snapshot` on every poll.
+task make-mock-telemetry-provider
+  take snapshot, like hardware-snapshot
+  like telemetry-provider
+
+  back
+    make telemetry-provider
+      bind read-snapshot
+        task
+          like hardware-snapshot
+
+          back snapshot
+
+# Collect a fresh `hardware-snapshot` from `provider`.
+task collect-hardware-snapshot
+  take provider, like telemetry-provider
+  like hardware-snapshot
+
+  back call provider.read-snapshot
+
+# Construct a baseline deterministic `hardware-snapshot` useful
+# for unit tests and offline simulations.
+task default-hardware-snapshot
+  like hardware-snapshot
+
+  flex disks, make list
+
+  disks.push
+    make disk-telemetry
+      bind mount-path, '/'
+      bind total-bytes, 1000000000000
+      bind available-bytes, 600000000000
+      bind read-only, false
+
+  flex thermals, make list
+
+  thermals.push
+    make thermal-reading
+      bind sensor-name, 'package-0'
+      bind celsius, 48.5
+      bind throttled, false
+
+  back
+    make hardware-snapshot
+      bind operating-system, make operating-system.linux
+      bind hostname, 'term-host'
+      bind uptime, from-seconds(86400)
+      bind cpu
+        make cpu-topology
+          bind architecture, make cpu-architecture.aarch64
+          bind logical-cores, 16
+          bind physical-cores, 16
+          bind performance-cores, 12
+          bind efficiency-cores, 4
+          bind cache-line-bytes, 64
+      bind memory
+        make memory-stats
+          bind total-bytes, 68719476736
+          bind available-bytes, 42949672960
+          bind used-bytes, 25769803776
+          bind swap-total-bytes, 0
+          bind swap-used-bytes, 0
+      bind load
+        make load-average
+          bind one-minute, 1.25
+          bind five-minutes, 1.10
+          bind fifteen-minutes, 0.95
+      bind disks, disks
+      bind thermals, thermals
+
+# Whole-percentage memory utilization `[0, 100]` computed with
+# integer arithmetic (`used * 100 / total`).
+task memory-utilization-percent
+  take stats, like memory-stats
+  like number
+
+  case is-maximum(stats.total-bytes, 0)
+    back 0
+
+  back divide(multiply(stats.used-bytes, 100), stats.total-bytes)
+
+# Sum available free bytes across all writable mounted disks.
+task writable-free-disk-bytes
+  take snapshot, like hardware-snapshot
+  like number
+
+  flex total-free, 0
+  flex index, 0
+  firm count, snapshot.disks.length
+
+  walk case, is-below(index, count)
+    firm disk, get(snapshot.disks, index)
+
+    case not(disk.read-only)
+      save total-free, add(total-free, disk.available-bytes)
+
+    save index, add(index, 1)
+
+  back total-free
+
+# True if any thermal sensor reports active throttling.
+task is-thermally-throttled
+  take snapshot, like hardware-snapshot
+  like boolean
+
+  flex index, 0
+  firm count, snapshot.thermals.length
+
+  walk case, is-below(index, count)
+    firm reading, get(snapshot.thermals, index)
+
+    case reading.throttled
+      back true
+
+    save index, add(index, 1)
+
+  back false

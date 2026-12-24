@@ -1,0 +1,218 @@
+# the language server's editor features over a real typed
+# program, and its diagnostic backdating
+
+# Ported from lsp.ts by statement (item
+# term-self-host-001-0587), one test per `ok` in its order:
+# semantic tokens, inlay hints, hover, the symbol index, and
+# then a server that does not publish again for a re-check that
+# changed nothing. Loads @fate/language-server's Term ports
+# directly (analysis, symbol-index, language-server,
+# request-loop, semantic-coloring, inlay-hinting, geometry) with
+# zero TypeScript face docks (item term-self-host-001-1239).
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/language-server/analysis
+  find analyze
+  find hover-at
+  find source-document
+  find analysis
+
+load @fate/language-server/symbol/index
+  find build-index
+  find signature
+
+load @fate/language-server/language-server
+  find make-language-server
+
+load @fate/language-server/request-loop
+  find dispatch
+
+load @fate/language-server/semantic/coloring
+  find semantic-tokens
+
+load @fate/language-server/inlay-hinting
+  find inlay-hints
+  find line-range
+  find line-range-edge
+
+load @fate/language-server/geometry
+  find identity-mapping
+  find lsp-position
+
+firm source-text
+  'task add-them\n  take a, like number\n  take b, like number\n  like number\n  flex total\n    call add\n      read a\n      read b\n  send back, read total\n'
+
+bind empty-options
+  like dynamic
+
+  case node
+    text '({})'
+
+task analyzed-program
+  take result, like analysis
+  like list, like statement
+
+  sift result.program
+    case some
+      take stmts
+      back stmts
+    case none
+      back make list
+
+firm analyzed
+  analyze
+    make source-document
+      bind file, 't.tree'
+      bind text, source-text
+    empty-options()
+
+firm program, analyzed-program(analyzed)
+
+firm index, build-index(program)
+
+task has-hover
+  take found, like maybe, like text
+  like boolean
+
+  sift found
+    case some
+      back true
+    case none
+      back false
+
+task no-signatures
+  like maybe
+    like hash
+      like text
+      like signature
+
+  back make none
+
+# the lines an inlay hint request asks about
+task hint-range
+  take first, like number
+  take last, like number
+  like line-range
+
+  back
+    make line-range
+      bind start, make line-range-edge, bind line, first
+      bind end, make line-range-edge, bind line, last
+
+bind lsp-message
+  take method, like text
+  take params, like dynamic
+  like dynamic
+
+  case node
+    role typescript
+      ({ jsonrpc: "2.0", method: {method}, params: {params} })
+
+bind open-params
+  take uri, like text
+  take text, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({ textDocument: { uri: {uri}, text: {text} } })
+
+bind change-params
+  take uri, like text
+  take text, like text
+  like dynamic
+
+  case node
+    role typescript
+      ({ textDocument: { uri: {uri} }, contentChanges: [{ text: {text} }] })
+
+# what the server sent back for each of the three messages
+form backdating
+  link opened, like list, like dynamic
+  link same, like list, like dynamic
+  link changed, like list, like dynamic
+
+# open a file with an error, send the same text again, then a
+# fixed text
+task backdated, mark async
+  like backdating
+
+  firm server, make-language-server(void)
+  firm uri, 'bd.tree'
+  firm bad, 'task f\n  like number\n  send back\n    read nope\n'
+  firm good, 'task f\n  like number\n  send back, code 1\n'
+  firm opened
+    wait dispatch(server, lsp-message('textDocument/didOpen', open-params(uri, bad)))
+  firm same
+    wait
+      dispatch(server, lsp-message('textDocument/didChange', change-params(uri, bad)))
+  firm changed
+    wait
+      dispatch(server, lsp-message('textDocument/didChange', change-params(uri, good)))
+
+  back
+    make backdating
+      bind opened, opened
+      bind same, same
+      bind changed, changed
+
+# whether any reply publishes diagnostics
+task publishes
+  take out, like list, like dynamic
+  like boolean
+
+  walk out
+    take one, like dynamic
+
+    case is-equal(one.method, 'textDocument/publishDiagnostics')
+      back true
+
+  back false
+
+test 'buildIndex records the function definition'
+  want or(index.definitions.has('add-them'), is-above(index.functions.length, 0))
+
+test 'semanticTokens emits a non-empty token stream'
+  want is-above(semantic-tokens(source-text, index, identity-mapping()).length, 0)
+
+# semantic token data is groups of 5 ints (delta line, delta
+# char, length, type, modifiers)
+test 'semanticTokens data is a multiple of 5 (well-formed)'
+  want
+    is-equal modulo(semantic-tokens(source-text, index, identity-mapping()).length, 5)
+      0
+
+# inlay hints suggest the inferred type for the untyped
+# `save total`
+test 'inlayHints suggests a type for an untyped binding'
+  want
+    is-above inlay-hints(program, source-text, hint-range(0, 100), false, no-signatures()).length
+      0
+
+# hover over `read a` (line 6, the `a`) reports its type
+test 'hoverAt reports a type under the cursor'
+  want
+    has-hover
+      hover-at(program, make lsp-position, bind(line, 6), bind character, 11)
+
+test 'the index records references (for go-to-definition / rename)'
+  want is-above(index.references.length, 0)
+
+test 'the index records a function signature (for signature help)'
+  want index.signatures.has('add-them')
+
+test 'the index records function scopes (for document symbols)'
+  want is-above(index.scopes.length, 0)
+
+test 'didOpen publishes diagnostics'
+  want publishes(backdated().opened)
+
+test 'a re-check with identical text is backdated (no re-publish)'
+  want is-equal(backdated().same.length, 0)
+
+test 'a real change re-publishes (diagnostics cleared)'
+  want publishes(backdated().changed)

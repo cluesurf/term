@@ -1,0 +1,590 @@
+# The terminal a program writes to: whether standard output is
+# one, and text painted in one of the eight ANSI colors when it
+# is. Whether a stream takes color is one rule on every backend
+# (`takes-color`), chalk's in chalk's order: FORCE_COLOR set wins
+# (`0` or `false` off, any other value on), then NO_COLOR set to
+# anything is off (no-color.org), a stream that is not a terminal
+# (a pipe, a file) is off, TERM=dumb is off, and anything else is
+# on. So a log redirected to a file never holds escape codes.
+mark stable
+
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load ./list
+  find list
+  find get
+
+load ./text
+  find rune-count
+  find pad-right
+
+load ./maybe
+  find maybe
+
+load ./result
+  find result
+
+load ./mask
+  find io-error
+
+load @fate/base/native/{platform}/terminal
+  find native-is-terminal
+  find native-is-error-terminal
+  find native-has-environment
+  find native-set-raw
+  find native-terminal-columns
+  find native-terminal-rows
+  find native-read-input
+  find native-write-output
+
+# whether standard output is a terminal. On node the descriptor
+# is asked, as chalk asks it, never process.stdout, which a
+# worker thread holds as a pipe to its parent whatever the
+# descriptor is
+task is-terminal
+  like boolean
+
+  back native-is-terminal()
+
+# whether standard error is a terminal. Kotlin's console is one
+# answer for both streams
+task is-error-terminal
+  like boolean
+
+  back native-is-error-terminal()
+
+# whether the program has a process environment to read. A page
+# has none (its variables are local storage), and no terminal
+# either, so it never takes color
+task has-environment
+  like boolean
+
+  back native-has-environment()
+
+# the rule itself, on what it reads: whether the stream is a
+# terminal, whether FORCE_COLOR is set and to what, whether
+# NO_COLOR is set, and TERM. Never the program's arguments
+task decide-color
+  take terminal, like boolean
+  take forced, like boolean
+  take force, like text
+  take muted, like boolean
+  take kind, like text
+  like boolean
+
+  case forced
+    case is-equal(force, '0')
+      back false
+    case is-equal(force, 'false')
+      back false
+
+    back true
+
+  case muted
+    back false
+  case not(terminal)
+    back false
+  case is-equal(kind, 'dumb')
+    back false
+
+  back true
+
+# whether text written to a stream should carry color, given
+# whether that stream is a terminal, by the environment
+task takes-color
+  take terminal, like boolean
+  like boolean
+
+  case not(has-environment())
+    back false
+
+  back
+    decide-color terminal
+      has-variable('FORCE_COLOR')
+      variable('FORCE_COLOR')
+      has-variable('NO_COLOR')
+      variable('TERM')
+
+# whether text written to standard output should carry color
+task uses-color
+  like boolean
+
+  back takes-color(is-terminal())
+
+# whether text written to standard error should carry color
+task uses-error-color
+  like boolean
+
+  back takes-color(is-error-terminal())
+
+# the ANSI foreground code for a color name, or -1 for a name
+# that is not one of the eight
+task color-code
+  take name, like text
+  like number
+
+  case is-equal(read(name), 'black')
+    back 30
+  case is-equal(read(name), 'red')
+    back 31
+  case is-equal(read(name), 'green')
+    back 32
+  case is-equal(read(name), 'yellow')
+    back 33
+  case is-equal(read(name), 'blue')
+    back 34
+  case is-equal(read(name), 'magenta')
+    back 35
+  case is-equal(read(name), 'cyan')
+    back 36
+  case is-equal(read(name), 'white')
+    back 37
+
+  back subtract(0, 1)
+
+# `value` wrapped in the color's escape codes, always: the
+# caller has decided color is wanted. A name that is not one of
+# the eight leaves the text as it is
+task paint-always
+  take value, like text
+  take color, like text
+  like text
+
+  # not named `code`: inside `{{...}}` that is the
+  # number-literal head, and the template read it as 0
+  firm foreground, color-code(color)
+
+  case is-below(foreground, 0)
+    back value
+
+  firm escape, rune-to-text(27)
+  back '{escape}[{foreground}m{value}{escape}[0m'
+
+# ---- a program that owns the terminal: raw mode, its size
+# keys in, screens out ----
+#
+# Raw mode goes through `stty`, the same command on macOS and
+# Linux, run with the terminal as its input so it changes the
+# terminal the program sits in. On node that keeps
+# `process.stdin` untouched: opening it as a stream switches the
+# descriptor to non-blocking, and `read-input` is a blocking
+# read of it. Every backend forwards to its typed terminal
+# runtime shim (`native/{platform}/terminal`). Turn raw mode on
+# (keys arrive one at a time, unechoed, ctrl-c as a byte) or
+# back off. True when the terminal took it, false when input is
+# not a terminal
+task set-raw
+  take on, like boolean
+  like boolean
+
+  back native-set-raw(on)
+
+# the terminal's width in cells, 80 when output is not a
+# terminal. Read from standard output via `process.stdout` on
+# node or `ioctl(TIOCGWINSZ)` on native backends
+task terminal-columns
+  like number
+
+  back native-terminal-columns()
+
+# the terminal's height in rows, 24 when output is not a
+# terminal
+task terminal-rows
+  like number
+
+  back native-terminal-rows()
+
+# what the terminal has sent, waiting until it sends something:
+# the bytes of one read, decoded as UTF-8. Empty text when input
+# has ended
+task read-input
+  like text
+
+  back native-read-input()
+
+# The signals such a program answers (a resize, SIGTERM, SIGHUP)
+# are ./native/{platform}/signal. write text to the terminal and
+# flush it, so a screen appears whole and at once. True when it
+# was written
+task write-output
+  take value, like text
+  like boolean
+
+  back native-write-output(value)
+
+# `value` in the color when output takes color (`uses-color`),
+# and as it is otherwise
+task paint
+  take value, like text
+  take color, like text
+  like text
+
+  case uses-color()
+    back paint-always(value, color)
+
+  back value
+
+# ---- Canonical 3.10+ terminal styling, layout, progress, and raw-mode guard ----
+
+form terminal-size
+  link columns, like number
+  link rows, like number
+
+form tree-node
+  link label, like text
+  link children, like list, like tree-node
+
+task clamp-byte, mark private
+  take value, like number
+  like number
+
+  fork
+    case is-below(value, 0)
+      back 0
+    case is-above(value, 255)
+      back 255
+    miss
+      back value
+
+task paint-256
+  take value, like text
+  take color-index, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm clamped, clamp-byte(color-index)
+
+  back '{escape}[38;5;{clamped}m{value}{escape}[0m'
+
+task background-256
+  take value, like text
+  take color-index, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm clamped, clamp-byte(color-index)
+
+  back '{escape}[48;5;{clamped}m{value}{escape}[0m'
+
+task paint-rgb
+  take value, like text
+  take red, like number
+  take green, like number
+  take blue, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm r, clamp-byte(red)
+  firm g, clamp-byte(green)
+  firm b, clamp-byte(blue)
+
+  back '{escape}[38;2;{r};{g};{b}m{value}{escape}[0m'
+
+task background-rgb
+  take value, like text
+  take red, like number
+  take green, like number
+  take blue, like number
+  like text
+
+  firm escape, rune-to-text(27)
+  firm r, clamp-byte(red)
+  firm g, clamp-byte(green)
+  firm b, clamp-byte(blue)
+
+  back '{escape}[48;2;{r};{g};{b}m{value}{escape}[0m'
+
+task style-bold
+  take value, like text
+  like text
+
+  firm escape, rune-to-text(27)
+  back '{escape}[1m{value}{escape}[0m'
+
+task style-dim
+  take value, like text
+  like text
+
+  firm escape, rune-to-text(27)
+  back '{escape}[2m{value}{escape}[0m'
+
+task style-underline
+  take value, like text
+  like text
+
+  firm escape, rune-to-text(27)
+  back '{escape}[4m{value}{escape}[0m'
+
+task is-interactive
+  like boolean
+
+  back is-terminal()
+
+task size
+  like maybe, like terminal-size
+
+  case not(is-terminal())
+    back make none
+
+  back
+    make some
+      bind value
+        make terminal-size
+          bind columns, terminal-columns()
+          bind rows, terminal-rows()
+
+# Scoped raw-mode guard: always restores sane terminal mode even
+# if `action` halts.
+task with-raw
+  suit output
+  take action, like task, like output
+  like result
+    like output
+    like io-error
+
+  firm entered, set-raw(true)
+
+  fork
+    mark unsafe
+    firm value, action()
+
+    case entered
+      set-raw(false)
+
+    back make okay, bind value, value
+
+  halt take
+    take problem
+
+    case entered
+      set-raw(false)
+
+    back make error, bind value, make failed, bind message, problem.note
+
+task repeat-text, mark private
+  take piece, like text
+  take count, like number
+  like text
+
+  flex out, ''
+  flex index, 0
+
+  walk case, is-below(index, count)
+    save out, '{out}{piece}'
+    save index, add(index, 1)
+
+  back out
+
+# Render an aligned Unicode box-rule table from column headers
+# and rows.
+task format-table
+  take headers, like list, like text
+  take rows, like list, like list, like text
+  like text
+
+  firm column-count, headers.length
+
+  case is-equal(column-count, 0)
+    back ''
+
+  flex widths, make list
+  flex col, 0
+
+  walk case, is-below(col, column-count)
+    widths.push(rune-count(get(headers, col)))
+
+    save col, add(col, 1)
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, rows.length)
+    firm row, get(rows, row-index)
+    flex c, 0
+
+    walk case
+      and
+        is-below(c, column-count)
+        is-below(c, row.length)
+
+      firm cell-width, rune-count(get(row, c))
+
+      case is-above(cell-width, get(widths, c))
+        widths.set(c, cell-width)
+
+      save c, add(c, 1)
+
+    save row-index, add(row-index, 1)
+
+  flex lines, make list
+  flex header-line, ''
+  flex separator-line, ''
+  save col, 0
+
+  walk case, is-below(col, column-count)
+    firm w, get(widths, col)
+    firm padded, pad-right(get(headers, col), w, ' ')
+    firm rule, repeat-text('─', w)
+
+    fork
+      case is-above(col, 0)
+        save header-line, '{header-line}  {padded}'
+        save separator-line, '{separator-line}  {rule}'
+      miss
+        save header-line, padded
+        save separator-line, rule
+
+    save col, add(col, 1)
+
+  lines.push(header-line)
+  lines.push(separator-line)
+
+  save row-index, 0
+
+  walk case, is-below(row-index, rows.length)
+    firm row, get(rows, row-index)
+    flex line, ''
+    flex c, 0
+
+    walk case, is-below(c, column-count)
+      flex cell, ''
+
+      case is-below(c, row.length)
+        save cell, get(row, c)
+
+      firm padded, pad-right(cell, get(widths, c), ' ')
+
+      fork
+        case is-above(c, 0)
+          save line, '{line}  {padded}'
+        miss
+          save line, padded
+
+      save c, add(c, 1)
+
+    lines.push(line)
+
+    save row-index, add(row-index, 1)
+
+  flex result-text, ''
+  flex line-index, 0
+
+  walk case, is-below(line-index, lines.length)
+    fork
+      case is-above(line-index, 0)
+        save result-text, '{result-text}\n{get(lines, line-index)}'
+      miss
+        save result-text, get(lines, line-index)
+
+    save line-index, add(line-index, 1)
+
+  back result-text
+
+task format-tree-children
+  mark private
+  mark roam
+  take children, like list, like tree-node
+  take prefix, like text
+  like text
+
+  flex out, ''
+  flex index, 0
+  firm total, children.length
+
+  walk case, is-below(index, total)
+    firm child, get(children, index)
+    firm is-last, is-equal(add(index, 1), total)
+    flex branch, '├── '
+    flex next-prefix, '{prefix}│   '
+
+    case is-last
+      save branch, '└── '
+      save next-prefix, '{prefix}    '
+
+    save out, '{out}\n{prefix}{branch}{child.label}'
+
+    case is-above(child.children.length, 0)
+      save out, '{out}{format-tree-children(child.children, next-prefix)}'
+
+    save index, add(index, 1)
+
+  back out
+
+# Render a hierarchical tree using clean Unicode box-drawing
+# connectors.
+task format-tree, mark roam
+  take root, like tree-node
+  like text
+
+  case is-equal(root.children.length, 0)
+    back root.label
+
+  firm empty-prefix, ''
+  back '{root.label}{format-tree-children(root.children, empty-prefix)}'
+
+# Render a deterministic progress bar string
+# (`[████████░░░░] 67%`).
+task format-progress
+  take current, like number
+  take total, like number
+  take bar-width, like number, fall 24
+  like text
+
+  flex safe-total, total
+
+  case is-below(safe-total, 1)
+    save safe-total, 1
+
+  flex clamped, current
+
+  fork
+    case is-below(clamped, 0)
+      save clamped, 0
+    case is-above(clamped, safe-total)
+      save clamped, safe-total
+
+  firm filled
+    divide
+      subtract(multiply(clamped, bar-width), modulo(multiply(clamped, bar-width), safe-total))
+      safe-total
+
+  firm empty, subtract(bar-width, filled)
+
+  firm percent
+    divide
+      subtract(multiply(clamped, 100), modulo(multiply(clamped, 100), safe-total))
+      safe-total
+
+  firm filled-part, repeat-text('█', filled)
+  firm empty-part, repeat-text('░', empty)
+
+  back '[{filled-part}{empty-part}] {percent}%'
+
+# Braille spinner frame for step index `step`.
+task spinner-frame
+  take step, like number
+  like text
+
+  firm frames
+    make list
+      '⠋'
+      '⠙'
+      '⠹'
+      '⠸'
+      '⠼'
+      '⠴'
+      '⠦'
+      '⠧'
+      '⠇'
+      '⠏'
+
+  flex positive, step
+
+  case is-below(positive, 0)
+    save positive, subtract(0, positive)
+
+  back get(frames, modulo(positive, 10))

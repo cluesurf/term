@@ -1,4 +1,4 @@
-// The whole-folder remove of @term/base/file/remove for the swift target, over the C library, never awaiting. It
+// The whole-folder remove of @fate/base/file/remove for the swift target, over the C library, never awaiting. It
 // answers a list of text, the refusal (refusal.swift: the code name of its errno, empty when carried out, the step and
 // the host text) and the path the step named, which the public module raises as `failure` worded in Term
 // (term/compiler decision 021 points 2, 4 and 1b).

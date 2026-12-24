@@ -1,6 +1,6 @@
 // Extended cryptographic primitives over RustCrypto crates (aes-gcm, chacha20poly1305,
 // aes, cbc, ctr, sha2, sha3, blake2, sha1, md5, hmac, hkdf, pbkdf2, scrypt, zeroize,
-// ed25519-dalek, x25519-dalek, p256, p384). Reached only through @term/base/cryptography/*.
+// ed25519-dalek, x25519-dalek, p256, p384). Reached only through @fate/base/cryptography/*.
 mod cryptography {
     pub fn seal_aes_gcm(
         key: Vec<u8>,

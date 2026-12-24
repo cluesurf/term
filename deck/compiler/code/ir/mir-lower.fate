@@ -1,0 +1,1728 @@
+# Lower a compiler function body (statements / expressions) into
+# the Perceus MIR (ir/perceus.tree), in ANF (administrative
+# normal form: every compound expression is named by a `let`
+# temp), and classify each binding as heap-owned
+# (reference-counted) or copyable. The MIR is a *liveness model*
+# used only to place dup/drop -- it is never executed (the real
+# code is the backend's), so approximations (a loop condition
+# modeled once, an opaque expression as a plain value) are fine
+# as long as heap creation and use are captured faithfully.
+#
+# Heap-owned: string / list (array) / map / record (named) /
+# bytes. Copyable: number / float / boolean / unit. Only heap
+# bindings get dup/drop;
+# `perceus-control-heap(params, insts, heap)` consumes the
+# `heap` list this returns.
+#
+# Ported from ir/mir-lower.ts (self-hosting, 2026-10-05). The
+# temps counted and the heap names classified are a
+# `mark shared` record every step adds to.
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find binary-op
+  find closure-param
+  find expression
+  find expression-type
+  find statement
+  find statement-branch
+  find type
+  find unary-op
+  find to-text, name op-text
+
+load ./perceus
+  find inst
+  find value
+
+form lowered
+  link insts, like list, like inst
+  link heap, like list, like text
+
+# Detailed liveness and reuse-safety report over one lowered
+# function body. Captures loop backedges, exceptional exits,
+# suspension points, and closure captures so destructive reuse
+# only fires on provably safe variables.
+form mir-liveness-summary
+  link lowered, like lowered
+  link live-across-backedge, like list, like text
+  link live-across-exception, like list, like text
+  link live-across-suspension, like list, like text
+  link captured-variables, like list, like text
+  link reuse-blocked, like list, like text
+  link safe-for-destructive-reuse, like boolean
+
+form lowering-state, mark shared
+  link heap, like list, like text
+  link counter, like number
+  link backedge-live, like list, like text
+  link exception-live, like list, like text
+  link suspension-live, like list, like text
+  link captured, like list, like text
+  link has-loop-exit, like boolean
+  link has-exceptional-exit, like boolean
+  link has-suspension, like boolean
+
+# a parameter as the lowering reads it: its name and its type
+form mir-param
+  link name, like text
+  link type, like maybe, like type
+    need false
+
+task is-heap-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take one
+
+      sift one
+        case string
+          back true
+        case array
+          back true
+        case map
+          back true
+        case named
+          back true
+        case bytes
+          back true
+        miss back false
+
+    case none
+      back false
+
+form name-collector, mark shared
+  link items, like list, like text
+
+task make-name-collector, mark private
+  like name-collector
+
+  flex empty, like list, like text
+    make list
+
+  back make name-collector, bind items, empty
+
+task record-unique-name, mark private
+  take collector, like name-collector
+  take name, like text
+  like void
+
+  case or(is-absent(name), collector.items.contains(name))
+    back
+
+  collector.items.push(name)
+
+task append-unique-name, mark private
+  take target, like list, like text
+  take name, like text
+  like list, like text
+
+  case or(is-absent(name), target.contains(name))
+    back target
+
+  target.push(name)
+  back target
+
+task add-heap, mark private
+  take state, like lowering-state
+  take name, like text
+  like void
+
+  save state.heap, append-unique-name(state.heap, name)
+
+task element-type-of-iterable, mark private
+  take given, like maybe, like type
+  like maybe, like type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case array
+          take element
+          back make some, element
+        miss back make none
+
+    case none
+      back make none
+
+task collect-expression-reads
+  mark private
+  mark roam
+  take node, like expression
+  take bound
+    like hash
+      like text
+      like boolean
+  take into, like name-collector
+
+  sift node
+    case variable
+      take name
+
+      case not(bound.has(name))
+        record-unique-name(into, name)
+    case unary
+      take operand
+      collect-expression-reads(operand, bound, into)
+    case binary
+      take left
+      take right
+      collect-expression-reads(left, bound, into)
+      collect-expression-reads(right, bound, into)
+
+    case call
+      take callee
+      take args
+      collect-expression-reads(callee, bound, into)
+
+      walk args
+        take argument
+        collect-expression-reads(argument, bound, into)
+
+    case member
+      take target
+      take index
+      collect-expression-reads(target, bound, into)
+
+      sift index
+        case some
+          take dynamic-index
+          collect-expression-reads(dynamic-index, bound, into)
+        case none
+          save bound, bound
+
+    case array
+      take items
+
+      walk items
+        take item
+        collect-expression-reads(item, bound, into)
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        collect-expression-reads(entry.key, bound, into)
+        collect-expression-reads(entry.value, bound, into)
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+        collect-expression-reads(field.value, bound, into)
+
+      walk positional
+        take item
+        collect-expression-reads(item, bound, into)
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            collect-expression-reads(inner, bound, into)
+          case chunk
+            save bound, bound
+
+    case await
+      take expr
+      collect-expression-reads(expr, bound, into)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        collect-expression-reads(branch.cond, bound, into)
+        collect-expression-reads(branch.value, bound, into)
+
+      sift otherwise
+        case some
+          take fallback
+          collect-expression-reads(fallback, bound, into)
+        case none
+          save bound, bound
+
+    case closure
+      take params
+      take body
+      flex inner-bound
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk bound.keys()
+        take key
+        inner-bound.set(key, true)
+
+      walk params
+        take parameter
+        inner-bound.set(parameter.name, true)
+
+      collect-block-reads(body, inner-bound, into)
+
+    miss save bound, bound
+
+task collect-block-reads
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take bound
+    like hash
+      like text
+      like boolean
+  take into, like name-collector
+
+  flex scoped
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk bound.keys()
+    take key
+    scoped.set(key, true)
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        take name
+        take init
+        collect-expression-reads(init, scoped, into)
+        scoped.set(name, true)
+      case assign
+        take target
+        take value
+        collect-expression-reads(target, scoped, into)
+        collect-expression-reads(value, scoped, into)
+      case expression
+        take expr
+        collect-expression-reads(expr, scoped, into)
+
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            collect-expression-reads(returned, scoped, into)
+          case none
+            save scoped, scoped
+
+      case throw
+        take value
+        collect-expression-reads(value, scoped, into)
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          collect-expression-reads(branch.cond, scoped, into)
+          collect-block-reads(branch.body, scoped, into)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-block-reads(fallback-body, scoped, into)
+          case none
+            save scoped, scoped
+
+      case while
+        take cond
+        take body
+        collect-expression-reads(cond, scoped, into)
+        collect-block-reads(body, scoped, into)
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body
+        collect-expression-reads(iterable, scoped, into)
+
+        flex loop-bound
+          like hash
+            like text
+            like boolean
+          make hash
+
+        walk scoped.keys()
+          take key
+          loop-bound.set(key, true)
+
+        loop-bound.set(item, true)
+
+        case is-present(index)
+          loop-bound.set(index, true)
+
+        collect-block-reads(body, loop-bound, into)
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        collect-expression-reads(subject, scoped, into)
+
+        walk cases
+          take arm
+          flex arm-bound
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk scoped.keys()
+            take key
+            arm-bound.set(key, true)
+
+          walk arm.binds
+            take bound-name
+            arm-bound.set(bound-name, true)
+
+          collect-block-reads(arm.body, arm-bound, into)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-block-reads(fallback-body, scoped, into)
+          case none
+            save scoped, scoped
+
+      case guard
+        take body
+        take catches
+        take finally
+        collect-block-reads(body, scoped, into)
+
+        walk catches
+          take clause
+          flex catch-bound
+            like hash
+              like text
+              like boolean
+            make hash
+
+          walk scoped.keys()
+            take key
+            catch-bound.set(key, true)
+
+          case is-present(clause.name)
+            catch-bound.set(clause.name, true)
+
+          collect-block-reads
+            bind statements, clause.body
+            bind bound, catch-bound
+            bind into
+
+        sift finally
+          case some
+            take final-body
+            collect-block-reads
+              bind statements, final-body
+              bind bound, scoped
+              bind into
+          case none
+            save scoped, scoped
+
+      miss save scoped, scoped
+
+task mark-heap, mark private
+  take state, like lowering-state
+  take name, like text
+  take given, like maybe, like type
+  like void
+
+  case is-heap-type(given)
+    add-heap(state, name)
+
+task fresh, mark private
+  take state, like lowering-state
+  like text
+
+  firm count, state.counter
+  save state.counter, add(count, 1)
+
+  back '_t{count}'
+
+task let-of, mark private
+  take name, like text
+  take bound, like value
+  like inst
+
+  back
+    make inst.let
+      bind name, name
+      bind value, bound
+
+task literal-value, mark private
+  like value
+
+  back make value.lit
+
+task call-value, mark private
+  take fn, like text
+  take args, like list, like text
+  like value
+
+  back
+    make value.call
+      bind fn, fn
+      bind args, args
+
+task var-value, mark private
+  take name, like text
+  like value
+
+  back make value.var, bind name, name
+
+task one-text, mark private
+  take first, like text
+  like list, like text
+
+  flex out, make list
+  out.push(first)
+
+  back out
+
+# flatten an expression to ANF: push its prefix `let`s into
+# `out`, return the name that holds its value
+task flatten, mark private
+  take given, like expression
+  take out, like list, like inst
+  take state, like lowering-state
+  like flattened
+
+  firm kind, expression-type(given)
+
+  sift given
+    case variable
+      back flattened-as(name, out)
+    case integer
+      back literal-of(kind, out, state)
+    case float
+      back literal-of(kind, out, state)
+    case boolean
+      back literal-of(kind, out, state)
+    case string
+      back literal-of(kind, out, state)
+    case null
+      back literal-of(kind, out, state)
+    case unit
+      back literal-of(kind, out, state)
+
+    case call
+      flex fn, 'call'
+
+      sift callee
+        case variable
+          save fn, name
+        miss firm nothing, 0
+
+      flex arg-names, make list
+      flex written, out
+
+      walk args
+        take arg
+        firm step, flatten(arg, written, state)
+        save written, step.out
+
+        arg-names.push(step.name)
+
+      back temp-of(call-value(fn, arg-names), kind, written, state)
+
+    case binary
+      firm left-step, flatten(left, out, state)
+      firm right-step, flatten(right, left-step.out, state)
+      flex arg-names, make list
+
+      arg-names.push(left-step.name)
+      arg-names.push(right-step.name)
+
+      back temp-of(call-value(op-text(op), arg-names), kind, right-step.out, state)
+
+    case unary
+      firm step, flatten(operand, out, state)
+      back temp-of(call-value(op-text(op), one-text(step.name)), kind, step.out, state)
+
+    case record
+      flex arg-names, make list
+      flex written, out
+
+      walk fields
+        take field
+        firm step, flatten(field.value, written, state)
+        save written, step.out
+
+        arg-names.push(step.name)
+
+      # a record is always heap
+      back always-heap(make-of(name, arg-names), written, state)
+
+    case array
+      flex arg-names, make list
+      flex written, out
+
+      walk items
+        take item
+        firm step, flatten(item, written, state)
+        save written, step.out
+
+        arg-names.push(step.name)
+
+      # a list is always heap
+      back always-heap(make-of('list', arg-names), written, state)
+
+    case member
+      firm step, flatten(target, out, state)
+      back temp-of(call-value('member', one-text(step.name)), kind, step.out, state)
+
+    case await
+      firm step, flatten(expr, out, state)
+      save state.has-suspension, true
+
+      walk state.heap
+        take live-name
+        save state.suspension-live, append-unique-name(state.suspension-live, live-name)
+
+      back temp-of(call-value('await', one-text(step.name)), kind, step.out, state)
+
+    case closure
+      take params
+      take body
+      flex local-bound
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk params
+        take parameter
+        local-bound.set(parameter.name, true)
+
+      firm free-variables, make-name-collector()
+
+      collect-block-reads(body, local-bound, free-variables)
+
+      walk free-variables.items
+        take captured-name
+        save state.captured, append-unique-name(state.captured, captured-name)
+
+      back always-heap(call-value('capture', free-variables.items), out, state)
+
+    case map
+      take entries
+      flex arg-names, like list, like text
+        make list
+      flex written, out
+
+      walk entries
+        take entry
+        firm key-step, flatten(entry.key, written, state)
+        save written, key-step.out
+
+        arg-names.push(key-step.name)
+
+        firm value-step, flatten(entry.value, written, state)
+        save written, value-step.out
+
+        arg-names.push(value-step.name)
+
+      back always-heap(make-of('map', arg-names), written, state)
+
+    case template
+      take parts
+      flex arg-names, like list, like text
+        make list
+      flex written, out
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            firm part-step, flatten(inner, written, state)
+            save written, part-step.out
+
+            arg-names.push(part-step.name)
+          case chunk
+            save written, written
+
+      back temp-of(call-value('template', arg-names), kind, written, state)
+
+    case conditional
+      take branches
+      take otherwise
+      flex arg-names, like list, like text
+        make list
+      flex written, out
+
+      walk branches
+        take branch
+        firm cond-step, flatten(branch.cond, written, state)
+        save written, cond-step.out
+
+        arg-names.push(cond-step.name)
+
+        firm val-step, flatten(branch.value, written, state)
+        save written, val-step.out
+
+        arg-names.push(val-step.name)
+
+      sift otherwise
+        case some
+          take fallback
+          firm alt-step, flatten(fallback, written, state)
+          save written, alt-step.out
+
+          arg-names.push(alt-step.name)
+        case none
+          save written, written
+
+      back temp-of(call-value('conditional', arg-names), kind, written, state)
+
+    miss
+      # hole: model as an opaque value, heap-classified by its
+      # type
+      back literal-of(kind, out, state)
+
+# the instructions a flatten wrote, and the name holding the
+# value: a list handed in is a copy natively (D1), so the list
+# it wrote comes back with the name
+form flattened
+  link out, like list, like inst
+  link name, like text
+
+task flattened-as, mark private
+  take name, like text
+  take out, like list, like inst
+  like flattened
+
+  back
+    make flattened
+      bind out, out
+      bind name, name
+
+task literal-of, mark private
+  take kind, like maybe, like type
+  take out, like list, like inst
+  take state, like lowering-state
+  like flattened
+
+  # a string literal is heap; the numeric literals are not
+  back temp-of(literal-value(), kind, out, state)
+
+task temp-of, mark private
+  take bound, like value
+  take kind, like maybe, like type
+  take out, like list, like inst
+  take state, like lowering-state
+  like flattened
+
+  firm t, fresh(state)
+
+  out.push(let-of(t, bound))
+  mark-heap(state, t, kind)
+
+  back flattened-as(t, out)
+
+task always-heap, mark private
+  take bound, like value
+  take out, like list, like inst
+  take state, like lowering-state
+  like flattened
+
+  firm t, fresh(state)
+
+  out.push(let-of(t, bound))
+  add-heap(state, t)
+
+  back flattened-as(t, out)
+
+task make-of, mark private
+  take ctor, like text
+  take args, like list, like text
+  like value
+
+  back
+    make value.make
+      bind ctor, ctor
+      bind args, args
+      bind reuse, ''
+
+# lower a list of statements (a block)
+task lower-block, mark private
+  take statements, like list, like statement
+  take state, like lowering-state
+  like list, like inst
+
+  flex out, make list
+
+  walk statements
+    take one
+
+    sift one
+      case let
+        firm step, flatten(init, out, state)
+        save out, step.out
+
+        # preserve the source binding name; alias it to the
+        # flattened value
+        out.push(let-of(name, var-value(step.name)))
+        mark-heap(state, name, expression-type(init))
+
+      case return
+        sift value
+          case some
+            take given
+            firm step, flatten(given, out, state)
+            save out, step.out
+            firm returned, make inst.return, bind name, step.name
+
+            out.push(returned)
+
+          case none
+            firm nothing, 0
+
+      case expression
+        # evaluated for effect; the result is discarded
+        firm step, flatten(expr, out, state)
+        save out, step.out
+
+      case assign
+        # a reassignment consumes the new value; model it as a
+        # binding to the target name
+        firm step, flatten(value, out, state)
+        save out, step.out
+
+        sift target
+          case variable
+            out.push(let-of(name, var-value(step.name)))
+            mark-heap(state, name, expression-type(value))
+          miss firm nothing, 0
+
+      case if
+        firm step, lower-if(branches, otherwise, out, state)
+        save out, step.out
+
+        out.push(step.made)
+
+      case while
+        # Model loop condition reads both at header entry and on
+        # the back-edge so heap variables tested by `cond` or
+        # read across iterations stay live.
+        flex empty-bound
+          like hash
+            like text
+            like boolean
+          make hash
+        firm condition-reads, make-name-collector()
+
+        collect-expression-reads(cond, empty-bound, condition-reads)
+
+        firm body-reads, make-name-collector()
+
+        collect-block-reads(body, empty-bound, body-reads)
+
+        walk condition-reads.items
+          take cond-var
+          save state.backedge-live, append-unique-name(state.backedge-live, cond-var)
+
+        walk body-reads.items
+          take body-var
+          save state.backedge-live, append-unique-name(state.backedge-live, body-var)
+
+        firm step, flatten(cond, out, state)
+        save out, step.out
+        flex lowered-body, lower-block(body, state)
+
+        case is-above(condition-reads.items.length, 0)
+          firm backedge-step, flatten(cond, lowered-body, state)
+          save lowered-body, backedge-step.out
+
+        firm looped
+          make inst.while
+            bind cond, step.name
+            bind body, lowered-body
+
+        out.push(looped)
+
+      case for-each
+        take item
+        take iterable
+        take body, name loop-body
+        flex empty-bound
+          like hash
+            like text
+            like boolean
+          make hash
+        firm loop-reads, make-name-collector()
+
+        collect-expression-reads(iterable, empty-bound, loop-reads)
+        collect-block-reads(loop-body, empty-bound, loop-reads)
+
+        walk loop-reads.items
+          take loop-var
+
+          case is-unequal(loop-var, item)
+            save state.backedge-live
+              append-unique-name(state.backedge-live, loop-var)
+
+        firm iter-step, flatten(iterable, out, state)
+        save out, iter-step.out
+
+        mark-heap(state, item, element-type-of-iterable(expression-type(iterable)))
+
+        firm looped
+          make inst.for-each
+            bind item, item
+            bind iterable, iter-step.name
+            bind body, lower-block(loop-body, state)
+
+        out.push(looped)
+
+      case guard
+        take body, name try-body
+        take catches
+        take finally
+        save state.has-exceptional-exit, true
+        firm lowered-try, lower-block(try-body, state)
+        flex lowered-catches, like list, like inst
+          make list
+
+        walk catches
+          take clause
+          flex empty-bound
+            like hash
+              like text
+              like boolean
+            make hash
+          firm catch-reads, make-name-collector()
+
+          collect-block-reads
+            bind statements, clause.body
+            bind bound, empty-bound
+            bind into, catch-reads
+
+          walk catch-reads.items
+            take catch-var
+
+            case is-unequal(catch-var, clause.name)
+              save state.exception-live
+                append-unique-name(state.exception-live, catch-var)
+
+          case is-present(clause.name)
+            add-heap(state, clause.name)
+
+          firm lowered-clause, lower-block(clause.body, state)
+
+          fork
+            case is-equal(lowered-catches.length, 0)
+              save lowered-catches, lowered-clause
+            miss
+              firm catch-cond, fresh(state)
+              flex combined, like list, like inst
+                make list
+              combined.push(let-of(catch-cond, literal-value()))
+              combined.push
+                make inst.if
+                  bind cond, catch-cond
+                  bind then, lowered-catches
+                  bind else, lowered-clause
+              save lowered-catches, combined
+
+        firm guard-cond, fresh(state)
+
+        out.push(let-of(guard-cond, literal-value()))
+        out.push
+          make inst.if
+            bind cond, guard-cond
+            bind then, lowered-try
+            bind else, lowered-catches
+
+        sift finally
+          case some
+            take final-body
+            flex empty-final-bound
+              like hash
+                like text
+                like boolean
+              make hash
+            firm final-reads, make-name-collector()
+
+            collect-block-reads
+              bind statements, final-body
+              bind bound, empty-final-bound
+              bind into, final-reads
+
+            walk final-reads.items
+              take final-var
+              save state.exception-live
+                append-unique-name(state.exception-live, final-var)
+
+            walk lower-block(final-body, state)
+              take final-inst
+              out.push(final-inst)
+          case none
+            save out, out
+
+      case throw
+        take value, name thrown
+        save state.has-exceptional-exit, true
+        firm step, flatten(thrown, out, state)
+        save out, step.out
+
+        walk state.heap
+          take live-name
+          save state.exception-live, append-unique-name(state.exception-live, live-name)
+
+        out.push
+          make inst.return, bind name, step.name
+
+      case break
+        save state.has-loop-exit, true
+      case continue
+        save state.has-loop-exit, true
+
+      case match
+        firm step, flatten(subject, out, state)
+        save out, step.out
+        flex arms, make list
+        walk cases
+          take arm
+          arms.push(lower-block(arm.body, state))
+
+        sift otherwise
+          case some
+            take other
+            arms.push(lower-block(other, state))
+          case none
+            firm nothing, 0
+
+        firm matched
+          make inst.match
+            bind subject, step.name
+            bind arms, arms
+
+        out.push(matched)
+
+      miss
+        # hold / exit / debug / function: no heap binding to
+        # track here
+        firm nothing, 0
+
+  back out
+
+# an `if` lowered, and the instructions written before it
+form lowered-if
+  link out, like list, like inst
+  link made, like inst
+
+# an if/else-if chain lowers to nested two-way ifs. `out`
+# receives the prefix lets for the first condition.
+task lower-if, mark private
+  take branches, like list, like statement-branch
+  take otherwise, like maybe, like list, like statement
+  take out, like list, like inst
+  take state, like lowering-state
+  like lowered-if
+
+  firm head, get(branches, 0)
+  firm step, flatten(head.cond, out, state)
+  firm then, lower-block(head.body, state)
+  flex else-insts, make list
+
+  fork
+    case is-above(branches.length, 1)
+      firm rest, branches.slice(1, branches.length)
+      flex nested, make list
+      firm inner, lower-if(rest, otherwise, nested, state)
+      save else-insts, inner.out
+
+      else-insts.push(inner.made)
+    miss
+      sift otherwise
+        case some
+          take other
+          save else-insts, lower-block(other, state)
+        case none
+          firm nothing, 0
+
+  firm made
+    make inst.if
+      bind cond, step.name
+      bind then, then
+      bind else, else-insts
+
+  back
+    make lowered-if
+      bind out, step.out
+      bind made, made
+
+task make-lowering-state, mark private
+  like lowering-state
+
+  flex empty-heap, like list, like text
+    make list
+  flex empty-backedge, like list, like text
+    make list
+  flex empty-exception, like list, like text
+    make list
+  flex empty-suspension, like list, like text
+    make list
+  flex empty-captured, like list, like text
+    make list
+
+  back
+    make lowering-state
+      bind heap, empty-heap
+      bind counter, 0
+      bind backedge-live, empty-backedge
+      bind exception-live, empty-exception
+      bind suspension-live, empty-suspension
+      bind captured, empty-captured
+      bind has-loop-exit, false
+      bind has-exceptional-exit, false
+      bind has-suspension, false
+
+task lower-to-mir
+  take body, like list, like statement
+  take params, like list, like mir-param
+  like lowered
+
+  firm state, make-lowering-state()
+
+  # a heap-typed parameter is owned on entry and must be in the
+  # RC set
+  walk params
+    take param
+    mark-heap(state, param.name, param.type)
+
+  firm insts, lower-block(body, state)
+
+  back
+    make lowered
+      bind insts, insts
+      bind heap, state.heap
+
+# Lower a function body to MIR and compute exact reuse-blocking
+# liveness sets across loop backedges, exceptional exits,
+# `await` suspensions, and captures.
+task analyze-mir-liveness
+  take body, like list, like statement
+  take params, like list, like mir-param
+  like mir-liveness-summary
+
+  firm state, make-lowering-state()
+
+  walk params
+    take param
+    mark-heap(state, param.name, param.type)
+
+  firm insts, lower-block(body, state)
+  flex blocked, like list, like text
+    make list
+
+  walk state.backedge-live
+    take name
+    save blocked, append-unique-name(blocked, name)
+
+  walk state.exception-live
+    take name
+    save blocked, append-unique-name(blocked, name)
+
+  walk state.suspension-live
+    take name
+    save blocked, append-unique-name(blocked, name)
+
+  walk state.captured
+    take name
+    save blocked, append-unique-name(blocked, name)
+
+  firm result-lowered
+    make lowered
+      bind insts, insts
+      bind heap, state.heap
+  firm destructive-safe
+    and
+      not(state.has-exceptional-exit)
+      not(state.has-suspension)
+      not(state.has-loop-exit)
+
+  back
+    make mir-liveness-summary
+      bind lowered, result-lowered
+      bind live-across-backedge, state.backedge-live
+      bind live-across-exception, state.exception-live
+      bind live-across-suspension, state.suspension-live
+      bind captured-variables, state.captured
+      bind reuse-blocked, blocked
+      bind safe-for-destructive-reuse, destructive-safe
+
+# True when `variable-name` is not live across a loop backedge,
+# exceptional exit, `await` suspension point, or closure
+# capture.
+task is-variable-reuse-safe
+  take summary, like mir-liveness-summary
+  take variable-name, like text
+  like boolean
+
+  case is-absent(variable-name)
+    back false
+
+  back not(summary.reuse-blocked.contains(variable-name))
+
+# ---- Layer 2: SROA, Multi-Return Unboxing, and Self/Mutual Tail-Call Analysis ----
+
+form sroa-candidate
+  link binding-name, like text
+  link aggregate-kind, like text
+  link scalar-fields, like list, like text
+  link elides-tag-check, like boolean
+  link unboxes-multi-return, like boolean
+
+form sroa-plan
+  link candidates, like list, like sroa-candidate
+  link escaped-bindings, like list, like text
+  link multi-return-functions, like list, like text
+
+form tail-call-scc
+  link members, like list, like text
+  link is-self-recursive, like boolean
+  link is-mutual-trampoline, like boolean
+  link tail-call-edges, like number
+
+form tail-call-report
+  link self-tail-functions, like list, like text
+  link mutual-tail-sccs, like list, like tail-call-scc
+
+task classify-aggregate-kind, mark private
+  take record-name, like text
+  like text
+
+  case or(is-equal(record-name, 'some'), is-equal(record-name, 'none'), is-equal(record-name, 'maybe'))
+    back 'maybe'
+
+  case or(is-equal(record-name, 'okay'), is-equal(record-name, 'error'), is-equal(record-name, 'result'))
+    back 'result'
+
+  back 'record'
+
+task collect-whole-value-escapes-expr
+  mark private
+  mark roam
+  take node, like expression
+  take escapes, like name-collector
+
+  sift node
+    case variable
+      take name
+      record-unique-name(escapes, name)
+    case unary
+      take operand
+      collect-whole-value-escapes-expr(operand, escapes)
+    case binary
+      take left
+      take right
+      collect-whole-value-escapes-expr(left, escapes)
+      collect-whole-value-escapes-expr(right, escapes)
+    case call
+      take args
+
+      walk args
+        take argument
+        collect-whole-value-escapes-expr(argument, escapes)
+    case array
+      take items
+
+      walk items
+        take item
+        collect-whole-value-escapes-expr(item, escapes)
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+        collect-whole-value-escapes-expr(field.value, escapes)
+
+      walk positional
+        take item
+        collect-whole-value-escapes-expr(item, escapes)
+    case member
+      # Reading `x.field` projects a scalar field and does NOT escape `x` itself.
+      take index
+
+      sift index
+        case some
+          take dynamic-index
+          collect-whole-value-escapes-expr(dynamic-index, escapes)
+        case none
+          back
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        collect-whole-value-escapes-expr(branch.cond, escapes)
+        collect-whole-value-escapes-expr(branch.value, escapes)
+
+      sift otherwise
+        case some
+          take fallback
+          collect-whole-value-escapes-expr(fallback, escapes)
+        case none
+          back
+    miss back
+
+task collect-whole-value-escapes-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take escapes, like name-collector
+
+  walk statements
+    take current
+
+    sift current
+      case let
+        take init
+
+        sift init
+          case member
+            # Scalar projection does not escape target.
+            turn next
+          case record
+            take fields
+            take positional
+
+            walk fields
+              take field
+              collect-whole-value-escapes-expr(field.value, escapes)
+
+            walk positional
+              take item
+              collect-whole-value-escapes-expr(item, escapes)
+          miss
+            collect-whole-value-escapes-expr(init, escapes)
+
+      case assign
+        take value
+        collect-whole-value-escapes-expr(value, escapes)
+      case expression
+        take expr
+        collect-whole-value-escapes-expr(expr, escapes)
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            collect-whole-value-escapes-expr(returned, escapes)
+          case none
+            turn next
+      case throw
+        take value
+        collect-whole-value-escapes-expr(value, escapes)
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          collect-whole-value-escapes-expr(branch.cond, escapes)
+          collect-whole-value-escapes-block(branch.body, escapes)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-whole-value-escapes-block(fallback-body, escapes)
+          case none
+            turn next
+      case while
+        take cond
+        take body
+        collect-whole-value-escapes-expr(cond, escapes)
+        collect-whole-value-escapes-block(body, escapes)
+      case for-each
+        take iterable
+        take body
+        collect-whole-value-escapes-expr(iterable, escapes)
+        collect-whole-value-escapes-block(body, escapes)
+      case match
+        # Matching a local `maybe`/`result` unboxes its fields instead of escaping it.
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+          collect-whole-value-escapes-block(arm.body, escapes)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-whole-value-escapes-block(fallback-body, escapes)
+          case none
+            turn next
+      miss turn next
+
+task return-type-is-unboxable, mark private
+  take result-type, like maybe, like type
+  like boolean
+
+  sift result-type
+    case some
+      take known
+
+      sift known
+        case named
+          take name
+          back or(is-equal(name, 'maybe'), is-equal(name, 'result'))
+        miss back false
+    case none
+      back false
+
+# Analyze a program for Scalar Replacement of Aggregates (SROA)
+# and multi-return `maybe`/`result` unboxing opportunities.
+task analyze-sroa-unboxing
+  mark roam
+  take program, like list, like statement
+  like sroa-plan
+
+  flex multi-return-functions, like list, like text
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        take name
+        take result
+
+        case return-type-is-unboxable(result)
+          save multi-return-functions, append-unique-name(multi-return-functions, name)
+      miss turn next
+
+  flex candidates, like list, like sroa-candidate
+    make list
+  flex all-escaped, like list, like text
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        take body
+        firm escapes, make-name-collector()
+        collect-whole-value-escapes-block(body, escapes)
+
+        walk escapes.items
+          take escaped-name
+          save all-escaped, append-unique-name(all-escaped, escaped-name)
+
+        walk body
+          take stmt
+
+          sift stmt
+            case let
+              take name, name binding-name
+              take init
+
+              case escapes.items.contains(binding-name)
+                turn next
+
+              sift init
+                case record
+                  take name, name record-name
+                  take fields
+                  firm kind, classify-aggregate-kind(record-name)
+                  flex scalar-fields, like list, like text
+                    make list
+
+                  walk fields
+                    take field
+                    scalar-fields.push(field.name)
+
+                  candidates.push
+                    make sroa-candidate
+                      bind binding-name, binding-name
+                      bind aggregate-kind, kind
+                      bind scalar-fields, scalar-fields
+                      bind elides-tag-check, is-unequal(kind, 'record')
+                      bind unboxes-multi-return, false
+
+                case call
+                  take callee
+
+                  sift callee
+                    case variable
+                      take name, name callee-name
+
+                      case multi-return-functions.contains(callee-name)
+                        flex synthetic-fields, like list, like text
+                          make list
+
+                        synthetic-fields.push('tag')
+                        synthetic-fields.push('payload')
+                        candidates.push
+                          make sroa-candidate
+                            bind binding-name, binding-name
+                            bind aggregate-kind, 'maybe-or-result'
+                            bind scalar-fields, synthetic-fields
+                            bind elides-tag-check, true
+                            bind unboxes-multi-return, true
+                    miss turn next
+
+                miss turn next
+            miss turn next
+      miss turn next
+
+  back
+    make sroa-plan
+      bind candidates, candidates
+      bind escaped-bindings, all-escaped
+      bind multi-return-functions, multi-return-functions
+
+task collect-tail-callees-from-expr, mark private
+  take node, like expression
+  take known-functions, like list, like text
+  take into, like name-collector
+
+  sift node
+    case call
+      take callee
+
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case known-functions.contains(callee-name)
+            record-unique-name(into, callee-name)
+        miss back
+    miss back
+
+task collect-tail-callees-from-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take known-functions, like list, like text
+  take into, like name-collector
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case return
+        take value
+
+        sift value
+          case some
+            take returned
+            collect-tail-callees-from-expr(returned, known-functions, into)
+          case none
+            turn next
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          collect-tail-callees-from-block(branch.body, known-functions, into)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-tail-callees-from-block(fallback-body, known-functions, into)
+          case none
+            turn next
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+          collect-tail-callees-from-block(arm.body, known-functions, into)
+
+        sift otherwise
+          case some
+            take fallback-body
+            collect-tail-callees-from-block(fallback-body, known-functions, into)
+          case none
+            turn next
+      miss turn next
+
+task tail-can-reach, mark private
+  take start, like text
+  take target, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take limit, like number
+  like boolean
+
+  flex visited, like list, like text
+    make list
+  flex queue, like list, like text
+    make list
+
+  case not(edges.has(start))
+    back false
+
+  walk edges.get(start)
+    take next-name
+
+    case is-equal(next-name, target)
+      back true
+
+    case not(visited.contains(next-name))
+      visited.push(next-name)
+      queue.push(next-name)
+
+  flex cursor, 0
+
+  walk case, and(is-below(cursor, queue.length), is-below(cursor, limit))
+    firm current, get(queue, cursor)
+
+    case edges.has(current)
+      walk edges.get(current)
+        take neighbor
+
+        case is-equal(neighbor, target)
+          back true
+
+        case not(visited.contains(neighbor))
+          visited.push(neighbor)
+          queue.push(neighbor)
+
+    save cursor, add(cursor, 1)
+
+  back false
+
+# Detect both self-tail-recursive functions and mutual-tail-call
+# strongly connected components (trampoline / state-machine lowering).
+task analyze-tail-calls
+  mark roam
+  take program, like list, like statement
+  like tail-call-report
+
+  flex function-names, like list, like text
+    make list
+
+  walk program
+    take top
+
+    sift top
+      case function
+        take name
+        save function-names, append-unique-name(function-names, name)
+      miss turn next
+
+  flex tail-edges
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk program
+    take top
+
+    sift top
+      case function
+        take name
+        take body
+        firm collector, make-name-collector()
+        collect-tail-callees-from-block(body, function-names, collector)
+        tail-edges.set(name, collector.items)
+      miss turn next
+
+  flex self-tail, like list, like text
+    make list
+  flex mutual-sccs, like list, like tail-call-scc
+    make list
+  flex assigned, like list, like text
+    make list
+  firm search-limit, add(multiply(function-names.length, function-names.length), 8)
+
+  walk function-names
+    take source-name
+
+    case tail-edges.has(source-name)
+      firm direct-targets, tail-edges.get(source-name)
+
+      case direct-targets.contains(source-name)
+        save self-tail, append-unique-name(self-tail, source-name)
+
+    case assigned.contains(source-name)
+      turn next
+
+    flex component, like list, like text
+      make list
+
+    component.push(source-name)
+
+    walk function-names
+      take peer-name
+
+      case is-equal(peer-name, source-name)
+        turn next
+
+      case
+        and
+          tail-can-reach(source-name, peer-name, tail-edges, search-limit)
+          tail-can-reach(peer-name, source-name, tail-edges, search-limit)
+
+        save component, append-unique-name(component, peer-name)
+
+    case is-above(component.length, 1)
+      flex edge-count, 0
+
+      walk component
+        take member
+        save assigned, append-unique-name(assigned, member)
+
+        case tail-edges.has(member)
+          walk tail-edges.get(member)
+            take target
+
+            case component.contains(target)
+              save edge-count, add(edge-count, 1)
+
+      mutual-sccs.push
+        make tail-call-scc
+          bind members, component
+          bind is-self-recursive, false
+          bind is-mutual-trampoline, true
+          bind tail-call-edges, edge-count
+
+  back
+    make tail-call-report
+      bind self-tail-functions, self-tail
+      bind mutual-tail-sccs, mutual-sccs

@@ -10,7 +10,7 @@
 //
 // Nothing here trusts the network: a manifest is used only after its exact bytes verify (Ed25519) against the key
 // inside the app, and an asset only after its sha256 equals the one the signed manifest names. The verify is
-// @term/base's own: `eddsa::verify`, the runtime its cryptography/signature `verify` forwards to on Rust, which ../cask.tree
+// @fate/base's own: `eddsa::verify`, the runtime its cryptography/signature `verify` forwards to on Rust, which ../cask.tree
 // docks so it is in every cask program. It is called here, on the worker thread, because a Term task cannot run off
 // the UI thread. A file:// base works as well as https://, which is how the tests serve updates.
 //

@@ -1,6 +1,6 @@
 import Foundation
 
-// Thin Swift Unicode normalization shim for `@term/base/text/unicode`.
+// Thin Swift Unicode normalization shim for `@fate/base/text/unicode`.
 // Rune counting, byte counting, and scalar codecs run in pure Term.
 enum unicode {
     static func toNfc(_ value: String) -> String {

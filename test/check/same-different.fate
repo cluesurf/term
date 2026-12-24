@@ -1,0 +1,301 @@
+# Tests for first-class `is-same` and `is-different` operators
+# (typechecking, branch narrowing, runtime execution, `lace`, and
+# backward compatibility with `is-equal` / `is-unequal`) plus
+# autofixable lint rule `L082` (`prefer-is-same-different`).
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/lint/lint-lines
+  find lint-setting
+  find lint-finding
+  find apply-fixes
+
+load @fate/compiler/lint/rule/check-dispatch
+  find lint-program
+  find list-lint-catalog
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find emit-text
+
+load ../support/running
+  find run-text
+
+task run-choice
+  like compile-choice
+
+  back
+    make compile-choice
+      bind lean, true
+      bind stdlib, 'node'
+
+task compile-sample
+  take source-text, like text
+  like compile-outcome
+
+  back
+    compile-text source-text
+      make compile-choice
+        bind file, '/gate/code/same-different.term'
+        bind lean, true
+        bind stdlib, 'node'
+
+task joined-messages
+  take outcome, like compile-outcome
+  like text
+
+  back join(outcome.messages, ' | ')
+
+task lint-sample
+  take file-path, like text
+  take source-text, like text
+  like list, like lint-finding
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  case not(parsed.ok)
+    back make list
+
+  firm no-role, make none
+  firm built
+    mint-mill
+      bind tree, parsed.tree
+      bind file, file-path
+      bind role, no-role
+      bind lean, true
+
+  case not(built.ok)
+    back make list
+
+  firm setting
+    make lint-setting
+      bind lean, make some, true
+  back
+    lint-program
+      bind program, built.program
+      bind file, file-path
+      bind source, source-text
+      bind setting, setting
+
+task findings-with-code
+  take findings, like list, like lint-finding
+  take code, like text
+  like list, like lint-finding
+
+  flex matched, like list, like lint-finding
+    make list
+
+  walk findings
+    take item
+
+    case is-same(item.code, code)
+      matched.push(item)
+
+  back matched
+
+task apply-code-fixes
+  take file-path, like text
+  take source-text, like text
+  take code, like text
+  like text
+
+  firm findings, lint-sample(file-path, source-text)
+  firm matched, findings-with-code(findings, code)
+
+  back apply-fixes(source-text, matched)
+
+# ---- 1. Runtime and 4-backend parity for is-same / is-different ----
+
+firm same-different-program
+  role fate
+    lace render-match
+      take label, like text
+      take other, like text
+
+      fork
+        case is-same(label, other)
+          'same:\{label\}'
+        case is-different(label, other)
+          'diff:\{label\}-\{other\}'
+
+    task compare-pair
+      take left, like number
+      take right, like number
+      like text
+
+      fork
+        case is-same(left, right)
+          back 'eq'
+        case is-different(left, right)
+          back 'ne'
+        miss
+          back 'other'
+
+    task run
+      like text
+
+      firm a, compare-pair(7, 7)
+      firm b, compare-pair(7, 8)
+      firm c, lace render-match('ok', 'ok')
+      firm d, lace render-match('x', 'y')
+      firm legacy-same, is-equal(4, 4)
+      firm legacy-diff, is-unequal(4, 5)
+
+      case and(legacy-same, legacy-diff)
+        back '\{a\}|\{b\}|\{c\}|\{d\}'
+
+      back 'legacy-broken'
+
+test 'is-same and is-different compile, emit, and execute identically to is-equal and is-unequal'
+  want is-same(2, 2)
+  want is-different(2, 3)
+  want not(is-same('a', 'b'))
+  want not(is-different('a', 'a'))
+
+  firm outcome, compile-sample(same-different-program)
+
+  want is-absent(joined-messages(outcome))
+  want outcome.ok
+
+  firm ts-code, emit-text(outcome, 'typescript')
+
+  want contains(ts-code, '===')
+  want contains(ts-code, '!==')
+
+  firm rust-code, emit-text(outcome, 'rust')
+
+  want contains(rust-code, '==')
+  want contains(rust-code, '!=')
+
+  firm swift-code, emit-text(outcome, 'swift')
+
+  want contains(swift-code, '==')
+  want contains(swift-code, '!=')
+
+  firm kotlin-code, emit-text(outcome, 'kotlin')
+
+  want contains(kotlin-code, '==')
+  want contains(kotlin-code, '!=')
+
+  firm folder, temp-folder('same-different-')
+  firm ran
+    run-text
+      bind program, same-different-program
+      bind backend, 'typescript'
+      bind folder, folder
+      bind name, 'same-different'
+      bind choice, run-choice()
+
+  want is-same(ran.state, 'ran')
+  want is-same(ran.output, 'eq|ne|same:ok|diff:x-y')
+
+# ---- 2. L082 (prefer-is-same-different) catalog, autofix, and exclusions ----
+
+firm legacy-equality-source
+  role fate
+    # comment mentioning is-equal(a, b) and is-unequal(a, b) must stay intact
+    task check-pair
+      take left, like number
+      take right, like number
+      like text
+
+      firm literal, 'is-equal and is-unequal in string stay intact'
+
+      case is-equal(left, right)
+        back literal
+
+      case is-unequal(left, right)
+        back 'different'
+
+      back ''
+
+firm shadowed-equality-source
+  role fate
+    task is-equal
+      take left, like number
+      take right, like number
+      like boolean
+
+      back is-same(left, right)
+
+    task call-custom
+      take left, like number
+      take right, like number
+      like boolean
+
+      back is-equal(left, right)
+
+firm embedded-role-source
+  role fate
+    firm raw-sample
+      role text
+        is-equal(a, b)
+        is-unequal(c, d)
+
+test 'L082 is registered and autofixes is-equal and is-unequal while skipping strings, comments, role blocks, and local definitions'
+  flex saw-l082, false
+
+  walk list-lint-catalog()
+    take entry
+
+    case and(is-same(entry.code, 'L082'), is-same(entry.name, 'prefer-is-same-different'))
+      save saw-l082, entry.fixable
+
+  want saw-l082
+
+  firm findings, lint-sample('/gate/code/legacy.term', legacy-equality-source)
+  firm l082, findings-with-code(findings, 'L082')
+
+  want is-same(l082.length, 2)
+
+  firm fixed
+    apply-code-fixes
+      bind file-path, '/gate/code/legacy.term'
+      bind source-text, legacy-equality-source
+      bind code, 'L082'
+
+  want contains(fixed, 'case is-same(left, right)')
+  want contains(fixed, 'case is-different(left, right)')
+  want contains(fixed, '# comment mentioning is-equal(a, b) and is-unequal(a, b) must stay intact')
+  want contains(fixed, 'is-equal and is-unequal in string stay intact')
+
+  firm refindings, lint-sample('/gate/code/legacy.term', fixed)
+  firm remaining, findings-with-code(refindings, 'L082')
+
+  want is-same(remaining.length, 0)
+
+  firm shadowed-findings, lint-sample('/gate/code/shadowed.term', shadowed-equality-source)
+  firm shadowed-l082, findings-with-code(shadowed-findings, 'L082')
+
+  want is-same(shadowed-l082.length, 0)
+
+  firm role-findings, lint-sample('/gate/code/role.term', embedded-role-source)
+  firm role-l082, findings-with-code(role-findings, 'L082')
+
+  want is-same(role-l082.length, 0)

@@ -1,0 +1,1550 @@
+# The native runtime prelude: the shim files a program's
+# `<global:X>` docks reach, gathered for a target and joined in
+# front of its emitted code, and the paths an import's
+# `{platform}` slot is tried at.
+#
+# Ported from compile/native.ts (self-hosting, 2026-10-06),
+# which stays as the face and says why each rule is shaped as it
+# is. The decisions:
+#
+# - the files are read through a task handed in, `read-runtime`, and the stdlib's
+# folder through another, each called
+#     at the same points and in the same order as the original called them
+# - a runtime include that names a missing file answers `refused` with the
+# original's message, which the face throws
+#
+# - the regular expressions are written out by character. `\b` is a place where a
+# word character (`[A-Za-z0-9_]`) meets a non-word one or an
+# end. A multiline `^` and `$` are the ends of a line, and a
+# line ends at `\n`, `\r`, U+2028 or U+2029. `\S` is anything
+# JavaScript's `\s` is not (compile/main-entry
+# `whitespace-code`)
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-at
+  find rune-code-at
+  find substring
+  find starts-with
+  find index-of
+  find last-index-of
+  find split
+  find contains
+  find to-upper-case
+  find replace-all
+
+load ./node
+  find statement
+
+load ./node/reach
+  find reach-statements
+
+load ./native-env
+  find native-env
+  find global-dock
+  find global-docks
+  find directory-of
+  find env-chain
+  find env-chain-for
+  find is-context-allowed-browser-runtime
+  find runtime-extension
+  find runtime-path
+
+load ./main-entry
+  find whitespace-code
+
+load ./rust/executor
+  find shim-executor
+
+# what a prelude build answers: the prelude, or why it could not
+# be built
+form prelude-answer
+  case built
+    link text, like text
+  case refused
+    link reason, like text
+
+task built-of, mark private
+  take whole, like text
+  like prelude-answer
+
+  back make built, bind text, whole
+
+task refused-of, mark private
+  take reason, like text
+  like prelude-answer
+
+  back make refused, bind reason, reason
+
+# ---- characters ----
+# `\w`
+task word-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      and is-minimum(code, 48), is-maximum(code, 57)
+      is-equal(code, 95)
+
+# a line terminator, where a multiline `^` and `$` match
+task line-end-code, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 10)
+      is-equal(code, 13)
+      is-equal(code, 8232)
+      is-equal(code, 8233)
+
+# `[ \t]`
+task blank-code, mark private
+  take code, like number
+  like boolean
+
+  back or(is-equal(code, 32), is-equal(code, 9))
+
+# whether the character at `at` is a word character, false
+# outside the text
+task word-at, mark private
+  take value, like text
+  take at, like number
+  like boolean
+
+  case or(is-below(at, 0), is-minimum(at, value.length))
+    back false
+
+  back word-code(rune-code-at(value, at))
+
+# `\b` at `at`: a word character on one side and not on the
+# other
+task boundary-at, mark private
+  take value, like text
+  take at, like number
+  like boolean
+
+  back is-unequal(word-at(value, subtract(at, 1)), word-at(value, at))
+
+# ---- which docks are used ----
+# `-([a-z0-9])` replaced by its character upper-cased, left to
+# right
+task camel-of, mark private
+  take alias, like text
+  like text
+
+  flex out, ''
+  flex at, 0
+
+  walk case, is-below(at, alias.length)
+    firm one, rune-at(alias, at)
+    flex taken, false
+
+    case
+      and
+        is-equal(one, '-')
+        is-below(add(at, 1), alias.length)
+
+      firm code, rune-code-at(alias, add(at, 1))
+
+      case
+        or
+          and is-minimum(code, 97), is-maximum(code, 122)
+          and is-minimum(code, 48), is-maximum(code, 57)
+
+        save out, '{out}{to-upper-case(rune-at(alias, add(at, 1)))}'
+        save at, add(at, 2)
+        save taken, true
+
+    case is-equal(taken, false)
+      save out, '{out}{one}'
+      save at, add(at, 1)
+
+  back out
+
+# O(1) first/last ASCII byte or UTF-16 code unit for fast
+# word-boundary checks.
+bind first-ascii-code
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt(0) : 0)
+  case browser
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt(0) : 0)
+  case rust
+    role rust
+      ({value}.as_bytes().first().copied().unwrap_or(0) as i64)
+  case swift
+    role swift
+      ({value}.utf8.first.map { byte in Int(byte) } ?? 0)
+  case kotlin
+    role kotlin
+      (if ({value}.isEmpty()) 0L else {value}[0].code.toLong())
+
+bind last-ascii-code
+  take value, like text
+  like number
+
+  case node
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt({value}.length - 1) : 0)
+  case browser
+    role typescript
+      ({value}.length > 0 ? {value}.charCodeAt({value}.length - 1) : 0)
+  case rust
+    role rust
+      ({value}.as_bytes().last().copied().unwrap_or(0) as i64)
+  case swift
+    role swift
+      ({value}.utf8.last.map { byte in Int(byte) } ?? 0)
+  case kotlin
+    role kotlin
+      (if ({value}.isEmpty()) 0L else {value}[{value}.length - 1].code.toLong())
+
+task text-has-any-word-code, mark private
+  take value, like text
+  like boolean
+
+  flex at, 0
+  firm size, value.length
+
+  walk case, is-below(at, size)
+    case word-code(rune-code-at(value, at))
+      back true
+
+    save at, add(at, 1)
+
+  back false
+
+task all-word-codes, mark private
+  take value, like text
+  like boolean
+
+  flex at, 0
+  firm size, value.length
+
+  walk case, is-below(at, size)
+    case not(word-code(rune-code-at(value, at)))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+task has-self-overlap, mark private
+  take value, like text
+  like boolean
+
+  firm size, value.length
+  flex shift, 1
+
+  walk case, is-below(shift, size)
+    case starts-with(value, substring(value, shift, size))
+      back true
+
+    save shift, add(shift, 1)
+
+  back false
+
+task scan-word-window, mark private
+  take window, like text
+  take spelling, like text
+  like boolean
+
+  flex from, 0
+  firm window-size, window.length
+  firm spelling-size, spelling.length
+
+  walk case, is-maximum(from, window-size)
+    flex at, index-of(window, spelling, from)
+
+    case is-below(at, 0)
+      back false
+    case
+      and
+        boundary-at(window, at)
+        boundary-at(window, add(at, spelling-size))
+
+      back true
+
+    save from, add(at, 1)
+
+  back false
+
+# `\b<spelling>\b` somewhere in `source`, in linear O(N) time
+# via `split` and O(1) slice endpoint checks.
+task runtime-prelude-has-word
+  take source, like text
+  take spelling, like text
+  like boolean
+
+  case is-absent(spelling)
+    back text-has-any-word-code(source)
+  case not(contains(source, spelling))
+    back false
+
+  firm parts, split(source, spelling)
+
+  case is-maximum(parts.length, 1)
+    back false
+
+  firm start-is-word, word-code(first-ascii-code(spelling))
+  firm end-is-word, word-code(last-ascii-code(spelling))
+  firm last-index, subtract(parts.length, 1)
+  flex index, 1
+
+  walk case, is-below(index, parts.length)
+    firm left-piece, get(parts, subtract(index, 1))
+    firm right-piece, get(parts, index)
+    flex before-is-word, false
+
+    fork
+      case is-present(left-piece)
+        save before-is-word, word-code(last-ascii-code(left-piece))
+      miss
+        case is-above(index, 1)
+          save before-is-word, end-is-word
+
+    flex after-is-word, false
+
+    fork
+      case is-present(right-piece)
+        save after-is-word, word-code(first-ascii-code(right-piece))
+      miss
+        case is-below(index, last-index)
+          save after-is-word, start-is-word
+
+    case
+      and
+        is-unequal(before-is-word, start-is-word)
+        is-unequal(end-is-word, after-is-word)
+
+      back true
+
+    save index, add(index, 1)
+
+  case
+    or
+      all-word-codes(spelling)
+      not(has-self-overlap(spelling))
+
+    back false
+
+  firm spelling-size, spelling.length
+
+  flex cluster-parts, make list
+  flex cursor, 1
+
+  walk case, is-below(cursor, parts.length)
+    firm left-piece, get(parts, subtract(cursor, 1))
+    firm right-piece, get(parts, cursor)
+
+    case is-equal(cluster-parts.length, 0)
+      case is-present(left-piece)
+        fork
+          case word-code(last-ascii-code(left-piece))
+            cluster-parts.push('a')
+          miss
+            cluster-parts.push(' ')
+
+    cluster-parts.push(spelling)
+
+    firm right-short, is-below(right-piece.length, spelling-size)
+
+    fork
+      case and(right-short, is-below(cursor, last-index))
+        cluster-parts.push(right-piece)
+      miss
+        fork
+          case is-above(right-piece.length, add(spelling-size, 1))
+            cluster-parts.push(substring(right-piece, 0, add(spelling-size, 1)))
+          miss
+            cluster-parts.push(right-piece)
+
+        case scan-word-window(join(cluster-parts, ''), spelling)
+          back true
+
+        save cluster-parts, make list
+
+    save cursor, add(cursor, 1)
+
+  back false
+
+# `\b<spelling>\b` somewhere in `source`, the spelling taken
+# literally
+task has-word, mark private
+  take source, like text
+  take spelling, like text
+  like boolean
+
+  back runtime-prelude-has-word(source, spelling)
+
+# does the emitted source mention this dock's namespace, as
+# written, camelCase, or snake_case
+task mentions, mark private
+  take source, like text
+  take alias, like text
+  like boolean
+
+  case has-word(source, alias)
+    back true
+  case has-word(source, camel-of(alias))
+    back true
+
+  back has-word(source, replace-all(alias, '-', '_'))
+
+# ---- runtime includes ----
+# the path a `// runtime-include: <path>` line names, or none
+# when the line is not one:
+# `^[ \t]*\/\/[ \t]*runtime-include:[ \t]*(\S+)[ \t]*$`
+task include-of, mark private
+  take line, like text
+  like maybe, like text
+
+  flex at, 0
+
+  walk case
+    and
+      is-below(at, line.length)
+      blank-code(rune-code-at(line, at))
+
+    save at, add(at, 1)
+
+  case is-equal(starts-with(substring(line, at, line.length), '//'), false)
+    back make none
+
+  save at, add(at, 2)
+
+  walk case
+    and
+      is-below(at, line.length)
+      blank-code(rune-code-at(line, at))
+
+    save at, add(at, 1)
+
+  case is-equal(starts-with(substring(line, at, line.length), 'runtime-include:'), false)
+    back make none
+
+  save at, add(at, 16)
+
+  walk case
+    and
+      is-below(at, line.length)
+      blank-code(rune-code-at(line, at))
+
+    save at, add(at, 1)
+
+  flex start, at
+
+  walk case
+    and
+      is-below(at, line.length)
+      is-equal(whitespace-code(rune-code-at(line, at)), false)
+
+    save at, add(at, 1)
+
+  case is-equal(at, start)
+    back make none
+
+  firm path, substring(line, start, at)
+
+  walk case
+    and
+      is-below(at, line.length)
+      blank-code(rune-code-at(line, at))
+
+    save at, add(at, 1)
+
+  case is-below(at, line.length)
+    back make none
+
+  back make some, path
+
+# `<directory of file>/<relative>`, its `..` taking off the
+# segment before and its `.` dropped
+task include-path, mark private
+  take file, like text
+  take relative, like text
+  like text
+
+  flex resolved, make list
+
+  walk split('{directory-of(file)}/{relative}', '/')
+    take segment
+
+    fork
+      case is-equal(segment, '..')
+        case is-above(resolved.length, 0)
+          resolved.pop()
+      miss
+        case is-unequal(segment, '.')
+          resolved.push(segment)
+
+  back join(resolved, '/')
+
+# A runtime shim with each `// runtime-include: <path>` line
+# replaced by that file, the path relative to the shim's own
+# directory and itself expanded the same way. A part named twice
+# is included once, and one that cannot be read refuses
+task with-includes, mark private
+  take file, like text
+  take source, like text
+  take read-runtime
+    like task
+      take path, like text
+      like maybe, like text
+  take seen
+    like hash
+      like text
+      like boolean
+  like prelude-answer
+
+  flex pieces, make list
+  flex start, 0
+  flex at, 0
+
+  walk case, is-maximum(at, source.length)
+    case
+      or
+        is-equal(at, source.length)
+        line-end-code(rune-code-at(source, at))
+
+      firm line, substring(source, start, at)
+
+      sift include-of(line)
+        case some
+          take relative
+          firm path, include-path(file, relative)
+
+          fork
+            case seen.has(path)
+              pieces.push('')
+            miss
+              seen.set(path, true)
+
+              sift read-runtime(path)
+                case some
+                  take part
+
+                  sift with-includes(path, part, read-runtime, seen)
+                    case built
+                      take expanded
+                      pieces.push(expanded)
+                    case refused
+                      take reason
+                      back refused-of(reason)
+
+                case none
+                  firm reason
+                    'runtime {file} includes {relative}, which does not exist ({path})'
+
+                  back refused-of(reason)
+
+        case none
+          pieces.push(line)
+
+      case is-below(at, source.length)
+        pieces.push(rune-at(source, at))
+
+      save start, add(at, 1)
+
+    save at, add(at, 1)
+
+  firm whole, join(pieces, '')
+  back built-of(whole)
+
+# ---- the prelude ----
+# how far up from a docking module to look for its runtime shim
+task runtime-search-depth, mark private
+  like number
+
+  back 4
+
+# a docking file, when it names one: an empty name is none, as
+# `if (file)` read it
+task file-of, mark private
+  take dock, like global-dock
+  like maybe, like text
+
+  sift dock.file
+    case some
+      take named
+
+      case is-absent(named)
+        back make none
+
+      back make some, named
+    case none
+      back make none
+
+# whether a text holds an ASCII upper-case letter
+task has-upper, mark private
+  take value, like text
+  like boolean
+
+  flex at, 0
+
+  walk case, is-below(at, value.length)
+    firm code, rune-code-at(value, at)
+
+    case and(is-minimum(code, 65), is-maximum(code, 90))
+      back true
+
+    save at, add(at, 1)
+
+  back false
+
+# True when `environment` is permitted to borrow `<global:name>`
+# from `rung` according to its positive browser-runtime
+# allowlist.
+task allows-browser-runtime-rung, mark private
+  take environment, like native-env
+  take rung, like native-env
+  take name, like text
+  like boolean
+
+  case is-unequal(to-text(rung), 'browser')
+    back true
+
+  firm target-text, to-text(environment)
+
+  case
+    or
+      is-equal(target-text, 'cloudflare')
+      is-equal(target-text, 'browser-worker')
+      is-equal(target-text, 'service-worker')
+
+    back is-context-allowed-browser-runtime(environment, name)
+
+  back true
+
+# every path a dock's shim is looked for at, in the order they
+# are tried. A shim's file is named in lower case, so a dock of
+# a host global spelled with a capital (`<global:JSON>`, `Math`,
+# `Date`) has none: a file system that folds case answered
+# `runtime/JSON.rs` with `json.rs`, the shim of `<global:json>`,
+# and the Rust prelude of a program docking both held `mod json`
+# twice (E0428, item term-self-host-001-1054), where a
+# case-sensitive one reads nothing
+task shim-candidates, mark private
+  take dock, like global-dock
+  take env, like native-env
+  take stdlib-base, like task, like maybe, like text
+  like list, like text
+
+  flex candidates, make list
+
+  case has-upper(dock.name)
+    back candidates
+
+  firm extension, runtime-extension(env)
+  firm name, dock.name
+
+  sift file-of(dock)
+    case some
+      take file
+      flex dir, directory-of(file)
+      flex up, 0
+
+      walk case, is-below(up, runtime-search-depth())
+        candidates.push('{dir}/runtime/{to-text(env)}/{name}.{extension}')
+        candidates.push('{dir}/runtime/{name}.{extension}')
+
+        firm above, directory-of(dir)
+
+        case or(is-equal(above, dir), is-equal(above, '.'))
+          halt
+
+        save dir, above
+        save up, add(up, 1)
+
+      flex at, last-index-of(file, '/code/')
+
+      case is-minimum(at, 0)
+        firm head, substring(file, 0, at)
+
+        walk env-chain(env)
+          take rung
+
+          case allows-browser-runtime-rung(env, rung, name)
+            candidates.push
+              '{head}/code/native/{to-text(rung)}/runtime/{name}.{extension}'
+
+    case none
+      save candidates, candidates
+
+  sift stdlib-base()
+    case some
+      take stdlib
+
+      case is-present(stdlib)
+        walk env-chain(env)
+          take rung
+
+          case allows-browser-runtime-rung(env, rung, name)
+            candidates.push
+              '{stdlib}/code/native/{to-text(rung)}/runtime/{name}.{extension}'
+
+    case none
+      save candidates, candidates
+
+  candidates.push(runtime-path(env, name))
+  back candidates
+
+# Public candidate shim path list for a `<global:X>` dock on a
+# target environment.
+task dock-shim-candidates
+  take dock, like global-dock
+  take environment, like native-env
+  take stdlib-base, like task, like maybe, like text
+  like list, like text
+
+  back shim-candidates(dock, environment, stdlib-base)
+
+# Resolve the first existing runtime shim path for a
+# `<global:X>` dock using the exact candidate order
+# `native-prelude` walks, or none when absent.
+task resolve-dock-shim-path
+  take dock, like global-dock
+  take environment, like native-env
+  take read-runtime
+    like task
+      take path, like text
+      like maybe, like text
+  take stdlib-base, like task, like maybe, like text
+  like maybe, like text
+
+  walk shim-candidates(dock, environment, stdlib-base)
+    take candidate
+
+    sift read-runtime(candidate)
+      case some
+        back make some, candidate
+      case none
+        turn next
+
+  back make none
+
+# whether a target is JavaScript, whose files take the empty
+# statement `;`
+task is-script, mark private
+  take env, like native-env
+  like boolean
+
+  firm target-text, to-text(env)
+
+  case
+    or
+      is-equal(target-text, 'node')
+      is-equal(target-text, 'browser')
+      is-equal(target-text, 'browser-worker')
+      is-equal(target-text, 'service-worker')
+
+    back true
+
+  back false
+
+# What Rust's emitter says with no dock in the program: two
+# loose values compare through compare.rs (decision 011 of
+# term/compiler). The shim is taken when the emitted code names
+# it, once, whether or not a module docks it too
+task with-linked-docks, mark private
+  take docks, like list, like global-dock
+  take env, like native-env
+  take used-in, like maybe, like text
+  take linked-from, like text
+  like list, like global-dock
+
+  case is-unequal(to-text(env), 'rust')
+    back docks
+
+  walk docks
+    take dock
+
+    case is-equal(dock.name, 'compare')
+      back docks
+
+  flex seen-in, linked-from
+
+  sift used-in
+    case some
+      take known
+      save seen-in, known
+    case none
+      firm nothing, 0
+
+  case not(has-word(seen-in, 'compare_runtime'))
+    back docks
+
+  flex out, make list
+  walk docks
+    take dock
+    out.push(dock)
+
+  firm linked
+    make global-dock
+      bind name, 'compare'
+      bind alias, 'compare-runtime'
+      bind file, make none
+
+  out.push(linked)
+  back out
+
+# A native runtime type name declared via `dock type` alongside
+# a `global:` dock in the same source file.
+form docked-type
+  link file, like text
+  link spelling, like text
+
+task is-shim-type-spelling, mark private
+  take spelling, like text
+  like boolean
+
+  case is-absent(spelling)
+    back false
+  case
+    or
+      contains(spelling, '.')
+      contains(spelling, '::')
+      contains(spelling, '<')
+
+    back false
+  case
+    or
+      is-equal(spelling, 'any')
+      is-equal(spelling, 'unknown')
+      is-equal(spelling, 'void')
+      is-equal(spelling, 'Any')
+
+    back false
+  case
+    or
+      is-equal(spelling, 'Int')
+      is-equal(spelling, 'Int32')
+      is-equal(spelling, 'Int64')
+      is-equal(spelling, 'Long')
+
+    back false
+  case
+    or
+      is-equal(spelling, 'Double')
+      is-equal(spelling, 'String')
+      is-equal(spelling, 'Boolean')
+
+    back false
+
+  back true
+
+task docked-types, mark private
+  take program, like list, like statement
+  like list, like docked-type
+
+  flex out, make list
+
+  walk program
+    take one
+
+    sift one
+      case native
+        sift kind
+          case some
+            take native-sort
+
+            sift native-sort
+              case type
+                case
+                  and
+                    is-present(file)
+                    is-shim-type-spelling(module)
+
+                  out.push
+                    make docked-type
+                      bind file, file
+                      bind spelling, module
+
+              miss turn next
+
+          case none
+            turn next
+
+      miss turn next
+
+  back out
+
+task matching-docked-types, mark private
+  take source, like text
+  take dock-file, like text
+  take types, like list, like docked-type
+  like list, like text
+
+  flex out, make list
+
+  walk types
+    take entry
+
+    case is-equal(entry.file, dock-file)
+      case has-word(source, entry.spelling)
+        out.push(entry.spelling)
+
+  back out
+
+task shim-defines-type, mark private
+  take source, like text
+  take spelling, like text
+  like boolean
+
+  case contains(source, 'class {spelling}')
+    back true
+  case contains(source, 'struct {spelling}')
+    back true
+  case contains(source, 'enum {spelling}')
+    back true
+  case contains(source, 'interface {spelling}')
+    back true
+  case contains(source, 'typealias {spelling}')
+    back true
+
+  back contains(source, 'object {spelling}')
+
+task shim-defines-any-type, mark private
+  take source, like text
+  take spellings, like list, like text
+  like boolean
+
+  walk spellings
+    take spelling
+
+    case shim-defines-type(source, spelling)
+      back true
+
+  back false
+
+# The native prelude for a target: every runtime shim the
+# program's global docks reference and that exists, each looked
+# up next to the module that docks it, joined so that none can
+# continue the statement before it. `used-in` is the emitted
+# code the prelude will sit in front of, and none includes every
+# dock. `swift-map` and `swift-list` answer the Swift emitter's
+# map and list runtimes (swift-program `swift-map-text` and
+# `swift-list-text`), handed in by the face so that a module
+# needing only `native-candidates` never holds the Swift
+# emitter. `linked-from` is that code for a caller that includes
+# every dock, read only for what the emitter links with no dock
+task native-prelude
+  take program, like list, like statement
+  take env, like native-env
+  take read-runtime
+    like task
+      take path, like text
+      like maybe, like text
+  take used-in, like maybe, like text
+  take stdlib-base, like task, like maybe, like text
+  take swift-map, like task, like text
+  take swift-list, like task, like text
+  take linked-from, like text, fall ''
+  like prelude-answer
+
+  flex parts, make list
+  flex added, make hash
+  firm docks, with-linked-docks(global-docks(program), env, used-in, linked-from)
+  firm types, docked-types(program)
+
+  flex taken, make hash
+  flex reach, used-in
+  flex grew, true
+
+  walk case, grew
+    save grew, false
+
+    walk docks
+      take dock
+      take index
+
+      case taken.has(index)
+        turn next
+
+      flex used, true
+      flex via-type, make list
+
+      sift reach
+        case some
+          take known
+          save used, mentions(known, dock.alias)
+
+          case is-equal(used, false)
+            sift dock.file
+              case some
+                take dock-file
+                save via-type, matching-docked-types(known, dock-file, types)
+
+                case is-above(via-type.length, 0)
+                  save used, true
+
+              case none
+                firm nothing, 0
+
+        case none
+          save used, true
+
+      case is-equal(used, false)
+        turn next
+
+      case is-equal(via-type.length, 0)
+        taken.set(index, true)
+
+        save grew, true
+
+      walk shim-candidates(dock, env, stdlib-base)
+        take candidate
+
+        case added.has(candidate)
+          halt
+
+        sift read-runtime(candidate)
+          case some
+            take source
+
+            case
+              and
+                is-above(via-type.length, 0)
+                not(shim-defines-any-type(source, via-type))
+
+              turn next
+
+            taken.set(index, true)
+
+            save grew, true
+
+            added.set(candidate, true)
+
+            sift with-includes(candidate, source, read-runtime, make-seen(candidate))
+              case built
+                take included
+                parts.push(included)
+
+                sift reach
+                  case some
+                    take known
+                    firm grown, '{known}\n{included}'
+                    save reach, make some, grown
+                  case none
+                    save reach, reach
+
+              case refused
+                take reason
+                back refused-of(reason)
+
+            halt
+
+          case none
+            turn next
+
+  # the executor a Rust shim taken names and the program lacks,
+  # last, so it sits right before the program (rust-executor
+  # `shim-executor`, item term-self-host-001-1644). The program
+  # is `used-in`, else `linked-from`
+  flex program-code, linked-from
+
+  sift used-in
+    case some
+      take emitted
+      save program-code, emitted
+    case none
+      firm nothing, 0
+
+  firm parts-joined, join(parts, '\n')
+
+  case
+    and
+      is-equal(to-text(env), 'rust')
+      or
+        has-word(program-code, 'term_deterministic')
+        has-word(parts-joined, 'term_deterministic')
+        and
+          is-absent(program-code)
+          or(has-word(parts-joined, 'clock'), has-word(parts-joined, 'random'))
+
+    parts.push(rust-deterministic-shim())
+
+  firm executor, shim-executor(join(parts, '\n'), program-code)
+
+  case is-present(executor)
+    parts.push(executor)
+
+  walk
+    swift-runtimes(env, join(parts, '\n'), program, program-code, swift-map, swift-list)
+    take runtime
+    parts.push(runtime)
+
+  case is-equal(parts.length, 0)
+    back built-of('')
+
+  flex glue, '\n'
+
+  case is-script(env)
+    save glue, ';\n'
+    firm whole, '{glue}{join(parts, '\n{glue}')}'
+
+    back built-of(whole)
+
+  firm whole, join(parts, '\n{glue}')
+  back built-of(whole)
+
+# The Swift map and list runtimes a shim taken names and the
+# program lacks, map first. The Swift emitter writes each only
+# for a program whose nodes carry its type, but a shim is taken
+# whole: a program calling `has-variable` alone, or any program
+# under a prelude that includes every dock, took
+# env-variable.swift, whose `list()` answers a `SeedMap` (item
+# term-self-host-001-1772), and a program calling
+# @fate/base/truth `is-truthy` alone took compare.swift, whose
+# `deepEqual` casts to a `SeedList` (item
+# term-self-host-001-2039; current.swift and job.swift name it
+# too): swiftc stopped at 'cannot find type'. `swift-map` and
+# `swift-list` answer the runtimes' text
+task swift-runtimes, mark private
+  take env, like native-env
+  take shims, like text
+  take program, like list, like statement
+  take code, like text
+  take swift-map, like task, like text
+  take swift-list, like task, like text
+  like list, like text
+
+  flex out, make list
+
+  case is-unequal(runtime-extension(env), 'swift')
+    back out
+
+  case shim-lacks(shims, program, code, 'SeedMap', 'map')
+    out.push(swift-map())
+
+  case shim-lacks(shims, program, code, 'SeedList', 'list')
+    out.push(swift-list())
+
+  back out
+
+# whether the shims name the runtime class `name` and the
+# program lacks it. `code` is the emitted program the prelude
+# sits in front of, read where it is given: a program holding
+# the type carries the class in its own text (swift-program, its
+# `map` and `list` needs). With none, the program's own nodes
+# decide, by the rule the emitter reads (swift-program
+# `type-needs`): the type `kind` anywhere in it
+task shim-lacks, mark private
+  take shims, like text
+  take program, like list, like statement
+  take code, like text
+  take name, like text
+  take kind, like text
+  like boolean
+
+  case not(has-word(shims, name))
+    back false
+  case is-absent(code)
+    back not(carries-kind(program, kind))
+
+  back is-equal(index-of(code, 'final class {name}'), -1)
+
+# whether a map type (`kind` map) or a list type (`kind` list)
+# stands anywhere in the program, the walk skipping only spans,
+# as swift-program `type-needs` reads it for the emitter's `map`
+# and `list` needs
+task carries-kind, mark private
+  take program, like list, like statement
+  take kind, like text
+  like boolean
+
+  flex skip, make list
+  skip.push('span')
+
+  walk reach-statements(program, skip).types
+    take one
+
+    sift one
+      case map
+        case is-equal(kind, 'map')
+          back true
+      case array
+        case is-equal(kind, 'list')
+          back true
+      miss firm idle, 0
+
+  back false
+
+# the includes a shim has already taken: itself
+task make-seen, mark private
+  take file, like text
+  like hash
+    like text
+    like boolean
+
+  flex seen, make hash
+
+  seen.set(file, true)
+  back seen
+
+# ---- a TypeScript module with its prelude in front ----
+# the places a multiline `^` matches: the start, and after every
+# line terminator
+task line-starts, mark private
+  take value, like text
+  like list, like number
+
+  flex out, make list
+  out.push(0)
+
+  flex at, 0
+
+  walk case, is-below(at, value.length)
+    case line-end-code(rune-code-at(value, at))
+      out.push(add(at, 1))
+
+    save at, add(at, 1)
+
+  back out
+
+# `[A-Za-z_$][\w$]*` at `at`, its end, or -1 when no name starts
+# there
+task name-end, mark private
+  take value, like text
+  take at, like number
+  like number
+
+  case is-minimum(at, value.length)
+    back -1
+
+  firm first, rune-code-at(value, at)
+  firm starts
+    or
+      and is-minimum(first, 65), is-maximum(first, 90)
+      and is-minimum(first, 97), is-maximum(first, 122)
+      is-equal(first, 95)
+      is-equal(first, 36)
+
+  case is-equal(starts, false)
+    back -1
+
+  flex end, add(at, 1)
+
+  walk case
+    and
+      is-below(end, value.length)
+      or(word-code(rune-code-at(value, end)), is-equal(rune-code-at(value, end), 36))
+
+    save end, add(end, 1)
+
+  back end
+
+# `^(?:export )?(?:const|let|var|function|class) ([A-Za-z_$][\w$]*)`,
+# the name a prelude line defines, or none
+task defined-at, mark private
+  take value, like text
+  take at, like number
+  like maybe, like text
+
+  flex rest, value
+
+  case is-above(at, 0)
+    save rest, substring(value, at, value.length)
+
+  flex skip, 0
+  flex tail, rest
+
+  case starts-with(rest, 'export ')
+    save skip, 7
+    save tail, substring(rest, 7, rest.length)
+
+  flex keywords, make list
+
+  keywords.push('const ')
+  keywords.push('let ')
+  keywords.push('var ')
+  keywords.push('function ')
+  keywords.push('class ')
+
+  walk keywords
+    take keyword
+
+    case starts-with(tail, keyword)
+      flex start, add(at, add(skip, keyword.length))
+      flex end, name-end(value, start)
+
+      case is-minimum(end, 0)
+        firm name, substring(value, start, end)
+        back make some, name
+
+  # the regular expression would try again without the optional
+  # `export `, but a line that starts with `export` starts with
+  # no keyword, so that try never matches
+  back make none
+
+# `^declare const ([A-Za-z_$][\w$]*): any$` at `at` inside one
+# `\n`-delimited line (whose trailing `\n` follows): the
+# declared name, or none
+task declared-name-at, mark private
+  take line, like text
+  take at, like number
+  like maybe, like text
+
+  flex rest, line
+
+  case is-above(at, 0)
+    save rest, substring(line, at, line.length)
+
+  case is-equal(starts-with(rest, 'declare const '), false)
+    back make none
+
+  flex start, add(at, 14)
+  flex end, name-end(line, start)
+
+  case is-below(end, 0)
+    back make none
+  case is-unequal(substring(line, end, line.length), ': any')
+    back make none
+
+  firm name, substring(line, start, end)
+  back make some, name
+
+# a TypeScript module with its prelude in front, as ONE file:
+# each `declare const <name>: any` line of the module is dropped
+# where the prelude defines that name
+task join-type-script-prelude
+  take prelude, like text
+  take typescript, like text
+  like text
+
+  flex defined, make hash
+
+  walk split(prelude, '\n')
+    take line
+
+    walk line-starts(line)
+      take at
+
+      sift defined-at(line, at)
+        case some
+          take name
+          defined.set(name, true)
+        case none
+          turn next
+
+  firm lines, split(typescript, '\n')
+  firm last, subtract(lines.length, 1)
+  flex pieces, make list
+
+  walk lines
+    take line
+    take at-line
+    firm has-end, is-below(at-line, last)
+
+    case
+      or
+        not(has-end)
+        is-below(index-of(line, 'declare const ', 0), 0)
+
+      pieces.push(line)
+
+      case has-end
+        pieces.push('\n')
+
+      turn next
+
+    flex dropped, false
+
+    walk line-starts(line)
+      take at
+
+      sift declared-name-at(line, at)
+        case some
+          take found-name
+
+          case defined.has(found-name)
+            case is-above(at, 0)
+              pieces.push(substring(line, 0, at))
+
+            save dropped, true
+
+            halt
+
+        case none
+          turn next
+
+    case not(dropped)
+      pieces.push(line)
+      pieces.push('\n')
+
+  back '{prelude}\n{join(pieces, '')}'
+
+# ---- `{platform}` ----
+# the paths an import is resolved at, in order: each env of the
+# chain in a `{platform}` slot, then the abstract module with
+# the slot taken out. The last is answered whatever it gives. An
+# import with no slot is resolved as written
+task native-candidates
+  take env, like native-env
+  take import-path, like text
+  like list, like text
+
+  flex rungs, make list
+  walk env-chain-for(env, import-path)
+    take rung
+    rungs.push(to-text(rung))
+
+  back named-candidates(rungs, import-path)
+
+# the same rule over a chain of env NAMES, each put in the slot
+# as written: the one copy of it, which a resolver whose env is
+# a text no `native-env` is called reads with that text alone
+# (decision 122 of term/self-host/change/001-finish-self-host)
+task named-candidates
+  take rungs, like list, like text
+  take import-path, like text
+  like list, like text
+
+  flex out, make list
+
+  case is-below(index-of(import-path, '\{platform\}'), 0)
+    out.push(import-path)
+    back out
+
+  walk rungs
+    take rung
+    out.push(replace-all(import-path, '\{platform\}', rung))
+
+  out.push(replace-all(import-path, '/\{platform\}', ''))
+  back out
+
+# Shared Rust deterministic world shim: virtual monotonic clock
+#
+# + bit-identical SplitMix64 PRNG activated only when
+# `TERM_DETERMINISTIC=1`.
+task rust-deterministic-shim, mark private
+  like text
+
+  back
+    role rust
+      #[allow(dead_code)]
+      mod term_deterministic {
+          use std::sync::{Mutex, OnceLock};
+
+          struct ClockState {
+              initialized: bool,
+              epoch_key: String,
+              milliseconds: i64,
+              nanoseconds: i64,
+          }
+
+          struct RandomState {
+              initialized: bool,
+              seed_key: String,
+              state: u64,
+          }
+
+          pub fn is_enabled() -> bool {
+              std::env::var("TERM_DETERMINISTIC")
+                  .map(|value| value == "1")
+                  .unwrap_or(false)
+          }
+
+          fn clock_state() -> &'static Mutex<ClockState> {
+              static STATE: OnceLock<Mutex<ClockState>> = OnceLock::new();
+              STATE.get_or_init(|| {
+                  Mutex::new(ClockState {
+                      initialized: false,
+                      epoch_key: String::new(),
+                      milliseconds: 1704067200000,
+                      nanoseconds: 0,
+                  })
+              })
+          }
+
+          fn ensure_clock(guard: &mut ClockState) {
+              let epoch_key = std::env::var("TERM_CLOCK_EPOCH_MS")
+                  .unwrap_or_else(|_| "1704067200000".to_string());
+              if !guard.initialized || guard.epoch_key != epoch_key {
+                  let parsed = epoch_key.parse::<i64>().unwrap_or(1704067200000);
+                  guard.initialized = true;
+                  guard.epoch_key = epoch_key;
+                  guard.milliseconds = parsed;
+                  guard.nanoseconds = 0;
+              }
+          }
+
+          pub fn clock_milliseconds() -> i64 {
+              let mut guard = clock_state().lock().unwrap();
+              ensure_clock(&mut guard);
+              guard.milliseconds
+          }
+
+          pub fn clock_nanoseconds() -> i64 {
+              let mut guard = clock_state().lock().unwrap();
+              ensure_clock(&mut guard);
+              guard.nanoseconds
+          }
+
+          pub fn clock_advance(milliseconds: i64) {
+              let mut guard = clock_state().lock().unwrap();
+              ensure_clock(&mut guard);
+              let delta = if milliseconds > 0 { milliseconds } else { 0 };
+              guard.milliseconds = guard.milliseconds.saturating_add(delta);
+              guard.nanoseconds = guard.nanoseconds.saturating_add(delta.saturating_mul(1_000_000));
+          }
+
+          fn random_state() -> &'static Mutex<RandomState> {
+              static STATE: OnceLock<Mutex<RandomState>> = OnceLock::new();
+              STATE.get_or_init(|| {
+                  Mutex::new(RandomState {
+                      initialized: false,
+                      seed_key: String::new(),
+                      state: 0,
+                  })
+              })
+          }
+
+          fn next_splitmix64() -> u64 {
+              let mut guard = random_state().lock().unwrap();
+              let seed_key = std::env::var("TERM_SEED").unwrap_or_else(|_| "0".to_string());
+              if !guard.initialized || guard.seed_key != seed_key {
+                  let parsed = seed_key
+                      .parse::<i64>()
+                      .map(|value| value as u64)
+                      .or_else(|_| seed_key.parse::<u64>())
+                      .unwrap_or(0);
+                  guard.initialized = true;
+                  guard.seed_key = seed_key;
+                  guard.state = parsed;
+              }
+              guard.state = guard.state.wrapping_add(0x9e3779b97f4a7c15);
+              let mut mixed = guard.state;
+              mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+              mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d049bb133111eb);
+              mixed ^ (mixed >> 31)
+          }
+
+          pub fn random_number() -> f64 {
+              let mixed = next_splitmix64();
+              ((mixed >> 11) as f64) / 9007199254740992.0
+          }
+
+          pub fn random_integer(low: i64, high: i64) -> i64 {
+              let span = high.saturating_sub(low).saturating_add(1);
+              if span <= 1 {
+                  return low;
+              }
+              let mixed = next_splitmix64();
+              low.saturating_add((mixed % (span as u64)) as i64)
+          }
+      }

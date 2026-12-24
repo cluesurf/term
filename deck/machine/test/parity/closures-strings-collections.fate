@@ -1,0 +1,1509 @@
+# Phase M3A Language Parity Verification Suite for
+# `@fate/machine`: Closures, Perceus RC & FBIP Heap, Immutable
+# UTF-8 Strings & Templates, Dynamic Lists, Open-Addressed Robin
+# Hood Hash Tables, Tagged Unions, and Live Apple Silicon ARM64
+# Mach-O Execution.
+#
+# Verifies end-to-end with ZERO `rustc`, ZERO `clang`, ZERO
+# `ld`, and ZERO external `codesign`:
+#
+# 1. Perceus RC ABI layouts, niche-packed tagged unions, and
+#    `sim-heap` zero-leak (`live-allocs == 0`) + FBIP in-place
+#    reuse (`reuse-hits > 0`) semantics.
+# 2. Closure conversion (`make-adder(10)(32) == 42`) with exact
+#    free-variable capture sets, thin zero-alloc lifting, fat
+#    `{ fn-ptr, env-ptr }` + `call-indirect` TIR emission, TIR
+#    oracle parity, AND live signed Apple Silicon ARM64 Mach-O
+#    execution returning exit code `42`.
+# 3. Freestanding AArch64 and x86-64 leaf runtime bundles
+#    (`__term_arena_alloc`, `__term_rc_inc`, `__term_rc_dec_unique`,
+#    `__term_memcpy`, `__term_memcmp`, `__term_str_eq`,
+#    `__term_i64_to_dec`, `__term_closure_call`) + live Apple
+#    Silicon `{ fn_ptr, env_ptr }` closure & RC reuse execution.
+# 4. Live Apple Silicon string template & signed integer-to-decimal
+#    formatting writing exact `'sum=120\n'`, `'delta=-42\n'`, and
+#    `'zero=0\n'` to `stdout` via Darwin BSD `SYS_write` (`exit 0`),
+#    passing `codesign --verify --strict` and `dock-audit` (`0`),
+#    plus live `__term_str_eq` / `__term_memcmp` verification.
+# 5. Dynamic `list<T>` geometric growth/bounds elision and
+#    open-addressed Robin Hood `hash<i64, i64>` torture suite.
+# 6. Lowered string templates, hash map literals, dynamic arrays,
+#    and tagged-union `sift`/`match` compiled with zero
+#    `fragment-gap` and verified differentially between TIR oracle
+#    and live Apple Silicon ARM64 Mach-O execution.
+
+load @fate/audit/dock-audit
+  find audit-native-binary
+
+load @fate/base/bytes
+  find bytes
+  find length, name bytes-length
+  find to-text
+
+load @fate/base/file
+  find write-bytes
+
+load @fate/base/file/permission
+  find write, name write-permission
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/test/temp
+  find temp-folder
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find closure-param
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find map-entry
+  find match-case
+  find number-type
+  find statement
+  find statement-branch
+  find template-part
+  find type
+  find variant-field
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/machine
+  find compile-statements-to-machine
+  find default-machine-compile-options
+
+load @fate/machine/driver/runtime-emit
+  find emit-a64-closure-rc-live-macho
+  find emit-a64-runtime-bundle
+  find emit-a64-str-memcmp-live-macho
+  find emit-a64-template-stdout-macho
+  find emit-x64-runtime-bundle
+
+load @fate/machine/emit/macho
+  find verify-macho-code-signature
+
+load @fate/machine/runtime/heap
+  find closure-fat-abi-layout
+  find hash-descriptor-abi-layout
+  find heap-abi-model
+  find heap-layout-type
+  find heap-string-to-text
+  find heap-tag-closure-env
+  find heap-tag-record
+  find heap-union-variant-spec
+  find integer-to-decimal-octets
+  find list-check-bounds
+  find list-descriptor-abi-layout
+  find list-element-byte-offset
+  find list-next-capacity
+  find make-heap-string
+  find make-robin-hood-hash
+  find make-sim-heap
+  find rc-dec
+  find rc-drop-reuse
+  find rc-header-abi-layout
+  find rc-header-alignment-bytes
+  find rc-header-size-bytes
+  find rc-inc
+  find rc-is-unique
+  find reuse-or-alloc
+  find robin-hood-delete
+  find robin-hood-get
+  find robin-hood-set
+  find sim-alloc
+  find sim-attach-child
+  find sim-heap-is-leak-free
+  find sim-read-word
+  find sim-update-record-fbip
+  find sim-write-word
+  find string-descriptor-abi-layout
+  find tagged-union-abi-layout
+  find template-finish
+  find template-reserve
+  find template-write-integer
+  find template-write-text
+  find utf8-concat-strings
+
+load @fate/machine/tir/eval
+  find eval-tir-module
+  find tir-eval-result
+  find tir-runtime-value
+
+load @fate/machine/tir/form
+  find tir-module
+  find tir-op
+
+load @fate/machine/tir/lower-closures
+  find lower-closures-to-tir
+  find lower-full-parity-module
+  find lower-templates-and-collections
+
+# ---- AST builder helpers ----
+
+task make-span-1, mark private
+  like span
+
+  firm pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'closures-strings-collections.term'
+      bind start, pos
+      bind end, pos
+
+task int-expr, mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, make-span-1()
+
+task var-expr, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, make-span-1()
+
+task bin-expr, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, make-span-1()
+
+task plus-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    bin-expr
+      bind operator, make binary-op.plus
+      bind left, left
+      bind right, right
+
+task times-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    bin-expr
+      bind operator, make binary-op.times
+      bind left, left
+      bind right, right
+
+task eq-expr, mark private
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    bin-expr
+      bind operator, make binary-op.equal
+      bind left, left
+      bind right, right
+
+task call-expr, mark private
+  take callee-expr, like expression
+  take args, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, callee-expr
+      bind args, args
+      bind span, make-span-1()
+
+task call-named-expr, mark private
+  take fn-name, like text
+  take args, like list, like expression
+  like expression
+
+  back call-expr(var-expr(fn-name), args)
+
+task field-get-expr, mark private
+  take target, like expression
+  take field-name, like text
+  like expression
+
+  firm no-idx, like maybe, like expression
+    make none
+
+  back
+    make expression.member
+      bind target, target
+      bind name, field-name
+      bind index, no-idx
+      bind span, make-span-1()
+
+task let-stmt, mark private
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind span, make-span-1()
+
+task assign-var-stmt, mark private
+  take name, like text
+  take op, like assign-op
+  take value, like expression
+  like statement
+
+  back
+    make statement.assign
+      bind target, var-expr(name)
+      bind op, op
+      bind value, value
+      bind span, make-span-1()
+
+task return-stmt, mark private
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, make-span-1()
+
+task if-else-stmt, mark private
+  take cond, like expression
+  take then-body, like list, like statement
+  take else-body, like list, like statement
+  like statement
+
+  flex branches, like list, like statement-branch
+    make list
+
+  branches.push
+    make statement-branch
+      bind cond, cond
+      bind body, then-body
+
+  back
+    make statement.if
+      bind branches, branches
+      bind otherwise, make some, else-body
+      bind span, make-span-1()
+
+task param-i64, mark private
+  take name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, number-type()
+
+task fn-stmt, mark private
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  like statement
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, make-span-1()
+
+# ---- TIR oracle & live Apple Silicon execution helpers ----
+
+task eval-int-of, mark private
+  take result, like tir-eval-result
+  like number
+
+  sift result.value
+    case val-int
+      take value
+      back value
+    miss back subtract(0, 999999)
+
+task eval-module-main
+  mark private
+  mark roam
+  take module, like tir-module
+  like number
+
+  flex no-args, like list, like tir-runtime-value
+    make list
+
+  firm res, eval-tir-module(module, 'main', no-args)
+
+  case not(res.ok)
+    back subtract(0, 888888)
+
+  back eval-int-of(res)
+
+task module-has-op, mark private
+  take module, like tir-module
+  take want-kind, like text
+  like boolean
+
+  walk module.functions
+    take fn
+
+    walk fn.blocks
+      take blk
+
+      walk blk.instructions
+        take inst
+
+        sift inst.op
+          case call-indirect
+            case is-equal(want-kind, 'call-indirect')
+              back true
+          case arena-alloc
+            case is-equal(want-kind, 'arena-alloc')
+              back true
+
+          case call
+            take callee
+
+            case is-equal(want-kind, callee)
+              back true
+
+          miss turn next
+
+  back false
+
+form live-arm64-result, mark hide
+  link exit-code, like number
+  link signal, like number
+  link stdout-text, like text
+  link codesign-code, like number
+  link signature-ok, like boolean
+  link audit-passed, like boolean
+  link audit-finding-count, like number
+  link binary-size, like number
+
+task verify-and-run-arm64-macho
+  mark private
+  mark unsafe
+  take tag, like text
+  take binary, like bytes
+  like live-arm64-result
+
+  firm sig-ok, verify-macho-code-signature(binary)
+
+  flex allowed, like list, like text
+    make list
+
+  allowed.push('main')
+
+  firm audit, audit-native-binary(binary, allowed)
+  firm folder, temp-folder('term-machine-m3a-')
+  firm binary-path, '{folder}/{tag}'
+
+  write-bytes(binary-path, binary, wait true)
+  write-permission(binary-path, 493, wait true)
+
+  flex verify-args, like list, like text
+    make list
+
+  verify-args.push('--verify')
+  verify-args.push('--strict')
+  verify-args.push(binary-path)
+
+  firm codesign-check, run-wait('/usr/bin/codesign', verify-args)
+
+  flex run-args, like list, like text
+    make list
+
+  firm exec-result, run-wait(binary-path, run-args)
+
+  back
+    make live-arm64-result
+      bind exit-code, exec-result.code
+      bind signal, exec-result.signal
+      bind stdout-text, to-text(exec-result.output)
+      bind codesign-code, codesign-check.code
+      bind signature-ok, sig-ok
+      bind audit-passed, audit.passed
+      bind audit-finding-count, audit.findings.length
+      bind binary-size, bytes-length(binary)
+
+# ---- 1. Perceus RC ABI layouts, niche unions, & leak-free FBIP simulator ----
+
+test '1. Perceus RC header ABI, niche-packed unions, and sim-heap verify zero leaks and FBIP reuse hits'
+  firm a64-model, make heap-abi-model.lp64
+  firm x64-model, make heap-abi-model.llp64
+  firm rc-a64, rc-header-abi-layout(a64-model)
+  firm rc-x64, rc-header-abi-layout(x64-model)
+
+  want is-equal(rc-a64.total-size, rc-header-size-bytes)
+  want is-equal(rc-a64.alignment, rc-header-alignment-bytes)
+  want is-equal(rc-x64.total-size, 32)
+  want is-equal(rc-x64.alignment, 16)
+  want is-equal(rc-a64.fields.get(0).byte-offset, 0)
+  want is-equal(rc-a64.fields.get(1).byte-offset, 8)
+  want is-equal(rc-a64.fields.get(2).byte-offset, 16)
+  want is-equal(rc-a64.fields.get(3).byte-offset, 24)
+
+  firm str-abi, string-descriptor-abi-layout(a64-model)
+  firm list-abi, list-descriptor-abi-layout(a64-model)
+  firm hash-abi, hash-descriptor-abi-layout(a64-model)
+  firm clos-abi, closure-fat-abi-layout(a64-model)
+
+  want is-equal(str-abi.total-size, 24)
+  want is-equal(list-abi.total-size, 32)
+  want is-equal(hash-abi.total-size, 32)
+  want is-equal(clos-abi.total-size, 16)
+
+  # Niche-optimized `maybe<non-null-ptr>` must pack into 8
+  # bytes!
+  flex maybe-variants, like list, like heap-union-variant-spec
+    make list
+
+  maybe-variants.push
+    make heap-union-variant-spec
+      bind name, 'none'
+      bind payload-type, make heap-layout-type.unit
+
+  maybe-variants.push
+    make heap-union-variant-spec
+      bind name, 'some'
+      bind payload-type, make heap-layout-type.non-null-ptr
+
+  firm maybe-abi
+    tagged-union-abi-layout
+      bind union-name, 'maybe-ptr'
+      bind variants, maybe-variants
+      bind allow-niche, true
+      bind model, a64-model
+
+  want maybe-abi.niche-applied
+  want is-equal(maybe-abi.total-size, 8)
+  want is-equal(maybe-abi.alignment, 8)
+
+  # Reference Perceus RC & FBIP heap simulator.
+  firm heap, make-sim-heap()
+
+  firm child-addr
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 16
+      bind tag, heap-tag-record
+      bind drop-fn-ptr, 4096
+
+  firm rec-addr
+    sim-alloc
+      bind heap, heap
+      bind payload-size, 24
+      bind tag, heap-tag-record
+      bind drop-fn-ptr, 4128
+
+  want sim-attach-child(heap, rec-addr, child-addr)
+  want
+    sim-write-word
+      bind heap, heap
+      bind address, rec-addr
+      bind word-index, 0
+      bind value, 100
+  want
+    sim-write-word
+      bind heap, heap
+      bind address, rec-addr
+      bind word-index, 1
+      bind value, 200
+  want rc-is-unique(heap, rec-addr)
+  want is-equal(heap.live-allocs, 2)
+
+  # Bump RC to 2 (shared) -> FBIP update MUST copy, NOT mutate
+  # in place!
+  want is-equal(rc-inc(heap, rec-addr), 2)
+  want not(rc-is-unique(heap, rec-addr))
+
+  firm copied-addr
+    sim-update-record-fbip
+      bind heap, heap
+      bind address, rec-addr
+      bind word-index, 1
+      bind new-value, 999
+
+  want is-unequal(copied-addr, rec-addr)
+  want is-equal(heap.reuse-misses, 1)
+  want is-equal(heap.reuse-hits, 0)
+  want
+    is-equal
+      sim-read-word
+        bind heap, heap
+        bind address, rec-addr
+        bind word-index, 1
+      200
+  want
+    is-equal
+      sim-read-word
+        bind heap, heap
+        bind address, copied-addr
+        bind word-index, 1
+      999
+
+  # Now `copied-addr` is unique (`rc == 1`): 3 consecutive FBIP
+  # updates must reuse the EXACT same address with zero fresh
+  # allocations!
+  firm allocs-before, heap.total-allocs
+
+  firm u1
+    sim-update-record-fbip
+      bind heap, heap
+      bind address, copied-addr
+      bind word-index, 0
+      bind new-value, 111
+
+  firm u2
+    sim-update-record-fbip
+      bind heap, heap
+      bind address, u1
+      bind word-index, 1
+      bind new-value, 222
+
+  firm u3
+    sim-update-record-fbip
+      bind heap, heap
+      bind address, u2
+      bind word-index, 2
+      bind new-value, 333
+
+  want is-equal(u1, copied-addr)
+  want is-equal(u2, copied-addr)
+  want is-equal(u3, copied-addr)
+  want is-equal(heap.total-allocs, allocs-before)
+  want is-equal(heap.reuse-hits, 3)
+  want
+    is-equal
+      sim-read-word
+        bind heap, heap
+        bind address, u3
+        bind word-index, 0
+      111
+  want
+    is-equal
+      sim-read-word
+        bind heap, heap
+        bind address, u3
+        bind word-index, 2
+      333
+
+  # Explicit `rc-drop-reuse` + `reuse-or-alloc` roundtrip on
+  # unique `u3`.
+  firm token, rc-drop-reuse(heap, u3)
+
+  want token.valid
+  want is-equal(token.address, copied-addr)
+
+  firm env-reused
+    reuse-or-alloc
+      bind heap, heap
+      bind token, token
+      bind payload-size, 24
+      bind tag, heap-tag-closure-env
+      bind drop-fn-ptr, 4160
+
+  want is-equal(env-reused, copied-addr)
+  want is-equal(heap.reuse-hits, 4)
+
+  # Drop both remaining roots (`rec-addr` recursively drops
+  # `child-addr`) -> exact zero leaks!
+  want rc-dec(heap, env-reused)
+  want rc-dec(heap, rec-addr)
+  want sim-heap-is-leak-free(heap)
+  want is-equal(heap.live-allocs, 0)
+  want is-minimum(heap.drop-calls, 3)
+
+# ---- 2. Closure conversion: capture analysis, thin vs fat, TIR oracle, & LIVE ARM64 Mach-O ----
+
+test '2. closure conversion lifts make-adder(10)(32) == 42 and executes LIVE on Apple Silicon ARM64 Mach-O'
+  # Program:
+  #   fn make_adder(base: i64) -> i64 {
+  #     return |delta| { return base + delta }
+  #   }
+  #   fn make_doubler() -> i64 {
+  #     return |x| { return x * 2 }
+  #   }
+  #   fn main() -> i64 {
+  #     let add10 = make_adder(10)
+  #     let dbl = make_doubler()
+  #     let doubled = dbl(16)
+  #     return add10(doubled)
+  #   }
+  flex adder-closure-params, like list, like closure-param
+    make list
+
+  adder-closure-params.push
+    make closure-param
+      bind name, 'delta'
+      bind type, make some, number-type()
+
+  flex adder-closure-body, like list, like statement
+    make list
+
+  adder-closure-body.push
+    return-stmt(plus-expr(var-expr('base'), var-expr('delta')))
+
+  firm adder-closure
+    make expression.closure
+      bind params, adder-closure-params
+      bind body, adder-closure-body
+      bind result, make some, number-type()
+      bind span, make-span-1()
+
+  flex make-adder-params, like list, like function-param
+    make list
+
+  make-adder-params.push(param-i64('base'))
+
+  flex make-adder-body, like list, like statement
+    make list
+
+  make-adder-body.push(return-stmt(adder-closure))
+
+  flex doubler-closure-params, like list, like closure-param
+    make list
+
+  doubler-closure-params.push
+    make closure-param
+      bind name, 'x'
+      bind type, make some, number-type()
+
+  flex doubler-closure-body, like list, like statement
+    make list
+
+  doubler-closure-body.push
+    return-stmt(times-expr(var-expr('x'), int-expr(2)))
+
+  firm doubler-closure
+    make expression.closure
+      bind params, doubler-closure-params
+      bind body, doubler-closure-body
+      bind result, make some, number-type()
+      bind span, make-span-1()
+
+  flex make-doubler-params, like list, like function-param
+    make list
+
+  flex make-doubler-body, like list, like statement
+    make list
+
+  make-doubler-body.push(return-stmt(doubler-closure))
+
+  flex args-10, like list, like expression
+    make list
+
+  args-10.push(int-expr(10))
+
+  flex empty-args, like list, like expression
+    make list
+
+  flex args-16, like list, like expression
+    make list
+
+  args-16.push(int-expr(16))
+
+  flex args-doubled, like list, like expression
+    make list
+
+  args-doubled.push(var-expr('doubled'))
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push
+    let-stmt
+      bind name, 'add10'
+      bind init, call-named-expr('make_adder', args-10)
+      bind mutable, false
+
+  main-body.push
+    let-stmt
+      bind name, 'dbl'
+      bind init, call-named-expr('make_doubler', empty-args)
+      bind mutable, false
+
+  main-body.push
+    let-stmt
+      bind name, 'doubled'
+      bind init, call-expr(var-expr('dbl'), args-16)
+      bind mutable, false
+
+  main-body.push(return-stmt(call-expr(var-expr('add10'), args-doubled)))
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push
+    fn-stmt
+      bind name, 'make_adder'
+      bind params, make-adder-params
+      bind body, make-adder-body
+
+  prog.push
+    fn-stmt
+      bind name, 'make_doubler'
+      bind params, make-doubler-params
+      bind body, make-doubler-body
+
+  prog.push
+    fn-stmt
+      bind name, 'main'
+      bind params, main-params
+      bind body, main-body
+
+  # Lower closures -> inspect capture sets, thin vs fat lifting,
+  # `call-indirect` TIR, and zero `fragment-gap`.
+  firm lowered, lower-closures-to-tir('closure-parity', prog)
+
+  want is-equal(lowered.ast-result.lifted-closures.length, 2)
+  want is-equal(lowered.ast-result.fat-closure-count, 1)
+  want is-equal(lowered.ast-result.thin-closure-count, 1)
+  want is-equal(lowered.ast-result.indirect-call-count, 2)
+
+  firm fat-info, lowered.ast-result.lifted-closures.get(0)
+  firm thin-info, lowered.ast-result.lifted-closures.get(1)
+
+  want not(fat-info.is-thin)
+  want is-equal(fat-info.captures.length, 1)
+  want is-equal(fat-info.captures.get(0), 'base')
+  want thin-info.is-thin
+  want is-equal(thin-info.captures.length, 0)
+  want is-equal(lowered.executable-tir.fragment-gaps.length, 0)
+  want is-equal(lowered.indirect-call-tir.fragment-gaps.length, 0)
+  want module-has-op(lowered.indirect-call-tir, 'arena-alloc')
+  want module-has-op(lowered.indirect-call-tir, 'call-indirect')
+
+  # Differential oracle check in TIR interpreter.
+  firm oracle, eval-module-main(lowered.executable-tir)
+
+  want is-equal(oracle, 42)
+
+  # Compile lowered closure AST straight to signed Apple Silicon
+  # ARM64 Mach-O and execute LIVE!
+  firm opts, default-machine-compile-options('aarch64-darwin')
+
+  firm compiled
+    compile-statements-to-machine(lowered.ast-result.statements, opts)
+
+  want compiled.ok
+  want compiled.audit-passed
+  want is-below(compiled.binary-size, 24576)
+
+  firm live
+    verify-and-run-arm64-macho('closure-make-adder-42', compiled.binary)
+
+  want live.signature-ok
+  want live.audit-passed
+  want is-equal(live.audit-finding-count, 0)
+  want is-equal(live.codesign-code, 0)
+  want is-equal(live.signal, 0)
+  want is-equal(live.exit-code, 42)
+  want is-equal(live.exit-code, oracle)
+
+# ---- 3. Freestanding ARM64 & x86-64 leaf runtime bundles & LIVE `{ fn_ptr, env_ptr }` RC Mach-O ----
+
+test '3. freestanding AArch64 and x86-64 runtime leaf routines stay tiny and execute fat closure + Perceus RC LIVE on Apple Silicon'
+  firm a64-bundle, emit-a64-runtime-bundle()
+  firm x64-bundle, emit-x64-runtime-bundle()
+
+  want is-equal(a64-bundle.routines.length, 8)
+  want is-equal(x64-bundle.routines.length, 8)
+  want is-below(a64-bundle.total-code-bytes, 2048)
+  want is-below(x64-bundle.total-code-bytes, 2048)
+  want text-contains(a64-bundle.assembly, '__term_arena_alloc')
+  want text-contains(a64-bundle.assembly, '__term_rc_inc')
+  want text-contains(a64-bundle.assembly, '__term_rc_dec_unique')
+  want text-contains(a64-bundle.assembly, '__term_memcpy')
+  want text-contains(a64-bundle.assembly, '__term_memcmp')
+  want text-contains(a64-bundle.assembly, '__term_str_eq')
+  want text-contains(a64-bundle.assembly, '__term_i64_to_dec')
+  want text-contains(a64-bundle.assembly, '__term_closure_call')
+  want text-contains(x64-bundle.assembly, '__term_arena_alloc')
+  want text-contains(x64-bundle.assembly, '__term_rc_inc')
+  want text-contains(x64-bundle.assembly, '__term_rc_dec_unique')
+  want text-contains(x64-bundle.assembly, '__term_memcpy')
+  want text-contains(x64-bundle.assembly, '__term_memcmp')
+  want text-contains(x64-bundle.assembly, '__term_str_eq')
+  want text-contains(x64-bundle.assembly, '__term_i64_to_dec')
+  want text-contains(x64-bundle.assembly, '__term_closure_call')
+
+  # LIVE Apple Silicon execution of `__term_arena_alloc` +
+  # `__term_rc_inc` + `__term_rc_dec_unique` (shared -> 0,
+  # unique -> exact reuse ptr) + `__term_closure_call`
+  # (`br x16`).
+  firm closure-bin, emit-a64-closure-rc-live-macho(10, 32)
+
+  want is-below(closure-bin.binary-bytes, 24576)
+
+  firm live
+    verify-and-run-arm64-macho('fat-closure-rc-42', closure-bin.binary)
+
+  want live.signature-ok
+  want live.audit-passed
+  want is-equal(live.audit-finding-count, 0)
+  want is-equal(live.codesign-code, 0)
+  want is-equal(live.signal, 0)
+  want is-equal(live.exit-code, 42)
+
+# ---- 4. LIVE Apple Silicon string template & i64-to-dec stdout + __term_str_eq/__term_memcmp ----
+
+test '4. freestanding ARM64 template & i64-to-dec prints exact stdout live on Apple Silicon passing codesign and dock-audit'
+  # Case A: positive integer `'sum=120\n'`
+  firm pos-bin
+    emit-a64-template-stdout-macho
+      bind prefix-text, 'sum='
+      bind integer-value, 120
+      bind suffix-text, '\n'
+
+  want is-below(pos-bin.binary-bytes, 24576)
+
+  firm live-pos, verify-and-run-arm64-macho('tpl-sum-120', pos-bin.binary)
+
+  want live-pos.signature-ok
+  want live-pos.audit-passed
+  want is-equal(live-pos.audit-finding-count, 0)
+  want is-equal(live-pos.codesign-code, 0)
+  want is-equal(live-pos.signal, 0)
+  want is-equal(live-pos.exit-code, 0)
+  want is-equal(live-pos.stdout-text, 'sum=120\n')
+
+  # Case B: negative integer `'delta=-42\n'`
+  firm neg-bin
+    emit-a64-template-stdout-macho
+      bind prefix-text, 'delta='
+      bind integer-value, subtract(0, 42)
+      bind suffix-text, '\n'
+
+  want is-below(neg-bin.binary-bytes, 24576)
+
+  firm live-neg
+    verify-and-run-arm64-macho('tpl-delta-neg42', neg-bin.binary)
+
+  want live-neg.signature-ok
+  want live-neg.audit-passed
+  want is-equal(live-neg.audit-finding-count, 0)
+  want is-equal(live-neg.codesign-code, 0)
+  want is-equal(live-neg.signal, 0)
+  want is-equal(live-neg.exit-code, 0)
+  want is-equal(live-neg.stdout-text, 'delta=-42\n')
+
+  # Case C: zero `'zero=0\n'`
+  firm zero-bin
+    emit-a64-template-stdout-macho
+      bind prefix-text, 'zero='
+      bind integer-value, 0
+      bind suffix-text, '\n'
+
+  want is-below(zero-bin.binary-bytes, 24576)
+
+  firm live-zero
+    verify-and-run-arm64-macho('tpl-zero-0', zero-bin.binary)
+
+  want live-zero.signature-ok
+  want live-zero.audit-passed
+  want is-equal(live-zero.audit-finding-count, 0)
+  want is-equal(live-zero.codesign-code, 0)
+  want is-equal(live-zero.signal, 0)
+  want is-equal(live-zero.exit-code, 0)
+  want is-equal(live-zero.stdout-text, 'zero=0\n')
+
+  # Cross-check bit-for-bit against pure-Term
+  # `template-byte-builder` and `utf8-concat-strings`.
+  firm builder, template-reserve(16)
+
+  template-write-text(builder, 'sum=')
+  template-write-integer(builder, 120)
+  template-write-text(builder, '\n')
+
+  firm built-str, template-finish(builder)
+
+  want is-equal(heap-string-to-text(built-str), live-pos.stdout-text)
+  want is-equal(built-str.byte-length, 8)
+  want is-equal(integer-to-decimal-octets(subtract(0, 42)).length, 3)
+
+  flex concat-pieces, like list
+    make list
+
+  concat-pieces.push(make-heap-string('delta='))
+  concat-pieces.push(make-heap-string('-42'))
+  concat-pieces.push(make-heap-string('\n'))
+
+  firm joined-str, utf8-concat-strings(concat-pieces)
+
+  want is-equal(heap-string-to-text(joined-str), live-neg.stdout-text)
+
+  # LIVE Apple Silicon `__term_str_eq` and `__term_memcmp`
+  # check.
+  firm cmp-bin, emit-a64-str-memcmp-live-macho()
+
+  want is-below(cmp-bin.binary-bytes, 24576)
+
+  firm live-cmp
+    verify-and-run-arm64-macho('str-memcmp-live', cmp-bin.binary)
+
+  want live-cmp.signature-ok
+  want live-cmp.audit-passed
+  want is-equal(live-cmp.audit-finding-count, 0)
+  want is-equal(live-cmp.codesign-code, 0)
+  want is-equal(live-cmp.signal, 0)
+  want is-equal(live-cmp.exit-code, 0)
+
+# ---- 5. Dynamic list<T> growth/bounds & open-addressed Robin Hood hash<i64, i64> ----
+
+test '5. dynamic list growth/bounds elision and open-addressed Robin Hood hash match reference semantics'
+  # Dynamic list geometric growth & proof-elided bounds check.
+  want is-equal(list-next-capacity(0, 1), 8)
+  want is-equal(list-next-capacity(8, 9), 16)
+  want is-equal(list-next-capacity(16, 40), 64)
+  want is-equal(list-next-capacity(64, 32), 64)
+  want is-equal(list-element-byte-offset(5, 8), 40)
+
+  firm safe-check
+    list-check-bounds
+      bind index, 3
+      bind length, 8
+      bind proof-elided, false
+
+  firm oob-check
+    list-check-bounds
+      bind index, 8
+      bind length, 8
+      bind proof-elided, false
+
+  firm elided-check
+    list-check-bounds
+      bind index, 3
+      bind length, 8
+      bind proof-elided, true
+
+  want safe-check.in-bounds
+  want not(safe-check.check-elided)
+  want not(oob-check.in-bounds)
+  want elided-check.in-bounds
+  want elided-check.check-elided
+
+  # Open-addressed Robin Hood hash table: insert 48 keys
+  # (forcing multiple resizes), overwrite existing keys, verify
+  # all lookups, backward-shift delete all even keys, verify
+  # remaining 24 odd keys intact and deleted keys return `none`.
+  firm table, make-robin-hood-hash(8)
+  flex k, 0
+
+  walk case, is-below(k, 48)
+    robin-hood-set
+      bind table, table
+      bind key, k
+      bind value, add(multiply(k, 10), 7)
+
+    save k, add(k, 1)
+
+  want is-equal(table.length, 48)
+  want is-minimum(table.resize-count, 3)
+
+  # Update key 13 in place without changing length.
+  robin-hood-set
+    bind table, table
+    bind key, 13
+    bind value, 1337
+
+  want is-equal(table.length, 48)
+
+  flex check-k, 0
+
+  walk case, is-below(check-k, 48)
+    firm found, robin-hood-get(table, check-k)
+    flex expected, add(multiply(check-k, 10), 7)
+
+    case is-equal(check-k, 13)
+      save expected, 1337
+
+    flex got, subtract(0, 1)
+
+    sift found
+      case some
+        take value
+        save got, value
+      case none
+        save got, subtract(0, 1)
+
+    want is-equal(got, expected)
+
+    save check-k, add(check-k, 1)
+
+  # Backward-shift delete all even keys (0, 2, 4, ..., 46).
+  flex del-k, 0
+
+  walk case, is-below(del-k, 48)
+    want robin-hood-delete(table, del-k)
+
+    save del-k, add(del-k, 2)
+
+  want is-equal(table.length, 24)
+
+  # Re-deleting an already-deleted key returns false.
+  want not(robin-hood-delete(table, 10))
+
+  # Verify every even key is absent and every odd key is exact.
+  flex ver-k, 0
+
+  walk case, is-below(ver-k, 48)
+    firm found, robin-hood-get(table, ver-k)
+
+    fork
+      case is-equal(modulo(ver-k, 2), 0)
+        flex is-absent, false
+
+        sift found
+          case none
+            save is-absent, true
+          case some
+            save is-absent, false
+
+        want is-absent
+      miss
+        flex expected, add(multiply(ver-k, 10), 7)
+
+        case is-equal(ver-k, 13)
+          save expected, 1337
+
+        flex got, subtract(0, 1)
+
+        sift found
+          case some
+            take value
+            save got, value
+          case none
+            save got, subtract(0, 1)
+
+        want is-equal(got, expected)
+
+    save ver-k, add(ver-k, 1)
+
+# ---- 6. Lowered templates, hash maps, lists, & tagged-union sift/match: TIR vs LIVE ARM64 ----
+
+test '6. lowered templates, hash maps, and tagged-union sift/match compile with 0 fragment-gaps and match LIVE Apple Silicon execution'
+  # Declare tagged union `shape`:
+  #   circle(radius: i64) | rect(width: i64, height: i64)
+  flex no-tparams, like list, like text
+    make list
+
+  flex circle-fields, like list, like variant-field
+    make list
+
+  circle-fields.push
+    make variant-field
+      bind name, 'radius'
+      bind type, number-type()
+
+  flex rect-fields, like list, like variant-field
+    make list
+
+  rect-fields.push
+    make variant-field
+      bind name, 'width'
+      bind type, number-type()
+
+  rect-fields.push
+    make variant-field
+      bind name, 'height'
+      bind type, number-type()
+
+  flex shape-variants, like list, like form-variant
+    make list
+
+  shape-variants.push
+    make form-variant
+      bind name, 'circle'
+      bind fields, circle-fields
+
+  shape-variants.push
+    make form-variant
+      bind name, 'rect'
+      bind fields, rect-fields
+
+  flex no-plain-fields, like list, like form-field
+    make list
+
+  firm shape-decl
+    make statement.record-type
+      bind name, 'shape'
+      bind params, no-tparams
+      bind fields, no-plain-fields
+      bind variants, shape-variants
+      bind span, make-span-1()
+
+  # Function `area(choice: i64) -> i64`:
+  #   choice == 0 -> circle(7) -> 49
+  #   else -> rect(4, 9) -> 36
+  flex circle-vals, like list, like field-value
+    make list
+
+  circle-vals.push
+    make field-value
+      bind name, 'radius'
+      bind value, int-expr(7)
+
+  flex rect-vals, like list, like field-value
+    make list
+
+  rect-vals.push
+    make field-value
+      bind name, 'width'
+      bind value, int-expr(4)
+
+  rect-vals.push
+    make field-value
+      bind name, 'height'
+      bind value, int-expr(9)
+
+  firm circle-expr
+    make expression.record
+      bind name, 'circle'
+      bind fields, circle-vals
+      bind span, make-span-1()
+
+  firm rect-expr
+    make expression.record
+      bind name, 'rect'
+      bind fields, rect-vals
+      bind span, make-span-1()
+
+  flex circle-binds, like list, like text
+    make list
+
+  circle-binds.push('r')
+
+  flex circle-bind-fields, like list, like text
+    make list
+
+  circle-bind-fields.push('radius')
+
+  flex circle-arm-body, like list, like statement
+    make list
+
+  circle-arm-body.push
+    return-stmt(times-expr(var-expr('r'), var-expr('r')))
+
+  flex rect-binds, like list, like text
+    make list
+
+  rect-binds.push('w')
+  rect-binds.push('h')
+
+  flex rect-bind-fields, like list, like text
+    make list
+
+  rect-bind-fields.push('width')
+  rect-bind-fields.push('height')
+
+  flex rect-arm-body, like list, like statement
+    make list
+
+  rect-arm-body.push return-stmt(times-expr(var-expr('w'), var-expr('h')))
+
+  flex match-cases, like list, like match-case
+    make list
+
+  match-cases.push
+    make match-case
+      bind label, 'circle'
+      bind body, circle-arm-body
+      bind binds, circle-binds
+      bind bind-fields, circle-bind-fields
+
+  match-cases.push
+    make match-case
+      bind label, 'rect'
+      bind body, rect-arm-body
+      bind binds, rect-binds
+      bind bind-fields, rect-bind-fields
+
+  flex area-params, like list, like function-param
+    make list
+
+  area-params.push(param-i64('choice'))
+
+  firm set-op, make assign-op.set
+
+  flex then-circle, like list, like statement
+    make list
+
+  then-circle.push
+    assign-var-stmt
+      bind name, 's'
+      bind op, set-op
+      bind value, circle-expr
+
+  flex else-rect, like list, like statement
+    make list
+
+  else-rect.push
+    assign-var-stmt
+      bind name, 's'
+      bind op, set-op
+      bind value, rect-expr
+
+  flex area-body, like list, like statement
+    make list
+
+  area-body.push
+    let-stmt
+      bind name, 's'
+      bind init, circle-expr
+      bind mutable, true
+
+  area-body.push
+    if-else-stmt
+      bind cond, eq-expr(var-expr('choice'), int-expr(0))
+      bind then-body, then-circle
+      bind else-body, else-rect
+
+  area-body.push
+    make statement.match
+      bind subject, var-expr('s')
+      bind cases, match-cases
+      bind span, make-span-1()
+
+  # Build `main()` combining:
+  #
+  # - tagged union `area(0) + area(1)` = 49 + 36 = 85
+  # - map literal `{ 1: 10, 2: 20, 3: 30 }` -> `m.len == 3`
+  # - template literal `"sum={total}\n"` (total=85) -> byte len
+  #   `4 + 2 + 1 = 7`
+  # Total = `85 + 3 + 7 = 95`!
+  flex map-entries, like list, like map-entry
+    make list
+
+  map-entries.push
+    make map-entry
+      bind key, int-expr(1)
+      bind value, int-expr(10)
+
+  map-entries.push
+    make map-entry
+      bind key, int-expr(2)
+      bind value, int-expr(20)
+
+  map-entries.push
+    make map-entry
+      bind key, int-expr(3)
+      bind value, int-expr(30)
+
+  firm map-lit
+    make expression.map
+      bind entries, map-entries
+      bind span, make-span-1()
+
+  flex tpl-parts, like list, like template-part
+    make list
+
+  tpl-parts.push make template-part.chunk, bind value, 'sum='
+  tpl-parts.push make template-part.value, bind value, var-expr('total')
+  tpl-parts.push make template-part.chunk, bind value, '\n'
+
+  firm tpl-lit
+    make expression.template
+      bind parts, tpl-parts
+      bind span, make-span-1()
+
+  flex arg-0, like list, like expression
+    make list
+
+  arg-0.push(int-expr(0))
+
+  flex arg-1, like list, like expression
+    make list
+
+  arg-1.push(int-expr(1))
+
+  flex main-params, like list, like function-param
+    make list
+
+  flex main-body, like list, like statement
+    make list
+
+  main-body.push
+    let-stmt
+      bind name, 'total'
+      bind init
+        plus-expr call-named-expr('area', arg-0), call-named-expr('area', arg-1)
+      bind mutable, false
+
+  main-body.push
+    let-stmt
+      bind name, 'm'
+      bind init, map-lit
+      bind mutable, false
+
+  main-body.push
+    let-stmt
+      bind name, 'tpl_len'
+      bind init, tpl-lit
+      bind mutable, false
+
+  main-body.push
+    return-stmt
+      plus-expr
+        plus-expr(var-expr('total'), field-get-expr(var-expr('m'), 'len'))
+        var-expr('tpl_len')
+
+  flex prog, like list, like statement
+    make list
+
+  prog.push(shape-decl)
+
+  prog.push
+    fn-stmt
+      bind name, 'area'
+      bind params, area-params
+      bind body, area-body
+
+  prog.push
+    fn-stmt
+      bind name, 'main'
+      bind params, main-params
+      bind body, main-body
+
+  # Lower templates, collections, and tagged unions -> 0
+  # `fragment-gap`!
+  firm lowered, lower-full-parity-module('parity-adt-tpl-map', prog)
+
+  want is-equal(lowered.tir-module.fragment-gaps.length, 0)
+  want is-equal(lowered.templates.length, 1)
+  want is-equal(lowered.maps.length, 1)
+  want is-equal(lowered.maps.get(0).entry-count, 3)
+  want is-equal(lowered.maps.get(0).capacity-slots, 8)
+  want is-equal(lowered.template-builder-tir.rodata.length, 2)
+  want module-has-op(lowered.template-builder-tir, 'arena-alloc')
+  want module-has-op(lowered.template-builder-tir, '__term_memcpy')
+  want module-has-op(lowered.template-builder-tir, '__term_i64_to_dec')
+
+  # TIR interpreter oracle check (`49 + 36 + 3 + 7 == 95`).
+  firm oracle, eval-module-main(lowered.tir-module)
+
+  want is-equal(oracle, 95)
+
+  # Compile straight to signed Apple Silicon ARM64 Mach-O and
+  # execute LIVE!
+  firm opts, default-machine-compile-options('aarch64-darwin')
+  firm compiled, compile-statements-to-machine(lowered.statements, opts)
+
+  want compiled.ok
+  want compiled.audit-passed
+  want is-below(compiled.binary-size, 24576)
+
+  firm live, verify-and-run-arm64-macho('adt-map-tpl-95', compiled.binary)
+
+  want live.signature-ok
+  want live.audit-passed
+  want is-equal(live.audit-finding-count, 0)
+  want is-equal(live.codesign-code, 0)
+  want is-equal(live.signal, 0)
+  want is-equal(live.exit-code, 95)
+  want is-equal(live.exit-code, oracle)
+
+  # Also verify `lower-templates-and-collections` directly on a
+  # dynamic array literal (`[4, 8, 12]`) summed with `for-each`
+  # -> 0 `fragment-gaps` and exact TIR oracle value `24`.
+  flex arr-items, like list, like expression
+    make list
+
+  arr-items.push(int-expr(4))
+  arr-items.push(int-expr(8))
+  arr-items.push(int-expr(12))
+
+  firm arr-expr
+    make expression.array
+      bind items, arr-items
+      bind span, make-span-1()
+
+  flex sum-loop, like list, like statement
+    make list
+
+  sum-loop.push
+    assign-var-stmt
+      bind name, 'acc'
+      bind op, make assign-op.add
+      bind value, var-expr('x')
+
+  flex arr-body, like list, like statement
+    make list
+
+  arr-body.push
+    let-stmt
+      bind name, 'xs'
+      bind init, arr-expr
+      bind mutable, false
+
+  arr-body.push
+    let-stmt
+      bind name, 'acc'
+      bind init, int-expr(0)
+      bind mutable, true
+
+  arr-body.push
+    make statement.for-each
+      bind item, 'x'
+      bind iterable, var-expr('xs')
+      bind body, sum-loop
+      bind span, make-span-1()
+
+  arr-body.push(return-stmt(var-expr('acc')))
+
+  flex arr-prog, like list, like statement
+    make list
+
+  arr-prog.push
+    fn-stmt
+      bind name, 'main'
+      bind params, main-params
+      bind body, arr-body
+
+  firm arr-lowered
+    lower-templates-and-collections('array-parity', arr-prog)
+
+  want is-equal(arr-lowered.tir-module.fragment-gaps.length, 0)
+  want is-equal(eval-module-main(arr-lowered.tir-module), 24)

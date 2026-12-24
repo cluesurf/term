@@ -1,0 +1,754 @@
+# The Cron `schedule` reader and evaluator: runs ./mine.term
+# through the text grammar engine
+# (deck/compiler/code/compile/mine-text.term) from the baked
+# copy in ./grammar.term, shapes the matched tree into
+# `schedule-spec` values with full field bounds checking, and
+# evaluates cron matches. Zero ad-hoc parsers.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find trim
+  find to-lower-case
+
+load @fate/base/text/number
+  find parse-integer
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @fate/compiler/compile/mine-text
+  find mine-engine
+  find mine-match
+  find make-mine-engine
+  find run-mine
+  find match-text
+  find matches-named
+  find match-named
+
+load ./generated/grammar
+  find schedule-grammar-text
+
+load ./form
+  find cron-entry
+  find cron-field
+  find schedule-spec
+  find schedule-problem
+  find schedule-read
+
+form schedule-state, mark shared
+  link source, like text
+  link problems, like list, like schedule-problem
+
+firm schedule-engine-cache
+  like hash
+    like text
+    like mine-engine
+  make hash
+
+# Build the text grammar engine for `./mine.term`.
+task schedule-engine
+  like mine-engine
+
+  firm source
+    make token-source
+      bind file, '@fate/grammar/text/schedule/mine.term'
+      bind text, schedule-grammar-text()
+  firm parsed, parse(source)
+  firm rules, read-feed-mine-grammar(parsed.tree)
+
+  back make-mine-engine(rules, make hash)
+
+task cached-schedule-engine, mark private
+  like mine-engine
+
+  case schedule-engine-cache.has('default')
+    back schedule-engine-cache.get('default')
+
+  firm engine, schedule-engine()
+
+  schedule-engine-cache.set('default', engine)
+  back engine
+
+# Parse a 5-field cron expression or
+# `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly` macro via
+# the `schedule` mill.
+task parse-schedule
+  take source, like text
+  like schedule-read
+
+  firm engine, cached-schedule-engine()
+
+  case is-above(engine.refused.length, 0)
+    back
+      fail-schedule source
+        0
+        get(engine.refused, 0)
+        'check @fate/grammar/text/schedule/mine.term'
+  case is-equal(trim(source), '')
+    back
+      fail-schedule source
+        0
+        'schedule expression is empty'
+        'write 5 cron fields like `0 9 * * 1-5` or a macro like `@daily`'
+
+  firm outcome, run-mine(engine, 'schedule', source)
+
+  sift outcome.match
+    case none
+      back
+        fail-schedule source
+          outcome.at
+          'invalid cron schedule at position {outcome.at}'
+          'expected 5 fields (`minute hour dom month dow`) or `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly`'
+
+    case some
+      take root
+      firm state
+        make schedule-state
+          bind source, source
+          bind problems, make list
+
+      sift match-named(root, 'macro')
+        case some
+          take macro-match
+          firm raw-name
+            to-lower-case(match-text(only-named(macro-match, 'word'), source))
+
+          back expand-macro(source, root.start, root.end, raw-name, macro-match.start)
+
+        case none
+          firm five, only-named(root, 'five-field')
+          firm fields, matches-named(five, 'field')
+          firm minute, shape-field(state, get(fields, 0), 'minute', 0, 59)
+          firm hour, shape-field(state, get(fields, 1), 'hour', 0, 23)
+          firm dom, shape-field(state, get(fields, 2), 'day-of-month', 1, 31)
+          firm month, shape-field(state, get(fields, 3), 'month', 1, 12)
+          firm dow, shape-field(state, get(fields, 4), 'day-of-week', 0, 7)
+
+          case is-above(state.problems.length, 0)
+            back
+              make schedule-read
+                bind ok, false
+                bind source, source
+                bind spec, make none
+                bind problems, state.problems
+
+          firm spec
+            make schedule-spec
+              bind source, source
+              bind start, root.start
+              bind end, root.end
+              bind macro, make none
+              bind minute, minute
+              bind hour, hour
+              bind day-of-month, dom
+              bind month, month
+              bind day-of-week, dow
+
+          back
+            make schedule-read
+              bind ok, true
+              bind source, source
+              bind spec, make some, spec
+              bind problems, make list
+
+# Evaluate whether a calendar timestamp (`minute`, `hour`,
+# `day-of-month`, `month`, `day-of-week` 0=Sun..6=Sat) matches
+# `spec`.
+task matches-schedule
+  take spec, like schedule-spec
+  take minute, like number
+  take hour, like number
+  take day-of-month, like number
+  take month, like number
+  take day-of-week, like number
+  like boolean
+
+  case not(field-matches(spec.minute, minute, 0, 59, false))
+    back false
+  case not(field-matches(spec.hour, hour, 0, 23, false))
+    back false
+  case not(field-matches(spec.month, month, 1, 12, false))
+    back false
+
+  firm dom-wild, is-wildcard-field(spec.day-of-month)
+  firm dow-wild, is-wildcard-field(spec.day-of-week)
+  firm dom-ok, field-matches(spec.day-of-month, day-of-month, 1, 31, false)
+  firm dow-ok, field-matches(spec.day-of-week, day-of-week, 0, 6, true)
+
+  case and(not(dom-wild), not(dow-wild))
+    back or(dom-ok, dow-ok)
+
+  back and(dom-ok, dow-ok)
+
+# Render a `schedule-spec` back into canonical 5-field cron
+# text.
+task to-cron
+  take spec, like schedule-spec
+  like text
+
+  flex parts, make list
+
+  parts.push(render-field(spec.minute))
+  parts.push(render-field(spec.hour))
+  parts.push(render-field(spec.day-of-month))
+  parts.push(render-field(spec.month))
+  parts.push(render-field(spec.day-of-week))
+
+  back join(parts, ' ')
+
+# ---- macro expansion ----
+task fixed-field, mark private
+  take start, like number
+  take end, like number
+  take val, like number
+  like cron-field
+
+  flex entries, make list
+
+  entries.push
+    make cron-value
+      bind start, start
+      bind end, end
+      bind value, val
+
+  back
+    make cron-field
+      bind start, start
+      bind end, end
+      bind entries, entries
+
+task any-field, mark private
+  take start, like number
+  take end, like number
+  like cron-field
+
+  flex entries, make list
+
+  entries.push
+    make cron-any
+      bind start, start
+      bind end, end
+
+  back
+    make cron-field
+      bind start, start
+      bind end, end
+      bind entries, entries
+
+task expand-macro, mark private
+  take source, like text
+  take start, like number
+  take end, like number
+  take name, like text
+  take at, like number
+  like schedule-read
+
+  case or(is-equal(name, 'yearly'), is-equal(name, 'annually'))
+    firm spec
+      make schedule-spec
+        bind source, source
+        bind start, start
+        bind end, end
+        bind macro, make some, name
+        bind minute, fixed-field(start, end, 0)
+        bind hour, fixed-field(start, end, 0)
+        bind day-of-month, fixed-field(start, end, 1)
+        bind month, fixed-field(start, end, 1)
+        bind day-of-week, any-field(start, end)
+
+    back
+      make schedule-read
+        bind ok, true
+        bind source, source
+        bind spec, make some, spec
+        bind problems, make list
+
+  case is-equal(name, 'monthly')
+    firm spec
+      make schedule-spec
+        bind source, source
+        bind start, start
+        bind end, end
+        bind macro, make some, name
+        bind minute, fixed-field(start, end, 0)
+        bind hour, fixed-field(start, end, 0)
+        bind day-of-month, fixed-field(start, end, 1)
+        bind month, any-field(start, end)
+        bind day-of-week, any-field(start, end)
+
+    back
+      make schedule-read
+        bind ok, true
+        bind source, source
+        bind spec, make some, spec
+        bind problems, make list
+
+  case is-equal(name, 'weekly')
+    firm spec
+      make schedule-spec
+        bind source, source
+        bind start, start
+        bind end, end
+        bind macro, make some, name
+        bind minute, fixed-field(start, end, 0)
+        bind hour, fixed-field(start, end, 0)
+        bind day-of-month, any-field(start, end)
+        bind month, any-field(start, end)
+        bind day-of-week, fixed-field(start, end, 0)
+
+    back
+      make schedule-read
+        bind ok, true
+        bind source, source
+        bind spec, make some, spec
+        bind problems, make list
+
+  case or(is-equal(name, 'daily'), is-equal(name, 'midnight'))
+    firm spec
+      make schedule-spec
+        bind source, source
+        bind start, start
+        bind end, end
+        bind macro, make some, name
+        bind minute, fixed-field(start, end, 0)
+        bind hour, fixed-field(start, end, 0)
+        bind day-of-month, any-field(start, end)
+        bind month, any-field(start, end)
+        bind day-of-week, any-field(start, end)
+
+    back
+      make schedule-read
+        bind ok, true
+        bind source, source
+        bind spec, make some, spec
+        bind problems, make list
+
+  case is-equal(name, 'hourly')
+    firm spec
+      make schedule-spec
+        bind source, source
+        bind start, start
+        bind end, end
+        bind macro, make some, name
+        bind minute, fixed-field(start, end, 0)
+        bind hour, any-field(start, end)
+        bind day-of-month, any-field(start, end)
+        bind month, any-field(start, end)
+        bind day-of-week, any-field(start, end)
+
+    back
+      make schedule-read
+        bind ok, true
+        bind source, source
+        bind spec, make some, spec
+        bind problems, make list
+
+  back
+    fail-schedule source
+      at
+      'unknown schedule macro `@{name}`'
+      'supported macros are @hourly, @daily, @midnight, @weekly, @monthly, @yearly, and @annually'
+
+# ---- field shaping & validation ----
+task fail-schedule, mark private
+  take source, like text
+  take at, like number
+  take message, like text
+  take hint, like text
+  like schedule-read
+
+  flex problems, make list
+
+  problems.push
+    make schedule-problem
+      bind at, at
+      bind message, message
+      bind hint, hint
+
+  back
+    make schedule-read
+      bind ok, false
+      bind source, source
+      bind spec, make none
+      bind problems, problems
+
+task add-problem, mark private
+  take state, like schedule-state
+  take at, like number
+  take message, like text
+  take hint, like text
+  like void
+
+  state.problems.push
+    make schedule-problem
+      bind at, at
+      bind message, message
+      bind hint, hint
+
+task only-named, mark private
+  take match, like mine-match
+  take rule, like text
+  like mine-match
+
+  sift match-named(match, rule)
+    case some
+      back value
+    case none
+      back match
+
+task shape-field, mark private
+  take state, like schedule-state
+  take match, like mine-match
+  take field-name, like text
+  take min-val, like number
+  take max-val, like number
+  like cron-field
+
+  flex entries, make list
+  walk matches-named(match, 'entry')
+    take entry-match
+    entries.push
+      shape-entry(state, get(entry-match.children, 0), field-name, min-val, max-val)
+
+  back
+    make cron-field
+      bind start, match.start
+      bind end, match.end
+      bind entries, entries
+
+task shape-entry, mark private
+  take state, like schedule-state
+  take match, like mine-match
+  take field-name, like text
+  take min-val, like number
+  take max-val, like number
+  like cron-entry
+
+  firm rule, match.rule
+
+  case is-equal(rule, 'wildcard-entry')
+    back
+      make cron-any
+        bind start, match.start
+        bind end, match.end
+
+  case is-equal(rule, 'atom-entry')
+    firm atom-match, only-named(match, 'atom')
+    firm val, resolve-atom(state, atom-match, field-name, min-val, max-val)
+
+    back
+      make cron-value
+        bind start, match.start
+        bind end, match.end
+        bind value, val
+
+  case is-equal(rule, 'range-entry')
+    firm atoms, matches-named(match, 'atom')
+    firm low, resolve-atom(state, get(atoms, 0), field-name, min-val, max-val)
+    firm high, resolve-atom(state, get(atoms, 1), field-name, min-val, max-val)
+
+    case is-above(low, high)
+      add-problem state
+        match.start
+        'inverted range {low}-{high} in {field-name}'
+        'range start must be at most range end'
+
+    back
+      make cron-range
+        bind start, match.start
+        bind end, match.end
+        bind low, low
+        bind high, high
+
+  case is-equal(rule, 'step-entry')
+    firm base-match, only-named(match, 'step-base')
+    firm base
+      shape-entry(state, get(base-match.children, 0), field-name, min-val, max-val)
+    firm step-match, only-named(match, 'number')
+    firm step, parse-integer(match-text(step-match, state.source))
+
+    case is-maximum(step, 0)
+      add-problem state
+        step-match.start
+        'step must be positive in {field-name}'
+        'use a step of 1 or greater'
+
+    back
+      make cron-step
+        bind start, match.start
+        bind end, match.end
+        bind base, base
+        bind step, step
+
+  back
+    make cron-any
+      bind start, match.start
+      bind end, match.end
+
+task resolve-atom, mark private
+  take state, like schedule-state
+  take atom-match, like mine-match
+  take field-name, like text
+  take min-val, like number
+  take max-val, like number
+  like number
+
+  firm inner, get(atom-match.children, 0)
+  firm raw, match-text(inner, state.source)
+
+  case is-equal(inner.rule, 'number')
+    firm num, parse-integer(raw)
+
+    case or(is-below(num, min-val), is-above(num, max-val))
+      add-problem state
+        inner.start
+        'value {num} is out of range for {field-name} ({min-val}..{max-val})'
+        'choose a value between {min-val} and {max-val}'
+
+    back num
+
+  firm lower, to-lower-case(raw)
+
+  case is-equal(field-name, 'month')
+    firm m, month-name-number(lower)
+
+    case is-below(m, 0)
+      add-problem state
+        inner.start
+        'unknown month name `{raw}`'
+        'use JAN through DEC or 1..12'
+
+      back 1
+
+    back m
+
+  case is-equal(field-name, 'day-of-week')
+    firm d, weekday-name-number(lower)
+
+    case is-below(d, 0)
+      add-problem state
+        inner.start
+        'unknown weekday name `{raw}`'
+        'use SUN through SAT or 0..7'
+
+      back 0
+
+    back d
+
+  add-problem state
+    inner.start
+    'named value `{raw}` is not allowed in {field-name}'
+    'use a number between {min-val} and {max-val}'
+
+  back min-val
+
+task month-name-number, mark private
+  take lower, like text
+  like number
+
+  case is-equal(lower, 'jan')
+    back 1
+  case is-equal(lower, 'feb')
+    back 2
+  case is-equal(lower, 'mar')
+    back 3
+  case is-equal(lower, 'apr')
+    back 4
+  case is-equal(lower, 'may')
+    back 5
+  case is-equal(lower, 'jun')
+    back 6
+  case is-equal(lower, 'jul')
+    back 7
+  case is-equal(lower, 'aug')
+    back 8
+  case is-equal(lower, 'sep')
+    back 9
+  case is-equal(lower, 'oct')
+    back 10
+  case is-equal(lower, 'nov')
+    back 11
+  case is-equal(lower, 'dec')
+    back 12
+
+  back -1
+
+task weekday-name-number, mark private
+  take lower, like text
+  like number
+
+  case is-equal(lower, 'sun')
+    back 0
+  case is-equal(lower, 'mon')
+    back 1
+  case is-equal(lower, 'tue')
+    back 2
+  case is-equal(lower, 'wed')
+    back 3
+  case is-equal(lower, 'thu')
+    back 4
+  case is-equal(lower, 'fri')
+    back 5
+  case is-equal(lower, 'sat')
+    back 6
+
+  back -1
+
+# ---- evaluation & formatting ----
+task is-wildcard-field, mark private
+  take field, like cron-field
+  like boolean
+
+  case is-unequal(field.entries.length, 1)
+    back false
+
+  sift get(field.entries, 0)
+    case cron-any
+      back true
+    miss back false
+
+task field-matches, mark private
+  take field, like cron-field
+  take target, like number
+  take min-val, like number
+  take max-val, like number
+  take is-dow, like boolean
+  like boolean
+
+  walk field.entries
+    take entry
+
+    case entry-matches(entry, target, min-val, max-val, is-dow)
+      back true
+
+  back false
+
+task is-divisible, mark private
+  take diff, like number
+  take step, like number
+  like boolean
+
+  case or(is-below(diff, 0), is-maximum(step, 0))
+    back false
+
+  firm q, divide(diff, step)
+  back is-equal(multiply(q, step), diff)
+
+task entry-matches, mark private
+  take entry, like cron-entry
+  take target, like number
+  take min-val, like number
+  take max-val, like number
+  take is-dow, like boolean
+  like boolean
+
+  flex norm-target, target
+
+  case and(is-dow, is-equal(norm-target, 7))
+    save norm-target, 0
+
+  sift entry
+    case cron-any
+      back true
+
+    case cron-value
+      flex norm-val, value
+
+      case and(is-dow, is-equal(norm-val, 7))
+        save norm-val, 0
+
+      back is-equal(norm-target, norm-val)
+
+    case cron-range
+      case and(is-minimum(norm-target, low), is-maximum(norm-target, high))
+        back true
+      case
+        and
+          is-dow
+          is-equal(norm-target, 0)
+          is-minimum(7, low)
+          is-maximum(7, high)
+
+        back true
+
+      back false
+
+    case cron-step
+      sift base
+        case cron-any
+          back is-divisible(subtract(norm-target, min-val), step)
+
+        case cron-value
+          flex start-val, value
+
+          case and(is-dow, is-equal(start-val, 7))
+            save start-val, 0
+
+          back
+            and
+              is-minimum(norm-target, start-val)
+              is-maximum(norm-target, max-val)
+              is-divisible(subtract(norm-target, start-val), step)
+
+        case cron-range
+          case
+            and
+              is-minimum(norm-target, low)
+              is-maximum(norm-target, high)
+              is-divisible(subtract(norm-target, low), step)
+
+            back true
+          case
+            and
+              is-dow
+              is-equal(norm-target, 0)
+              is-minimum(7, low)
+              is-maximum(7, high)
+              is-divisible(subtract(7, low), step)
+
+            back true
+
+          back false
+
+        miss back false
+
+task render-field, mark private
+  take field, like cron-field
+  like text
+
+  flex parts, make list
+  walk field.entries
+    take entry
+    parts.push(render-entry(entry))
+
+  back join(parts, ',')
+
+task render-entry, mark private
+  take entry, like cron-entry
+  like text
+
+  sift entry
+    case cron-any
+      back '*'
+    case cron-value
+      back '{value}'
+    case cron-range
+      back '{low}-{high}'
+    case cron-step
+      back '{render-entry(base)}/{step}'

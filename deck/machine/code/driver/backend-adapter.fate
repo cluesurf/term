@@ -1,0 +1,859 @@
+# Unified Compiler Backend Adapter for `@fate/machine`.
+#
+# Adapts `@fate/machine`'s native executable, assembly, CEGIS
+# verified-rewrite synthesis, and GPU compute shader pipelines
+# to the canonical `@fate/compiler/compile/backend/contract` API
+# (`backend-emit-request` -> `backend-emit-artifact`).
+
+load @fate/base/bytes
+  find bytes
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/clock
+  find read-nanoseconds
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/backend/contract
+  find backend-artifact-kind
+  find backend-capability
+  find backend-emit-artifact
+  find backend-emit-metrics
+  find backend-emit-request
+  find backend-profile
+  find capability-of
+  find empty-backend-metrics
+  find make-backend-error-artifact
+
+load @fate/machine/isa/gpu/kernel
+  find gpu-buffer
+  find gpu-kernel
+
+load @fate/machine/isa/msl/emit
+  find emit-msl
+
+load @fate/machine/isa/ptx/emit
+  find emit-ptx
+
+load @fate/machine/isa/spirv/encode
+  find emit-spirv-module
+  find spirv-validate-binary
+
+load @fate/machine/isa/wgsl/emit
+  find emit-wgsl
+
+load @fate/machine/synth/cache
+  find cegis-with-cache
+  find make-verified-rewrite-cache
+  find verified-rewrite-cache
+
+load @fate/machine/synth/cegis
+  find default-cegis-configuration
+  find make-egraph-proposer
+
+load @fate/machine/synth/spec
+  find kernel-kind
+  find math-expr
+  find math-spec
+  find precondition
+  find target-aarch64-neon
+  find target-metal-gpu
+  find target-mos-6502
+  find target-profile
+  find target-x86-64-avx2
+
+load @fate/machine/tir/form
+  find tir-module
+  find tir-op
+
+load @fate/machine/tir/lower
+  find lower-program
+
+load @fate/machine/tir/pass
+  find optimize-tir-module-with-report
+
+load ./compile
+  find compile-tir-to-machine
+  find machine-compile-options
+  find machine-compile-result
+
+load ./target-dsl
+  find find-target-descriptor
+  find resolve-target-alias
+  find target-descriptor
+  find target-family-name
+
+# ---- Internal Timing & Target Helpers ----
+
+task elapsed-milliseconds-since, mark private
+  take start-nanoseconds, like number
+  like number
+
+  firm difference, subtract(read-nanoseconds(), start-nanoseconds)
+
+  case is-below(difference, 0)
+    back 0
+
+  back divide(difference, 1000000)
+
+task synth-profile-for-descriptor, mark private
+  take descriptor, like target-descriptor
+  like target-profile
+
+  sift descriptor.synth-profile-identifier
+    case 'aarch64-neon'
+      back target-aarch64-neon()
+    case 'x86-64-avx2'
+      back target-x86-64-avx2()
+    case 'metal-gpu'
+      back target-metal-gpu()
+    case 'mos-6502'
+      back target-mos-6502()
+    miss back target-aarch64-neon()
+
+# ---- Proof-Carrying CEGIS Bake Pass ----
+
+task make-scalar-math-spec, mark private
+  take name, like text
+  take parameters, like list, like text
+  take preconditions, like list, like precondition
+  take body, like math-expr
+  like math-spec
+
+  back
+    make math-spec
+      bind name, name
+      bind parameters, parameters
+      bind preconditions, preconditions
+      bind body, body
+      bind kernel, make kernel-kind.scalar-function
+      bind bit-width, 64
+
+# Harvest constant-factor multiply, divide, and modulo
+# instructions from an optimized `tir-module` into pure
+# `math-spec` entries for proof-carrying CEGIS strength
+# reduction.
+task extract-program-math-specs, mark private
+  take module, like tir-module
+  like list, like math-spec
+
+  flex extracted, like list, like math-spec
+    make list
+
+  flex spec-counter, 0
+
+  walk module.functions
+    take function
+
+    flex constants
+      like hash
+        like number
+        like number
+      make hash
+
+    walk function.blocks
+      take block
+
+      walk block.instructions
+        take instruction
+
+        sift instruction.op
+          case const-int
+            constants.set(instruction.result, value)
+
+          case mul-unchecked
+            case constants.has(right)
+              firm factor, constants.get-or(right, 0)
+
+              flex parameters, like list, like text
+                make list
+
+              parameters.push('x')
+
+              flex empty-preconditions, like list, like precondition
+                make list
+
+              firm body
+                make math-expr.multiply
+                  bind left, make math-expr.variable, bind name, 'x'
+                  bind right, make math-expr.constant, bind value, factor
+
+              extracted.push
+                make-scalar-math-spec
+                  bind name, '{function.name}-mul-{spec-counter}'
+                  bind parameters, parameters
+                  bind preconditions, empty-preconditions
+                  bind body, body
+
+              save spec-counter, add(spec-counter, 1)
+
+          case mul-checked
+            case constants.has(right)
+              firm factor, constants.get-or(right, 0)
+
+              flex parameters, like list, like text
+                make list
+
+              parameters.push('x')
+
+              flex empty-preconditions, like list, like precondition
+                make list
+
+              firm body
+                make math-expr.multiply
+                  bind left, make math-expr.variable, bind name, 'x'
+                  bind right, make math-expr.constant, bind value, factor
+
+              extracted.push
+                make-scalar-math-spec
+                  bind name, '{function.name}-mul-checked-{spec-counter}'
+                  bind parameters, parameters
+                  bind preconditions, empty-preconditions
+                  bind body, body
+
+              save spec-counter, add(spec-counter, 1)
+
+          miss turn next
+
+  back extracted
+
+# Build canonical target lowering idioms proved and cached under
+# `backend-profile.bake` (strength reduction, FMA fusion, and
+# precondition-discharged unsigned shift/mask lowering).
+task build-canonical-lowering-specs, mark private
+  like list, like math-spec
+
+  flex specs, like list, like math-spec
+    make list
+
+  flex empty-preconditions, like list, like precondition
+    make list
+
+  # 1. Stride scaling: `x * 8 + y` -> `(x << 3) + y` (or FMA on GPU).
+  flex stride-parameters, like list, like text
+    make list
+
+  stride-parameters.push('x')
+  stride-parameters.push('y')
+
+  firm stride-body
+    make math-expr.add
+      bind left
+        make math-expr.multiply
+          bind left, make math-expr.variable, bind name, 'x'
+          bind right, make math-expr.constant, bind value, 8
+      bind right, make math-expr.variable, bind name, 'y'
+
+  specs.push
+    make-scalar-math-spec
+      bind name, 'bake-stride-scale'
+      bind parameters, stride-parameters
+      bind preconditions, empty-preconditions
+      bind body, stride-body
+
+  # 2. Affine multiply-add: `a * b + c` -> `fma(a, b, c)` on FMA CPUs.
+  flex affine-parameters, like list, like text
+    make list
+
+  affine-parameters.push('a')
+  affine-parameters.push('b')
+  affine-parameters.push('c')
+
+  firm affine-body
+    make math-expr.add
+      bind left
+        make math-expr.multiply
+          bind left, make math-expr.variable, bind name, 'a'
+          bind right, make math-expr.variable, bind name, 'b'
+      bind right, make math-expr.variable, bind name, 'c'
+
+  specs.push
+    make-scalar-math-spec
+      bind name, 'bake-affine-fma'
+      bind parameters, affine-parameters
+      bind preconditions, empty-preconditions
+      bind body, affine-body
+
+  # 3. Non-negative power-of-two division: `x / 8` -> `x >> 3`.
+  flex single-parameter, like list, like text
+    make list
+
+  single-parameter.push('x')
+
+  flex non-negative-preconditions, like list, like precondition
+    make list
+
+  non-negative-preconditions.push
+    make precondition.non-negative, bind variable, 'x'
+
+  firm divide-body
+    make math-expr.divide
+      bind left, make math-expr.variable, bind name, 'x'
+      bind right, make math-expr.constant, bind value, 8
+
+  specs.push
+    make-scalar-math-spec
+      bind name, 'bake-unsigned-div8'
+      bind parameters, single-parameter
+      bind preconditions, non-negative-preconditions
+      bind body, divide-body
+
+  # 4. Non-negative power-of-two modulo: `x % 16` -> `x & 15`.
+  firm modulo-body
+    make math-expr.modulo
+      bind left, make math-expr.variable, bind name, 'x'
+      bind right, make math-expr.constant, bind value, 16
+
+  specs.push
+    make-scalar-math-spec
+      bind name, 'bake-unsigned-mod16'
+      bind parameters, single-parameter
+      bind preconditions, non-negative-preconditions
+      bind body, modulo-body
+
+  back specs
+
+# Execute the Proof-Carrying CEGIS synthesis and verified-cache
+# replay pass for `backend-profile.bake`, returning the exact
+# count of verified rewrites proved or replayed from `cache`.
+task run-bake-cegis-pass
+  mark private
+  mark roam
+  take module, like tir-module
+  take descriptor, like target-descriptor
+  take cache, like verified-rewrite-cache
+  like number
+
+  firm target-profile, synth-profile-for-descriptor(descriptor)
+  firm proposer, make-egraph-proposer()
+  firm configuration, default-cegis-configuration()
+  flex all-specs, extract-program-math-specs(module)
+
+  walk build-canonical-lowering-specs()
+    take canonical-spec
+
+    all-specs.push(canonical-spec)
+
+  flex applied-count, 0
+
+  walk all-specs
+    take specification
+
+    firm outcome
+      cegis-with-cache
+        bind cache, cache
+        bind specification, specification
+        bind target, target-profile
+        bind proposer, proposer
+        bind configuration, configuration
+
+    case outcome.improved
+      sift outcome.certificate
+        case some
+          case value.verified
+            save applied-count, add(applied-count, 1)
+        case none
+          turn next
+
+  back applied-count
+
+# ---- Unified Native & Assembly Backend Adapter ----
+
+# Compile a `backend-emit-request` through `@fate/machine` using
+# an explicit `verified-rewrite-cache` (allowing offline CEGIS
+# cache replay across `backend-profile.bake` builds).
+task emit-backend-artifact-with-cache, mark roam
+  take request, like backend-emit-request
+  take cache, like verified-rewrite-cache
+  like backend-emit-artifact
+
+  firm start-nanoseconds, read-nanoseconds()
+  firm backend, request.backend-name.trim().to-lower-case()
+
+  flex artifact-kind, make backend-artifact-kind.binary-executable
+  flex is-asm-backend, false
+
+  sift backend
+    case 'machine'
+      save artifact-kind, make backend-artifact-kind.binary-executable
+    case 'asm'
+      save artifact-kind, make backend-artifact-kind.assembly-text
+      save is-asm-backend, true
+
+    miss
+      flex bad-backend, like list, like text
+        make list
+
+      firm backend-error
+        'backend "{request.backend-name}" is not handled by @fate/machine'
+
+      bad-backend.push('{backend-error} (expected machine or asm)')
+
+      back
+        make-backend-error-artifact
+          bind backend-name, request.backend-name
+          bind target-triple, request.target-triple
+          bind profile, request.profile
+          bind artifact-kind, artifact-kind
+          bind diagnostics, bad-backend
+
+  flex raw-triple, request.target-triple.trim()
+
+  case is-absent(raw-triple)
+    sift capability-of(backend)
+      case some
+        save raw-triple, value.default-target-triple
+      case none
+        save raw-triple, ''
+
+  firm canonical-triple, resolve-target-alias(raw-triple)
+  firm maybe-descriptor, find-target-descriptor(canonical-triple)
+
+  sift maybe-descriptor
+    case none
+      flex bad-target, like list, like text
+        make list
+
+      bad-target.push('unknown target triple "{request.target-triple}"')
+
+      back
+        make-backend-error-artifact
+          bind backend-name, backend
+          bind target-triple, canonical-triple
+          bind profile, request.profile
+          bind artifact-kind, artifact-kind
+          bind diagnostics, bad-target
+
+    case some
+      firm descriptor, value
+
+      case not(descriptor.supports-live-executable)
+        flex unsupported-target, like list, like text
+          make list
+
+        fork
+          case is-equal(target-family-name(descriptor.family), 'gpu-compute')
+            firm gpu-hint, 'is a GPU compute target; compile via emit-gpu-artifact'
+
+            unsupported-target.push('target "{descriptor.name}" {gpu-hint}')
+          miss
+            firm wire-hint, 'is not wired for executable emit in driver/compile'
+            firm label, 'target "{descriptor.name}" ({descriptor.container-format})'
+
+            unsupported-target.push('{label} {wire-hint}')
+
+        back
+          make-backend-error-artifact
+            bind backend-name, backend
+            bind target-triple, descriptor.name
+            bind profile, request.profile
+            bind artifact-kind, descriptor.artifact-kind
+            bind diagnostics, unsupported-target
+
+      case is-equal(request.statements.length, 0)
+        flex empty-program, like list, like text
+          make list
+
+        firm empty-prefix, 'cannot compile empty statement list for'
+
+        empty-program.push('{empty-prefix} "{request.source-file}"')
+
+        back
+          make-backend-error-artifact
+            bind backend-name, backend
+            bind target-triple, descriptor.name
+            bind profile, request.profile
+            bind artifact-kind, artifact-kind
+            bind diagnostics, empty-program
+
+      flex module-name, request.source-file.trim()
+
+      case is-absent(module-name)
+        save module-name, 'main'
+
+      flex entry-name, request.entry-name.trim()
+
+      case is-absent(entry-name)
+        save entry-name, 'main'
+
+      firm lowered, lower-program(module-name, request.statements)
+
+      case is-above(lowered.fragment-gaps.length, 0)
+        flex gap-diagnostics, like list, like text
+          make list
+
+        walk lowered.fragment-gaps
+          take gap
+
+          firm gap-head, 'fragment gap in {gap.function-name}'
+
+          gap-diagnostics.push('{gap-head} ({gap.construct}): {gap.reason}')
+
+        back
+          make-backend-error-artifact
+            bind backend-name, backend
+            bind target-triple, descriptor.name
+            bind profile, request.profile
+            bind artifact-kind, artifact-kind
+            bind diagnostics, gap-diagnostics
+
+      firm optimized, optimize-tir-module-with-report(lowered)
+      flex tier, 1
+      flex hot-patch-slots, false
+      flex tiny-elf, false
+      flex run-cegis, false
+
+      sift request.profile
+        case development
+          save tier, 0
+          save hot-patch-slots, true
+          save tiny-elf, false
+          save run-cegis, false
+
+        case standard
+          save tier, 1
+          save hot-patch-slots, false
+          save tiny-elf, false
+          save run-cegis, false
+
+        case compact
+          save tier, 1
+          save hot-patch-slots, false
+          save tiny-elf, true
+          save run-cegis, false
+
+        case bake
+          save tier, 1
+          save hot-patch-slots, false
+          save tiny-elf, false
+          save run-cegis, true
+
+      flex cegis-rewrites, 0
+
+      case run-cegis
+        save cegis-rewrites
+          run-bake-cegis-pass
+            bind module, optimized.module
+            bind descriptor, descriptor
+            bind cache, cache
+
+      firm compile-options
+        make machine-compile-options
+          bind target-name, descriptor.name
+          bind tier, tier
+          bind entry-name, entry-name
+          bind emit-asm, or(request.emit-assembly, is-asm-backend)
+          bind hot-patch-slots, hot-patch-slots
+          bind tiny-elf, tiny-elf
+
+      firm compiled, compile-tir-to-machine(optimized.module, compile-options)
+      firm elapsed-milliseconds, elapsed-milliseconds-since(start-nanoseconds)
+      flex ok, compiled.ok
+
+      flex diagnostics, like list, like text
+        make list
+
+      walk compiled.diagnostics
+        take message
+
+        diagnostics.push(message)
+
+      case
+        and
+          request.verify-audit
+          not(compiled.audit-passed)
+
+        save ok, false
+
+        case is-equal(diagnostics.length, 0)
+          firm audit-head, 'binary verification audit failed for target'
+
+          diagnostics.push('{audit-head} "{descriptor.name}"')
+
+      flex text-output, ''
+
+      case is-asm-backend
+        save text-output, compiled.assembly
+
+      firm metrics
+        make backend-emit-metrics
+          bind compile-milliseconds, elapsed-milliseconds
+          bind code-bytes, compiled.code-size
+          bind binary-bytes, compiled.binary-size
+          bind proof-elided-checks, compiled.proof-elided-checks
+          bind sroa-promoted-structs, optimized.report.sroa-promoted-structs
+          bind tail-calls-eliminated, optimized.report.tail-calls-eliminated
+          bind cegis-rewrites-applied, cegis-rewrites
+          bind audit-passed, compiled.audit-passed
+
+      back
+        make backend-emit-artifact
+          bind ok, ok
+          bind backend-name, backend
+          bind target-triple, descriptor.name
+          bind profile, request.profile
+          bind artifact-kind, artifact-kind
+          bind text-output, text-output
+          bind binary-output, compiled.binary
+          bind assembly-output, compiled.assembly
+          bind entry-symbol, compiled.entry-symbol
+          bind diagnostics, diagnostics
+          bind metrics, metrics
+
+# Compile a `backend-emit-request` through `@fate/machine` with
+# a fresh verified rewrite cache.
+task emit-backend-artifact, mark roam
+  take request, like backend-emit-request
+  like backend-emit-artifact
+
+  back
+    emit-backend-artifact-with-cache(request, make-verified-rewrite-cache())
+
+# ---- Unified GPU Compute Backend Adapter ----
+
+# Non-panicking GPU kernel pre-flight check collecting
+# structured diagnostics before invoking any shader emitter.
+task validate-gpu-kernel-diagnostics, mark private
+  take kernel, like gpu-kernel
+  like list, like text
+
+  flex diagnostics, like list, like text
+    make list
+
+  case is-equal(kernel.name.trim(), '')
+    diagnostics.push('GPU kernel name must be non-empty')
+
+  case
+    or
+      is-below(kernel.workgroup-x, 1)
+      is-below(kernel.workgroup-y, 1)
+      is-below(kernel.workgroup-z, 1)
+
+    diagnostics.push('GPU workgroup dimensions must be at least (1, 1, 1)')
+
+  flex seen-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex seen-bindings
+    like hash
+      like number
+      like boolean
+    make hash
+
+  walk kernel.buffers
+    take buffer
+
+    case is-equal(buffer.name.trim(), '')
+      diagnostics.push('GPU storage buffer name must be non-empty')
+
+    case is-below(buffer.binding, 0)
+      diagnostics.push('GPU storage buffer binding must be non-negative')
+
+    case seen-names.has(buffer.name)
+      diagnostics.push('duplicate GPU storage buffer name: {buffer.name}')
+
+    case seen-bindings.has(buffer.binding)
+      diagnostics.push 'duplicate GPU descriptor binding slot: {buffer.binding}'
+
+    seen-names.set(buffer.name, true)
+    seen-bindings.set(buffer.binding, true)
+
+  back diagnostics
+
+# Compile a portable `gpu-kernel` into the unified
+# `backend-emit-artifact` representation for `spirv`
+# (`shader-binary`), `wgsl`, `msl`, or `ptx` (`shader-source`),
+# resolving GPU aliases (`vulkan`, `webgpu`, `metal`, `cuda`)
+# and returning structured diagnostics on invalid inputs without
+# panicking.
+task emit-gpu-artifact
+  take kernel, like gpu-kernel
+  take target-name, like text
+  like backend-emit-artifact
+
+  firm start-nanoseconds, read-nanoseconds()
+  firm canonical-target, resolve-target-alias(target-name)
+  firm profile, make backend-profile.standard
+  firm kernel-diagnostics, validate-gpu-kernel-diagnostics(kernel)
+
+  case is-above(kernel-diagnostics.length, 0)
+    flex error-kind, make backend-artifact-kind.shader-source
+
+    case is-equal(canonical-target, 'spirv')
+      save error-kind, make backend-artifact-kind.shader-binary
+
+    back
+      make-backend-error-artifact
+        bind backend-name, canonical-target
+        bind target-triple, canonical-target
+        bind profile, profile
+        bind artifact-kind, error-kind
+        bind diagnostics, kernel-diagnostics
+
+  sift canonical-target
+    case 'spirv'
+      firm built, emit-spirv-module(kernel)
+      firm validation, spirv-validate-binary(built.data)
+      firm elapsed-milliseconds, elapsed-milliseconds-since(start-nanoseconds)
+      firm byte-count, bytes-length(built.data)
+
+      flex diagnostics, like list, like text
+        make list
+
+      case not(validation.ok)
+        diagnostics.push('SPIR-V binary validation failed: {validation.reason}')
+
+      firm metrics
+        make backend-emit-metrics
+          bind compile-milliseconds, elapsed-milliseconds
+          bind code-bytes, byte-count
+          bind binary-bytes, byte-count
+          bind proof-elided-checks, 0
+          bind sroa-promoted-structs, 0
+          bind tail-calls-eliminated, 0
+          bind cegis-rewrites-applied, 0
+          bind audit-passed, validation.ok
+
+      back
+        make backend-emit-artifact
+          bind ok, validation.ok
+          bind backend-name, 'spirv'
+          bind target-triple, 'spirv'
+          bind profile, profile
+          bind artifact-kind, make backend-artifact-kind.shader-binary
+          bind text-output, ''
+          bind binary-output, built.data
+          bind assembly-output, ''
+          bind entry-symbol, kernel.name
+          bind diagnostics, diagnostics
+          bind metrics, metrics
+
+    case 'wgsl'
+      firm source, emit-wgsl(kernel)
+      firm elapsed-milliseconds, elapsed-milliseconds-since(start-nanoseconds)
+      firm source-bytes, bytes-length(from-text(source))
+      firm passed, is-above(source-bytes, 0)
+
+      flex diagnostics, like list, like text
+        make list
+
+      firm metrics
+        make backend-emit-metrics
+          bind compile-milliseconds, elapsed-milliseconds
+          bind code-bytes, source-bytes
+          bind binary-bytes, 0
+          bind proof-elided-checks, 0
+          bind sroa-promoted-structs, 0
+          bind tail-calls-eliminated, 0
+          bind cegis-rewrites-applied, 0
+          bind audit-passed, passed
+
+      back
+        make backend-emit-artifact
+          bind ok, passed
+          bind backend-name, 'wgsl'
+          bind target-triple, 'wgsl'
+          bind profile, profile
+          bind artifact-kind, make backend-artifact-kind.shader-source
+          bind text-output, source
+          bind binary-output, from-text('')
+          bind assembly-output, ''
+          bind entry-symbol, kernel.name
+          bind diagnostics, diagnostics
+          bind metrics, metrics
+
+    case 'msl'
+      firm source, emit-msl(kernel)
+      firm elapsed-milliseconds, elapsed-milliseconds-since(start-nanoseconds)
+      firm source-bytes, bytes-length(from-text(source))
+      firm passed, is-above(source-bytes, 0)
+
+      flex diagnostics, like list, like text
+        make list
+
+      firm metrics
+        make backend-emit-metrics
+          bind compile-milliseconds, elapsed-milliseconds
+          bind code-bytes, source-bytes
+          bind binary-bytes, 0
+          bind proof-elided-checks, 0
+          bind sroa-promoted-structs, 0
+          bind tail-calls-eliminated, 0
+          bind cegis-rewrites-applied, 0
+          bind audit-passed, passed
+
+      back
+        make backend-emit-artifact
+          bind ok, passed
+          bind backend-name, 'msl'
+          bind target-triple, 'msl'
+          bind profile, profile
+          bind artifact-kind, make backend-artifact-kind.shader-source
+          bind text-output, source
+          bind binary-output, from-text('')
+          bind assembly-output, ''
+          bind entry-symbol, kernel.name
+          bind diagnostics, diagnostics
+          bind metrics, metrics
+
+    case 'ptx'
+      firm source, emit-ptx(kernel)
+      firm elapsed-milliseconds, elapsed-milliseconds-since(start-nanoseconds)
+      firm source-bytes, bytes-length(from-text(source))
+      firm passed, is-above(source-bytes, 0)
+
+      flex diagnostics, like list, like text
+        make list
+
+      firm metrics
+        make backend-emit-metrics
+          bind compile-milliseconds, elapsed-milliseconds
+          bind code-bytes, source-bytes
+          bind binary-bytes, 0
+          bind proof-elided-checks, 0
+          bind sroa-promoted-structs, 0
+          bind tail-calls-eliminated, 0
+          bind cegis-rewrites-applied, 0
+          bind audit-passed, passed
+
+      back
+        make backend-emit-artifact
+          bind ok, passed
+          bind backend-name, 'ptx'
+          bind target-triple, 'ptx'
+          bind profile, profile
+          bind artifact-kind, make backend-artifact-kind.shader-source
+          bind text-output, source
+          bind binary-output, from-text('')
+          bind assembly-output, source
+          bind entry-symbol, kernel.name
+          bind diagnostics, diagnostics
+          bind metrics, metrics
+
+    miss
+      flex bad-gpu-target, like list, like text
+        make list
+
+      firm expected-targets, '(expected spirv, wgsl, msl, or ptx)'
+      firm gpu-head, 'unknown GPU compute target "{target-name}"'
+
+      bad-gpu-target.push('{gpu-head} {expected-targets}')
+
+      back
+        make-backend-error-artifact
+          bind backend-name, canonical-target
+          bind target-triple, canonical-target
+          bind profile, profile
+          bind artifact-kind, make backend-artifact-kind.shader-source
+          bind diagnostics, bad-gpu-target

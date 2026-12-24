@@ -1,0 +1,412 @@
+# Standalone zero-manifest execution and VS Code / LSP stdlib
+# sibling discovery verification suite:
+#
+# 1. `resolve-stdlib-from` prefers workspace sibling `../term/deck/base`
+#    over stale installed toolchain versions.
+# 2. `resolve-stdlib-from` skips incomplete bin-only installed versions
+#    (such as a `3.8.0/term/bin/term` without `deck/base/code`), picks
+#    the highest installed semver that actually contains `deck/base/code`,
+#    and follows POSIX dev wrapper scripts to their live checkout stdlib.
+# 3. `make-project-resolver` resolves `@fate/base/*` and sibling
+#    `@fate/*` decks from a sibling `../term` checkout when opened inside
+#    a sibling repository.
+# 4. Standalone single-file resolution with zero `deck.term`/`deck.tree`
+#    resolves `@fate/base/*` and relative `./helper.term` imports through
+#    the compiler module loader from any working directory while keeping
+#    relative confinement intact.
+# 5. Standalone external package imports (`@acme/http`, `@tool/grammar`)
+#    without a `deck.term` manifest receive a crisp diagnostic hint
+#    explaining `deck.term` and `link <package>`.
+
+load ../support/temp
+  find temp-folder
+  find remove-at-exit
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+
+load @fate/base/file/blocking
+  find write-path
+  find resolve-real
+  find make-folder-link
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/text
+  find ends-with
+  find contains, name text-contains
+
+load @fate/language-server/stdlib-finding
+  find resolve-stdlib-from
+
+load @fate/command/work/build/deck-finding
+  find make-deck-finder
+  find is-standalone-file
+  find standalone-root-for
+  find standalone-external-load-hint
+  find enrich-standalone-diagnostic
+
+load @fate/command/work/build/project/resolving
+  find make-project-resolver
+  find resolve-in-project
+  find project-resolver
+  find load-how, name project-load-how
+  find source, name project-source
+
+load @fate/compiler/compile/loading
+  find source
+  find load-how
+  find import-scan
+  find scan-parsed
+  find collect-modules
+  find collected
+
+load @fate/compiler/compile/loading-parses
+  find fresh-one-shot-parse-memo
+  find parse-remembered
+
+task maybe-text, mark private
+  take value, like maybe, like text
+  like text
+
+  sift value
+    case some
+      take inner
+      back inner
+    case none
+      back ''
+
+task write-fixture, mark private
+  take target-path, like text
+  take content, like text
+  like void
+
+  make-folder(path-directory(target-path))
+  write-path(target-path, content)
+
+task collect-with-resolver, mark private
+  take entry-file, like text
+  take entry-text, like text
+  take resolver, like project-resolver
+  like collected
+
+  firm memo, fresh-one-shot-parse-memo(64)
+  firm entry
+    make source
+      bind file, entry-file
+      bind text, entry-text
+
+  firm resolve-fn
+    task
+      take import-path, like text
+      take from-file, like text
+      take how, like maybe, like load-how
+      like maybe, like source
+
+      flex converted-how, like maybe, like project-load-how
+        make none
+
+      sift how
+        case some
+          take raw-how
+          save converted-how
+            make some
+              make project-load-how
+                bind base, raw-how.base
+        case none
+          void
+
+      sift resolve-in-project(resolver, import-path, from-file, converted-how)
+        case some
+          take loaded
+          back
+            make some
+              make source
+                bind file, loaded.file
+                bind text, loaded.text
+        case none
+          back make none
+
+  firm scan-fn
+    task
+      take given, like source
+      like import-scan
+
+      firm parsed, parse-remembered(memo, given)
+      back scan-parsed(parsed)
+
+  back collect-modules(entry, resolve-fn, scan-fn, make hash, false)
+
+test '01 resolve-stdlib-from prefers workspace sibling ../term/deck/base over stale installed version'
+  firm scratch, resolve-real(remove-at-exit(temp-folder('standalone-lsp-sibling-')))
+  firm workspace-root, path-join(scratch, 'workspace')
+  firm tree-repository, path-join(workspace-root, 'tree')
+  firm sibling-term, path-join(workspace-root, 'term')
+  firm sibling-base, path-join(path-join(sibling-term, 'deck'), 'base')
+  firm fake-home, path-join(scratch, 'home')
+  firm toolchain-home, path-join(path-join(path-join(fake-home, '.base'), '@term'), 'code')
+
+  # Live sibling Term checkout with newer lace module
+  write-fixture
+    path-join(path-join(path-join(sibling-base, 'code'), 'lace'), 'sink.term')
+    'task make-text-sink\n  like text\n  back \'\'\n'
+  write-fixture
+    path-join(sibling-base, 'deck.term')
+    'deck @fate/base\n  mark \'3.8.0\'\n'
+
+  # Sibling tree repository file opened in VS Code
+  firm tree-file
+    path-join(path-join(path-join(path-join(tree-repository, 'deck'), 'grammar'), 'code'), 'lace.term')
+
+  write-fixture
+    path-join(tree-repository, 'deck.term')
+    'deck @tool/code\n  mark \'0.0.2\'\n'
+  write-fixture(tree-file, 'task render\n  like text\n  back \'\'\n')
+
+  # Stale installed 3.6.0 plus incomplete bin-only 3.8.0
+  make-folder(path-join(path-join(path-join(path-join(toolchain-home, 'code'), '3.6.0'), 'term'), 'deck/base/code'))
+  write-fixture
+    path-join(path-join(path-join(path-join(toolchain-home, 'code'), '3.8.0'), 'term'), 'bin/term')
+    '#!/bin/sh\nexit 0\n'
+
+  firm extension-server, '/no-repository/.vscode/extensions/cluesurf.term-code-3.8.0/make/server.js'
+  firm extension-url
+    'file:///no-repository/.vscode/extensions/cluesurf.term-code-3.8.0/make/server.js'
+
+  flex roots, make list
+
+  roots.push(tree-repository)
+
+  firm resolved
+    maybe-text(resolve-stdlib-from(extension-server, extension-url, fake-home, false, roots))
+
+  want is-equal(resolved, sibling-base)
+
+  flex document-roots, make list
+
+  document-roots.push(tree-file)
+
+  firm from-document
+    maybe-text(resolve-stdlib-from(extension-server, extension-url, fake-home, false, document-roots))
+
+  want is-equal(from-document, sibling-base)
+
+test '02 resolve-stdlib-from skips bin-only installed version and follows dev wrapper scripts'
+  firm scratch, resolve-real(remove-at-exit(temp-folder('standalone-lsp-wrapper-')))
+  firm fake-home, path-join(scratch, 'home')
+  firm toolchain-home, path-join(path-join(path-join(fake-home, '.base'), '@term'), 'code')
+  firm extension-server, '/no-repository/.vscode/extensions/cluesurf.term-code-3.8.0/make/server.js'
+  firm extension-url
+    'file:///no-repository/.vscode/extensions/cluesurf.term-code-3.8.0/make/server.js'
+
+  # Installed 3.6.0 and 3.7.0 have deck/base/code; 3.8.0 only has bin/term
+  make-folder(path-join(toolchain-home, 'code/3.6.0/term/deck/base/code'))
+  make-folder(path-join(toolchain-home, 'code/3.7.0/term/deck/base/code'))
+
+  firm bin-only-wrapper, path-join(toolchain-home, 'code/3.8.0/term/bin/term')
+
+  write-fixture(bin-only-wrapper, '#!/bin/sh\necho stub\n')
+  make-folder(path-join(toolchain-home, 'call'))
+  make-folder-link('../code/3.8.0/term/bin/term', path-join(toolchain-home, 'call/term'))
+
+  flex no-roots, make list
+  firm highest-complete
+    maybe-text(resolve-stdlib-from(extension-server, extension-url, fake-home, false, no-roots))
+
+  want ends-with(highest-complete, 'code/3.7.0/term/deck/base')
+
+  # Now turn 3.8.0/term/bin/term into a dev wrapper pointing to a live checkout
+  firm live-checkout, path-join(scratch, 'live-term')
+  firm live-line, path-join(live-checkout, 'host/line.js')
+  firm live-base, path-join(live-checkout, 'deck/base')
+
+  write-fixture(live-line, '// dev cli\n')
+  make-folder(path-join(live-base, 'code'))
+  write-fixture(bin-only-wrapper, '#!/bin/sh\nexec node "{live-line}" "$@"\n')
+
+  firm from-wrapper
+    maybe-text(resolve-stdlib-from(extension-server, extension-url, fake-home, false, no-roots))
+
+  want is-equal(from-wrapper, live-base)
+
+test '03 project resolver resolves @fate/base/* and sibling @fate/* from sibling ../term checkout'
+  firm scratch, resolve-real(remove-at-exit(temp-folder('standalone-sibling-resolver-')))
+  firm tree-repository, path-join(scratch, 'tree')
+  firm term-repository, path-join(scratch, 'term')
+  firm sink-file, path-join(term-repository, 'deck/base/code/lace/sink.term')
+  firm grammar-file, path-join(term-repository, 'deck/grammar/code/base.term')
+  firm consumer-file, path-join(tree-repository, 'code/main.term')
+
+  write-fixture(path-join(term-repository, 'deck/base/deck.term'), 'deck @fate/base\n  mark \'3.8.0\'\n')
+  write-fixture(sink-file, 'task finish-text\n  like text\n  back \'\'\n')
+  write-fixture(path-join(term-repository, 'deck/grammar/deck.term'), 'deck @fate/grammar\n  mark \'3.8.0\'\n')
+  write-fixture(grammar-file, 'task grammar-entry\n  like text\n  back \'\'\n')
+  write-fixture(path-join(tree-repository, 'deck.term'), 'deck @tool/demo\n  mark \'0.0.2\'\n')
+  write-fixture(consumer-file, 'load @fate/base/lace/sink\n  find finish-text\n')
+
+  firm resolver, make-project-resolver(tree-repository, 'node', '')
+  firm no-how, like maybe, like project-load-how
+    make none
+  firm found-sink, resolve-in-project(resolver, '@fate/base/lace/sink', consumer-file, no-how)
+
+  flex resolved-sink, ''
+
+  sift found-sink
+    case some
+      take loaded
+      save resolved-sink, loaded.file
+    case none
+      save resolved-sink, ''
+
+  want is-equal(resolved-sink, sink-file)
+
+  firm found-grammar, resolve-in-project(resolver, '@fate/grammar/base', consumer-file, no-how)
+
+  flex resolved-grammar, ''
+
+  sift found-grammar
+    case some
+      take loaded
+      save resolved-grammar, loaded.file
+    case none
+      save resolved-grammar, ''
+
+  want is-equal(resolved-grammar, grammar-file)
+
+test '04 standalone zero-manifest file loads @fate/base/* and ./helper from any cwd with confinement'
+  firm scratch, resolve-real(remove-at-exit(temp-folder('standalone-no-manifest-')))
+  firm script-folder, path-join(scratch, 'isolated')
+  firm unrelated-cwd, path-join(scratch, 'other-cwd')
+  firm helper-file, path-join(script-folder, 'helper.term')
+  firm main-file, path-join(script-folder, 'main.term')
+
+  make-folder(unrelated-cwd)
+
+  firm helper-source
+    text
+      task double-value
+        take value, like number
+        like number
+
+        back add(value, value)
+
+  firm main-source
+    text
+      load @fate/base/text
+        find trim
+
+      load ./helper
+        find double-value
+
+      task compute
+        like number
+
+        firm label, trim(' ok ')
+
+        fork test, is-equal(label, 'ok')
+          hold back double-value(21)
+
+        back 0
+
+  write-fixture(helper-file, helper-source)
+  write-fixture(main-file, main-source)
+
+  firm finder, make-deck-finder()
+
+  want is-standalone-file(finder, main-file)
+  want is-equal(standalone-root-for(finder, unrelated-cwd, main-file), script-folder)
+
+  firm resolver-root, standalone-root-for(finder, unrelated-cwd, main-file)
+  firm resolver, make-project-resolver(resolver-root, 'node', '')
+  firm result, collect-with-resolver(main-file, main-source, resolver)
+
+  want is-equal(result.diagnostics.length, 0)
+
+  flex saw-helper, false
+  flex saw-stdlib-text, false
+
+  walk result.sources
+    take loaded
+
+    case is-equal(loaded.file, helper-file)
+      save saw-helper, true
+    case ends-with(loaded.file, 'deck/base/code/text.term')
+      save saw-stdlib-text, true
+
+  want saw-helper
+  want saw-stdlib-text
+
+  # Relative escape above the standalone script directory must stay confined
+  firm no-how, like maybe, like project-load-how
+    make none
+  firm escaped, resolve-in-project(resolver, '../../../etc/passwd', main-file, no-how)
+
+  flex escaped-found, false
+
+  sift escaped
+    case some
+      save escaped-found, true
+    case none
+      save escaped-found, false
+
+  want not(escaped-found)
+
+test '05 standalone external import emits crisp deck.term and link <package> diagnostic hint'
+  firm scratch, resolve-real(remove-at-exit(temp-folder('standalone-external-hint-')))
+  firm script-folder, path-join(scratch, 'solo')
+  firm main-file, path-join(script-folder, 'app.term')
+  firm app-source
+    text
+      load @acme/http
+        find fetch-text
+
+      task execute
+        like text
+
+        back fetch-text()
+
+  write-fixture(main-file, app-source)
+
+  firm finder, make-deck-finder()
+  firm resolver-root, standalone-root-for(finder, script-folder, main-file)
+  firm resolver, make-project-resolver(resolver-root, 'node', '')
+  firm result, collect-with-resolver(main-file, app-source, resolver)
+
+  want is-above(result.diagnostics.length, 0)
+
+  firm raw-diagnostic, result.diagnostics.get(0)
+  firm enriched, enrich-standalone-diagnostic(raw-diagnostic, finder)
+
+  want is-equal(enriched.name, 'unresolved-load')
+  want text-contains(enriched.hint, 'deck.term')
+  want text-contains(enriched.hint, 'link @acme/http')
+
+  firm tree-hint
+    standalone-external-load-hint('@tool/grammar is not installed, so nothing answers `load @tool/grammar`', main-file, finder)
+
+  want text-contains(tree-hint, 'deck.term')
+  want text-contains(tree-hint, 'link @tool/grammar')
+
+  # A file inside a deck with deck.term keeps the standard non-standalone hint
+  firm project-folder, path-join(scratch, 'with-deck')
+  firm project-file, path-join(project-folder, 'code/app.term')
+
+  write-fixture(path-join(project-folder, 'deck.term'), 'deck @demo/app\n  mark \'0.0.2\'\n')
+  write-fixture(project-file, app-source)
+
+  firm project-hint
+    standalone-external-load-hint('@acme/http is not installed, so nothing answers `load @acme/http`', project-file, finder)
+
+  want is-absent(project-hint)

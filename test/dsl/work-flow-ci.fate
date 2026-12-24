@@ -1,0 +1,243 @@
+# End-to-end verification suite for the declarative `work` task runner and CI
+# pipeline DSL:
+#   1. Declarative `mine`/`mint` mill loading directly from `deck/grammar/code/fate/code/work-flow/`
+#   2. Topological DAG ordering across out-of-order `flow` dependencies
+#   3. Cycle rejection (`work-cycle`) and unknown dependency rejection
+#   4. Cron `time` validation through `@fate/grammar/text/schedule`
+#   5. `wear` host reference checks and `zone` secret collection
+#   6. Dry-run CLI execution plan (`run-work-run`)
+#   7. Streaming `lace` GitHub Actions YAML emission (YAML-1.1 `"on":` safety,
+#      `needs`, `runs-on`, `strategy.matrix`, `${{ secrets.* }}`, `if:`, and
+#      automatic `term host check` step for `wear`)
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find read, name read-text
+  find write-path
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/path
+  find join, name work-test-path-join
+
+load @fate/base/text
+  find contains
+
+load @fate/base/uuid
+  find version4
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/work-flow
+  find extract-work-flows-from-source
+  find extract-work-flows-with-tables
+  find merge-work-flow-grammar-text
+  find select-work-stage-plan
+  find validate-work-flow
+
+load @fate/compiler/compile/work-flow-github
+  find emit-github-actions-workflow
+  find emit-work-flow-json
+  find yaml-safe-scalar
+
+load @fate/command/work/work-flow/command
+  find run-work-export
+  find run-work-list
+  find run-work-run
+
+task sample-ci-workflow-source
+  like text
+
+  back
+    role fate
+      work release-pipeline
+        head 'Build, test, and publish release artifacts'
+        wear linux-desktop
+        time '0 4 * * 1-5'
+        mark 'push'
+        mark 'pull_request'
+        bind release-channel, 'stable'
+        slot publish-token, like zone
+          mark hide
+
+        flow publish
+          head 'Publish signed release'
+          host 'macos-latest'
+          need build
+          need 'SIGNING_KEY', like zone
+          case is-equal(branch, 'make')
+          task upload
+            head 'Upload artifacts'
+            tool 'term', 'publish', '--dry-run'
+
+        flow build
+          head 'Compile across matrix'
+          host '$\{\{ matrix.os \}\}'
+          wear rust-target
+          need check
+          bind matrix-os, 'ubuntu-latest, macos-latest'
+          task compile
+            head 'Build native binary'
+            tool 'term', 'build', '--release'
+
+        flow check
+          head 'Static checks and unit tests'
+          host 'ubuntu-latest'
+          task verify
+            head 'Run compiler checks'
+            tool 'term', 'check'
+          task tests
+            head 'Run test suite'
+            tool 'term', 'test'
+            fall 'echo optional'
+
+test 'on-disk work-flow mine and mint mill parses multi-stage pipeline and orders DAG topologically'
+  firm mine-text, read-text('deck/grammar/code/fate/code/work-flow/mine.term')
+  firm mint-text, read-text('deck/grammar/code/fate/code/work-flow/mint.term')
+  firm tables, merge-work-flow-grammar-text(mine-text, mint-text)
+
+  firm source-input
+    make token-source
+      bind file, 'ci.term'
+      bind text, sample-ci-workflow-source()
+
+  firm parsed, parse(source-input)
+  want parsed.ok
+
+  firm workflows, extract-work-flows-with-tables(parsed.tree, tables)
+  want is-equal(workflows.length, 1)
+
+  firm workflow, workflows.get(0)
+  want is-equal(workflow.title, 'release-pipeline')
+  want is-equal(workflow.summary, 'Build, test, and publish release artifacts')
+  want is-equal(workflow.stages.length, 3)
+
+  flex known-hosts, like list, like text
+    make list
+  known-hosts.push('linux-desktop')
+  known-hosts.push('rust-target')
+
+  firm validation, validate-work-flow(workflow, known-hosts)
+  want validation.ok
+  want is-equal(validation.issues.length, 0)
+  want is-equal(validation.ordered-stages.length, 3)
+  want is-equal(validation.ordered-stages.get(0), 'check')
+  want is-equal(validation.ordered-stages.get(1), 'build')
+  want is-equal(validation.ordered-stages.get(2), 'publish')
+  want validation.worn-hosts.contains('linux-desktop')
+  want validation.worn-hosts.contains('rust-target')
+  want validation.secrets.contains('PUBLISH_TOKEN')
+  want validation.secrets.contains('SIGNING_KEY')
+
+  firm build-subset, select-work-stage-plan(workflow, validation.ordered-stages, 'build')
+  want is-equal(build-subset.length, 2)
+  want is-equal(build-subset.get(0).title, 'check')
+  want is-equal(build-subset.get(1).title, 'build')
+
+test 'cyclic flow dependencies, unknown dependencies, invalid cron, and unknown wear are rejected'
+  firm cyclic-source
+    role fate
+      work broken
+        wear missing-host
+        time '99 25 * * *'
+        flow alpha
+          need beta
+        flow beta
+          need alpha
+        flow orphan
+          need ghost-flow
+  firm workflows, extract-work-flows-from-source(cyclic-source, 'broken.term')
+  want is-equal(workflows.length, 1)
+
+  flex known-hosts, like list, like text
+    make list
+  known-hosts.push('linux-desktop')
+
+  firm validation, validate-work-flow(workflows.get(0), known-hosts)
+  want not(validation.ok)
+
+  flex saw-cycle, false
+  flex saw-unknown-dependency, false
+  flex saw-invalid-schedule, false
+  flex saw-unknown-wear, false
+
+  walk validation.issues
+    take issue
+    case is-equal(issue.code, 'work-cycle')
+      save saw-cycle, true
+    case is-equal(issue.code, 'unknown-flow-dependency')
+      save saw-unknown-dependency, true
+    case is-equal(issue.code, 'invalid-schedule')
+      save saw-invalid-schedule, true
+    case is-equal(issue.code, 'unknown-host-wear')
+      save saw-unknown-wear, true
+
+  want saw-cycle
+  want saw-unknown-dependency
+  want saw-invalid-schedule
+  want saw-unknown-wear
+
+test 'streaming lace GitHub Actions emitter quotes YAML-1.1 footguns and emits needs, matrix, secrets, if, and host check'
+  want is-equal(yaml-safe-scalar('on'), '"on"')
+  want is-equal(yaml-safe-scalar('yes'), '"yes"')
+  want is-equal(yaml-safe-scalar('no'), '"no"')
+  want is-equal(yaml-safe-scalar('ubuntu-latest'), 'ubuntu-latest')
+
+  firm workflows, extract-work-flows-from-source(sample-ci-workflow-source(), 'ci.term')
+  firm workflow, workflows.get(0)
+
+  firm yaml, emit-github-actions-workflow(workflow)
+  want contains(yaml, '"on":')
+  want contains(yaml, 'cron: "0 4 * * 1-5"')
+  want contains(yaml, 'push: \{\}')
+  want contains(yaml, 'pull_request: \{\}')
+  want contains(yaml, 'PUBLISH_TOKEN: $\{\{ secrets.PUBLISH_TOKEN \}\}')
+  want contains(yaml, 'SIGNING_KEY: $\{\{ secrets.SIGNING_KEY \}\}')
+  want contains(yaml, 'term host check linux-desktop')
+  want contains(yaml, 'term host check rust-target')
+  want contains(yaml, 'strategy:')
+  want contains(yaml, 'matrix:')
+  want contains(yaml, '- ubuntu-latest')
+  want contains(yaml, '- macos-latest')
+  want contains(yaml, 'needs: check')
+  want contains(yaml, 'needs: build')
+  want contains(yaml, 'if: "github.ref == \'refs/heads/make\'"')
+  want contains(yaml, 'continue-on-error: true')
+
+  firm json-text, emit-work-flow-json(workflow)
+  want contains(json-text, '"name":"release-pipeline"')
+  want contains(json-text, '"ordered_flows":["check","build","publish"]')
+
+test 'CLI work list, dry-run execution, and export succeed cleanly'
+  firm temp-root, known-directory('temporary')
+  firm run-id, version4()
+  firm temp-file, work-test-path-join(temp-root, 'term-work-flow-sample-{run-id}.term')
+  firm temp-yaml, work-test-path-join(temp-root, 'term-work-flow-exported-{run-id}.yml')
+  write-path(temp-file, sample-ci-workflow-source())
+
+  firm list-result, run-work-list(temp-file, 'text')
+  want is-equal(list-result.exit-code, 0)
+  want contains(list-result.output, 'work release-pipeline')
+  want contains(list-result.output, 'flow check')
+  want contains(list-result.output, 'flow build (needs: check)')
+
+  firm dry-result, run-work-run(temp-file, 'build', true)
+  want is-equal(dry-result.exit-code, 0)
+  want contains(dry-result.output, '[flow:check]')
+  want contains(dry-result.output, '[flow:build]')
+  want contains(dry-result.output, '[dry-run] compile: term build --release')
+  want not(contains(dry-result.output, '[flow:publish]'))
+
+  firm export-result, run-work-export(temp-file, 'github-actions', temp-yaml)
+  want is-equal(export-result.exit-code, 0)
+  firm written-yaml, read-text(temp-yaml)
+  want contains(written-yaml, '"on":')
+  want contains(written-yaml, 'term host check linux-desktop')

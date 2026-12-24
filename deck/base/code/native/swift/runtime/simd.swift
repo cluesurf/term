@@ -1,5 +1,5 @@
 // Hardware 128-bit SIMD runtime over Swift (`SIMD4<Float>`, `SIMD2<Double>`, `SIMD4<Int32>`, `SIMD16<UInt8>`).
-// Reached only through the public `@term/base/simd` API.
+// Reached only through the public `@fate/base/simd` API.
 enum simd {
     static func f32x4Splat(_ value: Double) -> SIMD4<Float> { SIMD4<Float>(repeating: Float(value)) }
     static func f32x4FromLanes(_ lane0: Double, _ lane1: Double, _ lane2: Double, _ lane3: Double) -> SIMD4<Float> {

@@ -1,0 +1,692 @@
+# Increments proven not to overflow
+# (note/project/term/compiler/codegen/passes.md, P2, the first
+# fact built).
+#
+# A counted loop `while (i < bound) { ...; i = i + 1 }` is what
+# every `walk size` lowers to, and most index loops are written
+# that way. Its increment cannot overflow when nothing else
+# writes `i`: at the increment `i` still holds the value the
+# condition tested, so `i < bound`, and `bound` is itself a
+# number the backend represents, so `i + 1 <= bound` is one too.
+# What makes it sound, and what each check below is for:
+#
+# - the condition is a strict `<` with the counter on the small side (`<=` would
+# allow `i == bound == MAX`)
+#
+# - the counter is written exactly once inside the loop, by `i = i + 1`, so it is
+# the tested value
+#
+# - that write is not inside a nested loop or a closure, so it runs at most once per
+# test of the condition
+#   - no closure anywhere in the program writes a variable of the counter's name
+#   - the counter is a `number`
+# The same holds on the other side: in `while (low < high)`, a
+# single `high = high - 1` cannot go below the minimum. A
+# counter against an integer literal with a non-strict
+# comparison steps toward it safely too. The step's own
+# expression read EARLIER in the body is proven, outside
+# closures, because there the counter is still the tested value.
+# `x % c` by a nonzero integer literal cannot leave the range.
+# And `x - c`, a small positive literal taken from a local every
+# value of which is not negative, cannot either. Every rule has
+# a counterexample in test/ir/facts/range.ts that must NOT be
+# proven.
+#
+# Ported from ir/facts/range.ts (self-hosting, 2026-10-06),
+# which stays as the face: the original answered a WeakSet of
+# nodes by identity, and this answers the nodes, the same
+# objects on TypeScript. Its reflective walks skip `type` and
+# `span`, as compile/node-reach.tree does when told to. Two need
+# to know where a node stands, and Term compares no objects, so
+# each reads it from the walk's shape: a write is NESTED when a
+# loop or a closure holds it, so "one write, not nested" is one
+# write in all and that one among the writes reached through
+# `if`, `match`, a guard and a nested task's blocks alone; and
+# node-reach's walk is pre-order, so what a closure holds is the
+# run of nodes after it, as long as the closure's own reach,
+# which the reads before the step skip.
+load @fate/base/list
+  find list
+  find contains
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/node
+  find expression
+  find expression-type
+  find statement
+  find type
+  find assign-op
+
+load @fate/compiler/compile/node/reach
+  find reached
+  find reach-statements
+  find reach-expression
+
+task skipped, mark private
+  like list, like text
+
+  flex out, make list
+
+  out.push('type')
+  out.push('span')
+
+  back out
+
+task is-number, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case number
+          back true
+        miss back false
+
+    case none
+      back false
+
+task variable-name, mark private
+  take value, like expression
+  like text
+
+  sift value
+    case variable
+      back name
+    miss back ''
+
+# an integer literal's value, or none
+task integer-value, mark private
+  take value, like expression
+  like maybe, like number
+
+  sift value
+    case integer
+      take value, name given
+      back make some, given
+    miss back make none
+
+# every variable name an assignment inside some closure writes
+task names-written-in-closures
+  take program, like list, like statement
+  like list, like text
+
+  flex out, make list
+  firm seen, reach-statements(program, skipped())
+
+  walk seen.expressions
+    take one
+
+    sift one
+      case closure
+        walk reach-statements(body, skipped()).statements
+          take inner
+
+          sift inner
+            case assign
+              sift target
+                case variable
+                  take name, name written
+
+                  case not(contains(out, written))
+                    out.push(written)
+                miss firm nothing, 0
+
+            miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  back out
+
+# is `e` the counter's step: `counter + 1` (either order)
+# stepping up, `counter - 1` stepping down
+task is-step, mark private
+  take e, like expression
+  take counter, like text
+  take direction, like number
+  like boolean
+
+  sift e
+    case binary
+      firm left-one, is-one(left)
+      firm right-one, is-one(right)
+      firm left-counter, is-equal(variable-name(left), counter)
+      firm right-counter, is-equal(variable-name(right), counter)
+
+      case is-equal(direction, 1)
+        sift op
+          case plus
+            back or(and(left-counter, right-one), and(left-one, right-counter))
+          miss back false
+
+      sift op
+        case minus
+          back and(left-counter, right-one)
+        miss back false
+
+    miss back false
+
+task is-one, mark private
+  take value, like expression
+  like boolean
+
+  sift integer-value(value)
+    case some
+      take given
+      back is-equal(given, 1)
+    case none
+      back false
+
+# a write to the counter: an assignment to it, or a `let` of its
+# name (another variable, which leaves the loop unproven rather
+# than told apart)
+task writes-counter, mark private
+  take one, like statement
+  take counter, like text
+  like boolean
+
+  sift one
+    case assign
+      back is-equal(variable-name(target), counter)
+    case let
+      back is-equal(name, counter)
+    miss back false
+
+# the writes to the counter reached without entering a loop or a
+# closure: assignments only, since a `let` of the name is never
+# a flat write. `top` is where each sits among the loop body's
+# own statements, -1 below them
+form flat-writes, mark shared
+  link found, like list, like statement
+  link top, like list, like number
+
+task flat-in, mark private
+  take out, like flat-writes
+  take block, like list, like statement
+  take counter, like text
+  take top, like boolean
+  like void
+
+  flex at, 0
+
+  walk block
+    take one
+
+    sift one
+      case assign
+        case is-equal(variable-name(target), counter)
+          out.found.push(one)
+
+          flex place, -1
+
+          case top
+            save place, at
+
+          out.top.push(place)
+
+      case if
+        walk branches
+          take branch
+          flat-in(out, branch.body, counter, false)
+
+        sift otherwise
+          case some
+            take last
+            flat-in(out, last, counter, false)
+          case none
+            firm nothing, 0
+
+      case match
+        walk cases
+          take arm
+          flat-in(out, arm.body, counter, false)
+
+        sift otherwise
+          case some
+            take last
+            flat-in(out, last, counter, false)
+          case none
+            firm nothing, 0
+
+      case guard
+        flat-in(out, body, counter, false)
+
+        walk catches
+          take clause
+          flat-in
+            bind out
+            bind block, clause.body
+            bind counter
+            bind top, false
+
+        sift finally
+          case some
+            take last
+            flat-in
+              bind out
+              bind block, last
+              bind counter
+              bind top, false
+          case none
+            firm nothing, 0
+
+      # never a stub's carried shape or body: another unit's
+      # code (decision 103)
+      case function
+        flat-in(out, body, counter, false)
+      miss firm nothing, 0
+
+    save at, add(at, 1)
+
+form found-steps, mark shared
+  link nodes, like list, like expression
+
+# one side of the condition as a counter stepping by
+# `direction`: its step is proven, and so is the same expression
+# read anywhere in the loop body BEFORE the statement that steps
+# it, outside a closure
+task counted, mark private
+  take out, like found-steps
+  take body, like list, like statement
+  take side, like expression
+  take direction, like number
+  take closure-writes, like list, like text
+  like void
+
+  firm counter, variable-name(side)
+
+  case or(contains(closure-writes, counter), not(is-number(expression-type(side))))
+    back
+
+  flex all, 0
+
+  walk reach-statements(body, skipped()).statements
+    take one
+
+    case writes-counter(one, counter)
+      save all, add(all, 1)
+
+  firm flat
+    make flat-writes
+      bind found, make list
+      bind top, make list
+
+  flat-in(flat, body, counter, true)
+
+  case or(is-unequal(all, 1), is-unequal(flat.found.length, 1))
+    back
+
+  sift get(flat.found, 0)
+    case assign
+      take target, name written
+      take op
+
+      case not(and(is-set(op), is-step(value, counter, direction)))
+        back
+
+      out.nodes.push(value)
+
+    miss back
+
+  # the reads before the stepping statement, when that statement
+  # is one of the loop body's own
+  flex at, get(flat.top, 0)
+
+  case is-below(at, 0)
+    back
+
+  flex before, make list
+  flex i, 0
+
+  walk case, is-below(i, at)
+    before.push(get(body, i))
+
+    save i, add(i, 1)
+
+  firm seen, reach-statements(before, skipped())
+  flex k, 0
+
+  walk case, is-below(k, seen.expressions.length)
+    firm node, get(seen.expressions, k)
+    save k, add(k, 1)
+
+    sift node
+      case closure
+        # what the closure holds is the run after it, as long
+        # as its own reach less itself
+        firm held, reach-expression(node, skipped())
+        save k, add(k, subtract(held.expressions.length, 1))
+      miss
+        case is-step(node, counter, direction)
+          out.nodes.push(node)
+
+task is-set, mark private
+  take op, like assign-op
+  like boolean
+
+  sift op
+    case set
+      back true
+    miss back false
+
+task check-loop, mark private
+  take out, like found-steps
+  take loop, like statement
+  take closure-writes, like list, like text
+  like void
+
+  sift loop
+    case while
+      sift cond
+        case binary
+          take left
+          take right
+          take op
+          firm safe, 9007199254740991
+          flex non-strict, 0
+
+          sift op
+            case at-least
+              save non-strict, 1
+            case at-most
+              save non-strict, 2
+            miss firm nothing, 0
+
+          # a counter against an integer LITERAL with a
+          # non-strict comparison: the counter on the large side
+          # steps down, on the small side up
+          case is-above(non-strict, 0)
+            fork
+              case and(is-unequal(variable-name(left), ''), literal-in-range(right))
+                flex direction, 1
+
+                case is-equal(non-strict, 1)
+                  save direction, -1
+
+                counted(out, body, left, direction, closure-writes)
+              miss
+                case and(is-unequal(variable-name(right), ''), literal-in-range(left))
+                  flex direction, -1
+
+                  case is-equal(non-strict, 1)
+                    save direction, 1
+
+                  counted(out, body, right, direction, closure-writes)
+
+            back
+
+          # `small < big`, or `big > small`: the small side may
+          # step up by one and the big side down by one
+          flex small, left
+          flex big, right
+
+          sift op
+            case below
+              firm nothing, 0
+            case above
+              save small, right
+              save big, left
+            miss back
+
+          case is-unequal(variable-name(small), '')
+            counted(out, body, small, 1, closure-writes)
+
+          case is-unequal(variable-name(big), '')
+            counted(out, body, big, -1, closure-writes)
+
+        miss back
+
+    miss back
+
+# an integer literal whose size is below 2^53 - 1
+task literal-in-range, mark private
+  take value, like expression
+  like boolean
+
+  sift integer-value(value)
+    case some
+      take given
+      back and(is-below(given, 9007199254740991), is-above(given, -9007199254740991))
+    case none
+      back false
+
+task proven-increments
+  take program, like list, like statement
+  like list, like expression
+
+  firm out, make found-steps, bind nodes, make list
+  firm closure-writes, names-written-in-closures(program)
+  firm seen, reach-statements(program, skipped())
+
+  walk seen.statements
+    take one
+    check-loop(out, one, closure-writes)
+
+  # `x % c` by a nonzero integer literal: the result is smaller
+  # than |c|, so it cannot leave the range
+  walk seen.expressions
+    take one
+
+    sift one
+      case binary
+        sift op
+          case remainder
+            sift integer-value(right)
+              case some
+                take divisor
+
+                case and(is-unequal(divisor, 0), is-number(expression-type(left)))
+                  out.nodes.push(one)
+              case none
+                firm nothing, 0
+
+          miss firm nothing, 0
+
+      miss firm nothing, 0
+
+  walk program
+    take one
+
+    sift one
+      case function
+        not-negative(out, one, closure-writes)
+      miss firm nothing, 0
+
+  back out.nodes
+
+# `x - c`, a positive integer literal taken from a local proven
+# NOT NEGATIVE, cannot leave the range. A local is not negative
+# when every value it is given is: a literal at least 0, another
+# such local, or a sum, product or `%` of such values. Solved
+# optimistically per task, dropped by any write that is not.
+# Parameters are never proven, nor a name a closure writes or
+# something binds another way (a walk's item, a closure's
+# parameter, an arm's field)
+form given-values, mark shared
+  link names, like list, like text
+  link values
+    like hash
+      like text
+      like list, like expression
+
+task not-negative, mark private
+  take out, like found-steps
+  take one, like statement
+  take closure-writes, like list, like text
+  like void
+
+  firm writes
+    make given-values
+      bind names, make list
+      bind values, make hash
+
+  flex excluded, make list
+  flex subtractions, make list
+
+  sift one
+    case function
+      walk params
+        take param
+        excluded.push(param.name)
+
+      firm seen, reach-statements(body, skipped())
+
+      walk seen.statements
+        take node
+
+        sift node
+          case let
+            take name, name let-name
+            take init
+            give(writes, let-name, init)
+
+          case assign
+            sift target
+              case variable
+                take name, name written
+
+                case not(is-set(op))
+                  excluded.push(written)
+
+                give(writes, written, value)
+
+              miss firm nothing, 0
+
+          case for-each
+            excluded.push(item)
+
+          case match
+            walk cases
+              take arm
+
+              walk arm.binds
+                take bound-name
+                excluded.push(bound-name)
+
+          miss firm nothing, 0
+
+      walk seen.expressions
+        take node
+
+        sift node
+          case closure
+            walk params
+              take param
+              excluded.push(param.name)
+
+          case binary
+            sift op
+              case minus
+                sift integer-value(right)
+                  case some
+                    take amount
+
+                    case
+                      and
+                        is-above(amount, 0)
+                        is-maximum(amount, 4503599627370496)
+                        is-unequal(variable-name(left), '')
+                        is-number(expression-type(left))
+
+                      subtractions.push(node)
+
+                  case none
+                    firm nothing, 0
+
+              miss firm nothing, 0
+
+          miss firm nothing, 0
+
+    miss back
+
+  flex holds, make list
+
+  walk writes.names
+    take name
+
+    case and(not(contains(excluded, name)), not(contains(closure-writes, name)))
+      holds.push(name)
+
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+    flex kept, make list
+
+    walk holds
+      take name
+      flex every, true
+
+      walk writes.values.get(name)
+        take value
+
+        case not(positive(value, holds))
+          save every, false
+
+          halt
+
+      fork
+        case every
+          kept.push(name)
+        miss
+          save changed, true
+
+    save holds, kept
+
+  walk subtractions
+    take node
+
+    sift node
+      case binary
+        case contains(holds, variable-name(left))
+          out.nodes.push(node)
+      miss firm nothing, 0
+
+task give, mark private
+  take writes, like given-values
+  take name, like text
+  take value, like expression
+  like void
+
+  case not(writes.values.has(name))
+    writes.names.push(name)
+
+    save writes.values.{name}, make list
+
+  push(writes.values.get(name), value)
+
+task positive, mark private
+  take e, like expression
+  take holds, like list, like text
+  like boolean
+
+  sift e
+    case integer
+      take value, name given
+      back is-minimum(given, 0)
+    case variable
+      back contains(holds, name)
+
+    case binary
+      sift op
+        case plus
+          back and(positive(left, holds), positive(right, holds))
+        case times
+          back and(positive(left, holds), positive(right, holds))
+
+        case remainder
+          sift integer-value(right)
+            case some
+              take divisor
+              back and(positive(left, holds), is-above(divisor, 0))
+            case none
+              back false
+
+        miss back false
+
+    miss back false

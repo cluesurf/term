@@ -19,7 +19,7 @@ Every task prints a data-dependent deterministic verification checksum computed 
 ## Methodology
 
 - **Fair compilation profiles:** Both Term Node and native TypeScript are bundled through the exact same `esbuild` invocation (`--bundle --platform=node --format=esm --target=node20 --minify`). Both Term Rust and native Rust are compiled with the exact same `rustc --edition 2021` flags (`-C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=unwind -C strip=symbols` in full mode; `-O -C panic=unwind` in `--quick` mode).
-- **Process-boundary timing:** Wall-clock time is measured per invocation with `@term/base/clock` `read-nanoseconds`, reporting **median**, **p95**, and **IQR** (interquartile range) across measured runs after warmup.
+- **Process-boundary timing:** Wall-clock time is measured per invocation with `@fate/base/clock` `read-nanoseconds`, reporting **median**, **p95**, and **IQR** (interquartile range) across measured runs after warmup.
 - **Deterministic cross-backend arithmetic:** Every benchmark keeps intermediate arithmetic strictly inside IEEE-754 exact safe integers (`< 2^53`) and uses order-independent aggregation for unordered hash iteration so Node (`number`) and Rust (`i64`) match bit-for-bit on checksums.
 
 ## Running

@@ -7,9 +7,9 @@
 `term test` searches `code/`, declared `test <dir>` folders in `deck.term` (`test/` by default), and `deck ./<path>` workspace members for files containing `test`, `hold`, or `rule` blocks (skipping `draft.term` directories and `mark draft` files). Any zero-argument task in a test file returning `boolean` also runs as a test.
 
 ```term
-load @term/base/text
+load @fate/base/text
   find split
-load @term/base/list
+load @fate/base/list
   find length
 
 test 'split preserves empty fields'
@@ -21,10 +21,10 @@ test 'split preserves empty fields'
 Assertions and test flow helpers inside `test` blocks:
 - `want hold, <bool>` requires `true`, while `want miss, <bool>` requires `false`. Failures on `is-equal`, `is-unequal`, `is-above`, `is-below`, `is-minimum`, and `is-maximum` print `left ..., right ...` on Node (native `--environment` runs report the failing line only).
 - `want hold, and(...)` evaluates clauses short-circuit in order and identifies the first failing part (`part i of n`).
-- `skip <text>` halts a single test cleanly without failing the suite (`○` glyph when all tests in a file skip, and `Every test was skipped` if the entire suite skips). Check optional binaries first with `find-tool('cargo')` (`@term/base/process/tool`) or `has-variable`:
+- `skip <text>` halts a single test cleanly without failing the suite (`○` glyph when all tests in a file skip, and `Every test was skipped` if the entire suite skips). Check optional binaries first with `find-tool('cargo')` (`@fate/base/process/tool`) or `has-variable`:
 
 ```term
-load @term/base/process/tool
+load @fate/base/process/tool
   find find-tool
 
 test 'native cargo build'
@@ -33,15 +33,15 @@ test 'native cargo build'
       skip 'cargo is not installed'
   want hold, is-equal(build-with('cargo'), 0)
 ```
-- Walked corpora bind a single `take <item>, like <type>` with `walk <list>` underneath (`walk tree-files(<dir>)` from `@term/test/corpus`), running one isolated test case per item (filterable via `--case <phrase>`).
-- Self-test the exact `term` CLI binary under test via `@term/test/self`, which reads runner-injected `TERM_TEST_SELF`, `TERM_TEST_SELF_ENTRY`, and `TERM_TEST_REPORT`:
+- Walked corpora bind a single `take <item>, like <type>` with `walk <list>` underneath (`walk tree-files(<dir>)` from `@fate/test/corpus`), running one isolated test case per item (filterable via `--case <phrase>`).
+- Self-test the exact `term` CLI binary under test via `@fate/test/self`, which reads runner-injected `TERM_TEST_SELF`, `TERM_TEST_SELF_ENTRY`, and `TERM_TEST_REPORT`:
 
 ```term
-load @term/test/corpus
+load @fate/test/corpus
   find tree-files
-load @term/test/self
+load @fate/test/self
   find run-self
-load @term/base/file
+load @fate/base/file
   find read, name read-file
 
 test 'every fixture checks cleanly'
@@ -127,7 +127,7 @@ rule double-is-at-least-n
 | `--watch` (`-w`) | Re-run affected test files on save (`--merged` or native `--environment` re-runs all) |
 | `--merged` | Compile each test file whole instead of sharing compiled units |
 | `--timeout <sec>` | Per-file child timeout before `TERM`/`KILL` escalation (default `300`) |
-| `--jobs <n>` (`-j`) | Max parallel test files (default CPU cores minus 1, capped at `8`, longest-first via `.base/@term/code/cache/test/seconds.json`) |
+| `--jobs <n>` (`-j`) | Max parallel test files (default CPU cores minus 1, capped at `8`, longest-first via `.base/@fate/code/cache/test/seconds.json`) |
 | `--log-format json`, `--strict` | Global stream JSON event output and treat warnings as exit `1` failures |
 
 ## Compiler Fuzzing (`term fuzz`)
@@ -150,7 +150,7 @@ term benchmark --file code/bench.term --compare main --fail-on-regression 20
 term benchmark compare demo --target rust --runs 10 --quick --check
 ```
 
-`term benchmark` (alias `term bench`) accepts `[filter]`, `--file <path>`, `--save <name>` (writes `.base/@term/code/time/<name>.json` + `history/`), `--compare <name>`, `--fail-on-regression <N>`, `--markdown`, `--history <benchmark>`, and `--json`. Cross-backend comparisons run via `term benchmark compare [filter|list]` (`@term/benchmark`), measuring shuffled paired rounds against hand-written Node/Rust/Swift/Kotlin baselines with median, 95% paired bootstrap CIs, and Tukey outlier checks (`--target`, `--runs`, `--quick`, `--check`, `--size`, `--export`, `--purpose`, `--label`).
+`term benchmark` (alias `term bench`) accepts `[filter]`, `--file <path>`, `--save <name>` (writes `.base/@fate/code/time/<name>.json` + `history/`), `--compare <name>`, `--fail-on-regression <N>`, `--markdown`, `--history <benchmark>`, and `--json`. Cross-backend comparisons run via `term benchmark compare [filter|list]` (`@fate/benchmark`), measuring shuffled paired rounds against hand-written Node/Rust/Swift/Kotlin baselines with median, 95% paired bootstrap CIs, and Tukey outlier checks (`--target`, `--runs`, `--quick`, `--check`, `--size`, `--export`, `--purpose`, `--label`).
 
 CPU and heap profiling on Node runs via `term profile <file> [--cpu] [--memory] [--top <N>] [--json]` (`--cpu` defaults over a 500 ms sampling window showing top `15` frames, while `--memory` tracks heap delta and `time-` allocations).
 
@@ -190,4 +190,4 @@ term list --diff main --strict
 term remember "Ratios truncate toward zero" --name integer-ratio --kind decision
 ```
 
-`term list [kind]` (`packages`/`deck`, `exceptions`/`exception` with `--private` and `--path`, `tasks`/`task`, `forms`, `dock`, `tell`, `kind`, `supervision`, `base`) accepts `--host <deck>`, `--json`, and `--diff <host/.cache/roll.json|git-ref>` (using `git archive` safely for refs). Any task gaining a native module emits a warning, so `--diff <ref> --strict` gates capability creep. Store durable facts in git-tracked `.base/@term/code/memory/<name>.md` + `index.md` (`term clean` preserves memory) using `term remember`, `term recall` (`--exact` or `-e` to show one fact by name), and `term forget` with `--kind <decision|convention|constraint|reference|note>`, `--name <slug>`, and `--format json`.
+`term list [kind]` (`packages`/`deck`, `exceptions`/`exception` with `--private` and `--path`, `tasks`/`task`, `forms`, `dock`, `tell`, `kind`, `supervision`, `base`) accepts `--host <deck>`, `--json`, and `--diff <host/.cache/roll.json|git-ref>` (using `git archive` safely for refs). Any task gaining a native module emits a warning, so `--diff <ref> --strict` gates capability creep. Store durable facts in git-tracked `.base/@fate/code/memory/<name>.md` + `index.md` (`term clean` preserves memory) using `term remember`, `term recall` (`--exact` or `-e` to show one fact by name), and `term forget` with `--kind <decision|convention|constraint|reference|note>`, `--name <slug>`, and `--format json`.

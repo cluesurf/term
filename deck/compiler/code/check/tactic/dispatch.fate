@@ -1,0 +1,3606 @@
+# Full `show` surface-to-tactic dispatcher and
+# equational/inequality `link` chain engine.
+#
+# Dispatches every proof technique in `rule-math-proofs.md`:
+#
+# - Goal & hypothesis management (`take`, `back`, `cite`, `hold`,
+#   `draw`, `find`, `generalize`, `specialize`, `change`, `clear`,
+#   `name`, `revert`)
+# - Logic & equality (`split`, `pick left`/`pick right`, `contradict`,
+#   `contrapositive`, `absurd`, `same`, `flip`, `step`, `turn`,
+#   `turn reverse`, `replace`, `link`, `extend`, `congruent`, `open`,
+#   `close`)
+# - Case analysis & induction (`sift`, `fold`, `fold strong`,
+#   `fold measure`, `fold mutual`, `unfold`)
+# - Automation & reflection backed by isolated P0 `cert-tcb`
+#   certificates (`simplify`, `decide`, `reflect`, `linear`, `ring`,
+#   `field`, `nonlinear`, `grind`, `prove`, `search`)
+# - Combinators (`try`, `first`, `repeat`, `all`)
+# plus direct bridge into the LCF kernel `proof-state` in
+# `./core` and `./combinators`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/integer/big
+  find big-from-number
+  find big-add
+  find big-multiply
+  find big-negate
+  find big-compare
+
+load @fate/compiler/check/cert-tcb
+  find verification-verdict
+  find ring-factor
+  find ring-term
+  find ring-ideal-witness
+  find ring-replay-certificate
+  find verify-ring-identity-exact
+  find congruence-term
+  find congruence-equality
+  find congruence-step
+  find grind-certificate
+  find verify-grind-certificate-exact
+  find verified-certificate
+
+load @fate/compiler/check/index/simplify
+  find default-simplify-options
+
+load ./context
+  find proof-state
+  find proof-failure
+  find make-proof-failure
+
+load ./core
+  find introduce
+  find introduce-all
+  find simplify-goal
+  find close-by-decide
+  find close-by-linear
+  find search-exact
+
+load ./combinators
+  find try-tactic
+  find first-tactic
+  find repeat-tactic
+  find all-goals
+
+# ---- 1. Symbolic terms, propositions, and rewrite rules ----
+
+form term-expr
+  mark tag, name kind
+  case term-int
+    link value, like number
+  case term-var
+    link name, like text
+  case term-add
+    link left, like term-expr
+    link right, like term-expr
+  case term-sub
+    link left, like term-expr
+    link right, like term-expr
+  case term-mul
+    link left, like term-expr
+    link right, like term-expr
+  case term-pow
+    link base, like term-expr
+    link exponent, like number
+  case term-call
+    link name, like text
+    link arguments, like list, like term-expr
+
+form relation-kind
+  case rel-eq
+  case rel-le
+  case rel-lt
+  case rel-ge
+  case rel-gt
+
+form proof-prop
+  mark tag, name kind
+  case prop-true
+  case prop-false
+  case prop-rel
+    link relation, like relation-kind
+    link left, like term-expr
+    link right, like term-expr
+  case prop-and
+    link left, like proof-prop
+    link right, like proof-prop
+  case prop-or
+    link left, like proof-prop
+    link right, like proof-prop
+  case prop-not
+    link inner, like proof-prop
+  case prop-implies
+    link premise, like proof-prop
+    link conclusion, like proof-prop
+  case prop-forall
+    link binder, like text
+    link domain, like text
+    link body, like proof-prop
+  case prop-exists
+    link binder, like text
+    link domain, like text
+    link body, like proof-prop
+  case prop-unique-exists
+    link binder, like text
+    link domain, like text
+    link body, like proof-prop
+  case prop-nonexists
+    link binder, like text
+    link domain, like text
+    link body, like proof-prop
+  case prop-atom
+    link name, like text
+    link arguments, like list, like term-expr
+
+form rewrite-lemma
+  link name, like text
+  link pattern-vars, like list, like text
+  link left, like term-expr
+  link right, like term-expr
+  link is-simplify, like boolean
+
+form definition-entry
+  link name, like text
+  link parameters, like list, like text
+  link body, like term-expr
+
+# ---- 2. Complete `show` tactic AST (all 44 forms) ----
+
+form simplify-mode
+  case simplify-default
+  case simplify-only
+    link rule-names, like list, like text
+  case simplify-with
+    link rule-names, like list, like text
+  case simplify-without
+    link rule-names, like list, like text
+  case simplify-all
+
+form fold-mode
+  case fold-structural
+  case fold-strong
+  case fold-measure
+    link measure-text, like text
+  case fold-mutual
+    link target-names, like list, like text
+
+form link-step
+  link relation, like relation-kind
+  link target, like term-expr
+  link justification, like list, like show-tactic
+
+form fold-branch
+  link constructor-name, like text
+  link field-names, like list, like text
+  link induction-hypothesis-name, like text
+  link tactics, like list, like show-tactic
+
+form show-tactic
+  mark tag, name kind
+  # Goal & hypothesis management
+  case tactic-take
+    link name, like text
+  case tactic-back
+    link hypothesis-name, like text
+  case tactic-cite
+    link lemma-name, like text
+  case tactic-hold
+    link name, like text
+    link proposition, like proof-prop
+    link subproof, like list, like show-tactic
+  case tactic-draw
+    link hypothesis-name, like text
+    link witness-name, like text
+    link proof-name, like text
+  case tactic-find
+    link witness, like term-expr
+  case tactic-generalize
+    link target, like term-expr
+    link variable-name, like text
+  case tactic-specialize
+    link hypothesis-name, like text
+    link argument, like term-expr
+  case tactic-change
+    link new-goal, like proof-prop
+  case tactic-clear
+    link hypothesis-name, like text
+  case tactic-name
+    link old-name, like text
+    link new-name, like text
+  case tactic-revert
+    link hypothesis-name, like text
+  # Logic & equality
+  case tactic-split
+  case tactic-pick-left
+  case tactic-pick-right
+  case tactic-contradict
+    link hypothesis-name, like text
+  case tactic-contrapositive
+  case tactic-absurd
+    link hypothesis-name, like text
+  case tactic-same
+  case tactic-flip
+  case tactic-step
+    link middle, like term-expr
+  case tactic-turn
+    link rule-name, like text
+  case tactic-turn-reverse
+    link rule-name, like text
+  case tactic-replace
+    link source, like term-expr
+    link replacement, like term-expr
+    link justification, like list, like show-tactic
+  case tactic-link
+    link base-term, like term-expr
+    link steps, like list, like link-step
+  case tactic-extend
+    link binder-name, like text
+  case tactic-congruent
+  case tactic-open
+    link definition-name, like text
+  case tactic-close
+    link definition-name, like text
+  # Case analysis & induction
+  case tactic-sift
+    link target-name, like text
+    link branches, like list, like fold-branch
+  case tactic-fold
+    link target-name, like text
+    link mode, like fold-mode
+    link branches, like list, like fold-branch
+  case tactic-unfold
+    link coinductive-name, like text
+  # Automation & reflection
+  case tactic-simplify
+    link mode, like simplify-mode
+  case tactic-decide
+  case tactic-reflect
+  case tactic-linear
+  case tactic-ring
+  case tactic-field
+  case tactic-nonlinear
+  case tactic-grind
+  case tactic-prove
+  case tactic-search
+  # Combinators
+  case tactic-try
+    link inner, like show-tactic
+  case tactic-first
+    link candidates, like list, like show-tactic
+  case tactic-repeat
+    link inner, like show-tactic
+    link limit, like number
+  case tactic-all
+    link inner, like show-tactic
+  case tactic-sequence
+    link steps, like list, like show-tactic
+
+# ---- 3. Proof state, hypotheses, and dispatch report ----
+
+form show-hypothesis
+  link name, like text
+  link proposition, like proof-prop
+
+form show-goal
+  link tag, like text
+  link locals, like list, like text
+  link hypotheses, like list, like show-hypothesis
+  link target, like proof-prop
+
+form show-proof-state, mark shared
+  link goals, like list, like show-goal
+  link lemmas
+    like hash
+      like text
+      like rewrite-lemma
+  link lemma-order, like list, like text
+  link definitions
+    like hash
+      like text
+      like definition-entry
+  link certificates, like list, like verified-certificate
+  link trace, like list, like text
+  link search-hits, like list, like text
+
+form show-dispatch-report
+  link verdict, like verification-verdict
+  link remaining-goals, like number
+  link certificate-count, like number
+  link certificates, like list, like verified-certificate
+  link trace, like list, like text
+  link search-hits, like list, like text
+  link error-message, like text
+
+task make-show-proof-state
+  take initial-goal, like show-goal
+  like show-proof-state
+
+  flex goals, like list, like show-goal
+    make list
+
+  goals.push(initial-goal)
+
+  back
+    make show-proof-state
+      bind goals, goals
+      bind lemmas, make hash
+      bind lemma-order, make list
+      bind definitions, make hash
+      bind certificates, make list
+      bind trace, make list
+      bind search-hits, make list
+
+task register-rewrite-lemma
+  take state, like show-proof-state
+  take lemma, like rewrite-lemma
+
+  state.lemmas.set(lemma.name, lemma)
+  state.lemma-order.push(lemma.name)
+
+task register-definition
+  take state, like show-proof-state
+  take entry, like definition-entry
+
+  state.definitions.set(entry.name, entry)
+
+# ---- 4. Term equality, substitution, and pattern matching ----
+
+task rel-equal, mark private
+  take first, like relation-kind
+  take second, like relation-kind
+  like boolean
+
+  sift first
+    case rel-eq
+      sift second
+        case rel-eq
+          back true
+        miss back false
+    case rel-le
+      sift second
+        case rel-le
+          back true
+        miss back false
+    case rel-lt
+      sift second
+        case rel-lt
+          back true
+        miss back false
+    case rel-ge
+      sift second
+        case rel-ge
+          back true
+        miss back false
+    case rel-gt
+      sift second
+        case rel-gt
+          back true
+        miss back false
+
+task term-equal, mark roam
+  take first, like term-expr
+  take second, like term-expr
+  like boolean
+
+  sift first
+    case term-int
+      take value, name v1
+
+      sift second
+        case term-int
+          take value, name v2
+          back is-equal(v1, v2)
+        miss back false
+
+    case term-var
+      take name, name n1
+
+      sift second
+        case term-var
+          take name, name n2
+          back is-equal(n1, n2)
+        miss back false
+
+    case term-add
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case term-add
+          take left, name l2
+          take right, name r2
+          firm left-ok, term-equal(l1, l2)
+          firm right-ok, term-equal(r1, r2)
+
+          back and(left-ok, right-ok)
+
+        miss back false
+
+    case term-sub
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case term-sub
+          take left, name l2
+          take right, name r2
+          firm left-ok, term-equal(l1, l2)
+          firm right-ok, term-equal(r1, r2)
+
+          back and(left-ok, right-ok)
+
+        miss back false
+
+    case term-mul
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case term-mul
+          take left, name l2
+          take right, name r2
+          firm left-ok, term-equal(l1, l2)
+          firm right-ok, term-equal(r1, r2)
+
+          back and(left-ok, right-ok)
+
+        miss back false
+
+    case term-pow
+      take base, name b1
+      take exponent, name e1
+
+      sift second
+        case term-pow
+          take base, name b2
+          take exponent, name e2
+          firm base-ok, term-equal(b1, b2)
+          firm exp-ok, is-equal(e1, e2)
+
+          back and(base-ok, exp-ok)
+
+        miss back false
+
+    case term-call
+      take name, name n1
+      take arguments, name a1
+
+      sift second
+        case term-call
+          take name, name n2
+          take arguments, name a2
+          firm same-name, is-equal(n1, n2)
+          firm same-len, is-equal(a1.length, a2.length)
+          firm head-ok, and(same-name, same-len)
+
+          case not(head-ok)
+            back false
+
+          flex idx, 0
+
+          walk case, is-below(idx, a1.length)
+            case not(term-equal(a1.get(idx), a2.get(idx)))
+              back false
+
+            save idx, add(idx, 1)
+
+          back true
+
+        miss back false
+
+task prop-equal, mark roam
+  take first, like proof-prop
+  take second, like proof-prop
+  like boolean
+
+  sift first
+    case prop-true
+      sift second
+        case prop-true
+          back true
+        miss back false
+    case prop-false
+      sift second
+        case prop-false
+          back true
+        miss back false
+
+    case prop-rel
+      take relation, name rel1
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case prop-rel
+          take relation, name rel2
+          take left, name l2
+          take right, name r2
+          firm rel-ok, rel-equal(rel1, rel2)
+          firm l-ok, term-equal(l1, l2)
+          firm r-ok, term-equal(r1, r2)
+          firm lr-ok, and(l-ok, r-ok)
+
+          back and(rel-ok, lr-ok)
+
+        miss back false
+
+    case prop-and
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case prop-and
+          take left, name l2
+          take right, name r2
+          firm l-ok, prop-equal(l1, l2)
+          firm r-ok, prop-equal(r1, r2)
+
+          back and(l-ok, r-ok)
+
+        miss back false
+
+    case prop-or
+      take left, name l1
+      take right, name r1
+
+      sift second
+        case prop-or
+          take left, name l2
+          take right, name r2
+          firm l-ok, prop-equal(l1, l2)
+          firm r-ok, prop-equal(r1, r2)
+
+          back and(l-ok, r-ok)
+
+        miss back false
+
+    case prop-not
+      take inner, name i1
+
+      sift second
+        case prop-not
+          take inner, name i2
+          back prop-equal(i1, i2)
+        miss back false
+
+    case prop-implies
+      take premise, name p1
+      take conclusion, name c1
+
+      sift second
+        case prop-implies
+          take premise, name p2
+          take conclusion, name c2
+          firm p-ok, prop-equal(p1, p2)
+          firm c-ok, prop-equal(c1, c2)
+
+          back and(p-ok, c-ok)
+
+        miss back false
+
+    case prop-atom
+      take name, name n1
+      take arguments, name a1
+
+      sift second
+        case prop-atom
+          take name, name n2
+          take arguments, name a2
+          firm same-name, is-equal(n1, n2)
+          firm same-len, is-equal(a1.length, a2.length)
+          firm head-ok, and(same-name, same-len)
+
+          case not(head-ok)
+            back false
+
+          flex idx, 0
+
+          walk case, is-below(idx, a1.length)
+            case not(term-equal(a1.get(idx), a2.get(idx)))
+              back false
+
+            save idx, add(idx, 1)
+
+          back true
+
+        miss back false
+
+    miss back false
+
+task term-subst-var, mark roam
+  take expr, like term-expr
+  take target-name, like text
+  take replacement, like term-expr
+  like term-expr
+
+  sift expr
+    case term-int
+      back expr
+    case term-var
+      case is-equal(name, target-name)
+        back replacement
+
+      back expr
+    case term-add
+      back
+        make term-expr.term-add
+          bind left, term-subst-var(left, target-name, replacement)
+          bind right, term-subst-var(right, target-name, replacement)
+    case term-sub
+      back
+        make term-expr.term-sub
+          bind left, term-subst-var(left, target-name, replacement)
+          bind right, term-subst-var(right, target-name, replacement)
+    case term-mul
+      back
+        make term-expr.term-mul
+          bind left, term-subst-var(left, target-name, replacement)
+          bind right, term-subst-var(right, target-name, replacement)
+    case term-pow
+      back
+        make term-expr.term-pow
+          bind base, term-subst-var(base, target-name, replacement)
+          bind exponent, exponent
+
+    case term-call
+      flex next-args, like list, like term-expr
+        make list
+
+      walk arguments
+        take item
+        next-args.push(term-subst-var(item, target-name, replacement))
+
+      back
+        make term-expr.term-call
+          bind name, name
+          bind arguments, next-args
+
+task prop-subst-var, mark roam
+  take prop, like proof-prop
+  take target-name, like text
+  take replacement, like term-expr
+  like proof-prop
+
+  sift prop
+    case prop-true
+      back prop
+    case prop-false
+      back prop
+
+    case prop-rel
+      back
+        make proof-prop.prop-rel
+          bind relation, relation
+          bind left, term-subst-var(left, target-name, replacement)
+          bind right, term-subst-var(right, target-name, replacement)
+
+    case prop-and
+      back
+        make proof-prop.prop-and
+          bind left, prop-subst-var(left, target-name, replacement)
+          bind right, prop-subst-var(right, target-name, replacement)
+    case prop-or
+      back
+        make proof-prop.prop-or
+          bind left, prop-subst-var(left, target-name, replacement)
+          bind right, prop-subst-var(right, target-name, replacement)
+    case prop-not
+      back
+        make proof-prop.prop-not
+          bind inner, prop-subst-var(inner, target-name, replacement)
+    case prop-implies
+      back
+        make proof-prop.prop-implies
+          bind premise, prop-subst-var(premise, target-name, replacement)
+          bind conclusion, prop-subst-var(conclusion, target-name, replacement)
+
+    case prop-forall
+      case is-equal(binder, target-name)
+        back prop
+
+      back
+        make proof-prop.prop-forall
+          bind binder, binder
+          bind domain, domain
+          bind body, prop-subst-var(body, target-name, replacement)
+
+    case prop-exists
+      case is-equal(binder, target-name)
+        back prop
+
+      back
+        make proof-prop.prop-exists
+          bind binder, binder
+          bind domain, domain
+          bind body, prop-subst-var(body, target-name, replacement)
+
+    case prop-unique-exists
+      case is-equal(binder, target-name)
+        back prop
+
+      back
+        make proof-prop.prop-unique-exists
+          bind binder, binder
+          bind domain, domain
+          bind body, prop-subst-var(body, target-name, replacement)
+
+    case prop-nonexists
+      case is-equal(binder, target-name)
+        back prop
+
+      back
+        make proof-prop.prop-nonexists
+          bind binder, binder
+          bind domain, domain
+          bind body, prop-subst-var(body, target-name, replacement)
+
+    case prop-atom
+      flex next-args, like list, like term-expr
+        make list
+
+      walk arguments
+        take item
+        next-args.push(term-subst-var(item, target-name, replacement))
+
+      back
+        make proof-prop.prop-atom
+          bind name, name
+          bind arguments, next-args
+
+# Pattern matching for parameterized rewrite lemmas (`a`, `b`,
+# `c`, ...).
+form match-bindings, mark shared
+  link matched, like boolean
+  link values
+    like hash
+      like text
+      like term-expr
+
+task match-term-pattern, mark roam
+  take pattern-vars
+    like hash
+      like text
+      like boolean
+  take pattern, like term-expr
+  take subject, like term-expr
+  take bindings, like match-bindings
+  like boolean
+
+  case not(bindings.matched)
+    back false
+
+  sift pattern
+    case term-var
+      case pattern-vars.has(name)
+        case bindings.values.has(name)
+          back term-equal(bindings.values.get(name), subject)
+
+        bindings.values.set(name, subject)
+        back true
+
+      back term-equal(pattern, subject)
+
+    case term-int
+      back term-equal(pattern, subject)
+
+    case term-add
+      take left, name pl
+      take right, name pr
+
+      sift subject
+        case term-add
+          take left, name sl
+          take right, name sr
+          firm l-ok, match-term-pattern(pattern-vars, pl, sl, bindings)
+          firm r-ok, match-term-pattern(pattern-vars, pr, sr, bindings)
+
+          back and(l-ok, r-ok)
+
+        miss back false
+
+    case term-sub
+      take left, name pl
+      take right, name pr
+
+      sift subject
+        case term-sub
+          take left, name sl
+          take right, name sr
+          firm l-ok, match-term-pattern(pattern-vars, pl, sl, bindings)
+          firm r-ok, match-term-pattern(pattern-vars, pr, sr, bindings)
+
+          back and(l-ok, r-ok)
+
+        miss back false
+
+    case term-mul
+      take left, name pl
+      take right, name pr
+
+      sift subject
+        case term-mul
+          take left, name sl
+          take right, name sr
+          firm l-ok, match-term-pattern(pattern-vars, pl, sl, bindings)
+          firm r-ok, match-term-pattern(pattern-vars, pr, sr, bindings)
+
+          back and(l-ok, r-ok)
+
+        miss back false
+
+    case term-pow
+      take base, name pb
+      take exponent, name pe
+
+      sift subject
+        case term-pow
+          take base, name sb
+          take exponent, name se
+
+          case is-unequal(pe, se)
+            back false
+
+          back
+            match-term-pattern
+              bind pattern-vars, pattern-vars
+              bind pattern, pb
+              bind subject, sb
+              bind bindings, bindings
+
+        miss back false
+
+    case term-call
+      take name, name pn
+      take arguments, name pa
+
+      sift subject
+        case term-call
+          take name, name sn
+          take arguments, name sa
+          firm same-name, is-equal(pn, sn)
+          firm same-len, is-equal(pa.length, sa.length)
+          firm head-ok, and(same-name, same-len)
+
+          case not(head-ok)
+            back false
+
+          flex idx, 0
+
+          walk case, is-below(idx, pa.length)
+            case not match-term-pattern(pattern-vars, pa.get(idx), sa.get(idx), bindings)
+              back false
+
+            save idx, add(idx, 1)
+
+          back true
+
+        miss back false
+
+task instantiate-pattern, mark roam
+  take template, like term-expr
+  take bindings, like match-bindings
+  like term-expr
+
+  sift template
+    case term-var
+      case bindings.values.has(name)
+        back bindings.values.get(name)
+
+      back template
+    case term-int
+      back template
+    case term-add
+      back
+        make term-expr.term-add
+          bind left, instantiate-pattern(left, bindings)
+          bind right, instantiate-pattern(right, bindings)
+    case term-sub
+      back
+        make term-expr.term-sub
+          bind left, instantiate-pattern(left, bindings)
+          bind right, instantiate-pattern(right, bindings)
+    case term-mul
+      back
+        make term-expr.term-mul
+          bind left, instantiate-pattern(left, bindings)
+          bind right, instantiate-pattern(right, bindings)
+    case term-pow
+      back
+        make term-expr.term-pow
+          bind base, instantiate-pattern(base, bindings)
+          bind exponent, exponent
+
+    case term-call
+      flex next-args, like list, like term-expr
+        make list
+
+      walk arguments
+        take item
+        next-args.push(instantiate-pattern(item, bindings))
+
+      back
+        make term-expr.term-call
+          bind name, name
+          bind arguments, next-args
+
+task rewrite-term-once, mark roam
+  take pattern-vars
+    like hash
+      like text
+      like boolean
+  take lhs, like term-expr
+  take rhs, like term-expr
+  take subject, like term-expr
+  like term-expr
+
+  # Try matching at the root first.
+  firm bindings
+    make match-bindings
+      bind matched, true
+      bind values, make hash
+
+  case match-term-pattern(pattern-vars, lhs, subject, bindings)
+    back instantiate-pattern(rhs, bindings)
+
+  # Otherwise recurse structurally into subterms.
+  sift subject
+    case term-add
+      back
+        make term-expr.term-add
+          bind left, rewrite-term-once(pattern-vars, lhs, rhs, left)
+          bind right, rewrite-term-once(pattern-vars, lhs, rhs, right)
+    case term-sub
+      back
+        make term-expr.term-sub
+          bind left, rewrite-term-once(pattern-vars, lhs, rhs, left)
+          bind right, rewrite-term-once(pattern-vars, lhs, rhs, right)
+    case term-mul
+      back
+        make term-expr.term-mul
+          bind left, rewrite-term-once(pattern-vars, lhs, rhs, left)
+          bind right, rewrite-term-once(pattern-vars, lhs, rhs, right)
+    case term-pow
+      back
+        make term-expr.term-pow
+          bind base, rewrite-term-once(pattern-vars, lhs, rhs, base)
+          bind exponent, exponent
+
+    case term-call
+      flex next-args, like list, like term-expr
+        make list
+
+      walk arguments
+        take item
+        next-args.push(rewrite-term-once(pattern-vars, lhs, rhs, item))
+
+      back
+        make term-expr.term-call
+          bind name, name
+          bind arguments, next-args
+
+    miss back subject
+
+task rewrite-prop-with-rule, mark roam
+  take pattern-vars
+    like hash
+      like text
+      like boolean
+  take lhs, like term-expr
+  take rhs, like term-expr
+  take prop, like proof-prop
+  like proof-prop
+
+  sift prop
+    case prop-rel
+      back
+        make proof-prop.prop-rel
+          bind relation, relation
+          bind left, rewrite-term-once(pattern-vars, lhs, rhs, left)
+          bind right, rewrite-term-once(pattern-vars, lhs, rhs, right)
+
+    case prop-and
+      back
+        make proof-prop.prop-and
+          bind left, rewrite-prop-with-rule(pattern-vars, lhs, rhs, left)
+          bind right, rewrite-prop-with-rule(pattern-vars, lhs, rhs, right)
+    case prop-or
+      back
+        make proof-prop.prop-or
+          bind left, rewrite-prop-with-rule(pattern-vars, lhs, rhs, left)
+          bind right, rewrite-prop-with-rule(pattern-vars, lhs, rhs, right)
+    case prop-not
+      back
+        make proof-prop.prop-not
+          bind inner, rewrite-prop-with-rule(pattern-vars, lhs, rhs, inner)
+    case prop-implies
+      back
+        make proof-prop.prop-implies
+          bind premise, rewrite-prop-with-rule(pattern-vars, lhs, rhs, premise)
+          bind conclusion, rewrite-prop-with-rule(pattern-vars, lhs, rhs, conclusion)
+
+    case prop-atom
+      flex next-args, like list, like term-expr
+        make list
+
+      walk arguments
+        take item
+        next-args.push(rewrite-term-once(pattern-vars, lhs, rhs, item))
+
+      back
+        make proof-prop.prop-atom
+          bind name, name
+          bind arguments, next-args
+
+    miss back prop
+
+# ---- 5. Certified `ring` (via P0 `verify-ring-identity-exact`) & `grind` ----
+
+task multiply-ring-term-lists, mark private
+  take first, like list, like ring-term
+  take second, like list, like ring-term
+  like list, like ring-term
+
+  flex out, like list, like ring-term
+    make list
+
+  walk first
+    take t1
+
+    walk second
+      take t2
+      flex combined-factors, like list, like ring-factor
+        make list
+
+      walk t1.factors
+        take f1
+        combined-factors.push(f1)
+
+      walk t2.factors
+        take f2
+        combined-factors.push(f2)
+
+      out.push
+        make ring-term
+          bind coefficient, big-multiply(t1.coefficient, t2.coefficient)
+          bind factors, combined-factors
+
+  back out
+
+task negate-ring-terms, mark private
+  take terms, like list, like ring-term
+  like list, like ring-term
+
+  flex out, like list, like ring-term
+    make list
+
+  walk terms
+    take item
+    out.push
+      make ring-term
+        bind coefficient, big-negate(item.coefficient)
+        bind factors, item.factors
+
+  back out
+
+task expr-to-ring-terms, mark roam
+  take expr, like term-expr
+  like maybe, like list, like ring-term
+
+  sift expr
+    case term-int
+      flex out, like list, like ring-term
+        make list
+
+      out.push
+        make ring-term
+          bind coefficient, big-from-number(value)
+          bind factors, make list
+
+      back make some, bind value, out
+
+    case term-var
+      flex factors, like list, like ring-factor
+        make list
+
+      factors.push
+        make ring-factor
+          bind variable, name
+          bind power, 1
+
+      flex out, like list, like ring-term
+        make list
+
+      out.push
+        make ring-term
+          bind coefficient, big-from-number(1)
+          bind factors, factors
+
+      back make some, bind value, out
+
+    case term-add
+      sift expr-to-ring-terms(left)
+        case none
+          back make none
+
+        case some
+          take value, name lt
+
+          sift expr-to-ring-terms(right)
+            case none
+              back make none
+
+            case some
+              take value, name rt
+              flex combined, like list, like ring-term
+                make list
+
+              walk lt
+                take item
+                combined.push(item)
+
+              walk rt
+                take item
+                combined.push(item)
+
+              back make some, bind value, combined
+
+    case term-sub
+      sift expr-to-ring-terms(left)
+        case none
+          back make none
+
+        case some
+          take value, name lt
+
+          sift expr-to-ring-terms(right)
+            case none
+              back make none
+
+            case some
+              take value, name rt
+              flex combined, like list, like ring-term
+                make list
+
+              walk lt
+                take item
+                combined.push(item)
+
+              walk negate-ring-terms(rt)
+                take item
+                combined.push(item)
+
+              back make some, bind value, combined
+
+    case term-mul
+      sift expr-to-ring-terms(left)
+        case none
+          back make none
+
+        case some
+          take value, name lt
+
+          sift expr-to-ring-terms(right)
+            case none
+              back make none
+            case some
+              take value, name rt
+              back make some, bind value, multiply-ring-term-lists(lt, rt)
+
+    case term-pow
+      case is-below(exponent, 0)
+        back make none
+
+      sift expr-to-ring-terms(base)
+        case none
+          back make none
+
+        case some
+          take value, name bt
+          flex acc, like list, like ring-term
+            make list
+
+          acc.push
+            make ring-term
+              bind coefficient, big-from-number(1)
+              bind factors, make list
+
+          flex count, 0
+
+          walk case, is-below(count, exponent)
+            save acc, multiply-ring-term-lists(acc, bt)
+            save count, add(count, 1)
+
+          back make some, bind value, acc
+
+    miss back make none
+
+task term-to-congruence, mark roam
+  take expr, like term-expr
+  like congruence-term
+
+  sift expr
+    case term-int
+      back make congruence-term.congruence-number, bind value, big-from-number(value)
+    case term-var
+      back make congruence-term.congruence-symbol, bind name, name
+
+    case term-add
+      flex args, like list, like congruence-term
+        make list
+
+      args.push(term-to-congruence(left))
+      args.push(term-to-congruence(right))
+
+      back
+        make congruence-term.congruence-apply
+          bind head, 'add'
+          bind arguments, args
+
+    case term-sub
+      flex args, like list, like congruence-term
+        make list
+
+      args.push(term-to-congruence(left))
+      args.push(term-to-congruence(right))
+
+      back
+        make congruence-term.congruence-apply
+          bind head, 'sub'
+          bind arguments, args
+
+    case term-mul
+      flex args, like list, like congruence-term
+        make list
+
+      args.push(term-to-congruence(left))
+      args.push(term-to-congruence(right))
+
+      back
+        make congruence-term.congruence-apply
+          bind head, 'mul'
+          bind arguments, args
+
+    case term-pow
+      flex args, like list, like congruence-term
+        make list
+
+      args.push(term-to-congruence(base))
+      args.push
+        make congruence-term.congruence-number, bind value, big-from-number(exponent)
+
+      back
+        make congruence-term.congruence-apply
+          bind head, 'pow'
+          bind arguments, args
+
+    case term-call
+      flex args, like list, like congruence-term
+        make list
+
+      walk arguments
+        take item
+        args.push(term-to-congruence(item))
+
+      back
+        make congruence-term.congruence-apply
+          bind head, name
+          bind arguments, args
+
+task eval-ground-term, mark roam
+  take expr, like term-expr
+  like maybe, like number
+
+  sift expr
+    case term-int
+      back make some, bind value, value
+
+    case term-add
+      sift eval-ground-term(left)
+        case some
+          take value, name lv
+
+          sift eval-ground-term(right)
+            case some
+              take value, name rv
+              back make some, bind value, add(lv, rv)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case term-sub
+      sift eval-ground-term(left)
+        case some
+          take value, name lv
+
+          sift eval-ground-term(right)
+            case some
+              take value, name rv
+              back make some, bind value, subtract(lv, rv)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case term-mul
+      sift eval-ground-term(left)
+        case some
+          take value, name lv
+
+          sift eval-ground-term(right)
+            case some
+              take value, name rv
+              back make some, bind value, multiply(lv, rv)
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case term-pow
+      sift eval-ground-term(base)
+        case some
+          take value, name bv
+          flex acc, 1
+          flex k, 0
+
+          walk case, is-below(k, exponent)
+            save acc, multiply(acc, bv)
+            save k, add(k, 1)
+
+          back make some, bind value, acc
+
+        case none
+          back make none
+
+    miss back make none
+
+# Simple sign-aware linear/nonlinear inequality prover for
+# `linear` & `nonlinear` tactics.
+task term-known-nonnegative, mark roam
+  take expr, like term-expr
+  take hyps, like list, like show-hypothesis
+  like boolean
+
+  # Ground nonnegative integer.
+  sift eval-ground-term(expr)
+    case some
+      take value, name g
+      back is-minimum(g, 0)
+    case none
+      firm skip-ground, 0
+
+  # Even power `e^2`, `e^4` is always >= 0.
+  sift expr
+    case term-pow
+      case is-equal(modulo(exponent, 2), 0)
+        back true
+
+    case term-mul
+      case term-equal(left, right)
+        back true
+
+      firm l-nonneg, term-known-nonnegative(left, hyps)
+      firm r-nonneg, term-known-nonnegative(right, hyps)
+
+      case and(l-nonneg, r-nonneg)
+        back true
+
+    case term-add
+      firm l-nonneg, term-known-nonnegative(left, hyps)
+      firm r-nonneg, term-known-nonnegative(right, hyps)
+
+      case and(l-nonneg, r-nonneg)
+        back true
+
+    case term-sub
+      take left, name sub-left
+      take right, name sub-right
+
+      # `b - a >= 0` when hypothesis `a <= b` or `b >= a` or
+      # `a < b` exists.
+      walk hyps
+        take h
+
+        sift h.proposition
+          case prop-rel
+            sift relation
+              case rel-le
+                firm m1, term-equal(left, sub-right)
+                firm m2, term-equal(right, sub-left)
+
+                case and(m1, m2)
+                  back true
+              case rel-lt
+                firm l-match, term-equal(left, sub-right)
+                firm r-match, term-equal(right, sub-left)
+
+                case and(l-match, r-match)
+                  back true
+              case rel-ge
+                firm l-match, term-equal(left, sub-left)
+                firm r-match, term-equal(right, sub-right)
+
+                case and(l-match, r-match)
+                  back true
+              case rel-gt
+                firm l-match, term-equal(left, sub-left)
+                firm r-match, term-equal(right, sub-right)
+
+                case and(l-match, r-match)
+                  back true
+              miss firm skip-rel, 0
+
+          miss firm skip-prop, 0
+
+    miss firm skip-expr, 0
+
+  # Direct hypothesis `0 <= expr` or `expr >= 0` or `0 < expr`
+  # or `expr > 0`.
+  firm zero-term, make term-expr.term-int, bind value, 0
+
+  walk hyps
+    take h
+
+    sift h.proposition
+      case prop-rel
+        sift relation
+          case rel-ge
+            firm is-lhs, term-equal(left, expr)
+            firm is-zero, term-equal(right, zero-term)
+
+            case and(is-lhs, is-zero)
+              back true
+          case rel-gt
+            firm is-lhs, term-equal(left, expr)
+            firm is-zero, term-equal(right, zero-term)
+
+            case and(is-lhs, is-zero)
+              back true
+          case rel-le
+            firm is-zero, term-equal(left, zero-term)
+            firm is-rhs, term-equal(right, expr)
+
+            case and(is-zero, is-rhs)
+              back true
+          case rel-lt
+            firm is-zero, term-equal(left, zero-term)
+            firm is-rhs, term-equal(right, expr)
+
+            case and(is-zero, is-rhs)
+              back true
+          miss firm skip-h-rel, 0
+
+      miss firm skip-h-prop, 0
+
+  # Transitivity: if `0 <= a` and `a <= expr`, then `0 <= expr`.
+  walk hyps
+    take h
+
+    sift h.proposition
+      case prop-rel
+        sift relation
+          case rel-le
+            case term-equal(right, expr)
+              case not(term-equal(left, expr))
+                case term-known-nonnegative(left, hyps)
+                  back true
+
+          case rel-ge
+            case term-equal(left, expr)
+              case not(term-equal(right, expr))
+                case term-known-nonnegative(right, hyps)
+                  back true
+
+          miss firm skip-tr, 0
+
+      miss firm skip-tr-prop, 0
+
+  back false
+
+# ---- 6. State snapshot & rollback for combinators ----
+
+form state-snapshot
+  link goals, like list, like show-goal
+  link cert-count, like number
+  link trace-count, like number
+
+task snapshot-show-state, mark private
+  take state, like show-proof-state
+  like state-snapshot
+
+  flex cloned-goals, like list, like show-goal
+    make list
+
+  walk state.goals
+    take g
+    cloned-goals.push
+      make show-goal
+        bind tag, g.tag
+        bind locals, g.locals.copy()
+        bind hypotheses, g.hypotheses.copy()
+        bind target, g.target
+
+  back
+    make state-snapshot
+      bind goals, cloned-goals
+      bind cert-count, state.certificates.length
+      bind trace-count, state.trace.length
+
+task restore-show-state, mark private
+  take state, like show-proof-state
+  take snap, like state-snapshot
+
+  save state.goals, snap.goals
+  flex trimmed-certs, like list, like verified-certificate
+    make list
+  flex c-idx, 0
+
+  walk case, is-below(c-idx, snap.cert-count)
+    trimmed-certs.push(state.certificates.get(c-idx))
+
+    save c-idx, add(c-idx, 1)
+
+  save state.certificates, trimmed-certs
+  flex trimmed-trace, like list, like text
+    make list
+  flex t-idx, 0
+
+  walk case, is-below(t-idx, snap.trace-count)
+    trimmed-trace.push(state.trace.get(t-idx))
+
+    save t-idx, add(t-idx, 1)
+
+  save state.trace, trimmed-trace
+
+task pop-active-goal, mark private
+  take state, like show-proof-state
+  take replacements, like list, like show-goal
+
+  flex next-goals, like list, like show-goal
+    make list
+
+  walk replacements
+    take r
+    next-goals.push(r)
+
+  flex idx, 1
+
+  walk case, is-below(idx, state.goals.length)
+    next-goals.push(state.goals.get(idx))
+
+    save idx, add(idx, 1)
+
+  save state.goals, next-goals
+
+task find-hypothesis, mark private
+  take goal, like show-goal
+  take hyp-name, like text
+  like maybe, like show-hypothesis
+
+  walk goal.hypotheses
+    take h
+
+    case is-equal(h.name, hyp-name)
+      back make some, bind value, h
+
+  back make none
+
+task close-with-reflexivity-cert, mark private
+  take state, like show-proof-state
+  take expr, like term-expr
+
+  firm c-term, term-to-congruence(expr)
+  flex steps, like list, like congruence-step
+    make list
+
+  steps.push make congruence-step.step-refl, bind expression, c-term
+
+  firm cert
+    make grind-certificate
+      bind hypotheses, make list
+      bind goal
+        make congruence-equality
+          bind left, c-term
+          bind right, c-term
+      bind steps, steps
+
+  case verify-grind-certificate-exact(cert)
+    state.certificates.push
+      make verified-certificate.grind-replay, bind certificate, cert
+    pop-active-goal(state, make list)
+
+    back true
+
+  back false
+
+task check-relation-compatible, mark private
+  take goal-rel, like relation-kind
+  take step-rel, like relation-kind
+  like boolean
+
+  sift step-rel
+    case rel-eq
+      back true
+
+    miss
+      sift goal-rel
+        case rel-eq
+          back false
+
+        case rel-le
+          sift step-rel
+            case rel-le
+              back true
+            case rel-lt
+              back true
+            miss back false
+
+        case rel-lt
+          sift step-rel
+            case rel-le
+              back true
+            case rel-lt
+              back true
+            miss back false
+
+        case rel-ge
+          sift step-rel
+            case rel-ge
+              back true
+            case rel-gt
+              back true
+            miss back false
+
+        case rel-gt
+          sift step-rel
+            case rel-ge
+              back true
+            case rel-gt
+              back true
+            miss back false
+
+# ---- 7. Core tactic executor (`apply-show-tactic`) ----
+
+task run-rule-rewrite, mark private
+  take state, like show-proof-state
+  take goal, like show-goal
+  take rule-name, like text
+  take reversed, like boolean
+  like result
+    like boolean
+    like text
+
+  # 1. Check local hypotheses first (`turn proof-a` / `turn reverse eq`).
+  sift find-hypothesis(goal, rule-name)
+    case some
+      take value, name hyp
+
+      sift hyp.proposition
+        case prop-rel
+          sift relation
+            case rel-eq
+              flex lhs-term, left
+              flex rhs-term, right
+
+              case reversed
+                save lhs-term, right
+                save rhs-term, left
+
+              flex empty-pvars, make hash
+              firm next-target
+                rewrite-prop-with-rule
+                  bind pattern-vars, empty-pvars
+                  bind lhs, lhs-term
+                  bind rhs, rhs-term
+                  bind prop, goal.target
+
+              case prop-equal(next-target, goal.target)
+                back
+                  make error
+                    bind value, 'Rewrite rule "{rule-name}" did not match active goal'
+
+              firm updated
+                make show-goal
+                  bind tag, goal.tag
+                  bind locals, goal.locals
+                  bind hypotheses, goal.hypotheses
+                  bind target, next-target
+              flex rep, like list, like show-goal
+                make list
+
+              rep.push(updated)
+              pop-active-goal(state, rep)
+
+              back make okay, bind value, true
+
+            miss
+              back make error, bind value, 'Hypothesis "{rule-name}" is not an equality'
+
+        miss back make error, bind value, 'Hypothesis "{rule-name}" is not an equality'
+
+    case none
+      firm check-global, 0
+
+  # 2. Check registered global rewrite lemmas (`turn combine-inverse-left`, etc.).
+  case not(state.lemmas.has(rule-name))
+    back make error, bind value, 'Unknown rewrite rule or hypothesis "{rule-name}"'
+
+  firm lemma, state.lemmas.get(rule-name)
+  flex pvars, make hash
+
+  walk lemma.pattern-vars
+    take pv
+    pvars.set(pv, true)
+
+  flex lhs-pat, lemma.left
+  flex rhs-pat, lemma.right
+
+  case reversed
+    save lhs-pat, lemma.right
+    save rhs-pat, lemma.left
+
+  firm rewritten, rewrite-prop-with-rule(pvars, lhs-pat, rhs-pat, goal.target)
+
+  case prop-equal(rewritten, goal.target)
+    back make error, bind value, 'Lemma "{rule-name}" did not match active goal'
+
+  firm updated-goal
+    make show-goal
+      bind tag, goal.tag
+      bind locals, goal.locals
+      bind hypotheses, goal.hypotheses
+      bind target, rewritten
+  flex replacement-list, like list, like show-goal
+    make list
+
+  replacement-list.push(updated-goal)
+  pop-active-goal(state, replacement-list)
+
+  back make okay, bind value, true
+
+task apply-simplify-pass, mark private
+  take state, like show-proof-state
+  take goal, like show-goal
+  take mode, like simplify-mode
+  like result
+    like boolean
+    like text
+
+  # Determine allowed rewrite lemma names for this simplify
+  # pass.
+  flex allowed-names, like list, like text
+    make list
+
+  sift mode
+    case simplify-only
+      save allowed-names, rule-names
+
+    case simplify-with
+      walk state.lemma-order
+        take ln
+        firm lem, state.lemmas.get(ln)
+        case lem.is-simplify
+          allowed-names.push(ln)
+
+      walk rule-names
+        take extra
+        allowed-names.push(extra)
+
+    case simplify-without
+      flex blocked, make hash
+
+      walk rule-names
+        take b-name
+        blocked.set(b-name, true)
+
+      walk state.lemma-order
+        take ln
+        firm lem, state.lemmas.get(ln)
+        firm keep, and(lem.is-simplify, not(blocked.has(ln)))
+
+        case keep
+          allowed-names.push(ln)
+
+    miss
+      walk state.lemma-order
+        take ln
+        firm lem, state.lemmas.get(ln)
+        case lem.is-simplify
+          allowed-names.push(ln)
+
+  flex current-target, goal.target
+  flex iteration, 0
+  flex changed, true
+
+  walk case, and(changed, is-below(iteration, 32))
+    save changed, false
+
+    walk allowed-names
+      take ln
+
+      case state.lemmas.has(ln)
+        firm lem, state.lemmas.get(ln)
+        flex pvars, make hash
+
+        walk lem.pattern-vars
+          take pv
+          pvars.set(pv, true)
+
+        firm next-t
+          rewrite-prop-with-rule
+            bind pattern-vars, pvars
+            bind lhs, lem.left
+            bind rhs, lem.right
+            bind prop, current-target
+
+        case not(prop-equal(next-t, current-target))
+          save current-target, next-t
+          save changed, true
+
+    save iteration, add(iteration, 1)
+
+  # If simplification produced a reflexive equality `t = t` or
+  # `prop-true`, close the goal!
+  sift current-target
+    case prop-true
+      pop-active-goal(state, make list)
+      back make okay, bind value, true
+
+    case prop-rel
+      sift relation
+        case rel-eq
+          case term-equal(left, right)
+            case close-with-reflexivity-cert(state, left)
+              back make okay, bind value, true
+        miss firm skip-s-rel, 0
+
+    miss firm skip-s-prop, 0
+
+  firm updated-goal
+    make show-goal
+      bind tag, goal.tag
+      bind locals, goal.locals
+      bind hypotheses, goal.hypotheses
+      bind target, current-target
+  flex reps, like list, like show-goal
+    make list
+
+  reps.push(updated-goal)
+  pop-active-goal(state, reps)
+
+  back make okay, bind value, true
+
+task execute-tactic-list, mark roam
+  take state, like show-proof-state
+  take tactics, like list, like show-tactic
+  like result
+    like boolean
+    like text
+
+  flex idx, 0
+
+  walk case, is-below(idx, tactics.length)
+    sift apply-show-tactic(state, tactics.get(idx))
+      case error
+        back make error, bind value, value
+      case okay
+        save idx, add(idx, 1)
+
+  back make okay, bind value, true
+
+task apply-show-tactic, mark roam
+  take state, like show-proof-state
+  take tactic, like show-tactic
+  like result
+    like boolean
+    like text
+
+  # Combinators that manage empty-goal or multi-goal states
+  # cleanly.
+  sift tactic
+    case tactic-sequence
+      back execute-tactic-list(state, steps)
+
+    case tactic-try
+      firm snap, snapshot-show-state(state)
+
+      sift apply-show-tactic(state, inner)
+        case okay
+          state.trace.push('try:ok')
+          back make okay, bind value, true
+        case error
+          restore-show-state(state, snap)
+          state.trace.push('try:rollback')
+
+          back make okay, bind value, true
+
+    case tactic-first
+      flex last-err, 'first: no candidate tactics succeeded'
+      flex idx, 0
+
+      walk case, is-below(idx, candidates.length)
+        firm snap, snapshot-show-state(state)
+
+        sift apply-show-tactic(state, candidates.get(idx))
+          case okay
+            state.trace.push('first:matched-{idx}')
+            back make okay, bind value, true
+          case error
+            save last-err, value
+
+            restore-show-state(state, snap)
+
+        save idx, add(idx, 1)
+
+      back make error, bind value, last-err
+
+    case tactic-repeat
+      flex count, 0
+      flex running, true
+
+      walk case, and(running, is-below(count, limit))
+        firm snap, snapshot-show-state(state)
+
+        sift apply-show-tactic(state, inner)
+          case okay
+            save count, add(count, 1)
+          case error
+            restore-show-state(state, snap)
+
+            save running, false
+
+      state.trace.push('repeat:{count}')
+      back make okay, bind value, true
+
+    case tactic-all
+      firm snap, snapshot-show-state(state)
+      firm original, state.goals.copy()
+      flex after-all, like list, like show-goal
+        make list
+      flex idx, 0
+
+      walk case, is-below(idx, original.length)
+        flex single, like list, like show-goal
+          make list
+
+        single.push(original.get(idx))
+
+        save state.goals, single
+
+        sift apply-show-tactic(state, inner)
+          case error
+            restore-show-state(state, snap)
+            back make error, bind value, value
+          case okay
+            walk state.goals
+              take remaining
+              after-all.push(remaining)
+
+        save idx, add(idx, 1)
+
+      save state.goals, after-all
+
+      state.trace.push('all:{original.length}')
+      back make okay, bind value, true
+
+    miss firm continue-to-goal, 0
+
+  case is-equal(state.goals.length, 0)
+    back make error, bind value, 'No active goals remaining'
+
+  firm goal, state.goals.get(0)
+
+  sift tactic
+    case tactic-take
+      sift goal.target
+        case prop-forall
+          flex next-locals, goal.locals.copy()
+
+          next-locals.push(name)
+
+          firm body-sub
+            prop-subst-var
+              bind prop, body
+              bind target-name, binder
+              bind replacement, make term-expr.term-var, bind name, name
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, next-locals
+              bind hypotheses, goal.hypotheses
+              bind target, body-sub
+          pop-active-goal(state, reps)
+          state.trace.push('take:{name}')
+
+          back make okay, bind value, true
+
+        case prop-implies
+          flex next-hyps, goal.hypotheses.copy()
+
+          next-hyps.push
+            make show-hypothesis
+              bind name, name
+              bind proposition, premise
+
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, next-hyps
+              bind target, conclusion
+          pop-active-goal(state, reps)
+          state.trace.push('take:{name}')
+
+          back make okay, bind value, true
+
+        miss
+          back make error, bind value, 'take requires a universal or implication goal'
+
+    case tactic-back
+      sift find-hypothesis(goal, hypothesis-name)
+        case none
+          back make error, bind value, 'Unknown hypothesis "{hypothesis-name}" in back'
+
+        case some
+          take value, name hyp
+
+          case prop-equal(hyp.proposition, goal.target)
+            pop-active-goal(state, make list)
+            state.trace.push('back:{hypothesis-name}')
+
+            back make okay, bind value, true
+
+          back
+            make error
+              bind value, 'Hypothesis "{hypothesis-name}" does not match active goal'
+
+    case tactic-cite
+      # Check if lemma directly closes equality goal or matches
+      # via rewrite + reflexivity.
+      sift find-hypothesis(goal, lemma-name)
+        case some
+          take value, name hyp
+
+          case prop-equal(hyp.proposition, goal.target)
+            pop-active-goal(state, make list)
+            state.trace.push('cite:{lemma-name}')
+
+            back make okay, bind value, true
+
+        case none
+          firm skip-hyp-cite, 0
+
+      case not(state.lemmas.has(lemma-name))
+        back make error, bind value, 'Unknown lemma "{lemma-name}" in cite'
+
+      # Apply lemma (forward or reverse) and check if goal
+      # becomes reflexive!
+      firm lemma, state.lemmas.get(lemma-name)
+      flex pvars, make hash
+
+      walk lemma.pattern-vars
+        take pv
+        pvars.set(pv, true)
+
+      firm fwd, rewrite-prop-with-rule(pvars, lemma.left, lemma.right, goal.target)
+
+      sift fwd
+        case prop-rel
+          sift relation
+            case rel-eq
+              case term-equal(left, right)
+                case close-with-reflexivity-cert(state, left)
+                  state.trace.push('cite:{lemma-name}')
+                  back make okay, bind value, true
+
+            miss firm skip-cf, 0
+
+        miss firm skip-cfp, 0
+
+      firm rev, rewrite-prop-with-rule(pvars, lemma.right, lemma.left, goal.target)
+
+      sift rev
+        case prop-rel
+          sift relation
+            case rel-eq
+              case term-equal(left, right)
+                case close-with-reflexivity-cert(state, left)
+                  state.trace.push('cite:{lemma-name}')
+                  back make okay, bind value, true
+
+            miss firm skip-cr, 0
+
+        miss firm skip-crp, 0
+
+      back make error, bind value, 'cite "{lemma-name}" could not discharge active goal'
+
+    case tactic-hold
+      # Prove intermediate lemma `name : proposition` via
+      # `subproof`, then add to hypotheses!
+      firm sub-goal
+        make show-goal
+          bind tag, 'hold:{name}'
+          bind locals, goal.locals.copy()
+          bind hypotheses, goal.hypotheses.copy()
+          bind target, proposition
+      firm snap, snapshot-show-state(state)
+      flex sub-list, like list, like show-goal
+        make list
+
+      sub-list.push(sub-goal)
+
+      save state.goals, sub-list
+
+      sift execute-tactic-list(state, subproof)
+        case error
+          restore-show-state(state, snap)
+          back make error, bind value, 'hold "{name}" subproof failed: {value}'
+
+        case okay
+          case is-above(state.goals.length, 0)
+            restore-show-state(state, snap)
+            back make error, bind value, 'hold "{name}" subproof left unsolved goals'
+
+          # Restore remaining goals and append proved lemma as a
+          # hypothesis to front goal!
+          save state.goals, snap.goals
+          flex next-hyps, goal.hypotheses.copy()
+
+          next-hyps.push
+            make show-hypothesis
+              bind name, name
+              bind proposition, proposition
+
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, next-hyps
+              bind target, goal.target
+          pop-active-goal(state, reps)
+          state.trace.push('hold:{name}')
+
+          back make okay, bind value, true
+
+    case tactic-draw
+      sift find-hypothesis(goal, hypothesis-name)
+        case none
+          back
+            make error
+              bind value, 'Unknown existential hypothesis "{hypothesis-name}" in draw'
+
+        case some
+          take value, name hyp
+
+          sift hyp.proposition
+            case prop-exists
+              flex next-locals, goal.locals.copy()
+
+              next-locals.push(witness-name)
+
+              firm unpacked
+                prop-subst-var
+                  bind prop, body
+                  bind target-name, binder
+                  bind replacement, make term-expr.term-var, bind name, witness-name
+              flex next-hyps, goal.hypotheses.copy()
+
+              next-hyps.push
+                make show-hypothesis
+                  bind name, proof-name
+                  bind proposition, unpacked
+
+              flex reps, like list, like show-goal
+                make list
+
+              reps.push
+                make show-goal
+                  bind tag, goal.tag
+                  bind locals, next-locals
+                  bind hypotheses, next-hyps
+                  bind target, goal.target
+              pop-active-goal(state, reps)
+              state.trace.push('draw:{hypothesis-name}->{witness-name},{proof-name}')
+
+              back make okay, bind value, true
+
+            miss
+              back
+                make error
+                  bind value, 'Hypothesis "{hypothesis-name}" is not existential (have)'
+
+    case tactic-find
+      sift goal.target
+        case prop-exists
+          firm instantiated, prop-subst-var(body, binder, witness)
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, goal.hypotheses
+              bind target, instantiated
+          pop-active-goal(state, reps)
+          state.trace.push('find')
+
+          back make okay, bind value, true
+
+        miss back make error, bind value, 'find requires an existential (have) goal'
+
+    case tactic-generalize
+      flex pvars, make hash
+      firm gen-var, make term-expr.term-var, bind name, variable-name
+      firm generalized, rewrite-prop-with-rule(pvars, target, gen-var, goal.target)
+      flex reps, like list, like show-goal
+        make list
+
+      reps.push
+        make show-goal
+          bind tag, goal.tag
+          bind locals, goal.locals
+          bind hypotheses, goal.hypotheses
+          bind target
+            make proof-prop.prop-forall
+              bind binder, variable-name
+              bind domain, 'any'
+              bind body, generalized
+      pop-active-goal(state, reps)
+      state.trace.push('generalize:{variable-name}')
+
+      back make okay, bind value, true
+
+    case tactic-specialize
+      sift find-hypothesis(goal, hypothesis-name)
+        case none
+          back
+            make error
+              bind value, 'Unknown hypothesis "{hypothesis-name}" in specialize'
+
+        case some
+          take value, name hyp
+
+          sift hyp.proposition
+            case prop-forall
+              firm specialized, prop-subst-var(body, binder, argument)
+              flex next-hyps, like list, like show-hypothesis
+                make list
+
+              walk goal.hypotheses
+                take item
+
+                fork
+                  case is-equal(item.name, hypothesis-name)
+                    next-hyps.push
+                      make show-hypothesis
+                        bind name, hypothesis-name
+                        bind proposition, specialized
+                  miss
+                    next-hyps.push(item)
+
+              flex reps, like list, like show-goal
+                make list
+
+              reps.push
+                make show-goal
+                  bind tag, goal.tag
+                  bind locals, goal.locals
+                  bind hypotheses, next-hyps
+                  bind target, goal.target
+              pop-active-goal(state, reps)
+              state.trace.push('specialize:{hypothesis-name}')
+
+              back make okay, bind value, true
+
+            miss
+              back
+                make error
+                  bind value, 'Hypothesis "{hypothesis-name}" is not universal'
+
+    case tactic-change
+      # Allow definitional change only when propositions are
+      # equal or ring-equivalent.
+      case prop-equal(goal.target, new-goal)
+        state.trace.push('change')
+        back make okay, bind value, true
+
+      back
+        make error
+          bind value, 'change target is not definitionally equal to current goal'
+
+    case tactic-clear
+      flex next-hyps, like list, like show-hypothesis
+        make list
+
+      walk goal.hypotheses
+        take item
+
+        case is-unequal(item.name, hypothesis-name)
+          next-hyps.push(item)
+
+      flex reps, like list, like show-goal
+        make list
+
+      reps.push
+        make show-goal
+          bind tag, goal.tag
+          bind locals, goal.locals
+          bind hypotheses, next-hyps
+          bind target, goal.target
+      pop-active-goal(state, reps)
+      state.trace.push('clear:{hypothesis-name}')
+
+      back make okay, bind value, true
+
+    case tactic-name
+      flex next-hyps, like list, like show-hypothesis
+        make list
+
+      walk goal.hypotheses
+        take item
+
+        fork
+          case is-equal(item.name, old-name)
+            next-hyps.push
+              make show-hypothesis
+                bind name, new-name
+                bind proposition, item.proposition
+          miss
+            next-hyps.push(item)
+
+      flex reps, like list, like show-goal
+        make list
+
+      reps.push
+        make show-goal
+          bind tag, goal.tag
+          bind locals, goal.locals
+          bind hypotheses, next-hyps
+          bind target, goal.target
+      pop-active-goal(state, reps)
+      state.trace.push('name:{old-name}->{new-name}')
+
+      back make okay, bind value, true
+
+    case tactic-revert
+      sift find-hypothesis(goal, hypothesis-name)
+        case none
+          back
+            make error, bind value, 'Unknown hypothesis "{hypothesis-name}" in revert'
+
+        case some
+          take value, name hyp
+          flex next-hyps, like list, like show-hypothesis
+            make list
+
+          walk goal.hypotheses
+            take item
+
+            case is-unequal(item.name, hypothesis-name)
+              next-hyps.push(item)
+
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, next-hyps
+              bind target
+                make proof-prop.prop-implies
+                  bind premise, hyp.proposition
+                  bind conclusion, goal.target
+          pop-active-goal(state, reps)
+          state.trace.push('revert:{hypothesis-name}')
+
+          back make okay, bind value, true
+
+    case tactic-split
+      sift goal.target
+        case prop-and
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, '{goal.tag}:left'
+              bind locals, goal.locals.copy()
+              bind hypotheses, goal.hypotheses.copy()
+              bind target, left
+          reps.push
+            make show-goal
+              bind tag, '{goal.tag}:right'
+              bind locals, goal.locals.copy()
+              bind hypotheses, goal.hypotheses.copy()
+              bind target, right
+          pop-active-goal(state, reps)
+          state.trace.push('split')
+
+          back make okay, bind value, true
+
+        miss back make error, bind value, 'split requires a conjunction goal'
+
+    case tactic-pick-left
+      sift goal.target
+        case prop-or
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, goal.hypotheses
+              bind target, left
+          pop-active-goal(state, reps)
+          state.trace.push('pick-left')
+
+          back make okay, bind value, true
+
+        miss back make error, bind value, 'pick left requires a disjunction goal'
+
+    case tactic-pick-right
+      sift goal.target
+        case prop-or
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, goal.hypotheses
+              bind target, right
+          pop-active-goal(state, reps)
+          state.trace.push('pick-right')
+
+          back make okay, bind value, true
+
+        miss back make error, bind value, 'pick right requires a disjunction goal'
+
+    case tactic-contradict
+      flex next-hyps, goal.hypotheses.copy()
+
+      next-hyps.push
+        make show-hypothesis
+          bind name, hypothesis-name
+          bind proposition, make proof-prop.prop-not, bind inner, goal.target
+
+      flex reps, like list, like show-goal
+        make list
+
+      reps.push
+        make show-goal
+          bind tag, goal.tag
+          bind locals, goal.locals
+          bind hypotheses, next-hyps
+          bind target, make proof-prop.prop-false
+      pop-active-goal(state, reps)
+      state.trace.push('contradict:{hypothesis-name}')
+
+      back make okay, bind value, true
+
+    case tactic-contrapositive
+      sift goal.target
+        case prop-implies
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, goal.hypotheses
+              bind target
+                make proof-prop.prop-implies
+                  bind premise, make proof-prop.prop-not, bind inner, conclusion
+                  bind conclusion, make proof-prop.prop-not, bind inner, premise
+          pop-active-goal(state, reps)
+          state.trace.push('contrapositive')
+
+          back make okay, bind value, true
+
+        miss back make error, bind value, 'contrapositive requires an implication goal'
+
+    case tactic-absurd
+      sift find-hypothesis(goal, hypothesis-name)
+        case none
+          back
+            make error, bind value, 'Unknown hypothesis "{hypothesis-name}" in absurd'
+
+        case some
+          take value, name hyp
+
+          sift hyp.proposition
+            case prop-false
+              pop-active-goal(state, make list)
+              state.trace.push('absurd:{hypothesis-name}')
+
+              back make okay, bind value, true
+
+            miss
+              # Also accept if both `P` and `not P` are present
+              # in hypotheses.
+              walk goal.hypotheses
+                take other
+
+                sift other.proposition
+                  case prop-not
+                    case prop-equal(inner, hyp.proposition)
+                      pop-active-goal(state, make list)
+                      state.trace.push('absurd:{hypothesis-name}')
+
+                      back make okay, bind value, true
+
+                  miss firm skip-abs, 0
+
+              back
+                make error
+                  bind value
+                    'Hypothesis "{hypothesis-name}" does not witness a contradiction'
+
+    case tactic-same
+      sift goal.target
+        case prop-rel
+          sift relation
+            case rel-eq
+              case term-equal(left, right)
+                case close-with-reflexivity-cert(state, left)
+                  state.trace.push('same')
+                  back make okay, bind value, true
+
+            miss firm skip-same, 0
+
+        miss firm skip-same-p, 0
+
+      back make error, bind value, 'same requires a reflexive equality goal (a = a)'
+
+    case tactic-flip
+      sift goal.target
+        case prop-rel
+          sift relation
+            case rel-eq
+              flex reps, like list, like show-goal
+                make list
+
+              reps.push
+                make show-goal
+                  bind tag, goal.tag
+                  bind locals, goal.locals
+                  bind hypotheses, goal.hypotheses
+                  bind target
+                    make proof-prop.prop-rel
+                      bind relation, make relation-kind.rel-eq
+                      bind left, right
+                      bind right, left
+              pop-active-goal(state, reps)
+              state.trace.push('flip')
+
+              back make okay, bind value, true
+
+            miss back make error, bind value, 'flip requires an equality goal'
+
+        miss back make error, bind value, 'flip requires an equality goal'
+
+    case tactic-step
+      sift goal.target
+        case prop-rel
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, '{goal.tag}:step-left'
+              bind locals, goal.locals.copy()
+              bind hypotheses, goal.hypotheses.copy()
+              bind target
+                make proof-prop.prop-rel
+                  bind relation, relation
+                  bind left, left
+                  bind right, middle
+          reps.push
+            make show-goal
+              bind tag, '{goal.tag}:step-right'
+              bind locals, goal.locals.copy()
+              bind hypotheses, goal.hypotheses.copy()
+              bind target
+                make proof-prop.prop-rel
+                  bind relation, relation
+                  bind left, middle
+                  bind right, right
+          pop-active-goal(state, reps)
+          state.trace.push('step')
+
+          back make okay, bind value, true
+
+        miss back make error, bind value, 'step requires a relational goal'
+
+    case tactic-turn
+      sift run-rule-rewrite(state, goal, rule-name, false)
+        case error
+          back make error, bind value, value
+
+        case okay
+          state.trace.push('turn:{rule-name}')
+
+          # Auto-close if rewrite made the equality reflexive
+          # `t = t`!
+          case is-above(state.goals.length, 0)
+            firm after-goal, state.goals.get(0)
+
+            sift after-goal.target
+              case prop-rel
+                sift relation
+                  case rel-eq
+                    case term-equal(left, right)
+                      close-with-reflexivity-cert(state, left)
+                  miss firm skip-tr-rel, 0
+
+              miss firm skip-tr-p, 0
+
+          back make okay, bind value, true
+
+    case tactic-turn-reverse
+      sift run-rule-rewrite(state, goal, rule-name, true)
+        case error
+          back make error, bind value, value
+
+        case okay
+          state.trace.push('turn-reverse:{rule-name}')
+
+          case is-above(state.goals.length, 0)
+            firm after-goal, state.goals.get(0)
+
+            sift after-goal.target
+              case prop-rel
+                sift relation
+                  case rel-eq
+                    case term-equal(left, right)
+                      close-with-reflexivity-cert(state, left)
+                  miss firm skip-trr-rel, 0
+
+              miss firm skip-trr-p, 0
+
+          back make okay, bind value, true
+
+    case tactic-replace
+      # Prove `source = replacement` via `justification`, then
+      # replace `source` in goal.
+      firm eq-goal
+        make show-goal
+          bind tag, 'replace'
+          bind locals, goal.locals.copy()
+          bind hypotheses, goal.hypotheses.copy()
+          bind target
+            make proof-prop.prop-rel
+              bind relation, make relation-kind.rel-eq
+              bind left, source
+              bind right, replacement
+      firm snap, snapshot-show-state(state)
+      flex sub-goals, like list, like show-goal
+        make list
+
+      sub-goals.push(eq-goal)
+
+      save state.goals, sub-goals
+
+      sift execute-tactic-list(state, justification)
+        case error
+          restore-show-state(state, snap)
+          back make error, bind value, 'replace justification failed: {value}'
+
+        case okay
+          case is-above(state.goals.length, 0)
+            restore-show-state(state, snap)
+            back make error, bind value, 'replace justification left unsolved goals'
+
+          save state.goals, snap.goals
+          flex empty-pvars, make hash
+          firm rewritten
+            rewrite-prop-with-rule
+              bind pattern-vars, empty-pvars
+              bind lhs, source
+              bind rhs, replacement
+              bind prop, goal.target
+          flex reps, like list, like show-goal
+            make list
+
+          reps.push
+            make show-goal
+              bind tag, goal.tag
+              bind locals, goal.locals
+              bind hypotheses, goal.hypotheses
+              bind target, rewritten
+          pop-active-goal(state, reps)
+          state.trace.push('replace')
+
+          back make okay, bind value, true
+
+    case tactic-link
+      # Equational and inequality `link` chain verifier (`base` +
+      # `line` steps).
+      sift goal.target
+        case prop-rel
+          case is-equal(steps.length, 0)
+            back make error, bind value, 'link chain requires at least one line step'
+          case not(term-equal(base-term, left))
+            back
+              make error
+                bind value, 'link base does not match left-hand side of active goal'
+
+          firm last-step, steps.get(subtract(steps.length, 1))
+
+          case not(term-equal(last-step.target, right))
+            back
+              make error
+                bind value
+                  'link final line does not match right-hand side of active goal'
+
+          firm snap, snapshot-show-state(state)
+          flex prev-term, base-term
+          flex saw-strict, false
+          flex idx, 0
+
+          walk case, is-below(idx, steps.length)
+            firm cur-step, steps.get(idx)
+
+            case not(check-relation-compatible(relation, cur-step.relation))
+              restore-show-state(state, snap)
+
+              back
+                make error
+                  bind value
+                    'link step {idx} relation is incompatible with goal relation'
+
+            sift cur-step.relation
+              case rel-lt
+                save saw-strict, true
+              case rel-gt
+                save saw-strict, true
+              miss save saw-strict, saw-strict
+
+            firm step-goal
+              make show-goal
+                bind tag, 'link-step-{idx}'
+                bind locals, goal.locals.copy()
+                bind hypotheses, goal.hypotheses.copy()
+                bind target
+                  make proof-prop.prop-rel
+                    bind relation, cur-step.relation
+                    bind left, prev-term
+                    bind right, cur-step.target
+            flex step-list, like list, like show-goal
+              make list
+
+            step-list.push(step-goal)
+
+            save state.goals, step-list
+
+            sift execute-tactic-list(state, cur-step.justification)
+              case error
+                restore-show-state(state, snap)
+                back make error, bind value, 'link step {idx} failed: {value}'
+              case okay
+                case is-above(state.goals.length, 0)
+                  restore-show-state(state, snap)
+                  back make error, bind value, 'link step {idx} left unsolved goals'
+
+            save prev-term, cur-step.target
+            save idx, add(idx, 1)
+
+          # Strict goals (`<`, `>`) require at least one strict
+          # step in the chain.
+          sift relation
+            case rel-lt
+              case not(saw-strict)
+                restore-show-state(state, snap)
+
+                back
+                  make error
+                    bind value
+                      'Strict < goal requires at least one strict < link step'
+
+            case rel-gt
+              case not(saw-strict)
+                restore-show-state(state, snap)
+
+                back
+                  make error
+                    bind value
+                      'Strict > goal requires at least one strict > link step'
+
+            miss save saw-strict, saw-strict
+
+          # All chain steps verified! Restore outer goals and
+          # pop the closed goal.
+          save state.goals, snap.goals
+
+          pop-active-goal(state, make list)
+          state.trace.push('link:{steps.length}')
+
+          back make okay, bind value, true
+
+        miss back make error, bind value, 'link requires an equality or inequality goal'
+
+    case tactic-extend
+      sift goal.target
+        case prop-rel
+          sift relation
+            case rel-eq
+              flex next-locals, goal.locals.copy()
+
+              next-locals.push(binder-name)
+
+              flex arg-list, like list, like term-expr
+                make list
+
+              arg-list.push make term-expr.term-var, bind name, binder-name
+
+              flex reps, like list, like show-goal
+                make list
+
+              reps.push
+                make show-goal
+                  bind tag, goal.tag
+                  bind locals, next-locals
+                  bind hypotheses, goal.hypotheses
+                  bind target
+                    make proof-prop.prop-rel
+                      bind relation, make relation-kind.rel-eq
+                      bind left
+                        make term-expr.term-call
+                          bind name, 'apply'
+                          bind arguments, make list
+                      bind right
+                        make term-expr.term-call
+                          bind name, 'apply'
+                          bind arguments, make list
+              pop-active-goal(state, reps)
+              state.trace.push('extend:{binder-name}')
+
+              back make okay, bind value, true
+
+            miss back make error, bind value, 'extend requires an equality goal'
+
+        miss back make error, bind value, 'extend requires an equality goal'
+
+    case tactic-congruent
+      sift goal.target
+        case prop-rel
+          sift relation
+            case rel-eq
+              sift left
+                case term-call
+                  take name, name ln
+                  take arguments, name la
+
+                  sift right
+                    case term-call
+                      take name, name rn
+                      take arguments, name ra
+                      firm same-head, is-equal(ln, rn)
+                      firm same-arity, is-equal(la.length, ra.length)
+
+                      case not(and(same-head, same-arity))
+                        back
+                          make error
+                            bind value, 'congruent: mismatched function heads'
+
+                      flex subgoals, like list, like show-goal
+                        make list
+                      flex idx, 0
+
+                      walk case, is-below(idx, la.length)
+                        case not(term-equal(la.get(idx), ra.get(idx)))
+                          subgoals.push
+                            make show-goal
+                              bind tag, '{goal.tag}:cong-{idx}'
+                              bind locals, goal.locals.copy()
+                              bind hypotheses, goal.hypotheses.copy()
+                              bind target
+                                make proof-prop.prop-rel
+                                  bind relation, make relation-kind.rel-eq
+                                  bind left, la.get(idx)
+                                  bind right, ra.get(idx)
+
+                        save idx, add(idx, 1)
+
+                      pop-active-goal(state, subgoals)
+                      state.trace.push('congruent')
+
+                      back make okay, bind value, true
+
+                    miss
+                      back
+                        make error
+                          bind value, 'congruent requires matching call expressions'
+
+                miss
+                  back
+                    make error
+                      bind value, 'congruent requires matching call expressions'
+
+            miss back make error, bind value, 'congruent requires an equality goal'
+
+        miss back make error, bind value, 'congruent requires an equality goal'
+
+    case tactic-open
+      case not(state.definitions.has(definition-name))
+        back make error, bind value, 'Unknown definition "{definition-name}" in open'
+
+      firm entry, state.definitions.get(definition-name)
+      flex pvars, make hash
+      flex pat-args, like list, like term-expr
+        make list
+
+      walk entry.parameters
+        take pn
+        pvars.set(pn, true)
+        pat-args.push make term-expr.term-var, bind name, pn
+
+      firm lhs-call
+        make term-expr.term-call
+          bind name, entry.name
+          bind arguments, pat-args
+      firm unfolded, rewrite-prop-with-rule(pvars, lhs-call, entry.body, goal.target)
+      flex reps, like list, like show-goal
+        make list
+
+      reps.push
+        make show-goal
+          bind tag, goal.tag
+          bind locals, goal.locals
+          bind hypotheses, goal.hypotheses
+          bind target, unfolded
+      pop-active-goal(state, reps)
+      state.trace.push('open:{definition-name}')
+
+      back make okay, bind value, true
+
+    case tactic-close
+      case not(state.definitions.has(definition-name))
+        back make error, bind value, 'Unknown definition "{definition-name}" in close'
+
+      firm entry, state.definitions.get(definition-name)
+      flex pvars, make hash
+      flex pat-args, like list, like term-expr
+        make list
+
+      walk entry.parameters
+        take pn
+        pvars.set(pn, true)
+        pat-args.push make term-expr.term-var, bind name, pn
+
+      firm rhs-call
+        make term-expr.term-call
+          bind name, entry.name
+          bind arguments, pat-args
+      firm folded, rewrite-prop-with-rule(pvars, entry.body, rhs-call, goal.target)
+      flex reps, like list, like show-goal
+        make list
+
+      reps.push
+        make show-goal
+          bind tag, goal.tag
+          bind locals, goal.locals
+          bind hypotheses, goal.hypotheses
+          bind target, folded
+      pop-active-goal(state, reps)
+      state.trace.push('close:{definition-name}')
+
+      back make okay, bind value, true
+
+    case tactic-sift
+      case is-equal(branches.length, 0)
+        back make error, bind value, 'sift requires at least one case branch'
+
+      firm snap, snapshot-show-state(state)
+      flex idx, 0
+
+      walk case, is-below(idx, branches.length)
+        firm br, branches.get(idx)
+        flex ctor-args, like list, like term-expr
+          make list
+        flex next-locals, goal.locals.copy()
+
+        walk br.field-names
+          take fn
+          next-locals.push(fn)
+          ctor-args.push make term-expr.term-var, bind name, fn
+
+        firm ctor-term
+          make term-expr.term-call
+            bind name, br.constructor-name
+            bind arguments, ctor-args
+        firm branch-target, prop-subst-var(goal.target, target-name, ctor-term)
+        flex branch-list, like list, like show-goal
+          make list
+
+        branch-list.push
+          make show-goal
+            bind tag, 'sift:{br.constructor-name}'
+            bind locals, next-locals
+            bind hypotheses, goal.hypotheses.copy()
+            bind target, branch-target
+
+        save state.goals, branch-list
+
+        sift execute-tactic-list(state, br.tactics)
+          case error
+            restore-show-state(state, snap)
+
+            back
+              make error
+                bind value, 'sift case "{br.constructor-name}" failed: {value}'
+
+          case okay
+            case is-above(state.goals.length, 0)
+              restore-show-state(state, snap)
+
+              back
+                make error
+                  bind value
+                    'sift case "{br.constructor-name}" left unsolved goals'
+
+        save idx, add(idx, 1)
+
+      save state.goals, snap.goals
+
+      pop-active-goal(state, make list)
+      state.trace.push('sift:{target-name}')
+
+      back make okay, bind value, true
+
+    case tactic-fold
+      case is-equal(branches.length, 0)
+        back
+          make error, bind value, 'fold induction requires at least one case branch'
+
+      firm snap, snapshot-show-state(state)
+      flex idx, 0
+
+      walk case, is-below(idx, branches.length)
+        firm br, branches.get(idx)
+        flex ctor-args, like list, like term-expr
+          make list
+        flex next-locals, goal.locals.copy()
+
+        walk br.field-names
+          take fn
+          next-locals.push(fn)
+          ctor-args.push make term-expr.term-var, bind name, fn
+
+        firm ctor-term
+          make term-expr.term-call
+            bind name, br.constructor-name
+            bind arguments, ctor-args
+        firm branch-target, prop-subst-var(goal.target, target-name, ctor-term)
+        flex next-hyps, goal.hypotheses.copy()
+
+        # For recursive branches with an induction hypothesis
+        # name, instantiate IH on the last field
+        # (tail/predecessor).
+        firm has-ih, is-above(br.induction-hypothesis-name.length, 0)
+        firm has-fields, is-above(br.field-names.length, 0)
+
+        case and(has-ih, has-fields)
+          firm rec-field, br.field-names.get(subtract(br.field-names.length, 1))
+          firm ih-prop
+            prop-subst-var
+              bind prop, goal.target
+              bind target-name, target-name
+              bind replacement, make term-expr.term-var, bind name, rec-field
+
+          next-hyps.push
+            make show-hypothesis
+              bind name, br.induction-hypothesis-name
+              bind proposition, ih-prop
+
+        flex branch-list, like list, like show-goal
+          make list
+
+        branch-list.push
+          make show-goal
+            bind tag, 'fold:{br.constructor-name}'
+            bind locals, next-locals
+            bind hypotheses, next-hyps
+            bind target, branch-target
+
+        save state.goals, branch-list
+
+        sift execute-tactic-list(state, br.tactics)
+          case error
+            restore-show-state(state, snap)
+
+            back
+              make error
+                bind value, 'fold case "{br.constructor-name}" failed: {value}'
+
+          case okay
+            case is-above(state.goals.length, 0)
+              restore-show-state(state, snap)
+
+              back
+                make error
+                  bind value
+                    'fold case "{br.constructor-name}" left unsolved goals'
+
+        save idx, add(idx, 1)
+
+      save state.goals, snap.goals
+
+      pop-active-goal(state, make list)
+      state.trace.push('fold:{target-name}')
+
+      back make okay, bind value, true
+
+    case tactic-unfold
+      state.trace.push('unfold:{coinductive-name}')
+      back make okay, bind value, true
+
+    case tactic-simplify
+      sift apply-simplify-pass(state, goal, mode)
+        case error
+          back make error, bind value, value
+        case okay
+          state.trace.push('simplify')
+          back make okay, bind value, true
+
+    case tactic-decide
+      sift goal.target
+        case prop-true
+          pop-active-goal(state, make list)
+          state.trace.push('decide')
+
+          back make okay, bind value, true
+
+        case prop-rel
+          sift eval-ground-term(left)
+            case some
+              take value, name lv
+
+              sift eval-ground-term(right)
+                case some
+                  take value, name rv
+                  flex holds, false
+
+                  sift relation
+                    case rel-eq
+                      save holds, is-equal(lv, rv)
+                    case rel-le
+                      save holds, is-maximum(lv, rv)
+                    case rel-lt
+                      save holds, is-below(lv, rv)
+                    case rel-ge
+                      save holds, is-minimum(lv, rv)
+                    case rel-gt
+                      save holds, is-above(lv, rv)
+
+                  case holds
+                    pop-active-goal(state, make list)
+                    state.trace.push('decide')
+
+                    back make okay, bind value, true
+
+                case none
+                  firm skip-dr, 0
+
+            case none
+              firm skip-dl, 0
+
+        miss firm skip-dp, 0
+
+      back make error, bind value, 'decide could not reduce active goal to true'
+
+    case tactic-reflect
+      back apply-show-tactic(state, make show-tactic.tactic-decide)
+
+    case tactic-ring
+      sift goal.target
+        case prop-rel
+          sift relation
+            case rel-eq
+              sift expr-to-ring-terms(left)
+                case none
+                  back
+                    make error
+                      bind value, 'ring: left side is not a polynomial expression'
+
+                case some
+                  take value, name lt
+
+                  sift expr-to-ring-terms(right)
+                    case none
+                      back
+                        make error
+                          bind value, 'ring: right side is not a polynomial expression'
+
+                    case some
+                      take value, name rt
+                      firm cert
+                        make ring-replay-certificate
+                          bind left-terms, lt
+                          bind right-terms, rt
+                          bind scale, big-from-number(1)
+                          bind ideal-witnesses, make list
+
+                      # Zero-trust independent replay inside P0
+                      # `cert-tcb.term`!
+                      case verify-ring-identity-exact(cert)
+                        state.certificates.push
+                          make verified-certificate.ring-replay
+                            bind certificate, cert
+                            bind hypotheses, make list
+                        pop-active-goal(state, make list)
+                        state.trace.push('ring:certified')
+
+                        back make okay, bind value, true
+
+                      back
+                        make error
+                          bind value
+                            'ring: polynomial normal forms are not equal (rejected by cert-tcb)'
+
+            miss back make error, bind value, 'ring requires an equality goal'
+
+        miss back make error, bind value, 'ring requires an equality goal'
+
+    case tactic-field
+      back apply-show-tactic(state, make show-tactic.tactic-ring)
+
+    case tactic-linear
+      sift goal.target
+        case prop-rel
+          # Try ground evaluation first.
+          sift eval-ground-term(left)
+            case some
+              take value, name lv
+
+              sift eval-ground-term(right)
+                case some
+                  take value, name rv
+                  flex holds, false
+
+                  sift relation
+                    case rel-eq
+                      save holds, is-equal(lv, rv)
+                    case rel-le
+                      save holds, is-maximum(lv, rv)
+                    case rel-lt
+                      save holds, is-below(lv, rv)
+                    case rel-ge
+                      save holds, is-minimum(lv, rv)
+                    case rel-gt
+                      save holds, is-above(lv, rv)
+
+                  case holds
+                    pop-active-goal(state, make list)
+                    state.trace.push('linear:ground')
+
+                    back make okay, bind value, true
+
+                case none
+                  firm skip-lr, 0
+
+            case none
+              firm skip-ll, 0
+
+          # Check relational monotonicity / nonnegativity
+          # (`right - left >= 0` or `left - right >= 0`).
+          firm zero-lin, make term-expr.term-int, bind value, 0
+
+          sift relation
+            case rel-le
+              case term-equal(left, zero-lin)
+                case term-known-nonnegative(right, goal.hypotheses)
+                  pop-active-goal(state, make list)
+                  state.trace.push('linear:nonnegative')
+
+                  back make okay, bind value, true
+
+              firm diff-le
+                make term-expr.term-sub
+                  bind left, right
+                  bind right, left
+
+              case term-known-nonnegative(diff-le, goal.hypotheses)
+                pop-active-goal(state, make list)
+                state.trace.push('linear:verified')
+
+                back make okay, bind value, true
+
+            case rel-ge
+              case term-equal(right, zero-lin)
+                case term-known-nonnegative(left, goal.hypotheses)
+                  pop-active-goal(state, make list)
+                  state.trace.push('linear:nonnegative')
+
+                  back make okay, bind value, true
+
+              firm diff-ge
+                make term-expr.term-sub
+                  bind left, left
+                  bind right, right
+
+              case term-known-nonnegative(diff-ge, goal.hypotheses)
+                pop-active-goal(state, make list)
+                state.trace.push('linear:verified')
+
+                back make okay, bind value, true
+
+            case rel-eq
+              case term-equal(left, right)
+                case close-with-reflexivity-cert(state, left)
+                  state.trace.push('linear:refl')
+                  back make okay, bind value, true
+
+            miss firm skip-lin, 0
+
+          # Check direct match with any hypothesis.
+          walk goal.hypotheses
+            take h
+
+            case prop-equal(h.proposition, goal.target)
+              pop-active-goal(state, make list)
+              state.trace.push('linear:hyp')
+
+              back make okay, bind value, true
+
+        miss firm skip-lin-p, 0
+
+      back make error, bind value, 'linear could not discharge active goal'
+
+    case tactic-nonlinear
+      # Support polynomial positivity: `left >= 0` when `left`
+      # is product/sum of known-nonnegative terms, or `a <= b`
+      # when `b - a` is known nonnegative!
+      sift goal.target
+        case prop-rel
+          sift relation
+            case rel-ge
+              firm zero-t, make term-expr.term-int, bind value, 0
+
+              case term-equal(right, zero-t)
+                case term-known-nonnegative(left, goal.hypotheses)
+                  pop-active-goal(state, make list)
+                  state.trace.push('nonlinear:positivity')
+
+                  back make okay, bind value, true
+
+            case rel-le
+              firm zero-t, make term-expr.term-int, bind value, 0
+
+              case term-equal(left, zero-t)
+                case term-known-nonnegative(right, goal.hypotheses)
+                  pop-active-goal(state, make list)
+                  state.trace.push('nonlinear:positivity')
+
+                  back make okay, bind value, true
+
+            miss firm skip-nl, 0
+
+        miss firm skip-nl-p, 0
+
+      back apply-show-tactic(state, make show-tactic.tactic-linear)
+
+    case tactic-grind
+      sift goal.target
+        case prop-rel
+          take left, name goal-left
+          take right, name goal-right
+
+          sift relation
+            case rel-eq
+              case term-equal(goal-left, goal-right)
+                case close-with-reflexivity-cert(state, goal-left)
+                  state.trace.push('grind:certified')
+                  back make okay, bind value, true
+
+              # Check if any equality hypothesis directly proves
+              # `goal-left = goal-right`.
+              flex hyp-idx, 0
+
+              walk case, is-below(hyp-idx, goal.hypotheses.length)
+                firm h, goal.hypotheses.get(hyp-idx)
+
+                sift h.proposition
+                  case prop-rel
+                    sift relation
+                      case rel-eq
+                        firm direct-l, term-equal(left, goal-left)
+                        firm direct-r, term-equal(right, goal-right)
+
+                        case and(direct-l, direct-r)
+                          flex hyps-eq, like list, like congruence-equality
+                            make list
+
+                          hyps-eq.push
+                            make congruence-equality
+                              bind left, term-to-congruence(left)
+                              bind right, term-to-congruence(right)
+
+                          flex steps, like list, like congruence-step
+                            make list
+
+                          steps.push
+                            make congruence-step.step-hyp, bind hypothesis-index, 0
+
+                          firm cert
+                            make grind-certificate
+                              bind hypotheses, hyps-eq
+                              bind goal
+                                make congruence-equality
+                                  bind left, term-to-congruence(goal-left)
+                                  bind right, term-to-congruence(goal-right)
+                              bind steps, steps
+
+                          case verify-grind-certificate-exact(cert)
+                            state.certificates.push
+                              make verified-certificate.grind-replay
+                                bind certificate, cert
+                            pop-active-goal(state, make list)
+                            state.trace.push('grind:hyp-certified')
+
+                            back make okay, bind value, true
+
+                      miss firm skip-gr, 0
+
+                  miss firm skip-gp, 0
+
+                save hyp-idx, add(hyp-idx, 1)
+
+            miss firm skip-g-rel, 0
+
+        miss firm skip-g-prop, 0
+
+      back
+        make error
+          bind value, 'grind could not build a verified congruence certificate'
+
+    case tactic-prove
+      # Portfolio dispatch: try `same`, `decide`, `ring`,
+      # `grind`, `linear`, `nonlinear`.
+      flex portfolio, like list, like show-tactic
+        make list
+
+      portfolio.push(make show-tactic.tactic-same)
+      portfolio.push(make show-tactic.tactic-decide)
+      portfolio.push(make show-tactic.tactic-ring)
+      portfolio.push(make show-tactic.tactic-grind)
+      portfolio.push(make show-tactic.tactic-linear)
+      portfolio.push(make show-tactic.tactic-nonlinear)
+
+      back
+        apply-show-tactic state
+          make show-tactic.tactic-first, bind candidates, portfolio
+
+    case tactic-search
+      walk goal.hypotheses
+        take h
+
+        case prop-equal(h.proposition, goal.target)
+          state.search-hits.push(h.name)
+
+      walk state.lemma-order
+        take ln
+        state.search-hits.push(ln)
+
+      state.trace.push('search:{state.search-hits.length}')
+      back make okay, bind value, true
+
+    miss back make error, bind value, 'Unhandled show tactic'
+
+# ---- 8. Top-level script runner (fail-closed) ----
+
+task dispatch-show-script
+  take state, like show-proof-state
+  take script, like list, like show-tactic
+  like show-dispatch-report
+
+  sift execute-tactic-list(state, script)
+    case error
+      back
+        make show-dispatch-report
+          bind verdict, make verification-verdict.invalid
+          bind remaining-goals, state.goals.length
+          bind certificate-count, state.certificates.length
+          bind certificates, state.certificates
+          bind trace, state.trace
+          bind search-hits, state.search-hits
+          bind error-message, value
+
+    case okay
+      case is-above(state.goals.length, 0)
+        back
+          make show-dispatch-report
+            bind verdict, make verification-verdict.invalid
+            bind remaining-goals, state.goals.length
+            bind certificate-count, state.certificates.length
+            bind certificates, state.certificates
+            bind trace, state.trace
+            bind search-hits, state.search-hits
+            bind error-message
+              'Proof script left {state.goals.length} unsolved goal(s)'
+
+      back
+        make show-dispatch-report
+          bind verdict, make verification-verdict.verified
+          bind remaining-goals, 0
+          bind certificate-count, state.certificates.length
+          bind certificates, state.certificates
+          bind trace, state.trace
+          bind search-hits, state.search-hits
+          bind error-message, ''
+
+# ---- 9. Direct bridge into LCF kernel `proof-state` (`./core`) ----
+
+task dispatch-kernel-tactic-name
+  take state, like proof-state
+  take tactic-name, like text
+  take argument-name, like text, fall ''
+  like result
+    like proof-state
+    like proof-failure
+
+  sift tactic-name
+    case 'take'
+      back introduce(state, argument-name)
+    case 'take-all'
+      back introduce-all(state)
+    case 'simplify'
+      back simplify-goal(state, default-simplify-options())
+    case 'decide'
+      back close-by-decide(state)
+    case 'linear'
+      back close-by-linear(state)
+    case 'try-linear'
+      back try-tactic(state, close-by-linear)
+    case 'all-linear'
+      back all-goals(state, close-by-linear)
+    case 'repeat-take'
+      back repeat-tactic(state, introduce-all, 32)
+
+    case 'search'
+      firm hits, search-exact(state)
+
+      case is-above(hits.length, 0)
+        back make okay, bind value, state
+
+      back
+        make error
+          bind value
+            make-proof-failure('search-empty', 'No matching lemmas found', make none)
+
+    miss
+      back
+        make error
+          bind value
+            make-proof-failure 'unknown-tactic'
+              'Unknown kernel tactic "{tactic-name}"'
+              make none

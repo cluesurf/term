@@ -1,0 +1,1924 @@
+# A MISSING `wait` ON A HOST CALL THAT ANSWERS A PROMISE
+# (term/compiler decision 004, guides: language/async gap 151,
+# architecture/language/async gap 56).
+#
+# The build cannot see inside a host module, so a call into a
+# `dock load` module is awaited only where the program says so:
+# `wait` on the call, `mark async` under the module's load line,
+# or `find <name>` / `mark async` for one function. Left out,
+# the promise itself was handed on as the answer, and the
+# program printed `undefined` where a length belonged, with
+# nothing said.
+#
+# What the build CAN know is a module that answers promises from
+# every function by its own name: Node's `<node:fs/promises>`,
+# `<node:timers/promises>`, `<node:dns/promises>` and the rest,
+# every module path whose last segment is `promises`. A call
+# into one of those is refused as `missing-wait` unless
+#
+# - it is awaited (`wait`, or the load line's `mark async`, which `resolve-async`
+# turned into an await before this
+#     runs)
+#   - it is started with `tick`, which keeps the promise on purpose
+# - it is the whole value a task or closure that is async gives `back`: an async
+# function's own promise takes the value of a promise returned
+# from it, so `back fs/read-file(path)` in a `mark
+# async` task answers the text
+#
+# A module the build cannot name this way stays the program's to
+# mark. Runs after `resolve-async`, on the merged program, so
+# every await the inference wrote is in place.
+#
+# A BIND is the other host code that answers a promise. One
+# marked `mark async` is waited like an async task (decision 053
+# of note/project/term/self-host/change/001-finish-self-host,
+# check/async-resolve.tree), so its calls are awaits by now. One
+# left unmarked may hand its promise on as a VALUE to more host
+# code (a work queue, a promise kept and waited later), which is
+# right, so the bind itself is never refused. What is never
+# right is reading a FIELD off its promise, which is how
+# `term make --merged` died (traps T-0334).
+# `check-unwaited-bind-reads` refuses that read where it can
+# tell: the bind's TypeScript-family text answers a promise by
+# its outermost shape (`promise-text`), and the field is read
+# off the call, off a local saved from it, or off a call to a
+# task that is not async and hands such a call `back`, to a
+# fixed point. Anything else that answers a promise is known
+# only by its `mark async`.
+#
+# Ported from check/missing-wait.ts (item
+# term-self-host-change-001-finish-self-host-0003). The
+# original's reflective walks (every field but `span`, `type`
+# and `form`) are compile/node-children.tree steps with those
+# skips. The one call a walk may leave a promise (under an
+# await, or an async function's `back`) was the original's
+# object identity; here it is a flag handed to the walk of that
+# one node. The names a body binds are a shared list, added to
+# in place by each `save` as the original added to its Set, and
+# copied for a task or a closure; the locals held from a
+# promising call are a shared hash, one per task or closure, a
+# cleared entry written `<>`.
+load @fate/base/list
+  find list
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-at
+  find rune-count
+  find index-of
+  find starts-with
+  find ends-with
+  find substring
+  find rune-code-at
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find statement-span
+  find expression
+  find function-param
+  find closure-param
+
+load @fate/compiler/compile/node/children
+  find node-handle
+  find node-children
+  find block-handles
+
+# the names bound in a body so far, which shadow a module's
+# alias or a bind's name inside it
+form wait-scope, mark shared
+  link names, like list, like text
+
+# the locals saved from a call that answers a promise, each to
+# the name of what it called (`<>` once cleared)
+form wait-held, mark shared
+  link from
+    like hash
+      like text
+      like text
+
+# the refusals so far, in the order found
+form wait-found, mark shared
+  link out, like list, like diagnostic
+
+# the dock aliases of promise modules and of other modules, per
+# file (`<file>\n<alias>`) and anywhere
+form wait-docks
+  link promised-at
+    like hash
+      like text
+      like boolean
+  link plain-at
+    like hash
+      like text
+      like boolean
+  link promised-any
+    like hash
+      like text
+      like boolean
+  link plain-any
+    like hash
+      like text
+      like boolean
+  link any-promised, like boolean
+
+# ---- texts ----
+# whether one character is white space, as JavaScript's `\s` and
+# `trim` read it: tab to carriage return, space, U+00A0, U+1680,
+# U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 and
+# U+FEFF (the stdlib's `trim` keeps U+FEFF)
+task is-space, mark private
+  take char, like text
+  like boolean
+
+  case is-absent(char)
+    back false
+
+  firm code, rune-code-at(char, 0)
+
+  case
+    or
+      and is-minimum(code, 9), is-maximum(code, 13)
+      and is-minimum(code, 8192), is-maximum(code, 8202)
+
+    back true
+
+  flex others, make list
+
+  others.push(32)
+  others.push(160)
+  others.push(5760)
+  others.push(8232)
+  others.push(8233)
+  others.push(8239)
+  others.push(8287)
+  others.push(12288)
+  others.push(65279)
+
+  back contains(others, code)
+
+# the text with white space (`is-space`) cut from both ends, as
+# JavaScript's `trim`
+task trim-space, mark private
+  take text, like text
+  like text
+
+  firm size, rune-count(text)
+  flex from, 0
+
+  walk case, and(is-below(from, size), is-space(rune-at(text, from)))
+    save from, add(from, 1)
+
+  flex to, size
+
+  walk case, and(is-above(to, from), is-space(rune-at(text, subtract(to, 1))))
+    save to, subtract(to, 1)
+
+  back substring(text, from, to)
+
+# the text with white space cut from its end, as JavaScript's
+# `trimEnd`
+task trim-space-end, mark private
+  take text, like text
+  like text
+
+  flex to, rune-count(text)
+
+  walk case, and(is-above(to, 0), is-space(rune-at(text, subtract(to, 1))))
+    save to, subtract(to, 1)
+
+  back substring(text, 0, to)
+
+task is-word-char, mark private
+  take char, like text
+  like boolean
+
+  back
+    is-above
+      index-of('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_', char)
+      -1
+
+task is-lower-letter, mark private
+  take char, like text
+  like boolean
+
+  back
+    and is-present(char), is-above(index-of('abcdefghijklmnopqrstuvwxyz', char), -1)
+
+task is-quote, mark private
+  take char, like text
+  like boolean
+
+  back
+    or
+      is-equal(char, '"')
+      is-equal(char, '\'')
+      is-equal(char, '`')
+
+task is-open, mark private
+  take char, like text
+  like boolean
+
+  back
+    or
+      is-equal(char, '(')
+      is-equal(char, '[')
+      is-equal(char, '\{')
+
+task is-close, mark private
+  take char, like text
+  like boolean
+
+  back
+    or
+      is-equal(char, ')')
+      is-equal(char, ']')
+      is-equal(char, '\}')
+
+# a host module whose every function answers a promise, known by
+# its path: a leading `<scheme>:` of lowercase letters left out,
+# the path is `promises` or ends `/promises`
+task answers-promises
+  take module, like text
+  like boolean
+
+  flex path, module
+  firm colon, index-of(module, ':')
+
+  case is-above(colon, 0)
+    flex lower, true
+    flex at, 0
+
+    walk case, is-below(at, colon)
+      case not(is-lower-letter(rune-at(module, at)))
+        save lower, false
+
+      save at, add(at, 1)
+
+    case lower
+      save path, substring(module, add(colon, 1))
+
+  back or(is-equal(path, 'promises'), ends-with(path, '/promises'))
+
+# the index of the bracket that closes the one opened at `open`,
+# skipping quoted text, or -1
+task closing, mark private
+  take text, like text
+  take open, like number
+  like number
+
+  flex depth, 0
+  flex quote, ''
+  firm size, rune-count(text)
+  flex at, open
+
+  walk case, is-below(at, size)
+    firm char, rune-at(text, at)
+
+    fork
+      case is-present(quote)
+        fork
+          case is-equal(char, '\\')
+            save at, add(at, 1)
+          miss
+            case is-equal(char, quote)
+              save quote, ''
+      miss
+        fork
+          case is-quote(char)
+            save quote, char
+          miss
+            fork
+              case is-open(char)
+                save depth, add(depth, 1)
+              miss
+                case is-close(char)
+                  save depth, subtract(depth, 1)
+
+                  case is-equal(depth, 0)
+                    back at
+
+    save at, add(at, 1)
+
+  back -1
+
+# whether the character at `at` is escaped by an odd number of
+# immediately preceding backslashes
+task is-escaped-at, mark private
+  take text, like text
+  take at, like number
+  like boolean
+
+  flex odd, false
+  flex cursor, subtract(at, 1)
+
+  walk case, and(is-minimum(cursor, 0), is-equal(rune-at(text, cursor), '\\'))
+    save odd, not(odd)
+    save cursor, subtract(cursor, 1)
+
+  back odd
+
+# the index of the bracket that opens the one closing at
+# `close`, skipping quoted text, or -1
+task opening, mark private
+  take text, like text
+  take close, like number
+  like number
+
+  flex depth, 0
+  flex quote, ''
+  flex at, close
+
+  walk case, is-minimum(at, 0)
+    firm char, rune-at(text, at)
+
+    fork
+      case is-present(quote)
+        case and(is-equal(char, quote), not(is-escaped-at(text, at)))
+          save quote, ''
+      miss
+        fork
+          case and(is-quote(char), not(is-escaped-at(text, at)))
+            save quote, char
+          miss
+            fork
+              case is-close(char)
+                save depth, add(depth, 1)
+              miss
+                case is-open(char)
+                  save depth, subtract(depth, 1)
+
+                  case is-equal(depth, 0)
+                    back at
+
+    save at, subtract(at, 1)
+
+  back -1
+
+# `word` at the start of `text`, ending there or before a
+# character that is not a word character (`^word\b`)
+task starts-word, mark private
+  take text, like text
+  take word, like text
+  like boolean
+
+  case not(starts-with(text, word))
+    back false
+
+  firm size, rune-count(word)
+
+  case is-equal(rune-count(text), size)
+    back true
+
+  back not(is-word-char(rune-at(text, size)))
+
+# `new`, white space, `Promise`: the head `new\s+Promise`
+task is-new-promise, mark private
+  take head, like text
+  like boolean
+
+  case not(and(starts-with(head, 'new'), ends-with(head, 'Promise')))
+    back false
+
+  firm size, rune-count(head)
+
+  case is-below(size, 11)
+    back false
+
+  flex at, 3
+
+  walk case, is-below(at, subtract(size, 7))
+    case not(is-space(rune-at(head, at)))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+# a head that ends `.`, white space, then `word` (`\.\s*word$`)
+task ends-member, mark private
+  take head, like text
+  take word, like text
+  like boolean
+
+  case not(ends-with(head, word))
+    back false
+
+  firm rest
+    trim-space-end(substring(head, 0, subtract(rune-count(head), rune-count(word))))
+
+  back ends-with(rest, '.')
+
+task is-promise-head, mark private
+  take head, like text
+  like boolean
+
+  case is-new-promise(head)
+    back true
+
+  flex names, make list
+
+  names.push('Promise.resolve')
+  names.push('Promise.reject')
+  names.push('Promise.all')
+  names.push('Promise.allSettled')
+  names.push('Promise.race')
+  names.push('Promise.any')
+  names.push('fetch')
+  names.push('import')
+
+  case contains(names, head)
+    back true
+
+  back
+    or
+      ends-member(head, 'then')
+      ends-member(head, 'catch')
+      ends-member(head, 'finally')
+
+# Whether a bind's host text answers a promise, by its outermost
+# shape: `new Promise(...)`, `Promise.resolve(...)` and its
+# siblings, `fetch(...)`, `import(...)`, or a chain whose last
+# call is `.then`, `.catch` or `.finally`. A text in parentheses
+# is read inside them. A text that starts with `void` answers
+# nothing, and one that starts with `await` answers what it
+# waited for. Anything else is not known to answer a promise
+task promise-text
+  take text, like text
+  like boolean
+
+  firm t, trim-space(text)
+
+  case
+    or
+      is-absent(t)
+      starts-word(t, 'void')
+      starts-word(t, 'await')
+
+    back false
+
+  firm size, rune-count(t)
+
+  case and(starts-with(t, '('), is-equal(closing(t, 0), subtract(size, 1)))
+    back promise-text(substring(t, 1, subtract(size, 1)))
+  case not(ends-with(t, ')'))
+    back false
+
+  firm open, opening(t, subtract(size, 1))
+
+  case is-maximum(open, 0)
+    back false
+
+  back is-promise-head(trim-space-end(substring(t, 0, open)))
+
+# ---- shared ----
+task skipped-keys, mark private
+  like list, like text
+
+  flex skip, make list
+
+  skip.push('span')
+  skip.push('type')
+  skip.push('form')
+
+  back skip
+
+task expression-handle, mark private
+  take value, like expression
+  like node-handle
+
+  back make node-handle.expression-handle, bind node, value
+
+# a body's scope: the names it was handed, and every parameter
+task function-scope, mark private
+  take outer, like wait-scope
+  take params, like list, like function-param
+  like wait-scope
+
+  flex names, make list
+  walk outer.names
+    take one
+    names.push(one)
+
+  walk params
+    take one
+    names.push(one.name)
+
+  back make wait-scope, bind names, names
+
+task closure-scope, mark private
+  take outer, like wait-scope
+  take params, like list, like closure-param
+  like wait-scope
+
+  flex names, make list
+  walk outer.names
+    take one
+    names.push(one)
+
+  walk params
+    take one
+    names.push(one.name)
+
+  back make wait-scope, bind names, names
+
+task clone-scope, mark private
+  take scope, like wait-scope
+  like wait-scope
+
+  flex names, make list
+  walk scope.names
+    take one
+    names.push(one)
+
+  back make wait-scope, bind names, names
+
+task scope-with-name, mark private
+  take scope, like wait-scope
+  take added, like text
+  like wait-scope
+
+  firm copy, clone-scope(scope)
+
+  case and(is-present(added), not(contains(copy.names, added)))
+    copy.names.push(added)
+
+  back copy
+
+task clone-held, mark private
+  take held, like wait-held
+  like wait-held
+
+  flex fresh, make hash
+
+  walk held.from.keys()
+    take key
+    save fresh.{key}, held.from.get(key)
+
+  back make wait-held, bind from, fresh
+
+task join-held, mark private
+  take arms, like list, like wait-held
+  like wait-held
+
+  flex merged, make hash
+
+  walk arms
+    take arm
+
+    walk arm.from.keys()
+      take key
+      firm source, arm.from.get(key)
+      fork
+        case is-present(source)
+          case or(not(merged.has(key)), is-equal(merged.get(key), ''))
+            save merged.{key}, source
+        miss
+          case not(merged.has(key))
+            save merged.{key}, ''
+
+  back make wait-held, bind from, merged
+
+task replace-held, mark private
+  take target, like wait-held
+  take replacement, like wait-held
+  like void
+
+  save target.from, replacement.from
+
+task block-terminates, mark private
+  take body, like list, like statement
+  like boolean
+
+  walk body
+    take one
+
+    sift one
+      case return
+        back true
+      case throw
+        back true
+      case break
+        back true
+      case continue
+        back true
+      case exit
+        back true
+      miss firm nothing, 0
+
+  back false
+
+task empty-scope, mark private
+  like wait-scope
+
+  back make wait-scope, bind names, make list
+
+task empty-held, mark private
+  like wait-held
+
+  back make wait-held, bind from, make hash
+
+# a task's own file, else the one it is in
+task file-or, mark private
+  take at, like span
+  take outer, like text
+  like text
+
+  sift at.file
+    case some
+      take written
+
+      case is-present(written)
+        back written
+    case none
+      firm nothing, 0
+
+  back outer
+
+# the call's own file, else the build's entry file, else none
+# known
+task told-file, mark private
+  take at, like text
+  take file, like text
+  like text
+
+  case is-present(at)
+    back at
+
+  back file
+
+task refusal, mark private
+  take file, like text
+  take at, like span
+  take message, like text
+  like diagnostic
+
+  firm input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+  firm kind, make missing-wait
+
+  back diagnose(kind, input)
+
+# ---- calls into a promise module ----
+task module-docks, mark private
+  take program, like list, like statement
+  like wait-docks
+
+  firm docks
+    make wait-docks
+      bind promised-at, make hash
+      bind plain-at, make hash
+      bind promised-any, make hash
+      bind plain-any, make hash
+      bind any-promised, false
+
+  walk program
+    take one
+
+    sift one
+      case native
+        take alias
+        take module
+        take kind
+        take async
+        take span
+        take file
+
+        sift kind
+          case some
+            take given
+
+            sift given
+              case type
+                turn next
+              miss firm nothing, 0
+
+          case none
+            firm nothing, 0
+
+        flex at, file
+
+        case is-absent(at)
+          save at, file-or(span, '')
+
+        firm key, '{at}\n{alias}'
+
+        fork
+          case or(async, not(answers-promises(module)))
+            save docks.plain-at.{key}, true
+            save docks.plain-any.{alias}, true
+          miss
+            save docks.promised-at.{key}, true
+            save docks.promised-any.{alias}, true
+            save docks.any-promised, true
+
+      miss turn next
+
+  back docks
+
+# the promise module an alias names in `at`: its own file's
+# dock, else one dock anywhere when no file disagrees
+task promise-alias, mark private
+  take docks, like wait-docks
+  take at, like text
+  take alias, like text
+  like boolean
+
+  firm key, '{at}\n{alias}'
+
+  case docks.promised-at.has(key)
+    back true
+  case docks.plain-at.has(key)
+    back false
+
+  back and(docks.promised-any.has(alias), not(docks.plain-any.has(alias)))
+
+# `exempt`: this one node may stay a promise (under an await, or
+# an async function's `back`)
+task module-walk, mark private
+  take handle, like node-handle
+  take at, like text
+  take waiting, like boolean
+  take shadow, like wait-scope
+  take exempt, like boolean
+  take docks, like wait-docks
+  take found, like wait-found
+  take file, like text
+  like void
+
+  sift handle
+    case statement-handle
+      sift node
+        case function
+          take params
+          take body
+          take async
+          take span
+          firm inner, function-scope(shadow, params)
+          firm own, file-or(span, at)
+
+          walk block-handles(body)
+            take one
+            module-walk(one, own, async, inner, false, docks, found, file)
+
+          back
+
+        case let
+          take name
+          take init
+          module-walk expression-handle(init)
+            at
+            waiting
+            shadow
+            false
+            docks
+            found
+            file
+
+          case not(contains(shadow.names, name))
+            shadow.names.push(name)
+
+          back
+
+        case if
+          take branches
+          take otherwise
+
+          walk branches
+            take branch
+            module-walk expression-handle(branch.cond)
+              at
+              waiting
+              shadow
+              false
+              docks
+              found
+              file
+
+            firm branch-shadow, clone-scope(shadow)
+
+            walk block-handles(branch.body)
+              take one
+              module-walk(one, at, waiting, branch-shadow, false, docks, found, file)
+
+          sift otherwise
+            case some
+              take other
+              firm other-shadow, clone-scope(shadow)
+
+              walk block-handles(other)
+                take one
+                module-walk(one, at, waiting, other-shadow, false, docks, found, file)
+
+            case none
+              firm nothing, 0
+
+          back
+
+        case while
+          take cond
+          take body
+          module-walk expression-handle(cond)
+            at
+            waiting
+            shadow
+            false
+            docks
+            found
+            file
+
+          firm body-shadow, clone-scope(shadow)
+
+          walk block-handles(body)
+            take one
+            module-walk(one, at, waiting, body-shadow, false, docks, found, file)
+
+          back
+
+        case for-each
+          take item
+          take index
+          take iterable
+          take body
+          module-walk expression-handle(iterable)
+            at
+            waiting
+            shadow
+            false
+            docks
+            found
+            file
+
+          firm body-shadow, scope-with-name(scope-with-name(shadow, item), index)
+
+          walk block-handles(body)
+            take one
+            module-walk(one, at, waiting, body-shadow, false, docks, found, file)
+
+          back
+
+        case match
+          take subject
+          take cases
+          take otherwise
+          module-walk expression-handle(subject)
+            at
+            waiting
+            shadow
+            false
+            docks
+            found
+            file
+
+          walk cases
+            take arm
+            firm arm-shadow, clone-scope(shadow)
+
+            walk arm.binds
+              take bound
+
+              case not(contains(arm-shadow.names, bound))
+                arm-shadow.names.push(bound)
+
+            walk block-handles(arm.body)
+              take one
+              module-walk(one, at, waiting, arm-shadow, false, docks, found, file)
+
+          sift otherwise
+            case some
+              take other
+              firm other-shadow, clone-scope(shadow)
+
+              walk block-handles(other)
+                take one
+                module-walk(one, at, waiting, other-shadow, false, docks, found, file)
+
+            case none
+              firm nothing, 0
+
+          back
+
+        case guard
+          take body
+          take catches
+          take finally
+          firm tried-shadow, clone-scope(shadow)
+
+          walk block-handles(body)
+            take one
+            module-walk(one, at, waiting, tried-shadow, false, docks, found, file)
+
+          walk catches
+            take clause
+            flex catch-shadow, clone-scope(shadow)
+
+            case is-present(clause.name)
+              save catch-shadow, scope-with-name(shadow, clause.name)
+
+            walk block-handles(clause.body)
+              take one
+              module-walk
+                bind handle, one
+                bind at, at
+                bind waiting, waiting
+                bind shadow, catch-shadow
+                bind exempt, false
+                bind docks, docks
+                bind found, found
+                bind file, file
+
+          sift finally
+            case some
+              take finally-body
+              firm finally-shadow, clone-scope(shadow)
+
+              walk block-handles(finally-body)
+                take one
+                module-walk
+                  bind handle, one
+                  bind at, at
+                  bind waiting, waiting
+                  bind shadow, finally-shadow
+                  bind exempt, false
+                  bind docks, docks
+                  bind found, found
+                  bind file, file
+
+            case none
+              firm nothing, 0
+
+          back
+
+        case return
+          take value
+
+          sift value
+            case some
+              take given
+              module-walk expression-handle(given)
+                at
+                waiting
+                shadow
+                waiting
+                docks
+                found
+                file
+
+            case none
+              firm nothing, 0
+
+          back
+
+        miss firm nothing, 0
+
+    case expression-handle
+      sift node
+        case closure
+          take params
+          take body
+          take async
+          firm inner, closure-scope(shadow, params)
+
+          walk block-handles(body)
+            take one
+            module-walk(one, at, async, inner, false, docks, found, file)
+
+          back
+
+        case await
+          take expr
+          module-walk expression-handle(expr)
+            at
+            waiting
+            shadow
+            true
+            docks
+            found
+            file
+
+          back
+
+        case call
+          take callee
+          take span
+          take background
+
+          # the call's own span, read below inside a member arm
+          # that binds the member's
+          firm call-span, span
+
+          case and(not(exempt), not(background))
+            sift callee
+              case member
+                take target, name member-target
+                take name, name member-name
+
+                sift member-target
+                  case variable
+                    take name
+
+                    case
+                      and
+                        not(contains(shadow.names, name))
+                        promise-alias(docks, at, name)
+
+                      firm message
+                        '"{name}/{member-name}" answers a promise, and nothing waits for it, so the promise itself is handed on as the answer. Write `wait {name}/{member-name}(...)`, `tick` to start it without waiting, or `mark async` under the load line of "{name}"'
+
+                      found.out.push
+                        refusal(told-file(at, file), call-span, message)
+
+                  miss firm nothing, 0
+
+              miss firm nothing, 0
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, skipped-keys())
+    take one
+    module-walk(one, at, waiting, shadow, false, docks, found, file)
+
+task check-promise-module-calls, mark private
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  firm found, make wait-found, bind out, make list
+  firm docks, module-docks(program)
+
+  case not(docks.any-promised)
+    back found.out
+
+  firm top-shadow, empty-scope()
+
+  walk program
+    take one
+
+    sift one
+      case function
+        module-walk statement-handle(one)
+          ''
+          false
+          empty-scope()
+          false
+          docks
+          found
+          file
+
+      case record-type
+        firm nothing, 0
+      case mask
+        firm nothing, 0
+      case instance
+        firm nothing, 0
+      case native
+        firm nothing, 0
+      case
+        bind
+        firm nothing, 0
+      case roll
+        firm nothing, 0
+      case tell
+        firm nothing, 0
+
+      miss
+        module-walk statement-handle(one)
+          file-or(statement-span(one), '')
+          false
+          top-shadow
+          false
+          docks
+          found
+          file
+
+  back found.out
+
+task statement-handle, mark private
+  take value, like statement
+  like node-handle
+
+  back make node-handle.statement-handle, bind node, value
+
+# ---- field reads off a bind's promise ----
+# the name a call goes to, when it is a call of a bare name that
+# is not ticked, else `<>`
+task callee-name, mark private
+  take value, like expression
+  like text
+
+  sift value
+    case call
+      take callee
+      take background
+
+      case background
+        back ''
+
+      sift callee
+        case variable
+          take name
+          back name
+        miss back ''
+
+    miss back ''
+
+# what promise-returning source an expression produces: a direct
+# unawaited call, a local holding one (transitive multi-hop
+# alias), or a conditional branch
+task promise-source, mark private
+  take value, like expression
+  take shadow, like wait-scope
+  take held, like wait-held
+  take promised
+    like hash
+      like text
+      like boolean
+  like text
+
+  sift value
+    case variable
+      take name
+      firm from-local, held-from(held, name)
+
+      case is-present(from-local)
+        back from-local
+
+      back ''
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        firm branch-source, promise-source(branch.value, shadow, held, promised)
+        case is-present(branch-source)
+          back branch-source
+
+      sift otherwise
+        case some
+          take other
+          back promise-source(other, shadow, held, promised)
+        case none
+          back ''
+
+    miss back promise-call(value, shadow, promised)
+
+# whether a body gives `back` a promise from one of `names`
+# (directly or through local aliases across branches), outside
+# any nested task or closure
+task block-hands-back, mark private
+  take body, like list, like statement
+  take shadow, like wait-scope
+  take held, like wait-held
+  take names
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  walk body
+    take one
+
+    sift one
+      case function
+        turn next
+
+      case let
+        take name
+        take init
+        keep-local(held, name, promise-source(init, shadow, held, names))
+
+        case not(contains(shadow.names, name))
+          shadow.names.push(name)
+
+      case assign
+        take target
+        take value
+
+        sift target
+          case variable
+            take name
+            keep-local(held, name, promise-source(value, shadow, held, names))
+          miss firm nothing, 0
+
+      case return
+        take value
+
+        sift value
+          case some
+            take given
+
+            case is-unequal(promise-source(given, shadow, held, names), '')
+              back true
+          case none
+            firm nothing, 0
+
+      case if
+        take branches
+        take otherwise
+        flex live-arms, make list
+
+        walk branches
+          take branch
+          firm branch-shadow, clone-scope(shadow)
+          firm branch-held, clone-held(held)
+
+          case block-hands-back(branch.body, branch-shadow, branch-held, names)
+            back true
+
+          case not(block-terminates(branch.body))
+            live-arms.push(branch-held)
+
+        sift otherwise
+          case some
+            take other
+            firm other-shadow, clone-scope(shadow)
+            firm other-held, clone-held(held)
+
+            case block-hands-back(other, other-shadow, other-held, names)
+              back true
+
+            case not(block-terminates(other))
+              live-arms.push(other-held)
+
+          case none
+            live-arms.push(clone-held(held))
+
+        case is-above(live-arms.length, 0)
+          replace-held(held, join-held(live-arms))
+
+      case while
+        take body
+        firm body-shadow, clone-scope(shadow)
+        firm body-held, clone-held(held)
+
+        case block-hands-back(body, body-shadow, body-held, names)
+          back true
+
+        flex arms, make list
+        arms.push(clone-held(held))
+
+        case not(block-terminates(body))
+          arms.push(body-held)
+
+        replace-held(held, join-held(arms))
+
+      case for-each
+        take item
+        take index
+        take body
+        firm body-shadow, scope-with-name(scope-with-name(shadow, item), index)
+        firm body-held, clone-held(held)
+
+        case block-hands-back(body, body-shadow, body-held, names)
+          back true
+
+        flex arms, make list
+        arms.push(clone-held(held))
+
+        case not(block-terminates(body))
+          arms.push(body-held)
+
+        replace-held(held, join-held(arms))
+
+      case match
+        take cases
+        take otherwise
+        take closed
+        flex live-arms, make list
+
+        walk cases
+          take arm
+          firm arm-shadow, clone-scope(shadow)
+
+          walk arm.binds
+            take bound
+
+            case not(contains(arm-shadow.names, bound))
+              arm-shadow.names.push(bound)
+
+          firm arm-held, clone-held(held)
+
+          case block-hands-back(arm.body, arm-shadow, arm-held, names)
+            back true
+
+          case not(block-terminates(arm.body))
+            live-arms.push(arm-held)
+
+        sift otherwise
+          case some
+            take other
+            firm other-shadow, clone-scope(shadow)
+            firm other-held, clone-held(held)
+
+            case block-hands-back(other, other-shadow, other-held, names)
+              back true
+
+            case not(block-terminates(other))
+              live-arms.push(other-held)
+
+          case none
+            case not(closed)
+              live-arms.push(clone-held(held))
+
+        case is-above(live-arms.length, 0)
+          replace-held(held, join-held(live-arms))
+
+      case guard
+        take body
+        take catches
+        take finally
+        flex live-arms, make list
+        firm tried-shadow, clone-scope(shadow)
+        firm tried-held, clone-held(held)
+
+        case block-hands-back(body, tried-shadow, tried-held, names)
+          back true
+
+        case not(block-terminates(body))
+          live-arms.push(tried-held)
+
+        fork
+          case is-above(catches.length, 0)
+            walk catches
+              take clause
+              flex catch-shadow, clone-scope(shadow)
+
+              case is-present(clause.name)
+                save catch-shadow, scope-with-name(shadow, clause.name)
+
+              firm catch-held, clone-held(held)
+
+              firm catch-hands-back
+                block-hands-back
+                  bind body, clause.body
+                  bind shadow, catch-shadow
+                  bind held, catch-held
+                  bind names, names
+
+              case catch-hands-back
+                back true
+
+              case not(block-terminates(clause.body))
+                live-arms.push(catch-held)
+          miss
+            live-arms.push(clone-held(held))
+
+        case is-above(live-arms.length, 0)
+          replace-held(held, join-held(live-arms))
+
+        sift finally
+          case some
+            take finally-body
+            firm finally-shadow, clone-scope(shadow)
+
+            firm finally-hands-back
+              block-hands-back
+                bind body, finally-body
+                bind shadow, finally-shadow
+                bind held, held
+                bind names, names
+
+            case finally-hands-back
+              back true
+          case none
+            firm nothing, 0
+
+      miss firm nothing, 0
+
+  back false
+
+# a call to one of `promised`, unawaited, and not shadowed by a
+# local or parameter of its name, else `<>`
+task promise-call, mark private
+  take value, like expression
+  take shadow, like wait-scope
+  take promised
+    like hash
+      like text
+      like boolean
+  like text
+
+  firm called, callee-name(value)
+
+  case
+    and
+      is-present(called)
+      promised.has(called)
+      not(contains(shadow.names, called))
+
+    back called
+
+  back ''
+
+task keep-local, mark private
+  take held, like wait-held
+  take name, like text
+  take from, like text
+  like void
+
+  save held.from.{name}, from
+
+task held-from, mark private
+  take held, like wait-held
+  take name, like text
+  like text
+
+  case held.from.has(name)
+    back held.from.get(name)
+
+  back ''
+
+task is-promise-member, mark private
+  take name, like text
+  like boolean
+
+  back
+    or
+      is-equal(name, 'then')
+      is-equal(name, 'catch')
+      is-equal(name, 'finally')
+
+task bind-walk, mark private
+  take handle, like node-handle
+  take at, like text
+  take shadow, like wait-scope
+  take held, like wait-held
+  take promised
+    like hash
+      like text
+      like boolean
+  take found, like wait-found
+  take file, like text
+  like void
+
+  sift handle
+    case statement-handle
+      sift node
+        case function
+          take params
+          take body
+          take span
+          firm inner, function-scope(shadow, params)
+          firm own, file-or(span, at)
+          firm captured-held, clone-held(held)
+
+          walk params
+            take parameter
+            keep-local(captured-held, parameter.name, '')
+
+          walk block-handles(body)
+            take one
+            bind-walk(one, own, inner, captured-held, promised, found, file)
+
+          back
+
+        case let
+          take name
+          take init
+          bind-walk expression-handle(init), at, shadow, held, promised, found, file
+          keep-local(held, name, promise-source(init, shadow, held, promised))
+
+          case not(contains(shadow.names, name))
+            shadow.names.push(name)
+
+          back
+
+        case assign
+          take target
+          take value
+          bind-walk expression-handle(value), at, shadow, held, promised, found, file
+
+          sift target
+            case variable
+              take name
+              keep-local(held, name, promise-source(value, shadow, held, promised))
+
+            miss
+              bind-walk expression-handle(target)
+                at
+                shadow
+                held
+                promised
+                found
+                file
+
+          back
+
+        case if
+          take branches
+          take otherwise
+          flex live-arms, make list
+
+          walk branches
+            take branch
+            bind-walk expression-handle(branch.cond)
+              at
+              shadow
+              held
+              promised
+              found
+              file
+
+            firm branch-shadow, clone-scope(shadow)
+            firm branch-held, clone-held(held)
+
+            walk block-handles(branch.body)
+              take one
+              bind-walk(one, at, branch-shadow, branch-held, promised, found, file)
+
+            case not(block-terminates(branch.body))
+              live-arms.push(branch-held)
+
+          sift otherwise
+            case some
+              take other
+              firm other-shadow, clone-scope(shadow)
+              firm other-held, clone-held(held)
+
+              walk block-handles(other)
+                take one
+                bind-walk(one, at, other-shadow, other-held, promised, found, file)
+
+              case not(block-terminates(other))
+                live-arms.push(other-held)
+
+            case none
+              live-arms.push(clone-held(held))
+
+          case is-above(live-arms.length, 0)
+            replace-held(held, join-held(live-arms))
+
+          back
+
+        case while
+          take cond
+          take body
+          bind-walk expression-handle(cond), at, shadow, held, promised, found, file
+
+          firm body-shadow, clone-scope(shadow)
+          firm body-held, clone-held(held)
+
+          walk block-handles(body)
+            take one
+            bind-walk(one, at, body-shadow, body-held, promised, found, file)
+
+          flex arms, make list
+          arms.push(clone-held(held))
+
+          case not(block-terminates(body))
+            arms.push(body-held)
+
+          replace-held(held, join-held(arms))
+          back
+
+        case for-each
+          take item
+          take index
+          take iterable
+          take body
+          bind-walk expression-handle(iterable), at, shadow, held, promised, found, file
+
+          firm body-shadow, scope-with-name(scope-with-name(shadow, item), index)
+          firm body-held, clone-held(held)
+
+          keep-local(body-held, item, '')
+
+          walk block-handles(body)
+            take one
+            bind-walk(one, at, body-shadow, body-held, promised, found, file)
+
+          flex arms, make list
+          arms.push(clone-held(held))
+
+          case not(block-terminates(body))
+            arms.push(body-held)
+
+          replace-held(held, join-held(arms))
+          back
+
+        case match
+          take subject
+          take cases
+          take otherwise
+          take closed
+          bind-walk expression-handle(subject), at, shadow, held, promised, found, file
+
+          flex live-arms, make list
+
+          walk cases
+            take arm
+            firm arm-shadow, clone-scope(shadow)
+            firm arm-held, clone-held(held)
+
+            walk arm.binds
+              take bound
+
+              case not(contains(arm-shadow.names, bound))
+                arm-shadow.names.push(bound)
+
+              keep-local(arm-held, bound, '')
+
+            walk block-handles(arm.body)
+              take one
+              bind-walk(one, at, arm-shadow, arm-held, promised, found, file)
+
+            case not(block-terminates(arm.body))
+              live-arms.push(arm-held)
+
+          sift otherwise
+            case some
+              take other
+              firm other-shadow, clone-scope(shadow)
+              firm other-held, clone-held(held)
+
+              walk block-handles(other)
+                take one
+                bind-walk(one, at, other-shadow, other-held, promised, found, file)
+
+              case not(block-terminates(other))
+                live-arms.push(other-held)
+
+            case none
+              case not(closed)
+                live-arms.push(clone-held(held))
+
+          case is-above(live-arms.length, 0)
+            replace-held(held, join-held(live-arms))
+
+          back
+
+        case guard
+          take body
+          take catches
+          take finally
+          flex live-arms, make list
+          firm tried-shadow, clone-scope(shadow)
+          firm tried-held, clone-held(held)
+
+          walk block-handles(body)
+            take one
+            bind-walk(one, at, tried-shadow, tried-held, promised, found, file)
+
+          case not(block-terminates(body))
+            live-arms.push(tried-held)
+
+          fork
+            case is-above(catches.length, 0)
+              walk catches
+                take clause
+                flex catch-shadow, clone-scope(shadow)
+
+                case is-present(clause.name)
+                  save catch-shadow, scope-with-name(shadow, clause.name)
+
+                firm catch-held, clone-held(held)
+
+                case is-present(clause.name)
+                  keep-local
+                    bind held, catch-held
+                    bind name, clause.name
+                    bind from, ''
+
+                walk block-handles(clause.body)
+                  take one
+                  bind-walk
+                    bind handle, one
+                    bind at, at
+                    bind shadow, catch-shadow
+                    bind held, catch-held
+                    bind promised, promised
+                    bind found, found
+                    bind file, file
+
+                case not(block-terminates(clause.body))
+                  live-arms.push(catch-held)
+            miss
+              live-arms.push(clone-held(held))
+
+          case is-above(live-arms.length, 0)
+            replace-held(held, join-held(live-arms))
+
+          sift finally
+            case some
+              take finally-body
+              firm finally-shadow, clone-scope(shadow)
+
+              walk block-handles(finally-body)
+                take one
+                bind-walk
+                  bind handle, one
+                  bind at, at
+                  bind shadow, finally-shadow
+                  bind held, held
+                  bind promised, promised
+                  bind found, found
+                  bind file, file
+            case none
+              firm nothing, 0
+
+          back
+
+        miss firm nothing, 0
+
+    case expression-handle
+      sift node
+        case closure
+          take params
+          take body
+          firm inner, closure-scope(shadow, params)
+          firm captured-held, clone-held(held)
+
+          walk params
+            take parameter
+            keep-local(captured-held, parameter.name, '')
+
+          walk block-handles(body)
+            take one
+            bind-walk(one, at, inner, captured-held, promised, found, file)
+
+          back
+
+        case member
+          take target, name member-target
+          take name, name member-name
+          take index, name member-index
+          take nick, name member-nick
+          take tag, name member-tag
+          take span, name member-span
+          flex from, promise-source(member-target, shadow, held, promised)
+
+          case and(is-present(from), not(is-promise-member(member-name)))
+            firm message
+              '"{member-name}" is read off the promise "{from}" answers, and nothing waits for it, so the read finds nothing. Mark the bind that answers the promise `mark async`, so every call to it is waited, or write `wait` on the call'
+
+            found.out.push(refusal(told-file(at, file), member-span, message))
+
+        miss firm nothing, 0
+
+    miss firm nothing, 0
+
+  walk node-children(handle, skipped-keys())
+    take one
+    bind-walk(one, at, shadow, held, promised, found, file)
+
+# the host environments whose bind text is TypeScript, where a
+# promise is a value the text can answer
+task script-envs, mark private
+  like list, like text
+
+  flex envs, make list
+
+  envs.push('node')
+  envs.push('browser')
+  envs.push('javascript')
+  envs.push('cloudflare')
+  envs.push('typescript')
+  envs.push('deno')
+  envs.push('bun')
+  envs.push('worker')
+
+  back envs
+
+# Refuse a field read off the promise an unmarked bind answers
+# (the header above, decision 053)
+task check-unwaited-bind-reads
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  firm found, make wait-found, bind out, make list
+
+  # the unmarked binds whose text answers a promise on a
+  # TypeScript-family host
+  flex promised, make hash
+  flex any-promised, false
+  firm envs, script-envs()
+
+  walk program
+    take one
+
+    sift one
+      case
+        bind
+        take name
+        take targets
+        take async
+
+        case async
+          turn next
+
+        walk targets
+          take target
+
+          case and(contains(envs, target.env), promise-text(target.expression))
+            save promised.{name}, true
+            save any-promised, true
+
+      miss turn next
+
+  case not(any-promised)
+    back found.out
+
+  # what hands on such a promise: the binds, then each task that
+  # is not async and gives `back` a call to one, to a fixed
+  # point (the T-0334 shape: a plain task answering
+  # `pool-after(...)`)
+  flex changed, true
+
+  walk case, changed
+    save changed, false
+
+    walk program
+      take one
+
+      sift one
+        case function
+          take name
+          take params
+          take body
+          take async
+
+          case and(not(async), not(promised.has(name)))
+            firm fn-shadow, function-scope(empty-scope(), params)
+
+            case block-hands-back(body, fn-shadow, empty-held(), promised)
+              save promised.{name}, true
+              save changed, true
+
+        miss firm nothing, 0
+
+  firm top-shadow, empty-scope()
+  firm top-held, empty-held()
+
+  walk program
+    take one
+
+    sift one
+      case function
+        bind-walk statement-handle(one)
+          ''
+          empty-scope()
+          empty-held()
+          promised
+          found
+          file
+
+      case record-type
+        firm nothing, 0
+      case mask
+        firm nothing, 0
+      case instance
+        firm nothing, 0
+      case native
+        firm nothing, 0
+      case
+        bind
+        firm nothing, 0
+      case roll
+        firm nothing, 0
+      case tell
+        firm nothing, 0
+
+      miss
+        bind-walk statement-handle(one)
+          file-or(statement-span(one), '')
+          top-shadow
+          top-held
+          promised
+          found
+          file
+
+  back found.out
+
+# every refusal: the calls into a promise module first, then the
+# field reads off a bind's promise
+task check-missing-waits
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  flex out, make list
+  walk check-promise-module-calls(program, file)
+    take one
+    out.push(one)
+
+  walk check-unwaited-bind-reads(program, file)
+    take one
+    out.push(one)
+
+  back out

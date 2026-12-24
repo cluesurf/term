@@ -1,5 +1,5 @@
 // Runtime WebSocket client and server bridge for node.
-// Reached only through `@term/base/websocket`.
+// Reached only through `@fate/base/websocket`.
 type NodeWebSocketLike = {
   binaryType?: string
   readyState?: number

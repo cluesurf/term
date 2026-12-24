@@ -1,0 +1,1115 @@
+# Direct LLVM IR backend hardening tests covering all 4 live
+# fixes:
+#
+# 1. Zero stack `alloca` pointer escape (aggregate value return for
+#    <= 2 machine words, caller-provided `sret` for > 2 machine words)
+# 2. Fail-closed type lowering (no silent `i64` fallback on
+#    unsupported, untyped, void, or recursive types)
+# 3. Checked `sdiv` and `srem` guarded against division by zero and
+#    `INT64_MIN / -1` overflow via `@term_trap_division`
+# 4. Zero fabricated default literal returns (`ret i64 0`,
+#    `ret double 0.0`, `ret ptr null`) on non-void paths
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains, name text-contains
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find expression
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find match-case
+  find statement
+  find statement-branch
+  find type
+  find value-branch
+  find variant-field
+  find number-type
+  find float-type
+  find string-type
+  find unit-type
+
+load @fate/compiler/compile/hvm
+  find fragment-gap
+
+load @fate/compiler/compile/llvm
+  find emit-llvm-ir
+
+task empty-span
+  like span
+
+  firm origin
+    make position
+      bind line, 1
+      bind column, 1
+
+  firm no-file, like maybe, like text
+    make none
+
+  back
+    make span
+      bind start, origin
+      bind end, origin
+      bind file, no-file
+
+task named-type
+  take target, like text
+  like type
+
+  back make named, bind name, target
+
+task int-expr
+  take amount, like number
+  like expression
+
+  back
+    make integer
+      bind value, amount
+      bind span, empty-span()
+
+task var-expr
+  take target, like text
+  take given-type, like maybe, like type
+  like expression
+
+  back
+    make variable
+      bind name, target
+      bind span, empty-span()
+      bind type, given-type
+
+task bin-expr
+  take op, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make binary
+      bind op, op
+      bind left, left
+      bind right, right
+      bind span, empty-span()
+
+task call-expr
+  take callee-name, like text
+  take args, like list, like expression
+  take result-type, like maybe, like type
+  like expression
+
+  firm no-type, like maybe, like type
+    make none
+
+  back
+    make call
+      bind callee, var-expr(callee-name, no-type)
+      bind args, args
+      bind span, empty-span()
+      bind type, result-type
+
+task param-of
+  take target, like text
+  take given-type, like maybe, like type
+  like function-param
+
+  back
+    make function-param
+      bind name, target
+      bind type, given-type
+
+task ret-expr
+  take value, like expression
+  like statement
+
+  back
+    make return
+      bind value, make some, value
+      bind span, empty-span()
+
+task ret-none
+  like statement
+
+  firm no-expr, like maybe, like expression
+    make none
+
+  back
+    make return
+      bind value, no-expr
+      bind span, empty-span()
+
+task flat-record-stmt
+  take target, like text
+  take fields, like list, like form-field
+  like statement
+
+  back
+    make record-type
+      bind name, target
+      bind params, make list
+      bind fields, fields
+      bind variants, make list
+      bind span, empty-span()
+
+task tagged-record-stmt
+  take target, like text
+  take variants, like list, like form-variant
+  like statement
+
+  back
+    make record-type
+      bind name, target
+      bind params, make list
+      bind fields, make list
+      bind variants, variants
+      bind span, empty-span()
+
+task fn-stmt
+  take target, like text
+  take params, like list, like function-param
+  take result, like maybe, like type
+  take body, like list, like statement
+  like statement
+
+  back
+    make function
+      bind name, target
+      bind params, params
+      bind body, body
+      bind result, result
+      bind generics, make list
+      bind span, empty-span()
+
+task has-gap-containing
+  take gaps, like list, like fragment-gap
+  take needle, like text
+  like boolean
+
+  walk gaps
+    take gap
+
+    case text-contains(gap.form, needle)
+      back true
+
+  back false
+
+# ---- 1. Bug 1: Zero stack `alloca` pointer escape ----
+
+test 'small flat record returns by value aggregate with zero alloca escape'
+  flex person-fields, make list
+
+  person-fields.push
+    make form-field
+      bind name, 'age'
+      bind type, number-type()
+
+  person-fields.push
+    make form-field
+      bind name, 'score'
+      bind type, number-type()
+
+  firm person-type, named-type('person')
+  flex create-params, make list
+
+  create-params.push
+    param-of('age', make some, number-type())
+
+  flex record-values, make list
+
+  record-values.push
+    make field-value
+      bind name, 'age'
+      bind value
+        var-expr 'age', make some, number-type()
+
+  record-values.push
+    make field-value
+      bind name, 'score'
+      bind value, int-expr(100)
+
+  firm make-person-expr
+    make record
+      bind name, 'person'
+      bind fields, record-values
+      bind span, empty-span()
+      bind type, make some, person-type
+
+  flex create-body, make list
+
+  create-body.push(ret-expr(make-person-expr))
+
+  flex read-params, make list
+
+  read-params.push
+    param-of('n', make some, number-type())
+
+  flex call-args, make list
+
+  call-args.push
+    var-expr('n', make some, number-type())
+
+  firm call-person
+    call-expr
+      bind callee-name, 'create-person'
+      bind args, call-args
+      bind result-type, make some, person-type
+
+  firm age-member
+    make member
+      bind target, call-person
+      bind name, 'age'
+      bind span, empty-span()
+      bind type, make some, number-type()
+
+  flex read-body, make list
+  read-body.push(ret-expr(age-member))
+
+  flex program, make list
+
+  program.push(flat-record-stmt('person', person-fields))
+
+  program.push
+    fn-stmt
+      bind target, 'create-person'
+      bind params, create-params
+      bind result, make some, person-type
+      bind body, create-body
+
+  program.push
+    fn-stmt
+      bind target, 'read-person-age'
+      bind params, read-params
+      bind result, make some, number-type()
+      bind body, read-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 0)
+  want text-contains(ir, '%struct.person = type \{ i64, i64 \}')
+  want text-contains(ir, 'define %struct.person @create_person(i64 %age)')
+  want text-contains(ir, 'store %struct.person zeroinitializer, ptr ')
+  want text-contains(ir, 'ret %struct.person ')
+  want text-contains(ir, 'call %struct.person @create_person(')
+  want text-contains(ir, 'extractvalue %struct.person ')
+  want not(text-contains(ir, 'define ptr @create_person'))
+  want not(text-contains(ir, 'ret ptr'))
+
+test 'large flat record (>2 words) returns via caller-provided sret slot'
+  flex triple-fields, make list
+
+  triple-fields.push
+    make form-field
+      bind name, 'first'
+      bind type, number-type()
+
+  triple-fields.push
+    make form-field
+      bind name, 'second'
+      bind type, number-type()
+
+  triple-fields.push
+    make form-field
+      bind name, 'third'
+      bind type, number-type()
+
+  firm triple-type, named-type('triple-box')
+  flex make-params, make list
+
+  make-params.push
+    param-of('base', make some, number-type())
+
+  flex record-values, make list
+
+  record-values.push
+    make field-value
+      bind name, 'first'
+      bind value
+        var-expr 'base', make some, number-type()
+
+  record-values.push
+    make field-value
+      bind name, 'second'
+      bind value, int-expr(2)
+
+  record-values.push
+    make field-value
+      bind name, 'third'
+      bind value, int-expr(3)
+
+  firm triple-expr
+    make record
+      bind name, 'triple-box'
+      bind fields, record-values
+      bind span, empty-span()
+      bind type, make some, triple-type
+
+  flex make-body, make list
+  make-body.push(ret-expr(triple-expr))
+
+  flex sum-params, make list
+
+  sum-params.push
+    param-of('base', make some, number-type())
+
+  flex call-args, make list
+
+  call-args.push
+    var-expr('base', make some, number-type())
+
+  firm box-init
+    call-expr
+      bind callee-name, 'make-triple'
+      bind args, call-args
+      bind result-type, make some, triple-type
+
+  flex sum-body, make list
+
+  sum-body.push
+    make let
+      bind name, 'box'
+      bind init, box-init
+      bind mutable, false
+      bind span, empty-span()
+      bind type, make some, triple-type
+
+  firm first-member
+    make member
+      bind target
+        var-expr 'box', make some, triple-type
+      bind name, 'first'
+      bind span, empty-span()
+
+  sum-body.push(ret-expr(first-member))
+
+  flex program, make list
+
+  program.push(flat-record-stmt('triple-box', triple-fields))
+
+  program.push
+    fn-stmt
+      bind target, 'make-triple'
+      bind params, make-params
+      bind result, make some, triple-type
+      bind body, make-body
+
+  program.push
+    fn-stmt
+      bind target, 'read-triple'
+      bind params, sum-params
+      bind result, make some, number-type()
+      bind body, sum-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 0)
+  want text-contains(ir, '%struct.triple_box = type \{ i64, i64, i64 \}')
+  want
+    text-contains ir
+      'define void @make_triple(ptr sret(%struct.triple_box) align 8 %return.slot, i64 %base)'
+  want text-contains(ir, ', ptr %return.slot')
+  want
+    text-contains ir
+      'call void @make_triple(ptr sret(%struct.triple_box) align 8 '
+  want
+    text-contains ir
+      'getelementptr inbounds %struct.triple_box, ptr %box.addr'
+  want not(text-contains(ir, 'define ptr @make_triple'))
+  want not(text-contains(ir, 'ret ptr'))
+
+test 'large tagged ADT returns via sret and small tagged ADT returns by value'
+  flex dot-fields, make list
+
+  dot-fields.push
+    make variant-field
+      bind name, 'radius'
+      bind type, number-type()
+
+  flex rect-fields, make list
+
+  rect-fields.push
+    make variant-field
+      bind name, 'width'
+      bind type, number-type()
+
+  rect-fields.push
+    make variant-field
+      bind name, 'height'
+      bind type, number-type()
+
+  flex shape-variants, make list
+
+  shape-variants.push
+    make form-variant
+      bind name, 'dot'
+      bind fields, dot-fields
+
+  shape-variants.push
+    make form-variant
+      bind name, 'rect'
+      bind fields, rect-fields
+
+  flex opt-some-fields, make list
+
+  opt-some-fields.push
+    make variant-field
+      bind name, 'amount'
+      bind type, number-type()
+
+  flex opt-variants, make list
+
+  opt-variants.push
+    make form-variant
+      bind name, 'present'
+      bind fields, opt-some-fields
+
+  opt-variants.push
+    make form-variant
+      bind name, 'absent'
+      bind fields, make list
+
+  firm shape-type, named-type('shape')
+  firm opt-type, named-type('opt-num')
+  flex make-rect-params, make list
+
+  make-rect-params.push
+    param-of('w', make some, number-type())
+
+  make-rect-params.push
+    param-of('h', make some, number-type())
+
+  flex rect-values, make list
+
+  rect-values.push
+    make field-value
+      bind name, 'width'
+      bind value
+        var-expr 'w', make some, number-type()
+
+  rect-values.push
+    make field-value
+      bind name, 'height'
+      bind value
+        var-expr 'h', make some, number-type()
+
+  flex make-rect-body, make list
+
+  make-rect-body.push
+    ret-expr
+      make record
+        bind name, 'rect'
+        bind fields, rect-values
+        bind span, empty-span()
+        bind type, make some, shape-type
+
+  flex make-opt-params, make list
+
+  make-opt-params.push
+    param-of('n', make some, number-type())
+
+  flex opt-values, make list
+
+  opt-values.push
+    make field-value
+      bind name, 'amount'
+      bind value
+        var-expr 'n', make some, number-type()
+
+  flex make-opt-body, make list
+
+  make-opt-body.push
+    ret-expr
+      make record
+        bind name, 'present'
+        bind fields, opt-values
+        bind span, empty-span()
+        bind type, make some, opt-type
+
+  flex program, make list
+
+  program.push(tagged-record-stmt('shape', shape-variants))
+  program.push(tagged-record-stmt('opt-num', opt-variants))
+
+  program.push
+    fn-stmt
+      bind target, 'make-rect'
+      bind params, make-rect-params
+      bind result, make some, shape-type
+      bind body, make-rect-body
+
+  program.push
+    fn-stmt
+      bind target, 'make-present'
+      bind params, make-opt-params
+      bind result, make some, opt-type
+      bind body, make-opt-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 0)
+  want text-contains(ir, '%struct.shape = type \{ i32, i64, i64 \}')
+  want text-contains(ir, '%struct.opt_num = type \{ i32, i64 \}')
+  want
+    text-contains ir
+      'define void @make_rect(ptr sret(%struct.shape) align 8 %return.slot, i64 %w, i64 %h)'
+  want text-contains(ir, 'define %struct.opt_num @make_present(i64 %n)')
+  want text-contains(ir, 'ret %struct.opt_num ')
+  want not(text-contains(ir, 'ret ptr'))
+
+# ---- 2. Bug 2: Fail-closed type lowering (zero silent i64 fallback) ----
+
+test 'unsupported types record fragment gaps and never silently lower to i64'
+  flex text-params, make list
+
+  text-params.push
+    param-of('message', make some, string-type())
+
+  flex text-body, make list
+
+  text-body.push
+    ret-expr(var-expr('message', make some, string-type()))
+
+  flex list-params, make list
+
+  list-params.push
+    param-of
+      bind target, 'items'
+      bind given-type, make some, make array, bind element, number-type()
+
+  flex list-body, make list
+  list-body.push(ret-expr(int-expr(1)))
+
+  flex unknown-params, make list
+
+  unknown-params.push
+    param-of('handle', make some, named-type('opaque-handle'))
+
+  flex unknown-body, make list
+  unknown-body.push(ret-expr(int-expr(1)))
+
+  flex program, make list
+
+  program.push
+    fn-stmt
+      bind target, 'echo-text'
+      bind params, text-params
+      bind result, make some, string-type()
+      bind body, text-body
+
+  program.push
+    fn-stmt
+      bind target, 'count-items'
+      bind params, list-params
+      bind result, make some, number-type()
+      bind body, list-body
+
+  program.push
+    fn-stmt
+      bind target, 'use-opaque'
+      bind params, unknown-params
+      bind result, make some, number-type()
+      bind body, unknown-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-minimum(gaps.length, 3)
+  want has-gap-containing(gaps, 'unsupported type "text"')
+  want has-gap-containing(gaps, 'unsupported type "list, like number"')
+  want has-gap-containing(gaps, 'unsupported type "opaque-handle"')
+  want text-contains(ir, 'SEED-UNSUPPORTED on LLVM IR')
+  want not(text-contains(ir, 'define i64 @echo_text'))
+  want not(text-contains(ir, 'define i64 @count_items'))
+  want not(text-contains(ir, 'define i64 @use_opaque'))
+
+test 'untyped and void parameters fail closed while omitted task result lowers to void'
+  firm no-type, like maybe, like type
+    make none
+
+  flex untyped-params, make list
+
+  untyped-params.push(param-of('raw', no-type))
+
+  flex untyped-body, make list
+  untyped-body.push(ret-expr(int-expr(0)))
+
+  flex void-params, make list
+
+  void-params.push
+    param-of('nothing', make some, unit-type())
+
+  flex void-body, make list
+  void-body.push(ret-none())
+
+  flex proc-params, make list
+
+  proc-params.push
+    param-of('x', make some, number-type())
+
+  flex proc-body, make list
+
+  proc-body.push
+    make let
+      bind name, 'y'
+      bind init
+        bin-expr
+          bind op, make plus
+          bind left
+            var-expr 'x', make some, number-type()
+          bind right, int-expr(1)
+      bind mutable, false
+      bind span, empty-span()
+
+  flex program, make list
+
+  program.push
+    fn-stmt
+      bind target, 'untyped-fn'
+      bind params, untyped-params
+      bind result, make some, number-type()
+      bind body, untyped-body
+
+  program.push
+    fn-stmt
+      bind target, 'void-param-fn'
+      bind params, void-params
+      bind result, no-type
+      bind body, void-body
+
+  program.push
+    fn-stmt
+      bind target, 'touch-value'
+      bind params, proc-params
+      bind result, no-type
+      bind body, proc-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 2)
+  want has-gap-containing(gaps, 'untyped parameter "raw"')
+  want has-gap-containing(gaps, 'void parameter "nothing"')
+  want text-contains(ir, 'define void @touch_value(i64 %x)')
+  want text-contains(ir, '  ret void')
+  want not(text-contains(ir, 'define i64 @untyped_fn'))
+  want not(text-contains(ir, 'define void @void_param_fn'))
+  want not(text-contains(ir, 'define i64 @touch_value'))
+
+test 'records with unsupported fields or recursive cycles are rejected cleanly'
+  flex bad-fields, make list
+
+  bad-fields.push
+    make form-field
+      bind name, 'title'
+      bind type, string-type()
+
+  bad-fields.push
+    make form-field
+      bind name, 'count'
+      bind type, number-type()
+
+  flex wrapper-fields, make list
+
+  wrapper-fields.push
+    make form-field
+      bind name, 'inner'
+      bind type, named-type('named-item')
+
+  flex cycle-fields, make list
+
+  cycle-fields.push
+    make form-field
+      bind name, 'value'
+      bind type, number-type()
+
+  cycle-fields.push
+    make form-field
+      bind name, 'next'
+      bind type, named-type('linked-node')
+
+  flex program, make list
+
+  program.push(flat-record-stmt('named-item', bad-fields))
+  program.push(flat-record-stmt('outer-item', wrapper-fields))
+  program.push(flat-record-stmt('linked-node', cycle-fields))
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-minimum(gaps.length, 2)
+  want has-gap-containing(gaps, 'unsupported type "text"')
+  want has-gap-containing(gaps, 'recursive record "linked-node"')
+  want not(text-contains(ir, '%struct.named_item = type'))
+  want not(text-contains(ir, '%struct.outer_item = type'))
+  want not(text-contains(ir, '%struct.linked_node = type'))
+
+# ---- 3. Bug 3: Guarded sdiv and srem ----
+
+test 'sdiv, srem, and divide-assign emit zero-divisor and INT64_MIN/-1 trap guards'
+  flex div-params, make list
+
+  div-params.push
+    param-of('dividend', make some, number-type())
+
+  div-params.push
+    param-of('divisor', make some, number-type())
+
+  flex div-body, make list
+
+  div-body.push
+    ret-expr
+      bin-expr
+        bind op, make binary-op.divide
+        bind left
+          var-expr 'dividend', make some, number-type()
+        bind right
+          var-expr 'divisor', make some, number-type()
+
+  flex rem-params, make list
+
+  rem-params.push
+    param-of('dividend', make some, number-type())
+
+  rem-params.push
+    param-of('divisor', make some, number-type())
+
+  flex rem-body, make list
+
+  rem-body.push
+    ret-expr
+      bin-expr
+        bind op, make remainder
+        bind left
+          var-expr 'dividend', make some, number-type()
+        bind right
+          var-expr 'divisor', make some, number-type()
+
+  flex assign-params, make list
+
+  assign-params.push
+    param-of('value', make some, number-type())
+
+  assign-params.push
+    param-of('step', make some, number-type())
+
+  flex assign-body, make list
+
+  assign-body.push
+    make assign
+      bind target
+        var-expr 'value', make some, number-type()
+      bind op, make assign-op.divide
+      bind value
+        var-expr 'step', make some, number-type()
+      bind span, empty-span()
+
+  assign-body.push
+    ret-expr(var-expr('value', make some, number-type()))
+
+  flex program, make list
+
+  program.push
+    fn-stmt
+      bind target, 'safe-divide'
+      bind params, div-params
+      bind result, make some, number-type()
+      bind body, div-body
+
+  program.push
+    fn-stmt
+      bind target, 'safe-remainder'
+      bind params, rem-params
+      bind result, make some, number-type()
+      bind body, rem-body
+
+  program.push
+    fn-stmt
+      bind target, 'safe-divide-assign'
+      bind params, assign-params
+      bind result, make some, number-type()
+      bind body, assign-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 0)
+  want text-contains(ir, 'declare void @llvm.trap() #0')
+  want text-contains(ir, 'define private void @term_trap_division() #0')
+  want text-contains(ir, 'attributes #0 = \{ noreturn nounwind \}')
+  want text-contains(ir, 'icmp eq i64 ')
+  want text-contains(ir, ', 0')
+  want text-contains(ir, '-9223372036854775808')
+  want text-contains(ir, ', -1')
+  want text-contains(ir, 'call void @term_trap_division()')
+  want text-contains(ir, 'sdiv i64 ')
+  want text-contains(ir, 'srem i64 ')
+
+# ---- 4. Bug 4: No fabricated default literal returns ----
+
+test 'exhaustive if/else and exhaustive sift emit zero fabricated ret i64 0'
+  flex low-fields, make list
+
+  low-fields.push
+    make variant-field
+      bind name, 'amount'
+      bind type, number-type()
+
+  flex high-fields, make list
+
+  high-fields.push
+    make variant-field
+      bind name, 'amount'
+      bind type, number-type()
+
+  flex choice-variants, make list
+
+  choice-variants.push
+    make form-variant
+      bind name, 'low'
+      bind fields, low-fields
+
+  choice-variants.push
+    make form-variant
+      bind name, 'high'
+      bind fields, high-fields
+
+  firm choice-type, named-type('choice')
+  flex abs-params, make list
+
+  abs-params.push
+    param-of('x', make some, number-type())
+
+  flex neg-body, make list
+
+  neg-body.push
+    ret-expr
+      bin-expr
+        bind op, make minus
+        bind left, int-expr(0)
+        bind right
+          var-expr 'x', make some, number-type()
+
+  flex pos-body, make list
+
+  pos-body.push
+    ret-expr(var-expr('x', make some, number-type()))
+
+  flex abs-branches, make list
+
+  abs-branches.push
+    make statement-branch
+      bind cond
+        bin-expr
+          bind op, make below
+          bind left
+            var-expr 'x', make some, number-type()
+          bind right, int-expr(0)
+      bind body, neg-body
+
+  flex abs-body, make list
+
+  abs-body.push
+    make if
+      bind branches, abs-branches
+      bind otherwise, make some, pos-body
+      bind span, empty-span()
+
+  flex read-params, make list
+
+  read-params.push
+    param-of('item', make some, choice-type)
+
+  flex low-body, make list
+
+  low-body.push
+    ret-expr(var-expr('amount', make some, number-type()))
+
+  flex high-body, make list
+
+  high-body.push
+    ret-expr
+      bin-expr
+        bind op, make times
+        bind left
+          var-expr 'amount', make some, number-type()
+        bind right, int-expr(2)
+
+  flex match-arms, make list
+
+  match-arms.push
+    make match-case
+      bind label, 'low'
+      bind body, low-body
+
+  match-arms.push
+    make match-case
+      bind label, 'high'
+      bind body, high-body
+
+  firm no-fallback, like maybe, like list, like statement
+    make none
+
+  flex read-body, make list
+
+  read-body.push
+    make match
+      bind subject
+        var-expr 'item', make some, choice-type
+      bind cases, match-arms
+      bind otherwise, no-fallback
+      bind span, empty-span()
+
+  flex program, make list
+
+  program.push(tagged-record-stmt('choice', choice-variants))
+
+  program.push
+    fn-stmt
+      bind target, 'abs-number'
+      bind params, abs-params
+      bind result, make some, number-type()
+      bind body, abs-body
+
+  program.push
+    fn-stmt
+      bind target, 'read-choice'
+      bind params, read-params
+      bind result, make some, number-type()
+      bind body, read-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 0)
+  want text-contains(ir, '  unreachable')
+  want not(text-contains(ir, 'ret i64 0'))
+
+test 'missing return and bare return in non-void functions record gaps and emit unreachable'
+  flex inc-params, make list
+
+  inc-params.push
+    param-of('x', make some, number-type())
+
+  flex then-body, make list
+
+  then-body.push
+    ret-expr(var-expr('x', make some, number-type()))
+
+  flex inc-branches, make list
+
+  inc-branches.push
+    make statement-branch
+      bind cond
+        bin-expr
+          bind op, make above
+          bind left
+            var-expr 'x', make some, number-type()
+          bind right, int-expr(0)
+      bind body, then-body
+
+  firm no-else, like maybe, like list, like statement
+    make none
+
+  flex inc-body, make list
+
+  inc-body.push
+    make if
+      bind branches, inc-branches
+      bind otherwise, no-else
+      bind span, empty-span()
+
+  flex bare-params, make list
+
+  bare-params.push
+    param-of('x', make some, float-type())
+
+  flex bare-body, make list
+  bare-body.push(ret-none())
+
+  flex program, make list
+
+  program.push
+    fn-stmt
+      bind target, 'incomplete-return'
+      bind params, inc-params
+      bind result, make some, number-type()
+      bind body, inc-body
+
+  program.push
+    fn-stmt
+      bind target, 'bare-float-return'
+      bind params, bare-params
+      bind result, make some, float-type()
+      bind body, bare-body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 2)
+  want has-gap-containing(gaps, 'missing return in "incomplete-return"')
+  want
+    has-gap-containing(gaps, 'missing return value in "bare-float-return"')
+  want text-contains(ir, '  unreachable')
+  want not(text-contains(ir, 'ret i64 0'))
+  want not(text-contains(ir, 'ret double 0.0'))
+
+test 'value conditional without else branch records gap and never fabricates i64 0'
+  flex params, make list
+
+  params.push
+    param-of('x', make some, number-type())
+
+  flex branches, make list
+
+  branches.push
+    make value-branch
+      bind cond
+        bin-expr
+          bind op, make above
+          bind left
+            var-expr 'x', make some, number-type()
+          bind right, int-expr(0)
+      bind value, int-expr(42)
+
+  firm no-otherwise, like maybe, like expression
+    make none
+
+  flex body, make list
+
+  body.push
+    ret-expr
+      make conditional
+        bind branches, branches
+        bind otherwise, no-otherwise
+        bind span, empty-span()
+
+  flex program, make list
+
+  program.push
+    fn-stmt
+      bind target, 'partial-cond'
+      bind params, params
+      bind result, make some, number-type()
+      bind body, body
+
+  flex gaps, make list
+  firm ir, emit-llvm-ir(program, gaps)
+
+  want is-equal(gaps.length, 1)
+  want has-gap-containing(gaps, 'missing else branch in conditional')
+  want text-contains(ir, '  unreachable')
+  want not(text-contains(ir, '[ 0,'))

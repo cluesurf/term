@@ -1,0 +1,1938 @@
+# Capability-governed WebAssembly sandbox (Stages 2 through 5)
+# wrapping `wasmtime`.
+#
+# Wraps the standard `wasmtime` CLI runtime behind a typed Term
+# capability interface without reimplementing a WebAssembly
+# virtual machine:
+#
+# - Stage 2: WASI preopened read-only and read-write directory grants mapped
+#   strictly from `need file-read` and `need file-write`, with traversal denial.
+# - Stage 3: Deterministic instruction fuel metering, linear memory ceilings
+#   (`maximum-memory-bytes`), and deterministic wall/monotonic virtual clocks.
+# - Stage 4: Default-deny outbound network allowlist (`need network`) with SSRF
+#   blocking and explicit environment allowlist (`need environment`) with zero
+#   ambient secret leakage.
+# - Stage 5: Cryptographic deterministic execution transcripts committing to
+#   granted capabilities, command arguments, virtual clock ticks, exit code,
+#   fuel consumed, and SHA-256 digests of standard output and standard error.
+
+load @fate/base/list
+  find list
+
+load @fate/base/boolean
+  find not
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/text
+  find split
+  find trim
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find index-of
+  find last-index-of
+  find substring
+  find rune-count
+  find rune-code-at
+  find to-lower-case
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/json
+  find format, name format-json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+
+load @fate/base/process/tool
+  find find-tool
+
+load @fate/base/process/run
+  find run, name run-process
+  find command-absence
+  find command-timeout
+
+# ---- Public Forms ----
+
+# Stage 2 WASI preopened directory grant derived from
+# `need file-read` or `need file-write`.
+form wasm-directory-grant
+  link host-path, like text
+  link guest-path, like text
+  link writable, like boolean
+
+# Stage 3 deterministic wall and monotonic virtual clock
+# configuration.
+form wasm-clock-policy
+  link deterministic, like boolean
+  link wall-epoch-milliseconds, like number
+  link monotonic-start-nanoseconds, like number
+  link tick-step-nanoseconds, like number
+
+# Stage 4 outbound network allowlist entry (`need network`).
+form wasm-network-grant
+  link host, like text
+  link port, like number
+  link protocol, like text
+
+# Stage 4 explicit environment variable grant
+# (`need environment`, never inherited).
+form wasm-environment-grant
+  link name, like text
+  link value, like text
+
+# Unified capability sandbox policy spanning Stages 2 through 5.
+form wasm-sandbox-policy
+  link stage, like number
+  link wasi-target, like text
+  link fuel-limit, like number
+  link maximum-memory-bytes, like number
+  link timeout-milliseconds, like number
+  link maximum-output-bytes, like number
+  link directory-grants, like list, like wasm-directory-grant
+  link network-grants, like list, like wasm-network-grant
+  link environment-grants, like list, like wasm-environment-grant
+  link clock-policy, like wasm-clock-policy
+  link record-transcript, like boolean
+
+# Single policy or capability validation violation.
+form wasm-sandbox-violation
+  link code, like text
+  link stage, like number
+  link field, like text
+  link message, like text
+
+# Result of validating a `wasm-sandbox-policy` or resolving
+# `need` grants.
+form wasm-sandbox-validation
+  link okay, like boolean
+  link policy, like wasm-sandbox-policy
+  link violations, like list, like wasm-sandbox-violation
+
+# Hardened `wasmtime` command specification before execution.
+form wasm-sandbox-command
+  link okay, like boolean
+  link executable, like text
+  link arguments, like list, like text
+  link granted-capabilities, like list, like text
+  link code, like text
+  link error, like text
+  link violations, like list, like wasm-sandbox-violation
+
+# Stage 5 cryptographic execution transcript for deterministic
+# replay.
+form wasm-execution-transcript
+  link schema-version, like number
+  link stage, like number
+  link module-path, like text
+  link granted-capabilities, like list, like text
+  link command-arguments, like list, like text
+  link program-arguments, like list, like text
+  link virtual-wall-epoch-milliseconds, like number
+  link virtual-monotonic-start-nanoseconds, like number
+  link virtual-clock-ticks, like number
+  link exit-code, like number
+  link fuel-limit, like number
+  link fuel-consumed, like number
+  link maximum-memory-bytes, like number
+  link standard-output-sha256, like text
+  link standard-error-sha256, like text
+  link transcript-sha256, like text
+
+# Full outcome of running a WebAssembly module inside the
+# `wasmtime` sandbox.
+form wasm-sandbox-outcome
+  link okay, like boolean
+  link exit-code, like number
+  link standard-output, like text
+  link standard-error, like text
+  link truncated, like boolean
+  link timed-out, like boolean
+  link code, like text
+  link error, like text
+  link transcript, like wasm-execution-transcript
+  link violations, like list, like wasm-sandbox-violation
+
+# ---- Internal Helper Forms ----
+
+form capped-stream-text, mark hide
+  link content, like text
+  link truncated, like boolean
+
+# ---- Internal Helpers ----
+
+task copy-text-items, mark private
+  take items, like list, like text
+  like list, like text
+
+  flex copied, like list, like text
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
+task copy-directory-grants, mark private
+  take items, like list, like wasm-directory-grant
+  like list, like wasm-directory-grant
+
+  flex copied, like list, like wasm-directory-grant
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
+task copy-network-grants, mark private
+  take items, like list, like wasm-network-grant
+  like list, like wasm-network-grant
+
+  flex copied, like list, like wasm-network-grant
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
+task copy-environment-grants, mark private
+  take items, like list, like wasm-environment-grant
+  like list, like wasm-environment-grant
+
+  flex copied, like list, like wasm-environment-grant
+    make list
+
+  walk items
+    take item
+    copied.push(item)
+
+  back copied
+
+task push-violation, mark private
+  take violations, like list, like wasm-sandbox-violation
+  take violation-code, like text
+  take stage-number, like number
+  take field-name, like text
+  take message, like text
+  like void
+
+  firm item
+    make wasm-sandbox-violation
+      bind code, violation-code
+      bind stage, stage-number
+      bind field, field-name
+      bind message, message
+
+  violations.push(item)
+
+task is-ascii-letter-code, mark private
+  take code-point, like number
+  like boolean
+
+  firm upper
+    and
+      is-minimum(code-point, 65)
+      is-maximum(code-point, 90)
+  firm lower
+    and
+      is-minimum(code-point, 97)
+      is-maximum(code-point, 122)
+
+  back or(upper, lower)
+
+task is-ascii-digit-code, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    and
+      is-minimum(code-point, 48)
+      is-maximum(code-point, 57)
+
+task has-control-rune, mark private
+  take raw-value, like text
+  like boolean
+
+  firm total, rune-count(raw-value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, rune-code-at(raw-value, index)
+
+    case
+      or
+        is-below(code-point, 32)
+        is-equal(code-point, 127)
+
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task parse-positive-integer, mark private
+  take raw-value, like text
+  like number
+
+  firm cleaned, trim(raw-value)
+  firm total, rune-count(cleaned)
+
+  case is-equal(total, 0)
+    back -1
+
+  flex accumulated, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, rune-code-at(cleaned, index)
+
+    case not(is-ascii-digit-code(code-point))
+      back -1
+
+    firm digit, subtract(code-point, 48)
+    save accumulated, add(multiply(accumulated, 10), digit)
+    save index, add(index, 1)
+
+  back accumulated
+
+task has-windows-drive-prefix, mark private
+  take raw-path, like text
+  like boolean
+
+  case is-below(rune-count(raw-path), 2)
+    back false
+
+  firm first-code, rune-code-at(raw-path, 0)
+  firm second-code, rune-code-at(raw-path, 1)
+
+  back
+    and
+      is-ascii-letter-code(first-code)
+      is-equal(second-code, 58)
+
+# Reject empty paths, control characters, NUL bytes,
+# backslashes, `::` delimiter smuggling, leading `-` option
+# injection, and any `..` traversal segment.
+task is-safe-wasi-path, mark private
+  take raw-path, like text
+  take allow-drive-prefix, like boolean
+  like boolean
+
+  firm cleaned, trim(raw-path)
+
+  case is-absent(cleaned)
+    back false
+  case has-control-rune(cleaned)
+    back false
+  case starts-with(cleaned, '-')
+    back false
+  case text-contains(cleaned, '::')
+    back false
+
+  # Reject backslashes so Windows-style `..\secret` can never
+  # bypass segment checks.
+  firm total, rune-count(cleaned)
+  flex check-index, 0
+
+  walk case, is-below(check-index, total)
+    case is-equal(rune-code-at(cleaned, check-index), 92)
+      back false
+
+    save check-index, add(check-index, 1)
+
+  case
+    and
+      not(allow-drive-prefix)
+      has-windows-drive-prefix(cleaned)
+
+    back false
+
+  firm segments, split(cleaned, '/')
+
+  walk segments
+    take segment
+
+    case is-equal(segment, '..')
+      back false
+
+  back true
+
+task strip-trailing-slashes, mark private
+  take raw-path, like text
+  like text
+
+  flex cleaned, trim(raw-path)
+
+  walk case
+    and
+      is-above(rune-count(cleaned), 1)
+      ends-with(cleaned, '/')
+
+    save cleaned, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+
+  back cleaned
+
+task path-within-root, mark private
+  take candidate-path, like text
+  take root-path, like text
+  like boolean
+
+  firm clean-candidate, strip-trailing-slashes(candidate-path)
+  firm clean-root, strip-trailing-slashes(root-path)
+
+  case is-equal(clean-candidate, clean-root)
+    back true
+  case is-equal(clean-root, '/')
+    back starts-with(clean-candidate, '/')
+
+  back starts-with(clean-candidate, '{clean-root}/')
+
+task is-rfc1918-172-host, mark private
+  take lowered-host, like text
+  like boolean
+
+  case not(starts-with(lowered-host, '172.'))
+    back false
+
+  firm parts, split(lowered-host, '.')
+
+  case is-below(parts.length, 2)
+    back false
+
+  firm second-octet, parse-positive-integer(parts.get(1))
+
+  back
+    and
+      is-minimum(second-octet, 16)
+      is-maximum(second-octet, 31)
+
+task is-blocked-network-host, mark private
+  take raw-host, like text
+  like boolean
+
+  firm lowered, to-lower-case(trim(raw-host))
+
+  case is-absent(lowered)
+    back true
+  case has-control-rune(lowered)
+    back true
+  case
+    or
+      text-contains(lowered, '*')
+      text-contains(lowered, '/')
+      text-contains(lowered, ' ')
+      text-contains(lowered, '@')
+
+    back true
+  case
+    or
+      is-equal(lowered, 'localhost')
+      ends-with(lowered, '.localhost')
+      is-equal(lowered, '0.0.0.0')
+      is-equal(lowered, '::1')
+
+    back true
+  case
+    or
+      is-equal(lowered, '[::1]')
+      is-equal(lowered, 'metadata.google.internal')
+      starts-with(lowered, '127.')
+      starts-with(lowered, '10.')
+
+    back true
+  case
+    or
+      starts-with(lowered, '169.254.')
+      starts-with(lowered, '192.168.')
+      starts-with(lowered, 'fe80:')
+      is-rfc1918-172-host(lowered)
+
+    back true
+
+  back false
+
+task is-valid-environment-name, mark private
+  take raw-name, like text
+  like boolean
+
+  firm cleaned, trim(raw-name)
+  firm total, rune-count(cleaned)
+
+  case is-equal(total, 0)
+    back false
+
+  firm first-code, rune-code-at(cleaned, 0)
+
+  case
+    not
+      or(is-ascii-letter-code(first-code), is-equal(first-code, 95))
+
+    back false
+
+  flex index, 1
+
+  walk case, is-below(index, total)
+    firm code-point, rune-code-at(cleaned, index)
+    firm allowed
+      or
+        is-ascii-letter-code(code-point)
+        is-ascii-digit-code(code-point)
+        is-equal(code-point, 95)
+
+    case not(allowed)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task cap-stream-bytes, mark private
+  take raw-value, like text
+  take maximum-bytes, like number
+  like capped-stream-text
+
+  flex cap, maximum-bytes
+
+  case is-below(cap, 1)
+    save cap, 1048576
+
+  firm total-bytes, bytes-length(bytes-from-text(raw-value))
+
+  case is-maximum(total-bytes, cap)
+    back
+      make capped-stream-text
+        bind content, raw-value
+        bind truncated, false
+
+  flex low, 0
+  flex high, rune-count(raw-value)
+  flex budget, add(high, 1)
+
+  walk case, and(is-above(budget, 0), is-below(low, high))
+    save budget, subtract(budget, 1)
+    firm middle, divide(add(add(low, high), 1), 2)
+    firm prefix, substring(raw-value, 0, middle)
+
+    fork
+      case is-maximum(bytes-length(bytes-from-text(prefix)), cap)
+        save low, middle
+      miss
+        save high, subtract(middle, 1)
+
+  back
+    make capped-stream-text
+      bind content, substring(raw-value, 0, low)
+      bind truncated, true
+
+task wasmtime-missing-message, mark private
+  like text
+
+  back 'wasmtime runtime is not installed or not on PATH. Install wasmtime from https://wasmtime.dev/ or set TERM_WASMTIME.'
+
+task collect-granted-capabilities, mark private
+  take policy, like wasm-sandbox-policy
+  like list, like text
+
+  flex capabilities, like list, like text
+    make list
+
+  walk policy.directory-grants
+    take grant
+
+    fork
+      case grant.writable
+        capabilities.push('file-write:{grant.host-path}::{grant.guest-path}')
+      miss
+        capabilities.push('file-read:{grant.host-path}::{grant.guest-path}')
+
+  walk policy.network-grants
+    take grant
+    capabilities.push('network:{grant.protocol}://{grant.host}:{grant.port}')
+
+  walk policy.environment-grants
+    take grant
+    capabilities.push('environment:{grant.name}')
+
+  back capabilities
+
+task compute-transcript-digest, mark private
+  take schema-version, like number
+  take stage, like number
+  take module-path, like text
+  take granted-capabilities, like list, like text
+  take command-arguments, like list, like text
+  take program-arguments, like list, like text
+  take virtual-wall-epoch-milliseconds, like number
+  take virtual-monotonic-start-nanoseconds, like number
+  take virtual-clock-ticks, like number
+  take exit-code, like number
+  take fuel-limit, like number
+  take fuel-consumed, like number
+  take maximum-memory-bytes, like number
+  take standard-output-sha256, like text
+  take standard-error-sha256, like text
+  like text
+
+  flex payload, make-object()
+  save payload
+    set-field(payload, 'schemaVersion', from-number(to-decimal(schema-version)))
+  save payload, set-field(payload, 'stage', from-number(to-decimal(stage)))
+  save payload, set-field(payload, 'modulePath', from-text(module-path))
+  flex capability-array, make-array()
+
+  walk granted-capabilities
+    take item
+    save capability-array, push-item(capability-array, from-text(item))
+
+  save payload, set-field(payload, 'grantedCapabilities', capability-array)
+  flex command-array, make-array()
+
+  walk command-arguments
+    take item
+    save command-array, push-item(command-array, from-text(item))
+
+  save payload, set-field(payload, 'commandArguments', command-array)
+  flex program-array, make-array()
+
+  walk program-arguments
+    take item
+    save program-array, push-item(program-array, from-text(item))
+
+  save payload, set-field(payload, 'programArguments', program-array)
+  save payload
+    set-field payload
+      'virtualWallEpochMilliseconds'
+      from-number(to-decimal(virtual-wall-epoch-milliseconds))
+  save payload
+    set-field payload
+      'virtualMonotonicStartNanoseconds'
+      from-number(to-decimal(virtual-monotonic-start-nanoseconds))
+  save payload
+    set-field payload, 'virtualClockTicks', from-number(to-decimal(virtual-clock-ticks))
+  save payload, set-field(payload, 'exitCode', from-number(to-decimal(exit-code)))
+  save payload, set-field(payload, 'fuelLimit', from-number(to-decimal(fuel-limit)))
+  save payload
+    set-field(payload, 'fuelConsumed', from-number(to-decimal(fuel-consumed)))
+  save payload
+    set-field payload
+      'maximumMemoryBytes'
+      from-number(to-decimal(maximum-memory-bytes))
+  save payload
+    set-field(payload, 'standardOutputSha256', from-text(standard-output-sha256))
+  save payload
+    set-field(payload, 'standardErrorSha256', from-text(standard-error-sha256))
+
+  back digest-sha256-text(format-json(payload))
+
+# ---- Public Policy Constructors ----
+
+# Create a default deterministic virtual clock policy for Stage
+# 3+.
+task make-virtual-clock-policy
+  take deterministic, like boolean
+    fall true
+  take wall-epoch-milliseconds, like number
+    fall 1700000000000
+  take monotonic-start-nanoseconds, like number
+    fall 0
+  take tick-step-nanoseconds, like number
+    fall 1000000
+  like wasm-clock-policy
+
+  back
+    make wasm-clock-policy
+      bind deterministic, deterministic
+      bind wall-epoch-milliseconds, wall-epoch-milliseconds
+      bind monotonic-start-nanoseconds, monotonic-start-nanoseconds
+      bind tick-step-nanoseconds, tick-step-nanoseconds
+
+# Create a fail-closed default `wasm-sandbox-policy` for a
+# target stage (`2`, `3`, `4`, or `5`). Starts with zero
+# directory grants, zero network grants, and zero environment
+# grants.
+task make-wasm-sandbox-policy
+  take stage, like number
+    fall 5
+  like wasm-sandbox-policy
+
+  flex normalized-stage, stage
+
+  case is-below(normalized-stage, 2)
+    save normalized-stage, 2
+
+  case is-above(normalized-stage, 5)
+    save normalized-stage, 5
+
+  flex empty-directories, like list, like wasm-directory-grant
+    make list
+  flex empty-network, like list, like wasm-network-grant
+    make list
+  flex empty-environment, like list, like wasm-environment-grant
+    make list
+  firm default-clock
+    make-virtual-clock-policy
+      bind deterministic, is-minimum(normalized-stage, 3)
+      bind wall-epoch-milliseconds, 1700000000000
+      bind monotonic-start-nanoseconds, 0
+      bind tick-step-nanoseconds, 1000000
+
+  back
+    make wasm-sandbox-policy
+      bind stage, normalized-stage
+      bind wasi-target, 'wasm32-wasip2'
+      bind fuel-limit, 25000000
+      bind maximum-memory-bytes, 67108864
+      bind timeout-milliseconds, 5000
+      bind maximum-output-bytes, 1048576
+      bind directory-grants, empty-directories
+      bind network-grants, empty-network
+      bind environment-grants, empty-environment
+      bind clock-policy, default-clock
+      bind record-transcript, is-minimum(normalized-stage, 5)
+
+# Return an updated policy with one Stage 2 WASI directory grant
+# added.
+task grant-wasm-directory
+  take policy, like wasm-sandbox-policy
+  take host-path, like text
+  take guest-path, like text
+  take writable, like boolean
+  like wasm-sandbox-policy
+
+  firm grants, copy-directory-grants(policy.directory-grants)
+  firm entry
+    make wasm-directory-grant
+      bind host-path, trim(host-path)
+      bind guest-path, trim(guest-path)
+      bind writable, writable
+
+  grants.push(entry)
+
+  back
+    make wasm-sandbox-policy
+      bind stage, policy.stage
+      bind wasi-target, policy.wasi-target
+      bind fuel-limit, policy.fuel-limit
+      bind maximum-memory-bytes, policy.maximum-memory-bytes
+      bind timeout-milliseconds, policy.timeout-milliseconds
+      bind maximum-output-bytes, policy.maximum-output-bytes
+      bind directory-grants, grants
+      bind network-grants, copy-network-grants(policy.network-grants)
+      bind environment-grants, copy-environment-grants(policy.environment-grants)
+      bind clock-policy, policy.clock-policy
+      bind record-transcript, policy.record-transcript
+
+# Return an updated policy with Stage 3 resource ceilings
+# configured.
+task configure-wasm-limits
+  take policy, like wasm-sandbox-policy
+  take fuel-limit, like number
+  take maximum-memory-bytes, like number
+  take timeout-milliseconds, like number
+  like wasm-sandbox-policy
+
+  back
+    make wasm-sandbox-policy
+      bind stage, policy.stage
+      bind wasi-target, policy.wasi-target
+      bind fuel-limit, fuel-limit
+      bind maximum-memory-bytes, maximum-memory-bytes
+      bind timeout-milliseconds, timeout-milliseconds
+      bind maximum-output-bytes, policy.maximum-output-bytes
+      bind directory-grants, copy-directory-grants(policy.directory-grants)
+      bind network-grants, copy-network-grants(policy.network-grants)
+      bind environment-grants, copy-environment-grants(policy.environment-grants)
+      bind clock-policy, policy.clock-policy
+      bind record-transcript, policy.record-transcript
+
+# Return an updated policy with a Stage 3 deterministic virtual
+# clock policy.
+task configure-wasm-virtual-clock
+  take policy, like wasm-sandbox-policy
+  take clock-policy, like wasm-clock-policy
+  like wasm-sandbox-policy
+
+  back
+    make wasm-sandbox-policy
+      bind stage, policy.stage
+      bind wasi-target, policy.wasi-target
+      bind fuel-limit, policy.fuel-limit
+      bind maximum-memory-bytes, policy.maximum-memory-bytes
+      bind timeout-milliseconds, policy.timeout-milliseconds
+      bind maximum-output-bytes, policy.maximum-output-bytes
+      bind directory-grants, copy-directory-grants(policy.directory-grants)
+      bind network-grants, copy-network-grants(policy.network-grants)
+      bind environment-grants, copy-environment-grants(policy.environment-grants)
+      bind clock-policy, clock-policy
+      bind record-transcript, policy.record-transcript
+
+# Return an updated policy with one Stage 4 outbound network
+# allowlist entry added.
+task grant-wasm-network
+  take policy, like wasm-sandbox-policy
+  take host, like text
+  take port, like number
+  take protocol, like text
+    fall 'https'
+  like wasm-sandbox-policy
+
+  firm grants, copy-network-grants(policy.network-grants)
+  firm entry
+    make wasm-network-grant
+      bind host, to-lower-case(trim(host))
+      bind port, port
+      bind protocol, to-lower-case(trim(protocol))
+
+  grants.push(entry)
+
+  back
+    make wasm-sandbox-policy
+      bind stage, policy.stage
+      bind wasi-target, policy.wasi-target
+      bind fuel-limit, policy.fuel-limit
+      bind maximum-memory-bytes, policy.maximum-memory-bytes
+      bind timeout-milliseconds, policy.timeout-milliseconds
+      bind maximum-output-bytes, policy.maximum-output-bytes
+      bind directory-grants, copy-directory-grants(policy.directory-grants)
+      bind network-grants, grants
+      bind environment-grants, copy-environment-grants(policy.environment-grants)
+      bind clock-policy, policy.clock-policy
+      bind record-transcript, policy.record-transcript
+
+# Return an updated policy with one Stage 4 explicit environment
+# variable grant added.
+task grant-wasm-environment
+  take policy, like wasm-sandbox-policy
+  take variable-name, like text
+  take variable-value, like text
+  like wasm-sandbox-policy
+
+  firm grants, copy-environment-grants(policy.environment-grants)
+  firm entry
+    make wasm-environment-grant
+      bind name, trim(variable-name)
+      bind value, variable-value
+
+  grants.push(entry)
+
+  back
+    make wasm-sandbox-policy
+      bind stage, policy.stage
+      bind wasi-target, policy.wasi-target
+      bind fuel-limit, policy.fuel-limit
+      bind maximum-memory-bytes, policy.maximum-memory-bytes
+      bind timeout-milliseconds, policy.timeout-milliseconds
+      bind maximum-output-bytes, policy.maximum-output-bytes
+      bind directory-grants, copy-directory-grants(policy.directory-grants)
+      bind network-grants, copy-network-grants(policy.network-grants)
+      bind environment-grants, grants
+      bind clock-policy, policy.clock-policy
+      bind record-transcript, policy.record-transcript
+
+# ---- Capability Resolution & Policy Validation ----
+
+# Check whether an outbound host and port are explicitly
+# permitted by `policy`.
+task check-wasm-network-access
+  take policy, like wasm-sandbox-policy
+  take host, like text
+  take port, like number
+  like boolean
+
+  case is-below(policy.stage, 4)
+    back false
+
+  firm normalized-host, to-lower-case(trim(host))
+
+  case is-blocked-network-host(normalized-host)
+    back false
+
+  walk policy.network-grants
+    take grant
+
+    case
+      and
+        is-equal(grant.host, normalized-host)
+        is-equal(grant.port, port)
+
+      back true
+
+  back false
+
+# Check whether an environment variable name is explicitly
+# permitted by `policy`.
+task check-wasm-environment-access
+  take policy, like wasm-sandbox-policy
+  take variable-name, like text
+  like boolean
+
+  case is-below(policy.stage, 4)
+    back false
+
+  firm cleaned, trim(variable-name)
+
+  walk policy.environment-grants
+    take grant
+
+    case is-equal(grant.name, cleaned)
+      back true
+
+  back false
+
+# Check whether a directory access request stays inside
+# `policy`'s granted roots.
+task check-wasm-directory-access
+  take policy, like wasm-sandbox-policy
+  take host-path, like text
+  take require-write, like boolean
+  like boolean
+
+  case not(is-safe-wasi-path(host-path, true))
+    back false
+
+  walk policy.directory-grants
+    take grant
+    firm write-satisfied, or(not(require-write), grant.writable)
+    case
+      and
+        write-satisfied
+        path-within-root(host-path, grant.host-path)
+
+      back true
+
+  back false
+
+# Validate every Stage 2 through Stage 5 invariant on `policy`
+# before launching `wasmtime`.
+task validate-wasm-sandbox-policy
+  take policy, like wasm-sandbox-policy
+  like wasm-sandbox-validation
+
+  flex violations, like list, like wasm-sandbox-violation
+    make list
+
+  case
+    or
+      is-below(policy.stage, 2)
+      is-above(policy.stage, 5)
+
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/invalid-stage'
+      bind stage-number, policy.stage
+      bind field-name, 'stage'
+      bind message, 'sandbox stage must be between 2 and 5'
+
+  # Stage 2: validate every WASI preopened directory grant and
+  # reject traversal.
+  walk policy.directory-grants
+    take grant
+
+    case not(is-safe-wasi-path(grant.host-path, true))
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/path-traversal'
+        bind stage-number, 2
+        bind field-name, 'directory-grants.host-path'
+        bind message
+          'unsafe or traversing host directory grant "{grant.host-path}" is denied'
+
+    case not(is-safe-wasi-path(grant.guest-path, false))
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/path-traversal'
+        bind stage-number, 2
+        bind field-name, 'directory-grants.guest-path'
+        bind message
+          'unsafe or traversing guest directory grant "{grant.guest-path}" is denied'
+
+  # Stage 3: validate deterministic fuel, linear memory ceiling,
+  # and virtual clock.
+  case is-below(policy.fuel-limit, 1)
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/invalid-fuel-limit'
+      bind stage-number, 3
+      bind field-name, 'fuel-limit'
+      bind message, 'fuel-limit must be at least 1'
+
+  case
+    or
+      is-below(policy.maximum-memory-bytes, 65536)
+      is-above(policy.maximum-memory-bytes, 1073741824)
+
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/invalid-memory-limit'
+      bind stage-number, 3
+      bind field-name, 'maximum-memory-bytes'
+      bind message
+        'maximum-memory-bytes must be between 65536 (64 KiB) and 1073741824 (1 GiB)'
+
+  case is-below(policy.timeout-milliseconds, 1)
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/invalid-timeout'
+      bind stage-number, 3
+      bind field-name, 'timeout-milliseconds'
+      bind message, 'timeout-milliseconds must be at least 1'
+
+  case policy.clock-policy.deterministic
+    case is-below(policy.clock-policy.wall-epoch-milliseconds, 0)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/invalid-virtual-clock'
+        bind stage-number, 3
+        bind field-name, 'clock-policy.wall-epoch-milliseconds'
+        bind message, 'virtual wall-epoch-milliseconds must be non-negative'
+
+    case is-below(policy.clock-policy.monotonic-start-nanoseconds, 0)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/invalid-virtual-clock'
+        bind stage-number, 3
+        bind field-name, 'clock-policy.monotonic-start-nanoseconds'
+        bind message, 'virtual monotonic-start-nanoseconds must be non-negative'
+
+    case is-below(policy.clock-policy.tick-step-nanoseconds, 1)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/invalid-virtual-clock'
+        bind stage-number, 3
+        bind field-name, 'clock-policy.tick-step-nanoseconds'
+        bind message, 'virtual tick-step-nanoseconds must be at least 1'
+
+  # Stage 4: network and environment allowlists require stage >=
+  # 4 and valid entries.
+  case
+    and
+      is-below(policy.stage, 4)
+      is-above(policy.network-grants.length, 0)
+
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/capability-exceeds-stage'
+      bind stage-number, 4
+      bind field-name, 'network-grants'
+      bind message, 'outbound network grants require sandbox stage 4 or higher'
+
+  walk policy.network-grants
+    take grant
+
+    case is-blocked-network-host(grant.host)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/unsafe-network-host'
+        bind stage-number, 4
+        bind field-name, 'network-grants.host'
+        bind message
+          'network host "{grant.host}" is private, loopback, metadata, or malformed'
+
+    case
+      or
+        is-below(grant.port, 1)
+        is-above(grant.port, 65535)
+
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/invalid-network-port'
+        bind stage-number, 4
+        bind field-name, 'network-grants.port'
+        bind message, 'network port {grant.port} must be between 1 and 65535'
+
+    firm valid-protocol
+      or
+        is-equal(grant.protocol, 'https')
+        is-equal(grant.protocol, 'http')
+        is-equal(grant.protocol, 'tcp')
+
+    case not(valid-protocol)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/invalid-network-protocol'
+        bind stage-number, 4
+        bind field-name, 'network-grants.protocol'
+        bind message
+          'network protocol "{grant.protocol}" must be https, http, or tcp'
+
+  case
+    and
+      is-below(policy.stage, 4)
+      is-above(policy.environment-grants.length, 0)
+
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/capability-exceeds-stage'
+      bind stage-number, 4
+      bind field-name, 'environment-grants'
+      bind message, 'environment variable grants require sandbox stage 4 or higher'
+
+  walk policy.environment-grants
+    take grant
+
+    case not(is-valid-environment-name(grant.name))
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/invalid-environment-name'
+        bind stage-number, 4
+        bind field-name, 'environment-grants.name'
+        bind message, 'environment variable name "{grant.name}" is invalid'
+
+    case has-control-rune(grant.value)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/invalid-environment-value'
+        bind stage-number, 4
+        bind field-name, 'environment-grants.value'
+        bind message
+          'environment variable "{grant.name}" contains disallowed control characters'
+
+  back
+    make wasm-sandbox-validation
+      bind okay, is-equal(violations.length, 0)
+      bind policy, policy
+      bind violations, violations
+
+# Translate Term `need` capability declarations into a validated
+# `wasm-sandbox-policy`, failing closed if any requested grant
+# exceeds `ceiling-policy` or fails security checks.
+#
+# Supported `need` specifications:
+#
+# - `need file-read:<host-path>[::<guest-path>]` (or `file/read:...`)
+# - `need file-write:<host-path>[::<guest-path>]` (or `file/write:...`)
+# - `need network:[https://|http://|tcp://]<host>:<port>`
+# - `need environment:<NAME>=<VALUE>`
+task policy-from-need-grants
+  take base-policy, like wasm-sandbox-policy
+  take requested-needs, like list, like text
+  take ceiling-policy, like wasm-sandbox-policy
+  like wasm-sandbox-validation
+
+  flex current, base-policy
+  flex violations, like list, like wasm-sandbox-violation
+    make list
+
+  walk requested-needs
+    take raw-need
+    flex cleaned, trim(raw-need)
+    case is-absent(cleaned)
+      turn next
+
+    case starts-with(cleaned, 'need ')
+      save cleaned, trim(substring(cleaned, 5, rune-count(cleaned)))
+
+    firm colon-position, index-of(cleaned, ':')
+
+    case is-below(colon-position, 1)
+      push-violation
+        bind violations, violations
+        bind violation-code, 'sandbox/malformed-need'
+        bind stage-number, current.stage
+        bind field-name, 'requested-needs'
+        bind message
+          'capability grant "{raw-need}" must use "<capability>:<scope>" format'
+
+      turn next
+
+    firm capability-kind, to-lower-case(trim(substring(cleaned, 0, colon-position)))
+    firm scope-value
+      trim(substring(cleaned, add(colon-position, 1), rune-count(cleaned)))
+
+    # Stage 2: `file-read` and `file-write` directory grants.
+    firm is-file-read
+      or
+        is-equal(capability-kind, 'file-read')
+        is-equal(capability-kind, 'file/read')
+    firm is-file-write
+      or
+        is-equal(capability-kind, 'file-write')
+        is-equal(capability-kind, 'file/write')
+
+    case or(is-file-read, is-file-write)
+      flex host-path, scope-value
+      flex guest-path, scope-value
+      firm separator, index-of(scope-value, '::')
+
+      case is-minimum(separator, 0)
+        save host-path, trim(substring(scope-value, 0, separator))
+        save guest-path
+          trim(substring(scope-value, add(separator, 2), rune-count(scope-value)))
+
+      case not(is-safe-wasi-path(host-path, true))
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/path-traversal'
+          bind stage-number, 2
+          bind field-name, 'directory-grants'
+          bind message, 'path traversal or unsafe path denied for "{host-path}"'
+
+        turn next
+
+      case not(is-safe-wasi-path(guest-path, false))
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/path-traversal'
+          bind stage-number, 2
+          bind field-name, 'directory-grants'
+          bind message
+            'path traversal or unsafe guest path denied for "{guest-path}"'
+
+        turn next
+
+      case not(check-wasm-directory-access(ceiling-policy, host-path, is-file-write))
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/capability-exceeds-policy'
+          bind stage-number, 2
+          bind field-name, 'directory-grants'
+          bind message, 'directory grant "{host-path}" exceeds ceiling policy'
+
+        turn next
+
+      save current
+        grant-wasm-directory
+          bind policy, current
+          bind host-path, host-path
+          bind guest-path, guest-path
+          bind writable, is-file-write
+
+      turn next
+
+    # Stage 4: `network` host:port allowlist grant.
+    case
+      or
+        is-equal(capability-kind, 'network')
+        is-equal(capability-kind, 'net/http')
+
+      case is-below(current.stage, 4)
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/capability-exceeds-stage'
+          bind stage-number, 4
+          bind field-name, 'network-grants'
+          bind message, 'network grant "{scope-value}" requires stage 4 or higher'
+
+        turn next
+
+      flex protocol, 'https'
+      flex authority, scope-value
+      firm scheme-separator, index-of(authority, '://')
+
+      case is-above(scheme-separator, 0)
+        save protocol, to-lower-case(substring(authority, 0, scheme-separator))
+        save authority
+          substring(authority, add(scheme-separator, 3), rune-count(authority))
+
+      firm port-separator, last-index-of(authority, ':')
+
+      case is-below(port-separator, 1)
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/invalid-network-port'
+          bind stage-number, 4
+          bind field-name, 'network-grants'
+          bind message
+            'network grant "{scope-value}" must specify explicit host:port'
+
+        turn next
+
+      firm host-name, to-lower-case(trim(substring(authority, 0, port-separator)))
+      firm port-number
+        parse-positive-integer
+          substring(authority, add(port-separator, 1), rune-count(authority))
+
+      case is-blocked-network-host(host-name)
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/unsafe-network-host'
+          bind stage-number, 4
+          bind field-name, 'network-grants'
+          bind message, 'network host "{host-name}" is blocked by SSRF policy'
+
+        turn next
+
+      case not(check-wasm-network-access(ceiling-policy, host-name, port-number))
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/capability-exceeds-policy'
+          bind stage-number, 4
+          bind field-name, 'network-grants'
+          bind message
+            'network grant "{host-name}:{port-number}" exceeds ceiling policy'
+
+        turn next
+
+      save current
+        grant-wasm-network
+          bind policy, current
+          bind host, host-name
+          bind port, port-number
+          bind protocol, protocol
+
+      turn next
+
+    # Stage 4: `environment` explicit key=value allowlist grant.
+    case is-equal(capability-kind, 'environment')
+      case is-below(current.stage, 4)
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/capability-exceeds-stage'
+          bind stage-number, 4
+          bind field-name, 'environment-grants'
+          bind message, 'environment grant requires stage 4 or higher'
+
+        turn next
+
+      firm equals-position, index-of(scope-value, '=')
+
+      case is-below(equals-position, 1)
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/ambient-environment-denied'
+          bind stage-number, 4
+          bind field-name, 'environment-grants'
+          bind message
+            'environment grant "{scope-value}" must bind an explicit NAME=VALUE to prevent ambient secret leakage'
+
+        turn next
+
+      firm variable-name, trim(substring(scope-value, 0, equals-position))
+      firm variable-value
+        substring(scope-value, add(equals-position, 1), rune-count(scope-value))
+
+      case not(check-wasm-environment-access(ceiling-policy, variable-name))
+        push-violation
+          bind violations, violations
+          bind violation-code, 'sandbox/capability-exceeds-policy'
+          bind stage-number, 4
+          bind field-name, 'environment-grants'
+          bind message
+            'environment variable "{variable-name}" exceeds ceiling policy'
+
+        turn next
+
+      save current
+        grant-wasm-environment
+          bind policy, current
+          bind variable-name, variable-name
+          bind variable-value, variable-value
+
+      turn next
+
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/unknown-capability'
+      bind stage-number, current.stage
+      bind field-name, 'requested-needs'
+      bind message, 'unknown capability "{capability-kind}" is denied by default'
+
+  firm validated, validate-wasm-sandbox-policy(current)
+
+  walk validated.violations
+    take item
+    violations.push(item)
+
+  back
+    make wasm-sandbox-validation
+      bind okay, is-equal(violations.length, 0)
+      bind policy, current
+      bind violations, violations
+
+# ---- Wasmtime Command Builder ----
+
+# Build the exact hardened `wasmtime` CLI argv array for a
+# validated Stages 2-5 policy. Never emits `--inherit-env` or
+# `--inherit-network`.
+task build-wasm-sandbox-arguments
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take program-arguments, like list, like text
+  like list, like text
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push('run')
+
+  # Stage 3: deterministic fuel, linear memory cap, and epoch
+  # interruption.
+  arguments.push('--fuel')
+  arguments.push('{policy.fuel-limit}')
+  arguments.push('-W')
+  arguments.push('consume-fuel=y')
+  arguments.push('-W')
+  arguments.push('max-memory-size={policy.maximum-memory-bytes}')
+  arguments.push('-W')
+  arguments.push('epoch-interruption=y')
+
+  # Stage 2: scoped WASI preopened directories (`::ro` for
+  # read-only grants).
+  walk policy.directory-grants
+    take grant
+    arguments.push('--dir')
+
+    fork
+      case grant.writable
+        arguments.push('{grant.host-path}::{grant.guest-path}')
+      miss
+        arguments.push('{grant.host-path}::{grant.guest-path}::ro')
+
+  # Stage 3: deterministic wall and monotonic virtual clock
+  # environment injection.
+  case policy.clock-policy.deterministic
+    arguments.push('--env')
+    arguments.push('TERM_DETERMINISTIC=1')
+    arguments.push('--env')
+    arguments.push 'TERM_VIRTUAL_WALL_EPOCH_MILLISECONDS={policy.clock-policy.wall-epoch-milliseconds}'
+    arguments.push('--env')
+    arguments.push 'TERM_VIRTUAL_MONOTONIC_START_NANOSECONDS={policy.clock-policy.monotonic-start-nanoseconds}'
+    arguments.push('--env')
+    arguments.push 'TERM_VIRTUAL_CLOCK_STEP_NANOSECONDS={policy.clock-policy.tick-step-nanoseconds}'
+
+  # Stage 4: explicit network allowlist (default deny, never
+  # `--inherit-network`).
+  case
+    and
+      is-minimum(policy.stage, 4)
+      is-above(policy.network-grants.length, 0)
+
+    flex allowed-endpoints, like list, like text
+      make list
+    flex needs-http, false
+
+    walk policy.network-grants
+      take grant
+      allowed-endpoints.push('{grant.protocol}://{grant.host}:{grant.port}')
+
+      case
+        or
+          is-equal(grant.protocol, 'https')
+          is-equal(grant.protocol, 'http')
+
+        save needs-http, true
+
+    case needs-http
+      arguments.push('-S')
+      arguments.push('http=y')
+
+    arguments.push('--env')
+    arguments.push('TERM_SANDBOX_ALLOWED_NETWORK={allowed-endpoints.join(',')}')
+
+  # Stage 4: explicit environment allowlist (never
+  # `--inherit-env`).
+  case is-minimum(policy.stage, 4)
+    walk policy.environment-grants
+      take grant
+      arguments.push('--env')
+      arguments.push('{grant.name}={grant.value}')
+
+  arguments.push(trim(module-path))
+
+  case is-above(program-arguments.length, 0)
+    arguments.push('--')
+
+    walk program-arguments
+      take argument
+      arguments.push(argument)
+
+  back arguments
+
+# Validate policy, verify `wasmtime` presence, and build a
+# fail-closed command specification.
+task build-wasm-sandbox-command
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take program-arguments, like list, like text
+  take runtime-path, like text
+  like wasm-sandbox-command
+
+  flex empty-arguments, like list, like text
+    make list
+  flex empty-capabilities, like list, like text
+    make list
+  flex violations, like list, like wasm-sandbox-violation
+    make list
+
+  case not(is-safe-wasi-path(module-path, true))
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/invalid-module-path'
+      bind stage-number, policy.stage
+      bind field-name, 'module-path'
+      bind message
+        'wasm module path "{module-path}" is empty, unsafe, or contains path traversal'
+
+    back
+      make wasm-sandbox-command
+        bind okay, false
+        bind executable, ''
+        bind arguments, empty-arguments
+        bind granted-capabilities, empty-capabilities
+        bind code, 'sandbox/invalid-module-path'
+        bind error, 'wasm module path is invalid or unsafe'
+        bind violations, violations
+
+  firm validation, validate-wasm-sandbox-policy(policy)
+
+  case not(validation.okay)
+    firm first-violation, validation.violations.get(0)
+
+    back
+      make wasm-sandbox-command
+        bind okay, false
+        bind executable, ''
+        bind arguments, empty-arguments
+        bind granted-capabilities, empty-capabilities
+        bind code, first-violation.code
+        bind error, first-violation.message
+        bind violations, validation.violations
+
+  firm cleaned-runtime, trim(runtime-path)
+
+  case is-absent(cleaned-runtime)
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/wasmtime-missing'
+      bind stage-number, policy.stage
+      bind field-name, 'runtime-path'
+      bind message, wasmtime-missing-message()
+
+    back
+      make wasm-sandbox-command
+        bind okay, false
+        bind executable, ''
+        bind arguments, empty-arguments
+        bind granted-capabilities, empty-capabilities
+        bind code, 'sandbox/wasmtime-missing'
+        bind error, wasmtime-missing-message()
+        bind violations, violations
+
+  firm arguments
+    build-wasm-sandbox-arguments
+      bind module-path, module-path
+      bind policy, policy
+      bind program-arguments, program-arguments
+  firm capabilities, collect-granted-capabilities(policy)
+
+  back
+    make wasm-sandbox-command
+      bind okay, true
+      bind executable, cleaned-runtime
+      bind arguments, arguments
+      bind granted-capabilities, capabilities
+      bind code, 'okay'
+      bind error, ''
+      bind violations, violations
+
+# ---- Stage 5 Execution Transcript ----
+
+# Construct a Stage 5 deterministic execution transcript
+# committing via SHA-256 to capabilities, command arguments,
+# virtual clock ticks, exit code, fuel, and output streams.
+task record-wasm-transcript
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take command-arguments, like list, like text
+  take program-arguments, like list, like text
+  take virtual-clock-ticks, like number
+  take exit-code, like number
+  take fuel-consumed, like number
+  take standard-output, like text
+  take standard-error, like text
+  like wasm-execution-transcript
+
+  firm capabilities, collect-granted-capabilities(policy)
+  firm output-digest, digest-sha256-text(standard-output)
+  firm error-digest, digest-sha256-text(standard-error)
+  firm transcript-digest
+    compute-transcript-digest
+      bind schema-version, 1
+      bind stage, policy.stage
+      bind module-path, trim(module-path)
+      bind granted-capabilities, capabilities
+      bind command-arguments, command-arguments
+      bind program-arguments, program-arguments
+      bind virtual-wall-epoch-milliseconds, policy.clock-policy.wall-epoch-milliseconds
+      bind virtual-monotonic-start-nanoseconds
+        policy.clock-policy.monotonic-start-nanoseconds
+      bind virtual-clock-ticks, virtual-clock-ticks
+      bind exit-code, exit-code
+      bind fuel-limit, policy.fuel-limit
+      bind fuel-consumed, fuel-consumed
+      bind maximum-memory-bytes, policy.maximum-memory-bytes
+      bind standard-output-sha256, output-digest
+      bind standard-error-sha256, error-digest
+
+  back
+    make wasm-execution-transcript
+      bind schema-version, 1
+      bind stage, policy.stage
+      bind module-path, trim(module-path)
+      bind granted-capabilities, capabilities
+      bind command-arguments, copy-text-items(command-arguments)
+      bind program-arguments, copy-text-items(program-arguments)
+      bind virtual-wall-epoch-milliseconds, policy.clock-policy.wall-epoch-milliseconds
+      bind virtual-monotonic-start-nanoseconds
+        policy.clock-policy.monotonic-start-nanoseconds
+      bind virtual-clock-ticks, virtual-clock-ticks
+      bind exit-code, exit-code
+      bind fuel-limit, policy.fuel-limit
+      bind fuel-consumed, fuel-consumed
+      bind maximum-memory-bytes, policy.maximum-memory-bytes
+      bind standard-output-sha256, output-digest
+      bind standard-error-sha256, error-digest
+      bind transcript-sha256, transcript-digest
+
+# Serialize a Stage 5 execution transcript as canonical JSON for
+# storage or audit.
+task format-wasm-transcript-json
+  take transcript, like wasm-execution-transcript
+  like text
+
+  flex payload, make-object()
+  save payload
+    set-field payload
+      'schemaVersion'
+      from-number(to-decimal(transcript.schema-version))
+  save payload, set-field(payload, 'stage', from-number(to-decimal(transcript.stage)))
+  save payload, set-field(payload, 'modulePath', from-text(transcript.module-path))
+  flex capability-array, make-array()
+
+  walk transcript.granted-capabilities
+    take item
+    save capability-array, push-item(capability-array, from-text(item))
+
+  save payload, set-field(payload, 'grantedCapabilities', capability-array)
+  flex command-array, make-array()
+
+  walk transcript.command-arguments
+    take item
+    save command-array, push-item(command-array, from-text(item))
+
+  save payload, set-field(payload, 'commandArguments', command-array)
+  flex program-array, make-array()
+
+  walk transcript.program-arguments
+    take item
+    save program-array, push-item(program-array, from-text(item))
+
+  save payload, set-field(payload, 'programArguments', program-array)
+  save payload
+    set-field payload
+      'virtualWallEpochMilliseconds'
+      from-number(to-decimal(transcript.virtual-wall-epoch-milliseconds))
+  save payload
+    set-field payload
+      'virtualMonotonicStartNanoseconds'
+      from-number(to-decimal(transcript.virtual-monotonic-start-nanoseconds))
+  save payload
+    set-field payload
+      'virtualClockTicks'
+      from-number(to-decimal(transcript.virtual-clock-ticks))
+  save payload
+    set-field(payload, 'exitCode', from-number(to-decimal(transcript.exit-code)))
+  save payload
+    set-field(payload, 'fuelLimit', from-number(to-decimal(transcript.fuel-limit)))
+  save payload
+    set-field payload, 'fuelConsumed', from-number(to-decimal(transcript.fuel-consumed))
+  save payload
+    set-field payload
+      'maximumMemoryBytes'
+      from-number(to-decimal(transcript.maximum-memory-bytes))
+  save payload
+    set-field payload
+      'standardOutputSha256'
+      from-text(transcript.standard-output-sha256)
+  save payload
+    set-field payload
+      'standardErrorSha256'
+      from-text(transcript.standard-error-sha256)
+  save payload
+    set-field(payload, 'transcriptSha256', from-text(transcript.transcript-sha256))
+
+  back format-json(payload)
+
+# Verify that a Stage 5 execution transcript has not been
+# tampered with.
+task verify-wasm-transcript
+  take transcript, like wasm-execution-transcript
+  like boolean
+
+  firm expected
+    compute-transcript-digest
+      bind schema-version, transcript.schema-version
+      bind stage, transcript.stage
+      bind module-path, transcript.module-path
+      bind granted-capabilities, transcript.granted-capabilities
+      bind command-arguments, transcript.command-arguments
+      bind program-arguments, transcript.program-arguments
+      bind virtual-wall-epoch-milliseconds, transcript.virtual-wall-epoch-milliseconds
+      bind virtual-monotonic-start-nanoseconds
+        transcript.virtual-monotonic-start-nanoseconds
+      bind virtual-clock-ticks, transcript.virtual-clock-ticks
+      bind exit-code, transcript.exit-code
+      bind fuel-limit, transcript.fuel-limit
+      bind fuel-consumed, transcript.fuel-consumed
+      bind maximum-memory-bytes, transcript.maximum-memory-bytes
+      bind standard-output-sha256, transcript.standard-output-sha256
+      bind standard-error-sha256, transcript.standard-error-sha256
+
+  back is-equal(transcript.transcript-sha256, expected)
+
+# Check whether two Stage 5 transcripts match identically for
+# reproducible replay.
+task compare-wasm-transcripts
+  take expected, like wasm-execution-transcript
+  take actual, like wasm-execution-transcript
+  like boolean
+
+  case
+    not
+      and(verify-wasm-transcript(expected), verify-wasm-transcript(actual))
+
+    back false
+
+  back
+    and
+      is-equal(expected.transcript-sha256, actual.transcript-sha256)
+      is-equal(expected.standard-output-sha256, actual.standard-output-sha256)
+      is-equal(expected.standard-error-sha256, actual.standard-error-sha256)
+      is-equal(expected.exit-code, actual.exit-code)
+      is-equal(expected.fuel-consumed, actual.fuel-consumed)
+
+# ---- Runtime Execution ----
+
+# Execute a compiled WebAssembly module under `wasmtime`
+# enforcing Stages 2 through 5. Fails closed when `wasmtime` is
+# absent or when any policy check fails.
+task run-wasm-sandbox, mark async
+  take module-path, like text
+  take policy, like wasm-sandbox-policy
+  take program-arguments, like list, like text
+  like wasm-sandbox-outcome
+
+  firm runtime-path, find-tool('wasmtime')
+  firm command
+    build-wasm-sandbox-command
+      bind module-path, module-path
+      bind policy, policy
+      bind program-arguments, program-arguments
+      bind runtime-path, runtime-path
+
+  case not(command.okay)
+    flex fail-exit, 2
+
+    case is-equal(command.code, 'sandbox/wasmtime-missing')
+      save fail-exit, 127
+
+    firm fail-transcript
+      record-wasm-transcript
+        bind module-path, module-path
+        bind policy, policy
+        bind command-arguments, command.arguments
+        bind program-arguments, program-arguments
+        bind virtual-clock-ticks, 0
+        bind exit-code, fail-exit
+        bind fuel-consumed, 0
+        bind standard-output, ''
+        bind standard-error, command.error
+
+    back
+      make wasm-sandbox-outcome
+        bind okay, false
+        bind exit-code, fail-exit
+        bind standard-output, ''
+        bind standard-error, command.error
+        bind truncated, false
+        bind timed-out, false
+        bind code, command.code
+        bind error, command.error
+        bind transcript, fail-transcript
+        bind violations, command.violations
+
+  flex empty-violations, like list, like wasm-sandbox-violation
+    make list
+
+  fork
+    mark unsafe
+    firm process-result
+      call run-process
+        bind command, command.executable
+        bind argument-list, command.arguments
+        bind directory, ''
+        bind limit, policy.timeout-milliseconds
+        bind group, true
+    firm capped-output
+      cap-stream-bytes(process-result.output, policy.maximum-output-bytes)
+    firm capped-error
+      cap-stream-bytes(process-result.error, policy.maximum-output-bytes)
+    firm was-truncated
+      or
+        capped-output.truncated
+        capped-error.truncated
+    case is-equal(process-result.code, 0)
+      firm transcript
+        record-wasm-transcript
+          bind module-path, module-path
+          bind policy, policy
+          bind command-arguments, command.arguments
+          bind program-arguments, program-arguments
+          bind virtual-clock-ticks, 1
+          bind exit-code, 0
+          bind fuel-consumed, 0
+          bind standard-output, capped-output.content
+          bind standard-error, capped-error.content
+
+      back
+        make wasm-sandbox-outcome
+          bind okay, true
+          bind exit-code, 0
+          bind standard-output, capped-output.content
+          bind standard-error, capped-error.content
+          bind truncated, was-truncated
+          bind timed-out, false
+          bind code, 'okay'
+          bind error, ''
+          bind transcript, transcript
+          bind violations, empty-violations
+    firm lowered-error, to-lower-case(capped-error.content)
+    flex trap-code, 'sandbox/wasm-trap'
+    flex trap-message, 'wasm module trapped or exited non-zero'
+    flex consumed-fuel, 0
+    case text-contains(lowered-error, 'fuel')
+      save trap-code, 'sandbox/wasm-fuel-exhausted'
+      save trap-message, 'wasm execution exhausted its deterministic fuel budget'
+      save consumed-fuel, policy.fuel-limit
+    case
+      or
+        text-contains(lowered-error, 'memory')
+        text-contains(lowered-error, 'allocation')
+
+      save trap-code, 'sandbox/wasm-memory-limit'
+      save trap-message, 'wasm execution exceeded its linear memory ceiling'
+    firm trap-transcript
+      record-wasm-transcript
+        bind module-path, module-path
+        bind policy, policy
+        bind command-arguments, command.arguments
+        bind program-arguments, program-arguments
+        bind virtual-clock-ticks, 1
+        bind exit-code, process-result.code
+        bind fuel-consumed, consumed-fuel
+        bind standard-output, capped-output.content
+        bind standard-error, capped-error.content
+    back
+      make wasm-sandbox-outcome
+        bind okay, false
+        bind exit-code, process-result.code
+        bind standard-output, capped-output.content
+        bind standard-error, capped-error.content
+        bind truncated, was-truncated
+        bind timed-out, false
+        bind code, trap-code
+        bind error, trap-message
+        bind transcript, trap-transcript
+        bind violations, empty-violations
+
+  halt take
+    take problem
+
+    sift problem
+      case command-timeout
+        firm capped-output, cap-stream-bytes(output, policy.maximum-output-bytes)
+        firm capped-error, cap-stream-bytes(error, policy.maximum-output-bytes)
+        firm timeout-transcript
+          record-wasm-transcript
+            bind module-path, module-path
+            bind policy, policy
+            bind command-arguments, command.arguments
+            bind program-arguments, program-arguments
+            bind virtual-clock-ticks, 1
+            bind exit-code, 124
+            bind fuel-consumed, policy.fuel-limit
+            bind standard-output, capped-output.content
+            bind standard-error, capped-error.content
+
+        back
+          make wasm-sandbox-outcome
+            bind okay, false
+            bind exit-code, 124
+            bind standard-output, capped-output.content
+            bind standard-error, capped-error.content
+            bind truncated
+              or
+                capped-output.truncated
+                capped-error.truncated
+            bind timed-out, true
+            bind code, 'sandbox/wasm-timeout'
+            bind error, 'wasm execution exceeded wall-clock timeout'
+            bind transcript, timeout-transcript
+            bind violations, empty-violations
+
+      case command-absence
+        firm absent-transcript
+          record-wasm-transcript
+            bind module-path, module-path
+            bind policy, policy
+            bind command-arguments, command.arguments
+            bind program-arguments, program-arguments
+            bind virtual-clock-ticks, 0
+            bind exit-code, 127
+            bind fuel-consumed, 0
+            bind standard-output, ''
+            bind standard-error, wasmtime-missing-message()
+
+        back
+          make wasm-sandbox-outcome
+            bind okay, false
+            bind exit-code, 127
+            bind standard-output, ''
+            bind standard-error, wasmtime-missing-message()
+            bind truncated, false
+            bind timed-out, false
+            bind code, 'sandbox/wasmtime-missing'
+            bind error, wasmtime-missing-message()
+            bind transcript, absent-transcript
+            bind violations, empty-violations
+
+      miss
+        firm error-transcript
+          record-wasm-transcript
+            bind module-path, module-path
+            bind policy, policy
+            bind command-arguments, command.arguments
+            bind program-arguments, program-arguments
+            bind virtual-clock-ticks, 0
+            bind exit-code, 1
+            bind fuel-consumed, 0
+            bind standard-output, ''
+            bind standard-error, 'wasmtime execution failed'
+
+        back
+          make wasm-sandbox-outcome
+            bind okay, false
+            bind exit-code, 1
+            bind standard-output, ''
+            bind standard-error, 'wasmtime execution failed'
+            bind truncated, false
+            bind timed-out, false
+            bind code, 'sandbox/wasm-runtime-error'
+            bind error, 'wasmtime execution failed'
+            bind transcript, error-transcript
+            bind violations, empty-violations

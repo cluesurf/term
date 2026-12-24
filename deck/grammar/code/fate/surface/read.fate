@@ -1,0 +1,2173 @@
+# Declarative `.term` surface reader, indentation block
+# resolver, and lossless `@fate/grammar/cst/green` bridge.
+#
+# Runs `./mine.term` (baked into `./grammar.term`) through
+# `@fate/compiler/compile/mine-text` with automatic selective
+# packrat memoization from
+# `@fate/compiler/compile/grammar-analyze`. Shared by the
+# compiler, formatter, language server, and CST tooling so every
+# consumer shares one declarative `.term` parser.
+
+load @fate/base/list
+  find list
+  find get
+  find length
+  find push
+  find join
+
+load @fate/base/maybe
+  find maybe
+  find some
+  find none
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/text
+  find split
+  find substring
+  find starts-with
+  find ends-with
+  find contains
+  find replace-all
+  find rune-count
+  find to-lower-case
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/base/text/number
+  find host-parse-float
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/compile/feed/compile
+  find read-feed-mine-grammar
+
+load @fate/compiler/compile/mine-text
+  find mine-engine
+  find mine-match
+  find make-mine-engine
+  find configure-selective-memo
+  find run-mine
+  find match-text-from-runes
+  find match-named
+  find matches-named
+
+load @fate/grammar/cst/green
+  find syntax-kind
+  find green-tree
+  find green-builder
+  find make-builder
+  find make-token
+  find push-token
+  find push-node
+  find build-tree
+
+load ./grammar
+  find surface-grammar-text
+
+load ./form
+  find term-span
+  find term-comment
+  find term-text-part
+  find term-literal
+  find term-arg
+  find term-node
+  find term-problem
+  find term-document
+
+# Summary of the compiled surface grammar engine and its
+# selective packrat memoization partition.
+form surface-engine-summary
+  link total-rules, like number
+  link memoized-rules, like number
+  link direct-rules, like number
+  link refused-count, like number
+  link selective-memo, like boolean
+
+# ---- module caches ----
+
+firm surface-engine-cache
+  like hash
+    like text
+    like mine-engine
+  make hash
+
+firm surface-summary-cache
+  like hash
+    like text
+    like surface-engine-summary
+  make hash
+
+# ---- internal mutable draft forms ----
+
+form draft-item, mark hide
+  case draft-item-node
+    link node, like draft-node
+  case draft-item-literal
+    link literal, like term-literal
+  case draft-item-name
+    link text, like text
+    link segments, like list, like text
+    link optional, like boolean
+    link span, like term-span
+
+form draft-node
+  mark hide
+  mark shared
+  link head, like text
+  link head-segments, like list, like text
+  link call-style, like boolean
+  link optional, like boolean
+  link arguments, like list, like draft-item
+  link comments, like list, like term-comment
+  link trailing-comments, like list, like term-comment
+  link span, like term-span
+
+form indent-entry, mark hide
+  link depth, like number
+  link node, like draft-node
+
+form line-state
+  mark hide
+  mark shared
+  link stack, like list, like draft-node
+  link after-leaf, like boolean
+  link last-node, like list, like draft-node
+
+form block-frame
+  mark hide
+  mark shared
+  link indent, like number
+  link children, like list, like number
+
+form index-list
+  mark hide
+  mark shared
+  link items, like list, like number
+
+form green-block-state
+  mark hide
+  mark shared
+  link frames, like list, like block-frame
+  link top-children, like list, like number
+
+form raw-line-record, mark hide
+  link text, like text
+  link ending, like text
+  link offset, like number
+
+# ---- compiled engine & static optimization plan ----
+
+# Build and statically optimize the declarative `.term` surface
+# grammar engine from `./mine.term`.
+#
+# Regular and LL(1) lexical rules run with zero packrat memo
+# overhead; selective memoization is restricted to the recursive
+# expression rules (`line-item`, `paren-body`, `word-or-call`,
+# `call-suffix`, `word-atom`, `word-interp`, `string-interp`).
+task surface-engine, mark roam
+  like mine-engine
+
+  case surface-engine-cache.has('default')
+    back surface-engine-cache.get('default')
+
+  firm grammar-source
+    make token-source
+      bind file, '@fate/grammar/fate/surface/mine.term'
+      bind text, surface-grammar-text()
+  firm parsed-grammar, parse(grammar-source)
+  firm rules, read-feed-mine-grammar(parsed-grammar.tree)
+  firm engine, make-mine-engine(rules, make hash)
+  flex memo-rules
+    like hash
+      like text
+      like boolean
+    make hash
+
+  memo-rules.set('line-item', true)
+  memo-rules.set('paren-body', true)
+  memo-rules.set('word-or-call', true)
+  memo-rules.set('call-suffix', true)
+  memo-rules.set('word-atom', true)
+  memo-rules.set('word-interp', true)
+  memo-rules.set('string-interp', true)
+
+  firm optimized, configure-selective-memo(engine, memo-rules)
+  firm total-rules, length(optimized.rules.keys())
+  firm memo-count, length(memo-rules.keys())
+  firm summary
+    make surface-engine-summary
+      bind total-rules, total-rules
+      bind memoized-rules, memo-count
+      bind direct-rules, subtract(total-rules, memo-count)
+      bind refused-count, length(optimized.refused)
+      bind selective-memo, optimized.use-selective-memo
+
+  surface-engine-cache.set('default', optimized)
+  surface-summary-cache.set('default', summary)
+
+  back optimized
+
+# Return the compiled engine summary for `./mine.term`.
+task surface-summary, mark roam
+  like surface-engine-summary
+
+  case not(surface-summary-cache.has('default'))
+    firm ready, surface-engine()
+
+    case is-below(ready.refused.length, 0)
+      back surface-summary-cache.get('default')
+
+  back surface-summary-cache.get('default')
+
+# ---- span and text helpers ----
+
+task make-span, mark private
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+  take start-offset, like number
+  take end-offset, like number
+  like term-span
+
+  back
+    make term-span
+      bind start-line, start-line
+      bind start-column, start-column
+      bind end-line, end-line
+      bind end-column, end-column
+      bind start-offset, start-offset
+      bind end-offset, end-offset
+
+task line-span, mark private
+  take line-index, like number
+  take line-offset, like number
+  take start-column, like number
+  take end-column, like number
+  like term-span
+
+  back
+    make-span
+      bind start-line, line-index
+      bind start-column, start-column
+      bind end-line, line-index
+      bind end-column, end-column
+      bind start-offset, add(line-offset, start-column)
+      bind end-offset, add(line-offset, end-column)
+
+task divide-whole, mark private
+  take value, like number
+  take divisor, like number
+  like number
+
+  back divide(subtract(value, modulo(value, divisor)), divisor)
+
+# Split source text into physical lines preserving exact LF/CRLF
+# endings and starting rune offsets in a single O(N) pass.
+task split-physical-lines, mark private
+  take source, like text
+  like list, like raw-line-record
+
+  firm raw-parts, split(source, '\n')
+  firm part-count, length(raw-parts)
+
+  flex records, like list, like raw-line-record
+    make list
+  flex current-offset, 0
+  flex index, 0
+
+  walk raw-parts
+    take raw-part
+    flex cleaned, raw-part
+    flex ending, ''
+
+    case is-equal(index, 0)
+      firm head-runes, to-runes(cleaned)
+
+      case
+        and
+          is-above(length(head-runes), 0)
+          is-equal(get(head-runes, 0), 65279)
+
+        save cleaned, from-runes(head-runes.slice(1))
+
+    firm has-newline, is-below(add(index, 1), part-count)
+
+    fork
+      case ends-with(cleaned, '\r')
+        firm line-runes, to-runes(cleaned)
+        save cleaned, from-runes(line-runes.slice(0, subtract(length(line-runes), 1)))
+
+        fork
+          case has-newline
+            save ending, '\r\n'
+          miss
+            save ending, '\r'
+      miss
+        case has-newline
+          save ending, '\n'
+
+    records.push
+      make raw-line-record
+        bind text, cleaned
+        bind ending, ending
+        bind offset, current-offset
+
+    save current-offset
+      add(current-offset, add(rune-count(cleaned), rune-count(ending)))
+    save index, add(index, 1)
+
+  back records
+
+task count-leading-spaces, mark private
+  take line-text, like text
+  like number
+
+  firm runes, to-runes(line-text)
+  firm limit, length(runes)
+  flex cursor, 0
+
+  walk case
+    fall subtract(limit, cursor)
+    and
+      is-below(cursor, limit)
+      is-equal(get(runes, cursor), 32)
+
+    save cursor, add(cursor, 1)
+
+  back cursor
+
+task is-blank-line-text, mark private
+  take line-text, like text
+  like boolean
+
+  firm runes, to-runes(line-text)
+  firm limit, length(runes)
+  flex cursor, 0
+
+  walk case, is-below(cursor, limit)
+    fall subtract(limit, cursor)
+    firm code, get(runes, cursor)
+
+    case and(is-unequal(code, 32), is-unequal(code, 9))
+      back false
+
+    save cursor, add(cursor, 1)
+
+  back true
+
+# ---- pure Term number parsers (zero bind blocks) ----
+
+task digit-value, mark private
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back subtract(code, 48)
+  case and(is-minimum(code, 97), is-maximum(code, 102))
+    back add(10, subtract(code, 97))
+  case and(is-minimum(code, 65), is-maximum(code, 70))
+    back add(10, subtract(code, 65))
+
+  back -1
+
+task parse-decimal-integer, mark private
+  take raw, like text
+  like number
+
+  firm cleaned, replace-all(raw, ',', '')
+  firm runes, to-runes(cleaned)
+  firm limit, length(runes)
+
+  flex cursor, 0
+  flex negative, false
+
+  case
+    and
+      is-above(limit, 0)
+      is-equal(get(runes, 0), 45)
+
+    save negative, true
+    save cursor, 1
+
+  flex total, 0
+
+  walk case, is-below(cursor, limit)
+    fall subtract(limit, cursor)
+    firm value, digit-value(get(runes, cursor))
+
+    case and(is-minimum(value, 0), is-below(value, 10))
+      save total, add(multiply(total, 10), value)
+
+    save cursor, add(cursor, 1)
+
+  case negative
+    back subtract(0, total)
+
+  back total
+
+task radix-base-of, mark private
+  take raw, like text
+  like number
+
+  case is-below(rune-count(raw), 2)
+    back 16
+
+  firm letter, to-lower-case(substring(raw, 1, 2))
+
+  case is-equal(letter, 'b')
+    back 2
+  case is-equal(letter, 'o')
+    back 8
+
+  back 16
+
+task parse-radix-integer, mark private
+  take raw, like text
+  take radix, like number
+  like number
+
+  firm runes, to-runes(raw)
+  firm limit, length(runes)
+
+  flex cursor, 2
+  flex total, 0
+
+  walk case, is-below(cursor, limit)
+    fall subtract(limit, cursor)
+    firm code, get(runes, cursor)
+
+    case is-unequal(code, 95)
+      firm value, digit-value(code)
+
+      case is-minimum(value, 0)
+        case is-below(value, radix)
+          save total, add(multiply(total, radix), value)
+
+    save cursor, add(cursor, 1)
+
+  back total
+
+# ---- member path splitting ----
+
+task is-member-dotted-word, mark private
+  take word, like text
+  like boolean
+
+  case
+    or
+      not(contains(word, '.'))
+      starts-with(word, './')
+      starts-with(word, '../')
+      starts-with(word, '@')
+      contains(word, '/')
+      is-equal(word, '.')
+      is-equal(word, '..')
+
+    back false
+
+  back true
+
+task split-member-segments, mark private
+  take word, like text
+  like list, like text
+
+  case is-member-dotted-word(word)
+    back split(word, '.')
+
+  flex single, like list, like text
+    make list
+
+  single.push(word)
+  back single
+
+task strip-optional-suffix, mark private
+  take word, like text
+  like text
+
+  case
+    and
+      ends-with(word, '?')
+      not(contains(word, '*'))
+      not(contains(word, '['))
+
+    back substring(word, 0, subtract(rune-count(word), 1))
+
+  back word
+
+task has-optional-suffix, mark private
+  take word, like text
+  like boolean
+
+  back
+    and
+      ends-with(word, '?')
+      not(contains(word, '*'))
+      not(contains(word, '['))
+
+# ---- draft construction & freezing ----
+
+task make-draft-node, mark private
+  take head, like text
+  take call-style, like boolean
+  take optional, like boolean
+  take span, like term-span
+  like draft-node
+
+  flex empty-args, like list, like draft-item
+    make list
+  flex empty-comments, like list, like term-comment
+    make list
+  flex empty-trailing, like list, like term-comment
+    make list
+
+  back
+    make draft-node
+      bind head, head
+      bind head-segments, split-member-segments(head)
+      bind call-style, call-style
+      bind optional, optional
+      bind arguments, empty-args
+      bind comments, empty-comments
+      bind trailing-comments, empty-trailing
+      bind span, span
+
+task freeze-draft
+  mark private
+  mark roam
+  take draft, like draft-node
+  like term-node
+
+  flex frozen-args, like list, like term-arg
+    make list
+
+  walk draft.arguments
+    take item
+
+    sift item
+      case draft-item-node
+        take node, name child-draft
+        frozen-args.push
+          make arg-node, bind node, freeze-draft(child-draft)
+      case draft-item-literal
+        take literal
+        frozen-args.push
+          make arg-literal, bind literal, literal
+
+      case draft-item-name
+        take text, name name-text
+        take segments
+        take optional
+        take span
+        frozen-args.push
+          make arg-name
+            bind text, name-text
+            bind segments, segments
+            bind optional, optional
+            bind span, span
+
+  back
+    make term-node
+      bind head, draft.head
+      bind head-segments, draft.head-segments
+      bind call-style, draft.call-style
+      bind optional, draft.optional
+      bind arguments, frozen-args
+      bind comments, draft.comments
+      bind trailing-comments, draft.trailing-comments
+      bind span, draft.span
+
+# ---- shaping declarative mine-match trees ----
+
+task extract-text, mark private
+  take match, like mine-match
+  take line-runes, like list, like number
+  like text
+
+  back match-text-from-runes(match, line-runes)
+
+task make-line-state, mark private
+  like line-state
+
+  flex stack, like list, like draft-node
+    make list
+  flex last-node, like list, like draft-node
+    make list
+
+  back
+    make line-state
+      bind stack, stack
+      bind after-leaf, false
+      bind last-node, last-node
+
+task set-last-node, mark private
+  take state, like line-state
+  take node, like draft-node
+  like void
+
+  flex holder, like list, like draft-node
+    make list
+
+  holder.push(node)
+
+  save state.last-node, holder
+
+task clear-last-node, mark private
+  take state, like line-state
+  like void
+
+  flex empty-holder, like list, like draft-node
+    make list
+  save state.last-node, empty-holder
+
+task push-node-onto-line, mark private
+  take state, like line-state
+  take node, like draft-node
+  take keep-open, like boolean
+  like void
+
+  fork
+    case is-above(length(state.stack), 0)
+      firm parent, get(state.stack, subtract(length(state.stack), 1))
+
+      parent.arguments.push
+        make draft-item-node, bind node, node
+
+      fork
+        case keep-open
+          state.stack.push(node)
+
+          save state.after-leaf, false
+        miss
+          save state.after-leaf, true
+    miss
+      state.stack.push(node)
+
+      save state.after-leaf, not(keep-open)
+
+  set-last-node(state, node)
+
+task literal-span-of, mark private
+  take literal, like term-literal
+  like term-span
+
+  sift literal
+    case literal-text
+      take span
+      back span
+    case literal-integer
+      take span
+      back span
+    case literal-decimal
+      take span
+      back span
+    case literal-radix
+      take span
+      back span
+
+task push-literal-onto-line, mark private
+  take state, like line-state
+  take literal, like term-literal
+  like void
+
+  fork
+    case is-above(length(state.stack), 0)
+      firm parent, get(state.stack, subtract(length(state.stack), 1))
+
+      parent.arguments.push
+        make draft-item-literal, bind literal, literal
+
+      save state.after-leaf, true
+    miss
+      firm anon-span, literal-span-of(literal)
+      firm wrapper, make-draft-node('', false, false, anon-span)
+
+      wrapper.arguments.push
+        make draft-item-literal, bind literal, literal
+      state.stack.push(wrapper)
+
+      save state.after-leaf, true
+
+  clear-last-node(state)
+
+task shape-string-literal
+  mark private
+  mark roam
+  take match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like term-literal
+
+  flex parts, like list, like term-text-part
+    make list
+  flex chunk-pieces, like list, like text
+    make list
+  flex chunk-start, -1
+  flex chunk-end, -1
+
+  walk matches-named(match, 'string-part')
+    take part-wrapper
+
+    case is-equal(length(part-wrapper.children), 0)
+      turn next
+
+    firm inner, get(part-wrapper.children, 0)
+
+    fork
+      case is-equal(inner.rule, 'string-interp')
+        firm piece-text, extract-text(inner, line-runes)
+        firm prev-index, subtract(inner.start, 1)
+        firm prev-code
+          fork
+            case is-minimum(prev-index, 0)
+              get(line-runes, prev-index)
+            miss
+              39
+        firm is-number-hole
+          is-some-match(match-named(inner, 'interp-body'), 'interp-number')
+        firm stands-apart
+          or
+            is-equal(prev-code, 32)
+            is-equal(prev-code, 9)
+            is-equal(prev-code, 39)
+            is-equal(prev-code, 125)
+
+        # Braced numbers directly after non-space text (like
+        # regex quantifiers `[0-9]{8}`) remain literal text.
+        fork
+          case and(is-number-hole, not(stands-apart))
+            case is-below(chunk-start, 0)
+              save chunk-start, inner.start
+
+            save chunk-end, inner.end
+
+            chunk-pieces.push(piece-text)
+          miss
+            case is-above(length(chunk-pieces), 0)
+              parts.push
+                make part-chunk
+                  bind text, join(chunk-pieces, '')
+                  bind span
+                    line-span(line-index, line-offset, chunk-start, chunk-end)
+
+              save chunk-pieces, make list
+              save chunk-start, -1
+              save chunk-end, -1
+
+            firm brace-depth, count-open-braces(inner, line-runes)
+            firm expr-nodes
+              shape-interpolation-body(inner, line-runes, line-index, line-offset)
+
+            parts.push
+              make part-interpolation
+                bind depth, brace-depth
+                bind expression, expr-nodes
+                bind span, line-span(line-index, line-offset, inner.start, inner.end)
+      miss
+        case is-below(chunk-start, 0)
+          save chunk-start, inner.start
+
+        save chunk-end, inner.end
+
+        chunk-pieces.push(extract-text(inner, line-runes))
+
+  case is-above(length(chunk-pieces), 0)
+    parts.push
+      make part-chunk
+        bind text, join(chunk-pieces, '')
+        bind span, line-span(line-index, line-offset, chunk-start, chunk-end)
+
+  firm full-raw, extract-text(match, line-runes)
+  firm inner-raw
+    fork
+      case is-minimum(rune-count(full-raw), 2)
+        substring(full-raw, 1, subtract(rune-count(full-raw), 1))
+      miss
+        ''
+  firm no-scope, like maybe, like text
+    make none
+
+  back
+    make literal-text
+      bind raw, inner-raw
+      bind parts, parts
+      bind scope, no-scope
+      bind span, line-span(line-index, line-offset, match.start, match.end)
+
+task is-some-match, mark private
+  take maybe-parent, like maybe, like mine-match
+  take child-rule, like text
+  like boolean
+
+  sift maybe-parent
+    case none
+      back false
+
+    case some
+      take parent
+
+      sift match-named(parent, child-rule)
+        case some
+          back true
+        case none
+          back false
+
+task count-open-braces, mark private
+  take interp-match, like mine-match
+  take line-runes, like list, like number
+  like number
+
+  sift match-named(interp-match, 'open-braces')
+    case some
+      take braces
+      back rune-count(extract-text(braces, line-runes))
+    case none
+      back 1
+
+task shape-interpolation-body
+  mark private
+  mark roam
+  take interp-match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like list, like term-node
+
+  flex nodes, like list, like term-node
+    make list
+
+  sift match-named(interp-match, 'interp-body')
+    case none
+      back nodes
+
+    case some
+      take body
+
+      sift match-named(body, 'interp-number')
+        case some
+          take num-match
+          firm raw-num, extract-text(num-match, line-runes)
+          firm num-span
+            line-span(line-index, line-offset, num-match.start, num-match.end)
+          firm lit
+            make literal-integer
+              bind value, parse-decimal-integer(raw-num)
+              bind text, raw-num
+              bind span, num-span
+          firm wrapper, make-draft-node('', false, false, num-span)
+
+          wrapper.arguments.push
+            make draft-item-literal, bind literal, lit
+          nodes.push(freeze-draft(wrapper))
+
+          back nodes
+
+        case none
+          sift match-named(body, 'interp-expr')
+            case none
+              back nodes
+
+            case some
+              take expr-match
+              firm state, make-line-state()
+
+              shape-interp-expr(state, expr-match, line-runes, line-index, line-offset)
+
+              case is-above(length(state.stack), 0)
+                nodes.push(freeze-draft(get(state.stack, 0)))
+
+              back nodes
+
+task shape-interp-expr
+  mark private
+  mark roam
+  take state, like line-state
+  take expr-match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  sift match-named(expr-match, 'interp-ident-head')
+    case none
+      back
+
+    case some
+      take head-match
+      firm raw-word, extract-text(head-match, line-runes)
+      firm clean-word, strip-optional-suffix(raw-word)
+      firm opt, has-optional-suffix(raw-word)
+      firm head-span
+        line-span(line-index, line-offset, head-match.start, head-match.end)
+
+      sift match-named(expr-match, 'call-suffix')
+        case some
+          take suffix
+          firm call-node
+            shape-call-with-suffix clean-word
+              opt
+              head-span
+              suffix
+              line-runes
+              line-index
+              line-offset
+
+          push-node-onto-line(state, call-node, false)
+
+        case none
+          firm word-node, make-draft-node(clean-word, false, opt, head-span)
+
+          push-node-onto-line(state, word-node, true)
+
+  walk matches-named(expr-match, 'line-tail')
+    take tail
+    shape-line-tail(state, tail, line-runes, line-index, line-offset)
+
+task shape-call-with-suffix
+  mark private
+  mark roam
+  take head-word, like text
+  take optional, like boolean
+  take head-span, like term-span
+  take suffix, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like draft-node
+
+  flex current, make-draft-node(head-word, true, optional, head-span)
+
+  sift match-named(suffix, 'paren-group')
+    case some
+      take first-paren
+      save current.span
+        make-span
+          bind start-line, head-span.start-line
+          bind start-column, head-span.start-column
+          bind end-line, line-index
+          bind end-column, first-paren.end
+          bind start-offset, head-span.start-offset
+          bind end-offset, add(line-offset, first-paren.end)
+
+      populate-paren-arguments current, first-paren, line-runes, line-index, line-offset
+
+    case none
+
+  walk matches-named(suffix, 'call-chain-part')
+    take chain-part
+
+    case is-equal(length(chain-part.children), 0)
+      turn next
+
+    firm inner, get(chain-part.children, 0)
+
+    case is-equal(inner.rule, 'chain-member-call')
+      firm member-text, extract-dot-member(inner, line-runes)
+      firm outer-span
+        make-span
+          bind start-line, current.span.start-line
+          bind start-column, current.span.start-column
+          bind end-line, line-index
+          bind end-column, inner.end
+          bind start-offset, current.span.start-offset
+          bind end-offset, add(line-offset, inner.end)
+      firm outer, make-draft-node(member-text, true, false, outer-span)
+
+      outer.arguments.push
+        make draft-item-node, bind node, current
+
+      sift match-named(inner, 'paren-group')
+        case some
+          take next-paren
+          populate-paren-arguments outer
+            next-paren
+            line-runes
+            line-index
+            line-offset
+
+        case none
+
+      save current, outer
+
+    case is-equal(inner.rule, 'chain-member-field')
+      firm member-text, extract-dot-member(inner, line-runes)
+      firm outer-span
+        make-span
+          bind start-line, current.span.start-line
+          bind start-column, current.span.start-column
+          bind end-line, line-index
+          bind end-column, inner.end
+          bind start-offset, current.span.start-offset
+          bind end-offset, add(line-offset, inner.end)
+      firm outer, make-draft-node(member-text, false, false, outer-span)
+
+      outer.arguments.push
+        make draft-item-node, bind node, current
+
+      save current, outer
+
+    case is-equal(inner.rule, 'paren-group')
+      firm outer-span
+        make-span
+          bind start-line, current.span.start-line
+          bind start-column, current.span.start-column
+          bind end-line, line-index
+          bind end-column, inner.end
+          bind start-offset, current.span.start-offset
+          bind end-offset, add(line-offset, inner.end)
+      firm outer, make-draft-node('', true, false, outer-span)
+
+      outer.arguments.push
+        make draft-item-node, bind node, current
+      populate-paren-arguments(outer, inner, line-runes, line-index, line-offset)
+
+      save current, outer
+
+  back current
+
+task extract-dot-member, mark private
+  take chain-match, like mine-match
+  take line-runes, like list, like number
+  like text
+
+  sift match-named(chain-match, 'dot-member-path')
+    case some
+      take path-match
+      back extract-text(path-match, line-runes)
+    case none
+      back ''
+
+task populate-paren-arguments
+  mark private
+  mark roam
+  take owner, like draft-node
+  take paren-match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  sift match-named(paren-match, 'paren-body')
+    case none
+      back
+    case some
+      take body
+      firm inner-state, make-line-state()
+
+      inner-state.stack.push(owner)
+      shape-sequence-into(inner-state, body, line-runes, line-index, line-offset)
+
+task shape-sequence-into
+  mark private
+  mark roam
+  take state, like line-state
+  take seq-match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  walk seq-match.children
+    take child
+
+    case is-equal(child.rule, 'line-item')
+      shape-line-item(state, child, line-runes, line-index, line-offset)
+
+    case is-equal(child.rule, 'line-tail')
+      shape-line-tail(state, child, line-runes, line-index, line-offset)
+
+task shape-line-tail
+  mark private
+  mark roam
+  take state, like line-state
+  take tail-match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  case is-equal(length(tail-match.children), 0)
+    back
+
+  firm inner, get(tail-match.children, 0)
+
+  case is-equal(inner.rule, 'comma-tail')
+    apply-comma(state, inner, line-runes)
+
+    sift match-named(inner, 'line-item')
+      case some
+        take next-item
+        shape-line-item(state, next-item, line-runes, line-index, line-offset)
+      case none
+
+  case is-equal(inner.rule, 'space-tail')
+    sift match-named(inner, 'line-item')
+      case some
+        take next-item
+        shape-line-item(state, next-item, line-runes, line-index, line-offset)
+      case none
+
+# Mirror `event.term`'s comma-popping rule (`comma-after-leaf =
+# stays`) plus zero-arg `make none`/`make hash`/`make list`
+# closure when followed by a sibling argument.
+task apply-comma, mark private
+  take state, like line-state
+  take comma-tail, like mine-match
+  take line-runes, like list, like number
+  like void
+
+  case state.after-leaf
+    save state.after-leaf, false
+    back
+
+  case is-below(length(state.stack), 2)
+    back
+
+  firm popped, state.stack.pop()
+
+  case
+    and
+      is-minimum(length(state.stack), 2)
+      or
+        is-equal(popped.head, 'none')
+        is-equal(popped.head, 'hash')
+        is-equal(popped.head, 'list')
+
+    firm owner, get(state.stack, subtract(length(state.stack), 1))
+    firm next-head, peek-next-item-word(comma-tail, line-runes)
+
+    case
+      and
+        is-equal(owner.head, 'make')
+        is-unequal(next-head, 'bind')
+        is-unequal(next-head, 'save')
+        is-unequal(next-head, 'link')
+
+      state.stack.pop()
+
+task peek-next-item-word, mark private
+  take comma-tail, like mine-match
+  take line-runes, like list, like number
+  like text
+
+  sift match-named(comma-tail, 'line-item')
+    case none
+      back ''
+    case some
+      take item
+      firm raw, extract-text(item, line-runes)
+
+      back raw
+
+task shape-line-item
+  mark private
+  mark roam
+  take state, like line-state
+  take item-match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  case is-equal(length(item-match.children), 0)
+    back
+
+  firm branch, get(item-match.children, 0)
+
+  case is-equal(branch.rule, 'string-literal')
+    firm lit, shape-string-literal(branch, line-runes, line-index, line-offset)
+
+    push-literal-onto-line(state, lit)
+    back
+
+  case is-equal(branch.rule, 'number-or-digit-word')
+    shape-number-or-digit-word(state, branch, line-runes, line-index, line-offset)
+    back
+
+  case is-equal(branch.rule, 'minus-item')
+    shape-minus-item(state, branch, line-runes, line-index, line-offset)
+    back
+
+  case is-equal(branch.rule, 'dollar-or-word')
+    shape-dollar-or-word(state, branch, line-runes, line-index, line-offset)
+    back
+
+  case is-equal(branch.rule, 'word-or-call')
+    shape-word-or-call(state, branch, line-runes, line-index, line-offset)
+
+task shape-number-or-digit-word
+  mark private
+  mark roam
+  take state, like line-state
+  take match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  case is-equal(length(match.children), 0)
+    back
+
+  firm inner, get(match.children, 0)
+  firm raw, extract-text(inner, line-runes)
+  firm span, line-span(line-index, line-offset, inner.start, inner.end)
+
+  case is-equal(inner.rule, 'radix-literal')
+    firm radix, radix-base-of(raw)
+    firm lit
+      make literal-radix
+        bind value, parse-radix-integer(raw, radix)
+        bind radix, radix
+        bind text, raw
+        bind span, span
+
+    push-literal-onto-line(state, lit)
+    back
+
+  case is-equal(inner.rule, 'decimal-unsigned')
+    firm lit
+      make literal-decimal
+        bind value, host-parse-float(raw)
+        bind text, raw
+        bind span, span
+
+    push-literal-onto-line(state, lit)
+    back
+
+  case
+    or
+      is-equal(inner.rule, 'thousands-unsigned')
+      is-equal(inner.rule, 'integer-unsigned')
+
+    firm lit
+      make literal-integer
+        bind value, parse-decimal-integer(raw)
+        bind text, raw
+        bind span, span
+
+    push-literal-onto-line(state, lit)
+    back
+
+  case is-equal(inner.rule, 'digit-led-word')
+    shape-digit-led-word(state, inner, line-runes, line-index, line-offset)
+
+task shape-minus-item
+  mark private
+  mark roam
+  take state, like line-state
+  take match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  case is-equal(length(match.children), 0)
+    back
+
+  firm inner, get(match.children, 0)
+  firm raw, extract-text(inner, line-runes)
+  firm span, line-span(line-index, line-offset, inner.start, inner.end)
+
+  case is-equal(inner.rule, 'decimal-negative')
+    firm lit
+      make literal-decimal
+        bind value, host-parse-float(raw)
+        bind text, raw
+        bind span, span
+
+    push-literal-onto-line(state, lit)
+    back
+
+  case
+    or
+      is-equal(inner.rule, 'thousands-negative')
+      is-equal(inner.rule, 'integer-negative')
+
+    firm lit
+      make literal-integer
+        bind value, parse-decimal-integer(raw)
+        bind text, raw
+        bind span, span
+
+    push-literal-onto-line(state, lit)
+    back
+
+  case is-equal(inner.rule, 'minus-digit-word')
+    firm word-node
+      make-draft-node strip-optional-suffix(raw)
+        false
+        has-optional-suffix(raw)
+        span
+
+    push-node-onto-line(state, word-node, true)
+    back
+
+  case is-equal(inner.rule, 'word-or-call')
+    shape-word-or-call(state, inner, line-runes, line-index, line-offset)
+
+task shape-dollar-or-word
+  mark private
+  mark roam
+  take state, like line-state
+  take match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  case is-equal(length(match.children), 0)
+    back
+
+  firm inner, get(match.children, 0)
+  firm raw, extract-text(inner, line-runes)
+  firm span, line-span(line-index, line-offset, inner.start, inner.end)
+
+  case is-equal(inner.rule, 'dollar-math')
+    firm body, substring(raw, 1, subtract(rune-count(raw), 1))
+    flex parts, like list, like term-text-part
+      make list
+
+    parts.push
+      make part-chunk
+        bind text, body
+        bind span, span
+
+    firm scope-val, like maybe, like text
+      make some, 'paren'
+    firm lit
+      make literal-text
+        bind raw, body
+        bind parts, parts
+        bind scope, scope-val
+        bind span, span
+    firm math-node, make-draft-node('math', true, false, span)
+
+    math-node.arguments.push
+      make draft-item-literal, bind literal, lit
+    push-node-onto-line(state, math-node, false)
+
+    back
+
+  # dollar-word-or-call
+  sift match-named(inner, 'call-suffix')
+    case some
+      take suffix
+      firm head-raw, substring(raw, 0, subtract(suffix.start, inner.start))
+      firm head-span, line-span(line-index, line-offset, inner.start, suffix.start)
+      firm call-node
+        shape-call-with-suffix
+          bind head-word, strip-optional-suffix(head-raw)
+          bind optional, has-optional-suffix(head-raw)
+          bind head-span, head-span
+          bind suffix, suffix
+          bind line-runes, line-runes
+          bind line-index, line-index
+          bind line-offset, line-offset
+
+      push-node-onto-line(state, call-node, false)
+
+    case none
+      firm word-node
+        make-draft-node strip-optional-suffix(raw)
+          false
+          has-optional-suffix(raw)
+          span
+
+      push-node-onto-line(state, word-node, true)
+
+task shape-digit-led-word
+  mark private
+  mark roam
+  take state, like line-state
+  take match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  firm raw, extract-text(match, line-runes)
+
+  sift match-named(match, 'call-suffix')
+    case some
+      take suffix
+      firm head-raw, substring(raw, 0, subtract(suffix.start, match.start))
+      firm head-span, line-span(line-index, line-offset, match.start, suffix.start)
+      firm call-node
+        shape-call-with-suffix
+          bind head-word, strip-optional-suffix(head-raw)
+          bind optional, has-optional-suffix(head-raw)
+          bind head-span, head-span
+          bind suffix, suffix
+          bind line-runes, line-runes
+          bind line-index, line-index
+          bind line-offset, line-offset
+
+      push-node-onto-line(state, call-node, false)
+
+    case none
+      firm span, line-span(line-index, line-offset, match.start, match.end)
+      firm word-node
+        make-draft-node strip-optional-suffix(raw)
+          false
+          has-optional-suffix(raw)
+          span
+
+      push-node-onto-line(state, word-node, true)
+
+task shape-word-or-call
+  mark private
+  mark roam
+  take state, like line-state
+  take match, like mine-match
+  take line-runes, like list, like number
+  take line-index, like number
+  take line-offset, like number
+  like void
+
+  sift match-named(match, 'word-atom')
+    case none
+      back
+
+    case some
+      take atom
+      firm raw-word, extract-text(atom, line-runes)
+      firm clean-word, strip-optional-suffix(raw-word)
+      firm opt, has-optional-suffix(raw-word)
+      firm head-span, line-span(line-index, line-offset, atom.start, atom.end)
+
+      sift match-named(match, 'call-suffix')
+        case some
+          take suffix
+          firm call-node
+            shape-call-with-suffix
+              bind head-word, clean-word
+              bind optional, opt
+              bind head-span, head-span
+              bind suffix, suffix
+              bind line-runes, line-runes
+              bind line-index, line-index
+              bind line-offset, line-offset
+
+          push-node-onto-line(state, call-node, false)
+
+        case none
+          firm word-node, make-draft-node(clean-word, false, opt, head-span)
+
+          push-node-onto-line(state, word-node, true)
+
+# ---- raw indented blocks (`role <lang>` and `text`) ----
+
+task is-raw-block-opener, mark private
+  take state, like line-state
+  take indent-width, like number
+  like boolean
+
+  case is-equal(length(state.stack), 0)
+    back false
+
+  firm line-root, get(state.stack, 0)
+  firm stack-top, get(state.stack, subtract(length(state.stack), 1))
+
+  # Bare `text` at the end of a line (`text`, `back text`,
+  # `bind body, text`, `firm doc, text`) opens a raw text block
+  # when followed by deeper-indented lines.
+  case
+    and
+      is-equal(stack-top.head, 'text')
+      is-equal(length(stack-top.arguments), 0)
+
+    back true
+
+  # `role <lang>` (e.g. `role rust`, `role typescript`, `role
+  # swift`, `role kotlin`, `role term`) opens a raw code block,
+  # except top-level `role code` at indent 0 (`role.term`).
+  case
+    and
+      is-equal(line-root.head, 'role')
+      is-equal(length(state.stack), 2)
+      not(and(is-equal(indent-width, 0), is-equal(stack-top.head, 'code')))
+
+    back true
+
+  back false
+
+task block-opener-target, mark private
+  take state, like line-state
+  like draft-node
+
+  firm line-root, get(state.stack, 0)
+
+  case is-equal(line-root.head, 'role')
+    back line-root
+
+  back get(state.stack, subtract(length(state.stack), 1))
+
+task next-non-blank-indent, mark private
+  take records, like list, like raw-line-record
+  take start-index, like number
+  like number
+
+  firm limit, length(records)
+  flex cursor, start-index
+
+  walk case, is-below(cursor, limit)
+    fall subtract(limit, cursor)
+    firm record, get(records, cursor)
+
+    case not(is-blank-line-text(record.text))
+      back count-leading-spaces(record.text)
+
+    save cursor, add(cursor, 1)
+
+  back -1
+
+task capture-raw-block, mark private
+  take records, like list, like raw-line-record
+  take start-index, like number
+  take opener-indent, like number
+  take target, like draft-node
+  like number
+
+  firm limit, length(records)
+
+  flex cursor, start-index
+  flex last-non-blank, subtract(start-index, 1)
+  flex minimum-indent, -1
+
+  walk case, is-below(cursor, limit)
+    fall subtract(limit, cursor)
+    firm record, get(records, cursor)
+
+    case not(is-blank-line-text(record.text))
+      firm spaces, count-leading-spaces(record.text)
+
+      case is-maximum(spaces, opener-indent)
+        halt
+
+      case
+        or
+          is-below(minimum-indent, 0)
+          is-below(spaces, minimum-indent)
+
+        save minimum-indent, spaces
+
+      save last-non-blank, cursor
+
+    save cursor, add(cursor, 1)
+
+  case is-below(last-non-blank, start-index)
+    back start-index
+
+  flex dedented-lines, like list, like text
+    make list
+  flex line-cursor, start-index
+
+  walk case, is-maximum(line-cursor, last-non-blank)
+    fall subtract(add(last-non-blank, 1), line-cursor)
+    firm record, get(records, line-cursor)
+
+    fork
+      case is-blank-line-text(record.text)
+        dedented-lines.push('')
+      miss
+        dedented-lines.push(substring(record.text, minimum-indent))
+
+    save line-cursor, add(line-cursor, 1)
+
+  firm raw-body, join(dedented-lines, '\n')
+  firm first-rec, get(records, start-index)
+  firm end-rec, get(records, last-non-blank)
+  firm block-span
+    make-span
+      bind start-line, start-index
+      bind start-column, minimum-indent
+      bind end-line, last-non-blank
+      bind end-column, rune-count(end-rec.text)
+      bind start-offset, add(first-rec.offset, minimum-indent)
+      bind end-offset, add(end-rec.offset, rune-count(end-rec.text))
+  flex parts, like list, like term-text-part
+    make list
+
+  parts.push
+    make part-chunk
+      bind text, raw-body
+      bind span, block-span
+
+  firm block-scope, like maybe, like text
+    make some, 'block'
+  firm literal
+    make literal-text
+      bind raw, raw-body
+      bind parts, parts
+      bind scope, block-scope
+      bind span, block-span
+
+  target.arguments.push
+    make draft-item-literal, bind literal, literal
+  back add(last-non-blank, 1)
+
+# ---- main surface parser ----
+
+# Parse a complete `.term` source document using the declarative
+# `./mine.term` PEG grammar and 2-space indentation block
+# resolver.
+task parse-surface, mark roam
+  take file, like text
+  take source, like text
+  like term-document
+
+  firm engine, surface-engine()
+
+  flex problems, like list, like term-problem
+    make list
+  flex top-drafts, like list, like draft-node
+    make list
+  flex all-comments, like list, like term-comment
+    make list
+  flex pending-comments, like list, like term-comment
+    make list
+  flex indent-stack, like list, like indent-entry
+    make list
+
+  case is-above(length(engine.refused), 0)
+    problems.push
+      make term-problem
+        bind message, get(engine.refused, 0)
+        bind hint, 'check @fate/grammar/fate/surface/mine.term'
+        bind span, make-span(0, 0, 0, 0, 0, 0)
+
+    back
+      make term-document
+        bind ok, false
+        bind file, file
+        bind source, source
+        bind nodes, make list
+        bind comments, all-comments
+        bind problems, problems
+
+  firm records, split-physical-lines(source)
+  flex line-index, 0
+
+  walk case, is-below(line-index, length(records))
+    firm record, get(records, line-index)
+    firm line-text, record.text
+    firm line-offset, record.offset
+
+    # Line 0 POSIX shebang (`#!/...`) is preserved as comment
+    # trivia.
+    case
+      and
+        is-equal(line-index, 0)
+        starts-with(line-text, '#!')
+
+      firm shebang
+        make term-comment
+          bind text, line-text
+          bind span, line-span(0, 0, 0, rune-count(line-text))
+
+      all-comments.push(shebang)
+      pending-comments.push(shebang)
+
+      save line-index, add(line-index, 1)
+      turn next
+
+    firm outcome, run-mine(engine, 'surface-line', line-text)
+
+    sift outcome.match
+      case none
+        problems.push
+          make term-problem
+            bind message
+              'could not parse line {add(line-index, 1)} at column {outcome.at}'
+            bind hint, 'check syntax on line {add(line-index, 1)}'
+            bind span
+              line-span(line-index, line-offset, outcome.at, rune-count(line-text))
+
+        save line-index, add(line-index, 1)
+        turn next
+
+      case some
+        take line-match
+        firm line-runes, to-runes(line-text)
+        flex indent-width, 0
+
+        sift match-named(line-match, 'leading-space')
+          case some
+            take lead-match
+            save indent-width, subtract(lead-match.end, lead-match.start)
+          case none
+
+        # Comment-only line
+        sift match-named(line-match, 'comment-line')
+          case some
+            take comment-match
+            firm comment-record
+              make term-comment
+                bind text, extract-text(comment-match, line-runes)
+                bind span
+                  line-span line-index
+                    line-offset
+                    comment-match.start
+                    comment-match.end
+
+            all-comments.push(comment-record)
+            pending-comments.push(comment-record)
+
+            save line-index, add(line-index, 1)
+            turn next
+
+          case none
+
+        # Statement line (or blank line when absent)
+        sift match-named(line-match, 'statement-line')
+          case none
+            save line-index, add(line-index, 1)
+            turn next
+
+          case some
+            take stmt-match
+
+            case is-unequal(modulo(indent-width, 2), 0)
+              problems.push
+                make term-problem
+                  bind message, 'indentation must be a multiple of two spaces'
+                  bind hint, 'use two spaces per indentation level'
+                  bind span, line-span(line-index, line-offset, 0, indent-width)
+
+            firm depth, divide-whole(indent-width, 2)
+            firm state, make-line-state()
+
+            shape-sequence-into state, stmt-match, line-runes, line-index, line-offset
+
+            sift match-named(stmt-match, 'comment-line')
+              case some
+                take inline-comment-match
+                firm inline-comment
+                  make term-comment
+                    bind text, extract-text(inline-comment-match, line-runes)
+                    bind span
+                      line-span line-index
+                        line-offset
+                        inline-comment-match.start
+                        inline-comment-match.end
+
+                all-comments.push(inline-comment)
+
+              case none
+
+            case is-equal(length(state.stack), 0)
+              save line-index, add(line-index, 1)
+              turn next
+
+            firm line-root, get(state.stack, 0)
+
+            # Attach leading comments seen since the prior
+            # node.
+            walk pending-comments
+              take comment-item
+              line-root.comments.push(comment-item)
+
+            save pending-comments, make list
+
+            # Pop indentation levels >= current depth.
+            walk case
+              and
+                is-above(length(indent-stack), 0)
+                is-minimum(get(indent-stack, subtract(length(indent-stack), 1)).depth, depth)
+
+              indent-stack.pop()
+
+            fork
+              case is-equal(length(indent-stack), 0)
+                top-drafts.push(line-root)
+              miss
+                firm parent-entry
+                  get(indent-stack, subtract(length(indent-stack), 1))
+
+                parent-entry.node.arguments.push
+                  make draft-item-node, bind node, line-root
+
+            indent-stack.push
+              make indent-entry
+                bind depth, depth
+                bind node, line-root
+
+            # Check whether this line opens a raw indented
+            # block (`role <lang>` or `text`).
+            case is-raw-block-opener(state, indent-width)
+              firm next-indent, next-non-blank-indent(records, add(line-index, 1))
+
+              case is-above(next-indent, indent-width)
+                firm target, block-opener-target(state)
+                save line-index
+                  capture-raw-block records
+                    add(line-index, 1)
+                    indent-width
+                    target
+
+                turn next
+
+            save line-index, add(line-index, 1)
+
+  # Preserve any trailing EOF comments on the last top-level
+  # node.
+  case
+    and
+      is-above(length(pending-comments), 0)
+      is-above(length(top-drafts), 0)
+
+    firm tail-node, get(top-drafts, subtract(length(top-drafts), 1))
+
+    walk pending-comments
+      take trailing
+      tail-node.trailing-comments.push(trailing)
+
+  flex nodes, like list, like term-node
+    make list
+
+  walk top-drafts
+    take draft
+    nodes.push(freeze-draft(draft))
+
+  back
+    make term-document
+      bind ok, is-equal(length(problems), 0)
+      bind file, file
+      bind source, source
+      bind nodes, nodes
+      bind comments, all-comments
+      bind problems, problems
+
+# ---- bridge to lossless `@fate/grammar/cst/green` ----
+
+task make-index-list, mark private
+  like index-list
+
+  flex items, like list, like number
+    make list
+
+  back make index-list, bind items, items
+
+task emit-green-token, mark private
+  take builder, like green-builder
+  take kind, like syntax-kind
+  take token-text, like text
+  take out, like index-list
+  like void
+
+  case is-equal(rune-count(token-text), 0)
+    back
+
+  out.items.push(push-token(builder, make-token(kind, token-text)))
+
+task emit-green-from-match
+  mark private
+  mark roam
+  take builder, like green-builder
+  take match, like mine-match
+  take line-runes, like list, like number
+  take out, like index-list
+  like void
+
+  firm kind-whitespace, make trivia-whitespace
+  firm kind-comment, make trivia-comment
+  firm kind-string, make token-string
+  firm kind-number, make token-number
+  firm kind-identifier, make token-identifier
+  firm kind-punctuation, make token-punctuation
+  firm kind-group, make node-group
+  firm rule, match.rule
+
+  case
+    or
+      is-equal(rule, 'leading-space')
+      is-equal(rule, 'inline-space')
+
+    emit-green-token(builder, kind-whitespace, extract-text(match, line-runes), out)
+    back
+
+  case is-equal(rule, 'comment-line')
+    emit-green-token(builder, kind-comment, extract-text(match, line-runes), out)
+    back
+
+  case is-equal(rule, 'string-literal')
+    emit-green-token(builder, kind-string, extract-text(match, line-runes), out)
+    back
+
+  case
+    or
+      is-equal(rule, 'radix-literal')
+      is-equal(rule, 'decimal-unsigned')
+      is-equal(rule, 'decimal-negative')
+      is-equal(rule, 'thousands-unsigned')
+      is-equal(rule, 'thousands-negative')
+      is-equal(rule, 'integer-unsigned')
+      is-equal(rule, 'integer-negative')
+
+    emit-green-token(builder, kind-number, extract-text(match, line-runes), out)
+    back
+
+  case
+    or
+      is-equal(rule, 'word-atom')
+      is-equal(rule, 'dot-member-path')
+
+    emit-green-token(builder, kind-identifier, extract-text(match, line-runes), out)
+    back
+
+  case is-equal(rule, 'dollar-math')
+    emit-green-token(builder, kind-string, extract-text(match, line-runes), out)
+    back
+
+  case is-equal(rule, 'comma-sep')
+    firm raw-sep, extract-text(match, line-runes)
+    firm sep-runes, to-runes(raw-sep)
+    firm sep-limit, length(sep-runes)
+    flex comma-at, -1
+    flex cursor, 0
+
+    walk case, is-below(cursor, sep-limit)
+      fall subtract(sep-limit, cursor)
+      case is-equal(get(sep-runes, cursor), 44)
+        save comma-at, cursor
+
+        halt
+
+      save cursor, add(cursor, 1)
+
+    case is-below(comma-at, 0)
+      emit-green-token(builder, kind-punctuation, raw-sep, out)
+      back
+
+    case is-above(comma-at, 0)
+      emit-green-token builder
+        kind-whitespace
+        from-runes(sep-runes.slice(0, comma-at))
+        out
+
+    emit-green-token(builder, kind-punctuation, ',', out)
+
+    case is-below(add(comma-at, 1), sep-limit)
+      emit-green-token builder
+        kind-whitespace
+        from-runes(sep-runes.slice(add(comma-at, 1)))
+        out
+
+    back
+
+  case is-equal(rule, 'paren-group')
+    firm group-kids, make-index-list()
+
+    emit-green-token(builder, kind-punctuation, '(', group-kids)
+
+    flex cursor, add(match.start, 1)
+
+    walk match.children
+      take child
+
+      case is-above(child.start, cursor)
+        emit-green-token
+          bind builder, builder
+          bind kind, kind-whitespace
+          bind token-text, from-runes(line-runes.slice(cursor, child.start))
+          bind out, group-kids
+
+      emit-green-from-match(builder, child, line-runes, group-kids)
+
+      save cursor, child.end
+
+    firm close-start, subtract(match.end, 1)
+
+    case is-above(close-start, cursor)
+      emit-green-token
+        bind builder, builder
+        bind kind, kind-whitespace
+        bind token-text, from-runes(line-runes.slice(cursor, close-start))
+        bind out, group-kids
+
+    emit-green-token(builder, kind-punctuation, ')', group-kids)
+    out.items.push(push-node(builder, kind-group, group-kids.items))
+
+    back
+
+  # Leaf fallback for any rule without named structural children
+  case is-equal(length(match.children), 0)
+    emit-green-token(builder, kind-identifier, extract-text(match, line-runes), out)
+    back
+
+  # Composite rule: walk children in source order, preserving
+  # any uncaptured literal runes between children so the green
+  # tree is 100% lossless (`render(tree) == source`).
+  flex cursor, match.start
+
+  walk match.children
+    take child
+
+    case is-above(child.start, cursor)
+      emit-green-token builder
+        kind-identifier
+        from-runes(line-runes.slice(cursor, child.start))
+        out
+
+    emit-green-from-match(builder, child, line-runes, out)
+
+    save cursor, child.end
+
+  case is-above(match.end, cursor)
+    emit-green-token builder
+      kind-identifier
+      from-runes(line-runes.slice(cursor, match.end))
+      out
+
+task close-green-blocks-to, mark private
+  take builder, like green-builder
+  take state, like green-block-state
+  take target-indent, like number
+  like void
+
+  firm kind-block, make node-block
+  flex remaining, length(state.frames)
+
+  walk case
+    fall remaining
+    and
+      is-above(remaining, 0)
+      is-above(length(state.frames), 0)
+      is-above(get(state.frames, subtract(length(state.frames), 1)).indent, target-indent)
+
+    firm finished, state.frames.pop()
+    firm block-index, push-node(builder, kind-block, finished.children)
+
+    fork
+      case is-above(length(state.frames), 0)
+        firm parent, get(state.frames, subtract(length(state.frames), 1))
+
+        parent.children.push(block-index)
+      miss
+        state.top-children.push(block-index)
+
+    save remaining, subtract(remaining, 1)
+
+# Parse any `.term` source into a 100% lossless
+# `@fate/grammar/cst/green` tree using the declarative
+# `./mine.term` engine. Guarantee:
+# `render(parse-surface-green(source)) == source`.
+task parse-surface-green, mark roam
+  take source, like text
+  like green-tree
+
+  firm engine, surface-engine()
+  firm builder, make-builder()
+  firm records, split-physical-lines(source)
+  firm kind-error, make token-error
+  firm kind-newline, make trivia-newline
+  firm kind-document, make node-document
+
+  flex init-top, like list, like number
+    make list
+  flex init-frames, like list, like block-frame
+    make list
+  firm block-state
+    make green-block-state
+      bind frames, init-frames
+      bind top-children, init-top
+
+  walk records
+    take record
+    firm line-text, record.text
+    firm line-ending, record.ending
+    firm line-runes, to-runes(line-text)
+    firm indent, count-leading-spaces(line-text)
+    firm line-kids, make-index-list()
+
+    # Empty trailing record after a final newline emits zero
+    # tokens.
+    case
+      and
+        is-equal(rune-count(line-text), 0)
+        is-equal(rune-count(line-ending), 0)
+
+      turn next
+
+    firm outcome, run-mine(engine, 'surface-line', line-text)
+    flex line-node-kind, make node-statement
+
+    sift outcome.match
+      case none
+        emit-green-token(builder, kind-error, line-text, line-kids)
+
+        save line-node-kind, make node-error
+
+      case some
+        take matched
+        emit-green-from-match(builder, matched, line-runes, line-kids)
+
+        sift match-named(matched, 'comment-line')
+          case some
+            save line-node-kind, make node-comment-line
+
+          case none
+            sift match-named(matched, 'statement-line')
+              case some
+                save line-node-kind, make node-statement
+              case none
+                save line-node-kind, make node-blank-line
+
+    emit-green-token(builder, kind-newline, line-ending, line-kids)
+
+    firm line-index, push-node(builder, line-node-kind, line-kids.items)
+
+    # Indentation block grouping for non-blank statement lines.
+    fork
+      case is-blank-line-text(line-text)
+        fork
+          case is-above(length(block-state.frames), 0)
+            firm current-frame
+              get(block-state.frames, subtract(length(block-state.frames), 1))
+
+            current-frame.children.push(line-index)
+          miss
+            block-state.top-children.push(line-index)
+      miss
+        close-green-blocks-to(builder, block-state, indent)
+
+        firm current-indent
+          fork
+            case is-above(length(block-state.frames), 0)
+              get(block-state.frames, subtract(length(block-state.frames), 1)).indent
+            miss
+              0
+
+        fork
+          case is-above(indent, current-indent)
+            flex new-children, like list, like number
+              make list
+
+            new-children.push(line-index)
+            block-state.frames.push
+              make block-frame
+                bind indent, indent
+                bind children, new-children
+          miss
+            fork
+              case is-above(length(block-state.frames), 0)
+                firm frame
+                  get(block-state.frames, subtract(length(block-state.frames), 1))
+
+                frame.children.push(line-index)
+              miss
+                block-state.top-children.push(line-index)
+
+  close-green-blocks-to(builder, block-state, -1)
+
+  firm root-index, push-node(builder, kind-document, block-state.top-children)
+  back build-tree(builder, root-index)

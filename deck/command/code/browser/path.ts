@@ -5,7 +5,7 @@
 // Every decision is Term since 2026-10-06, browser/posix.tree. This file is what makes it Node's module: `sep`,
 // `delimiter`, the default export, and `join` and `resolve` taking any number of paths.
 
-import * as port from '@term/command/code/browser/posix'
+import * as port from '@fate/command/code/browser/posix'
 
 export const sep = '/'
 

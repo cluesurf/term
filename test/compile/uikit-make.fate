@@ -1,0 +1,645 @@
+# term make --target uikit: an archive built for iPhone devices,
+# the same project run on the simulator, and signed where a team
+# can sign
+
+# Ported from uikit-make.ts by statement (item
+# term-self-host-001-0694). `term make --target uikit`
+# (swiftui-target-0004), through the CLI's own function,
+# `makeUikit` in deck/command/code/uikit.ts, docked as the subject:
+# an app folder holding an `app.tree` becomes an Xcode project
+# under `host/uikit/`, archived for an iPhone. Three things are
+# held, and the third only where a team can sign:
+#
+# 1. the archive's executable is arm64 code built for iOS DEVICES, not the simulator
+# (`vtool -show-build`)
+#
+# 2. the SAME generated project, built for the simulator by xcodebuild, runs: it
+# presses a button twice, reads it back from UIKit, and exits 0.
+# So the project is a working app, not only a file Xcode accepts
+#
+# 3. with a signing identity in the keychain, the ad hoc .ipa is exported and its
+# signature verifies
+#
+# A phone is not needed for any of the three. The app folder is
+# under this package's tmp/ (gitignored). Every step runs once,
+# by the first test that asks. Skips on a machine without macOS
+# and Xcode.
+load ../support/cli
+  find term-root
+
+load ../support/judging
+  find make-record
+
+load ../support/device/simulator
+  find booted-simulator
+
+load ../support/device/hold
+  find hold-device
+  find release-device
+
+load ../support/device/host-fields
+  find host-field-text
+  find host-cause-text
+
+load @fate/base/process/run
+  find run
+
+load @fate/base/process
+  find platform
+
+load @fate/base/file
+  find write, name write-file
+  find exists, name file-exists
+
+load @fate/base/text
+  find contains, name text-contains
+  find split, name text-split
+  find trim
+
+load @fate/base/list
+  find push
+
+load @fate/base/pattern
+  find pattern
+  find matches
+
+load @fate/base/maybe
+  find some
+  find none
+
+load @fate/command/work/native/iphone
+  find make-uikit
+  find uikit-call-ask
+  find signing-team
+
+load @fate/command/work/native/native-value
+  find text-or-default
+
+load @fate/command/work/output/printer
+  find raised-message
+
+dock load
+  load 'node:path', name uikit-path
+  load 'node:fs', name uikit-file
+
+bind uikit-recursive
+  take seed, like number
+  like dynamic
+
+  case node
+    text '(\{ recursive: true \})'
+
+bind uikit-wipe
+  take seed, like number
+  like dynamic
+
+  case node
+    text '(\{ recursive: true, force: true \})'
+
+firm uikit-name, 'uikitmake'
+
+firm uikit-identifier, 'surf.term.uikitmake'
+
+# the line the program must print, read back from UIKit after
+# two presses
+firm uikit-want, '\<main><button>2</button></main>'
+
+firm uikit-app-tree
+  role fate
+    load @fate/application/code/view/reactive
+      find make-signal
+      find read-signal
+      find write-signal
+
+    load @fate/application/code/dom/dom
+      find view
+
+    load @fate/application/code/dom/native/toolkit/dom
+      find open-root
+      find after-launch
+      find run-app
+      find exit-app
+      find press
+      find child-at
+      find serialize
+      find say
+
+    task shown
+      take count, like signal number
+      like text
+      flex value
+        call read-signal
+          bind self, read count
+      send back, text '\{value\}'
+
+    view tally
+      take host, like view
+      save count
+        call make-signal
+          bind value, code 0
+      view button
+        hook click
+          call write-signal
+            bind self, read count
+            bind value
+              call add
+                call read-signal
+                  bind self, read count
+                code 1
+        read
+          call shown
+            read count
+
+    task main
+      flex root
+        call open-root
+          text 'UIKit make'
+          code 400
+          code 300
+      call tally
+        read root
+      call after-launch
+        task check
+          call press
+            call child-at
+              read root
+              code 0
+          call press
+            call child-at
+              read root
+              code 0
+          call say
+            call serialize
+              read root
+          call exit-app
+            code 0
+      call run-app
+
+# the arguments for makeUikit
+form uikit-input
+  link root, like text
+  link team, like text
+
+# what each step found. `xcode` is false where there is no macOS
+# with Xcode. The device build: `device-raised` its message when
+# makeUikit raised, `project` whether the project file is there,
+# `build` and `archs` what vtool and lipo read. The simulator:
+# `simulator` <ran>, <skipped> (`simulator-reason`) or <none>
+# (no project to build), whether the build exits 0 with its app,
+# its errors, and what the launch printed. The signed export:
+# `team` <> when none, `signed-raised`, and each witness
+form uikit-state, mark shared
+  link made, like boolean
+  link xcode, like boolean
+  link app, like text
+  link device-raised, like text
+  link project, like boolean
+  link build, like text
+  link archs, like text
+  link simulator, like text
+  link simulator-reason, like text
+  link simulator-built, like boolean
+  link simulator-app, like boolean
+  link simulator-errors, like text
+  link launched, like text
+  link team, like text
+  link signed-raised, like text
+  link ipa, like boolean
+  link verified, like boolean
+  link profile, like boolean
+  link install-page, like boolean
+
+firm uikit-now
+  make uikit-state
+    bind made, false
+    bind xcode, false
+    bind app, ''
+    bind device-raised, ''
+    bind project, false
+    bind build, ''
+    bind archs, ''
+    bind simulator, 'none'
+    bind simulator-reason, ''
+    bind simulator-built, false
+    bind simulator-app, false
+    bind simulator-errors, ''
+    bind launched, ''
+    bind team, ''
+    bind signed-raised, ''
+    bind ipa, false
+    bind verified, false
+    bind profile, false
+    bind install-page, false
+
+# whether xcodebuild answers `-version` with 0
+task xcode-answers
+  take tool, like text
+  like boolean
+
+  flex got, -1
+
+  fork
+    mark unsafe
+    firm version
+      run tool, make list, '-version'
+    save got, version.code
+
+  halt take
+    take cause
+    save got, -1
+
+  back is-equal(got, 0)
+
+# the lines of a text that name an error
+task error-lines
+  take said, like text
+  like text
+
+  flex found, make list
+
+  walk text-split(said, '\n')
+    take line, like text
+
+    fork test, text-contains(line, 'error')
+      hold
+        found.push(line)
+
+  back found.join('\n')
+
+# whether one trimmed line of a text is `line`
+task has-trimmed-line
+  take said, like text
+  take line, like text
+  like boolean
+
+  walk text-split(said, '\n')
+    take one, like text
+
+    case is-equal(trim(one), line)
+      back true
+
+  back false
+
+# 1. the device build: unsigned whatever the keychain holds, so this half never
+# waits on an identity
+task build-device
+  take state, like uikit-state
+  take out, like text
+  like void
+
+  fork
+    mark unsafe
+    make-uikit
+      make uikit-call-ask
+        bind root, state.app
+        bind entry, make none
+        bind team, make some, bind value, ''
+        bind link, make none
+
+  halt take
+    take cause
+    save state.device-raised, raised-message(cause)
+
+  case is-unequal(state.device-raised, '')
+    back
+
+  save state.project
+    file-exists(uikit-path.join(out, '{uikit-name}.xcodeproj', 'project.pbxproj'))
+  firm exe
+    uikit-path.join out
+      '{uikit-name}.xcarchive'
+      'Products'
+      'Applications'
+      '{uikit-name}.app'
+      uikit-name
+  firm build
+    run 'vtool', make list, '-show-build', exe
+  firm arch
+    run 'lipo', make list, '-archs', exe
+
+  save state.build, '{build.output}{build.error}'
+  save state.archs, arch.output
+
+# 2. the same project for the simulator, run, and read back
+task build-simulator
+  take state, like uikit-state
+  take out, like text
+  like void
+
+  firm project, uikit-path.join(out, '{uikit-name}.xcodeproj')
+  firm found, booted-simulator()
+
+  case is-unequal(found.missing, '')
+    save state.simulator, 'skipped'
+    save state.simulator-reason, found.missing
+
+    back
+
+  case not(file-exists(project))
+    back
+
+  save state.simulator, 'ran'
+  firm derived, uikit-path.join(out, 'derived-simulator')
+  firm built
+    run 'xcodebuild'
+      make
+        list 'build'
+          '-project'
+          project
+          '-scheme'
+          uikit-name
+          '-configuration'
+          'Release'
+          '-destination'
+          'generic/platform=iOS Simulator'
+          '-derivedDataPath'
+          derived
+          'CODE_SIGNING_ALLOWED=NO'
+          '-quiet'
+  firm app
+    uikit-path.join derived
+      'Build'
+      'Products'
+      'Release-iphonesimulator'
+      '{uikit-name}.app'
+
+  save state.simulator-app, file-exists(app)
+  save state.simulator-built
+    and
+      is-equal(built.code, 0)
+      state.simulator-app
+  save state.simulator-errors, error-lines('{built.output}{built.error}')
+
+  case not(state.simulator-app)
+    back
+
+  # the simulator is one device the whole machine shares: held
+  # from the first simctl call to the last (D017)
+  firm held, hold-device('simulator', 'uikit-make ios')
+
+  fork
+    mark unsafe
+    run 'xcrun'
+      make list
+        'simctl'
+        'terminate'
+        found.udid
+        uikit-identifier
+    run 'xcrun'
+      make list
+        'simctl'
+        'uninstall'
+        found.udid
+        uikit-identifier
+    run 'xcrun', make list, 'simctl', 'install', found.udid, app
+    firm arguments
+      make
+        list 'simctl'
+          'launch'
+          '--console'
+          '--terminate-running-process'
+          found.udid
+          uikit-identifier
+    firm ran, run('xcrun', arguments, bind(limit, 120000))
+    save state.launched, '{ran.output}{ran.error}'
+
+  halt take
+    take cause
+    save state.launched, host-cause-text(cause)
+
+  release-device(held)
+
+# 3. signed, where the keychain holds one team's identity
+task build-signed
+  take state, like uikit-state
+  take out, like text
+  like void
+
+  save state.team, text-or-default(signing-team(), '')
+
+  case is-equal(state.team, '')
+    back
+
+  flex ipa, ''
+
+  fork
+    mark unsafe
+    firm answer
+      make-uikit
+        make uikit-call-ask
+          bind root, state.app
+          bind entry, make none
+          bind team, make some, bind value, state.team
+          bind link, make some, bind value, 'https://example.invalid/uikit'
+    save ipa, answer.app
+
+  halt take
+    take cause
+    save state.signed-raised, raised-message(cause)
+
+  case is-unequal(state.signed-raised, '')
+    back
+
+  save state.ipa, file-exists(ipa)
+  firm unpacked, uikit-path.join(out, 'unpacked')
+
+  uikit-file.rm-sync(unpacked, uikit-wipe(0))
+  run 'ditto', make list, '-x', '-k', ipa, unpacked
+
+  firm verified
+    run 'codesign'
+      make
+        list '--verify'
+          '--deep'
+          '--strict'
+          uikit-path.join(unpacked, 'Payload', '{uikit-name}.app')
+
+  save state.verified, is-equal(verified.code, 0)
+  save state.profile
+    file-exists
+      uikit-path.join(unpacked, 'Payload', '{uikit-name}.app', 'embedded.mobileprovision')
+  save state.install-page
+    and
+      file-exists(uikit-path.join(out, 'export', 'index.html'))
+      file-exists(uikit-path.join(out, 'export', 'manifest.plist'))
+
+# every step, once
+task the-uikit
+  like uikit-state
+
+  case uikit-now.made
+    back uikit-now
+
+  firm state, uikit-now
+
+  save state.made, true
+  save state.xcode
+    and
+      is-equal(platform(), 'darwin')
+      xcode-answers('xcodebuild')
+
+  case not(state.xcode)
+    back state
+
+  save state.app, uikit-path.join(term-root(), 'tmp', 'uikit-make', uikit-name)
+
+  uikit-file.rm-sync(state.app, uikit-wipe(0))
+  uikit-file.mkdir-sync(state.app, uikit-recursive(0))
+  write-file(uikit-path.join(state.app, 'app.tree'), uikit-app-tree)
+
+  firm out, uikit-path.join(state.app, 'host', 'uikit')
+
+  build-device(state, out)
+  build-simulator(state, out)
+  build-signed(state, out)
+
+  back state
+
+# why the device build's checks skip: no macOS with Xcode
+task device-skip
+  take state, like uikit-state
+  like text
+
+  case not(state.xcode)
+    back 'needs macOS with Xcode'
+
+  back ''
+
+# why the simulator's checks skip: no Xcode, no booted
+# simulator, no project to build, or (for a check of the run) no
+# app built
+task simulator-skip
+  take state, like uikit-state
+  take of-run, like boolean
+  like text
+
+  firm why, device-skip(state)
+
+  case is-unequal(why, '')
+    back why
+  case is-equal(state.simulator, 'skipped')
+    back 'the project on the simulator ({state.simulator-reason})'
+  case is-equal(state.simulator, 'none')
+    back 'no project was written to build'
+  case and(of-run, not(state.simulator-app))
+    back 'no app was built to run'
+
+  back ''
+
+# why the signed checks skip: no Xcode, or no Apple signing
+# identity in the keychain, or (past the export) it raised
+task signed-skip
+  take state, like uikit-state
+  take past-export, like boolean
+  like text
+
+  firm why, device-skip(state)
+
+  case is-unequal(why, '')
+    back why
+  case is-equal(state.team, '')
+    back 'the ad hoc .ipa (no Apple signing identity in the keychain: Xcode, Settings, Accounts)'
+  case
+    and
+      past-export
+      is-unequal(state.signed-raised, '')
+
+    back 'signing raised: {state.signed-raised}'
+
+  back ''
+
+test 'uikit: `term make --target uikit` builds for a device and writes an Xcode project'
+  flex state, the-uikit()
+  flex why, device-skip(state)
+
+  case is-unequal(why, '')
+    skip why
+
+  want
+    and
+      is-equal(state.device-raised, '')
+      state.project
+
+test 'uikit: the archive holds arm64 code built for iOS devices, not the simulator'
+  flex state, the-uikit()
+  flex why, device-skip(state)
+
+  case is-unequal(why, '')
+    skip why
+
+  case is-unequal(state.device-raised, '')
+    skip 'the device build raised'
+
+  want
+    and
+      matches
+        make pattern, 'platform IOS\\b'
+        state.build
+      not(text-contains(state.build, 'IOSSIMULATOR'))
+      is-equal(trim(state.archs), 'arm64')
+
+test 'uikit: the generated project builds for the simulator too'
+  flex state, the-uikit()
+  flex why, simulator-skip(state, false)
+
+  case is-unequal(why, '')
+    skip why
+
+  want state.simulator-built
+
+test 'uikit: that app presses twice and reads it back from UIKit'
+  flex state, the-uikit()
+  flex why, simulator-skip(state, true)
+
+  case is-unequal(why, '')
+    skip why
+
+  want has-trimmed-line(state.launched, uikit-want)
+
+test 'uikit: it exits 0'
+  flex state, the-uikit()
+  flex why, simulator-skip(state, true)
+
+  case is-unequal(why, '')
+    skip why
+
+  want text-contains(state.launched, 'native-view exit 0')
+
+test 'uikit: signed ad hoc for the keychain\'s team, exported as an .ipa'
+  flex state, the-uikit()
+  flex why, signed-skip(state, false)
+
+  case is-unequal(why, '')
+    skip why
+
+  want
+    and
+      is-equal(state.signed-raised, '')
+      state.ipa
+
+test 'uikit: its signature verifies'
+  flex state, the-uikit()
+  flex why, signed-skip(state, true)
+
+  case is-unequal(why, '')
+    skip why
+
+  want state.verified
+
+test 'uikit: it carries the ad hoc profile'
+  flex state, the-uikit()
+  flex why, signed-skip(state, true)
+
+  case is-unequal(why, '')
+    skip why
+
+  want state.profile
+
+test 'uikit: the install page and manifest are written beside it'
+  flex state, the-uikit()
+  flex why, signed-skip(state, true)
+
+  case is-unequal(why, '')
+    skip why
+
+  want state.install-page

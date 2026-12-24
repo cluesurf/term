@@ -1,0 +1,955 @@
+# Bit-exact Zilog Z80 and Sharp SM83 (Game Boy) byte encoder built on
+# `@fate/base/lace/bytes`, including `0xCB` bit/shift prefix encoding,
+# SM83 high-RAM `ldh`/`ldi`/`ldd` instructions, and the Game Boy
+# cartridge header (`0x0100..0x014F`) + `0x0134..0x014D` checksum
+# builder.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u8
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find rune-code-at
+  find rune-count
+
+# Structured error raised when a Z80/SM83 register, immediate,
+# restart vector, or condition code violates hardware encoding rules.
+mold z80-encode-error, like defect
+  bind note, 'invalid Z80 or SM83 instruction operand'
+  bind mark, 400
+  link detail, like text
+
+# 8-bit register or `(hl)` indirect operand (`0..7`).
+form z80-reg8
+  case reg-b
+  case reg-c
+  case reg-d
+  case reg-e
+  case reg-h
+  case reg-l
+  case reg-hl-ind
+  case reg-a
+
+# 16-bit register pair operand (`bc`, `de`, `hl`, `sp`, `af`).
+form z80-reg16
+  case pair-bc
+  case pair-de
+  case pair-hl
+  case pair-sp
+  case pair-af
+
+# Jump, call, and return condition codes (`nz`, `z`, `nc`, `c`,
+# plus Z80 `po`, `pe`, `p`, `m`).
+form z80-cond
+  case cond-nz
+  case cond-z
+  case cond-nc
+  case cond-c
+  case cond-po
+  case cond-pe
+  case cond-p
+  case cond-m
+
+# 8-bit accumulator ALU operation selector (`0..7`).
+form z80-alu-op
+  case alu-add
+  case alu-adc
+  case alu-sub
+  case alu-sbc
+  case alu-and
+  case alu-xor
+  case alu-or
+  case alu-cp
+
+# `0xCB`-prefixed rotate and shift operations (`0..7`).
+form z80-cb-shift
+  case cb-rlc
+  case cb-rrc
+  case cb-rl
+  case cb-rr
+  case cb-sla
+  case cb-sra
+  case cb-swap
+  case cb-srl
+
+# Complete Z80 + Sharp SM83 instruction AST.
+form z80-inst
+  case label
+    link name, like text
+  case ld-r-r
+    link destination, like z80-reg8
+    link source, like z80-reg8
+  case ld-r-imm
+    link destination, like z80-reg8
+    link immediate, like number
+  case ld-rr-imm
+    link pair, like z80-reg16
+    link immediate, like number
+  case alu-r
+    link operation, like z80-alu-op
+    link source, like z80-reg8
+  case alu-imm
+    link operation, like z80-alu-op
+    link immediate, like number
+  case inc-r
+    link target, like z80-reg8
+  case dec-r
+    link target, like z80-reg8
+  case inc-rr
+    link pair, like z80-reg16
+  case dec-rr
+    link pair, like z80-reg16
+  case push
+    link pair, like z80-reg16
+  case pop
+    link pair, like z80-reg16
+  case jp
+    link address, like number
+  case jp-cond
+    link condition, like z80-cond
+    link address, like number
+  case jr
+    link offset, like number
+  case jr-cond
+    link condition, like z80-cond
+    link offset, like number
+  case call
+    link address, like number
+  case call-cond
+    link condition, like z80-cond
+    link address, like number
+  case ret
+  case ret-cond
+    link condition, like z80-cond
+  case rst
+    link target, like number
+  case halt-cpu
+  case nop
+  case di
+  case ei
+  case cb-shift-op
+    link operation, like z80-cb-shift
+    link target, like z80-reg8
+  case cb-bit
+    link bit-index, like number
+    link target, like z80-reg8
+  case cb-res
+    link bit-index, like number
+    link target, like z80-reg8
+  case cb-set
+    link bit-index, like number
+    link target, like z80-reg8
+  case ldh-mem-a
+    link high-offset, like number
+  case ldh-a-mem
+    link high-offset, like number
+  case ldh-c-a
+  case ldh-a-c
+  case ldi-hl-a
+  case ldi-a-hl
+  case ldd-hl-a
+  case ldd-a-hl
+  case sm83-ld-addr-a
+    link address, like number
+  case sm83-ld-a-addr
+    link address, like number
+  case sm83-reti
+  case z80-ld-addr-a
+    link address, like number
+  case z80-ld-a-addr
+    link address, like number
+
+# Game Boy DMG/CGB cartridge header metadata (`0x0100..0x014F`).
+form gameboy-header-configuration
+  link title, like text
+  link entry-address, like number
+    fall 0x0150
+  link cgb-flag, like number
+    fall 0
+  link cartridge-type, like number
+    fall 0
+  link rom-size-code, like number
+    fall 0
+  link ram-size-code, like number
+    fall 0
+  link destination-code, like number
+    fall 1
+  link old-licensee-code, like number
+    fall 0x33
+  link mask-rom-version, like number
+    fall 0
+
+# Standard 48-byte Nintendo DMG boot logo (`0x0104..0x0133`).
+firm gameboy-boot-logo
+  make list
+    0xCE
+    0xED
+    0x66
+    0x66
+    0xCC
+    0x0D
+    0x00
+    0x0B
+    0x03
+    0x73
+    0x00
+    0x83
+    0x00
+    0x0C
+    0x00
+    0x0D
+    0x00
+    0x08
+    0x11
+    0x1F
+    0x88
+    0x89
+    0x00
+    0x0E
+    0xDC
+    0xCC
+    0x6E
+    0xE6
+    0xDD
+    0xDD
+    0xD9
+    0x99
+    0xBB
+    0xBB
+    0x67
+    0x63
+    0x6E
+    0x0E
+    0xEC
+    0xCC
+    0xDD
+    0xDC
+    0x99
+    0x9F
+    0xBB
+    0xB9
+    0x33
+    0x3E
+
+# Return the 3-bit code (`0..7`) for an 8-bit register or `(hl)`.
+task reg8-code, mark private
+  take register, like z80-reg8
+  like number
+
+  sift register
+    case reg-b
+      back 0
+    case reg-c
+      back 1
+    case reg-d
+      back 2
+    case reg-e
+      back 3
+    case reg-h
+      back 4
+    case reg-l
+      back 5
+    case reg-hl-ind
+      back 6
+    case reg-a
+      back 7
+
+# Return the 2-bit `rp` code for `bc`/`de`/`hl`/`sp` (`0..3`).
+task reg16-sp-code, mark private
+  take pair, like z80-reg16
+  like number
+
+  sift pair
+    case pair-bc
+      back 0
+    case pair-de
+      back 1
+    case pair-hl
+      back 2
+    case pair-sp
+      back 3
+    case pair-af
+      halt z80-encode-error
+        bind detail, 'register pair af is invalid for ld/inc/dec 16-bit instructions'
+
+# Return the 2-bit `rp2` code for `bc`/`de`/`hl`/`af` (`0..3`).
+task reg16-af-code, mark private
+  take pair, like z80-reg16
+  like number
+
+  sift pair
+    case pair-bc
+      back 0
+    case pair-de
+      back 1
+    case pair-hl
+      back 2
+    case pair-af
+      back 3
+    case pair-sp
+      halt z80-encode-error
+        bind detail, 'register pair sp is invalid for push/pop instructions'
+
+# Return the 3-bit condition code (`0..7`).
+task cond-code, mark private
+  take condition, like z80-cond
+  like number
+
+  sift condition
+    case cond-nz
+      back 0
+    case cond-z
+      back 1
+    case cond-nc
+      back 2
+    case cond-c
+      back 3
+    case cond-po
+      back 4
+    case cond-pe
+      back 5
+    case cond-p
+      back 6
+    case cond-m
+      back 7
+
+# Return the 3-bit ALU operation code (`0..7`).
+task alu-op-code, mark private
+  take operation, like z80-alu-op
+  like number
+
+  sift operation
+    case alu-add
+      back 0
+    case alu-adc
+      back 1
+    case alu-sub
+      back 2
+    case alu-sbc
+      back 3
+    case alu-and
+      back 4
+    case alu-xor
+      back 5
+    case alu-or
+      back 6
+    case alu-cp
+      back 7
+
+# Return the 3-bit `0xCB` shift/rotate operation code (`0..7`).
+task cb-shift-code, mark private
+  take operation, like z80-cb-shift
+  like number
+
+  sift operation
+    case cb-rlc
+      back 0
+    case cb-rrc
+      back 1
+    case cb-rl
+      back 2
+    case cb-rr
+      back 3
+    case cb-sla
+      back 4
+    case cb-sra
+      back 5
+    case cb-swap
+      back 6
+    case cb-srl
+      back 7
+
+# Validate an unsigned 8-bit immediate (`0..255`).
+task require-z80-u8, mark private
+  take value, like number
+  like number
+
+  case or(is-below(value, 0), is-above(value, 255))
+    halt z80-encode-error
+      bind detail, 'Z80/SM83 8-bit operand must be between 0 and 255'
+
+  back value
+
+# Validate an unsigned 16-bit immediate or address (`0..65535`).
+task require-z80-u16, mark private
+  take value, like number
+  like number
+
+  case or(is-below(value, 0), is-above(value, 65535))
+    halt z80-encode-error
+      bind detail, 'Z80/SM83 16-bit operand must be between 0 and 65535'
+
+  back value
+
+# Validate a signed 8-bit relative branch displacement (`-128..127`).
+task require-z80-rel8, mark private
+  take offset, like number
+  like number
+
+  case or(is-below(offset, subtract(0, 128)), is-above(offset, 127))
+    halt z80-encode-error
+      bind detail, 'Z80/SM83 jr displacement must be between -128 and 127'
+
+  back bitwise-and(offset, 0xFF)
+
+# Validate a bit index (`0..7`) for `CB` `bit`/`res`/`set`.
+task require-bit-index, mark private
+  take bit-index, like number
+  like number
+
+  case or(is-below(bit-index, 0), is-above(bit-index, 7))
+    halt z80-encode-error
+      bind detail, 'Z80/SM83 bit index must be between 0 and 7'
+
+  back bit-index
+
+# Encode one Z80 or SM83 instruction into `sink`.
+task write-z80-instruction
+  take sink, like byte-sink
+  take instruction, like z80-inst
+  like byte-sink
+
+  sift instruction
+    case label
+      back sink
+
+    case ld-r-r
+      take destination
+      take source
+
+      firm dst, reg8-code(destination)
+      firm src, reg8-code(source)
+
+      case and(is-equal(dst, 6), is-equal(src, 6))
+        halt z80-encode-error
+          bind detail, 'ld (hl), (hl) is invalid (opcode 0x76 is halt)'
+
+      firm opcode, bitwise-or(0x40, bitwise-or(shift-left(dst, 3), src))
+
+      back write-u8(sink, opcode)
+
+    case ld-r-imm
+      take destination
+      take immediate
+
+      firm dst, reg8-code(destination)
+      firm imm, require-z80-u8(immediate)
+
+      write-u8(sink, bitwise-or(0x06, shift-left(dst, 3)))
+      write-u8(sink, imm)
+
+      back sink
+
+    case ld-rr-imm
+      take pair
+      take immediate
+
+      firm code, reg16-sp-code(pair)
+      firm imm, require-z80-u16(immediate)
+
+      write-u8(sink, bitwise-or(0x01, shift-left(code, 4)))
+      write-u16-le(sink, imm)
+
+      back sink
+
+    case alu-r
+      take operation
+      take source
+
+      firm op, alu-op-code(operation)
+      firm src, reg8-code(source)
+
+      back write-u8(sink, bitwise-or(0x80, bitwise-or(shift-left(op, 3), src)))
+
+    case alu-imm
+      take operation
+      take immediate
+
+      firm op, alu-op-code(operation)
+      firm imm, require-z80-u8(immediate)
+
+      write-u8(sink, bitwise-or(0xC6, shift-left(op, 3)))
+      write-u8(sink, imm)
+
+      back sink
+
+    case inc-r
+      take target
+
+      firm reg, reg8-code(target)
+
+      back write-u8(sink, bitwise-or(0x04, shift-left(reg, 3)))
+
+    case dec-r
+      take target
+
+      firm reg, reg8-code(target)
+
+      back write-u8(sink, bitwise-or(0x05, shift-left(reg, 3)))
+
+    case inc-rr
+      take pair
+
+      firm code, reg16-sp-code(pair)
+
+      back write-u8(sink, bitwise-or(0x03, shift-left(code, 4)))
+
+    case dec-rr
+      take pair
+
+      firm code, reg16-sp-code(pair)
+
+      back write-u8(sink, bitwise-or(0x0B, shift-left(code, 4)))
+
+    case push
+      take pair
+
+      firm code, reg16-af-code(pair)
+
+      back write-u8(sink, bitwise-or(0xC5, shift-left(code, 4)))
+
+    case pop
+      take pair
+
+      firm code, reg16-af-code(pair)
+
+      back write-u8(sink, bitwise-or(0xC1, shift-left(code, 4)))
+
+    case jp
+      take address
+
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, 0xC3)
+      write-u16-le(sink, addr)
+
+      back sink
+
+    case jp-cond
+      take condition
+      take address
+
+      firm cc, cond-code(condition)
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, bitwise-or(0xC2, shift-left(cc, 3)))
+      write-u16-le(sink, addr)
+
+      back sink
+
+    case jr
+      take offset
+
+      firm disp, require-z80-rel8(offset)
+
+      write-u8(sink, 0x18)
+      write-u8(sink, disp)
+
+      back sink
+
+    case jr-cond
+      take condition
+      take offset
+
+      firm cc, cond-code(condition)
+
+      case is-above(cc, 3)
+        halt z80-encode-error
+          bind detail, 'jr condition must be nz, z, nc, or c'
+
+      firm disp, require-z80-rel8(offset)
+
+      write-u8(sink, bitwise-or(0x20, shift-left(cc, 3)))
+      write-u8(sink, disp)
+
+      back sink
+
+    case call
+      take address
+
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, 0xCD)
+      write-u16-le(sink, addr)
+
+      back sink
+
+    case call-cond
+      take condition
+      take address
+
+      firm cc, cond-code(condition)
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, bitwise-or(0xC4, shift-left(cc, 3)))
+      write-u16-le(sink, addr)
+
+      back sink
+
+    case ret
+      back write-u8(sink, 0xC9)
+
+    case ret-cond
+      take condition
+
+      firm cc, cond-code(condition)
+
+      back write-u8(sink, bitwise-or(0xC0, shift-left(cc, 3)))
+
+    case rst
+      take target
+
+      case
+        or
+          is-below(target, 0)
+          is-above(target, 0x38)
+          is-unequal(modulo(target, 8), 0)
+
+        halt z80-encode-error
+          bind detail, 'rst target must be a multiple of 8 in 0x00..0x38'
+
+      back write-u8(sink, bitwise-or(0xC7, target))
+
+    case halt-cpu
+      back write-u8(sink, 0x76)
+
+    case nop
+      back write-u8(sink, 0x00)
+
+    case di
+      back write-u8(sink, 0xF3)
+
+    case ei
+      back write-u8(sink, 0xFB)
+
+    case cb-shift-op
+      take operation
+      take target
+
+      firm op, cb-shift-code(operation)
+      firm reg, reg8-code(target)
+
+      write-u8(sink, 0xCB)
+      write-u8(sink, bitwise-or(shift-left(op, 3), reg))
+
+      back sink
+
+    case cb-bit
+      take bit-index
+      take target
+
+      firm bit, require-bit-index(bit-index)
+      firm reg, reg8-code(target)
+
+      write-u8(sink, 0xCB)
+      write-u8(sink, bitwise-or(0x40, bitwise-or(shift-left(bit, 3), reg)))
+
+      back sink
+
+    case cb-res
+      take bit-index
+      take target
+
+      firm bit, require-bit-index(bit-index)
+      firm reg, reg8-code(target)
+
+      write-u8(sink, 0xCB)
+      write-u8(sink, bitwise-or(0x80, bitwise-or(shift-left(bit, 3), reg)))
+
+      back sink
+
+    case cb-set
+      take bit-index
+      take target
+
+      firm bit, require-bit-index(bit-index)
+      firm reg, reg8-code(target)
+
+      write-u8(sink, 0xCB)
+      write-u8(sink, bitwise-or(0xC0, bitwise-or(shift-left(bit, 3), reg)))
+
+      back sink
+
+    case ldh-mem-a
+      take high-offset
+
+      firm off, require-z80-u8(high-offset)
+
+      write-u8(sink, 0xE0)
+      write-u8(sink, off)
+
+      back sink
+
+    case ldh-a-mem
+      take high-offset
+
+      firm off, require-z80-u8(high-offset)
+
+      write-u8(sink, 0xF0)
+      write-u8(sink, off)
+
+      back sink
+
+    case ldh-c-a
+      back write-u8(sink, 0xE2)
+
+    case ldh-a-c
+      back write-u8(sink, 0xF2)
+
+    case ldi-hl-a
+      back write-u8(sink, 0x22)
+
+    case ldi-a-hl
+      back write-u8(sink, 0x2A)
+
+    case ldd-hl-a
+      back write-u8(sink, 0x32)
+
+    case ldd-a-hl
+      back write-u8(sink, 0x3A)
+
+    case sm83-ld-addr-a
+      take address
+
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, 0xEA)
+      write-u16-le(sink, addr)
+
+      back sink
+
+    case sm83-ld-a-addr
+      take address
+
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, 0xFA)
+      write-u16-le(sink, addr)
+
+      back sink
+
+    case sm83-reti
+      back write-u8(sink, 0xD9)
+
+    case z80-ld-addr-a
+      take address
+
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, 0x32)
+      write-u16-le(sink, addr)
+
+      back sink
+
+    case z80-ld-a-addr
+      take address
+
+      firm addr, require-z80-u16(address)
+
+      write-u8(sink, 0x3A)
+      write-u16-le(sink, addr)
+
+      back sink
+
+# Encode one Z80 or SM83 instruction into a standalone `bytes` buffer.
+task encode-z80-instruction
+  take instruction, like z80-inst
+  like bytes
+
+  firm sink, make-byte-sink()
+  write-z80-instruction(sink, instruction)
+
+  back finish-bytes(sink)
+
+# Encode a sequence of Z80 or SM83 instructions into a `bytes` buffer.
+task encode-z80-program
+  take instructions, like list, like z80-inst
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk instructions
+    take instruction
+
+    write-z80-instruction(sink, instruction)
+
+  back finish-bytes(sink)
+
+# Compute the exact Game Boy cartridge header checksum (`0x014D`)
+# over the 25 header metadata bytes starting at `start-offset`
+# (`0x0134` in a full ROM or `0x34` in an 80-byte header buffer):
+# `checksum = (checksum - byte - 1) & 0xFF`.
+task compute-gameboy-header-checksum
+  take buffer, like bytes
+  take start-offset, like number
+  like number
+
+  flex checksum, 0
+  flex index, 0
+
+  walk case, is-below(index, 25)
+    firm octet, byte-at-or(buffer, add(start-offset, index), 0)
+    save checksum, bitwise-and(subtract(subtract(checksum, octet), 1), 0xFF)
+    save index, add(index, 1)
+
+  back checksum
+
+# Compute the 16-bit big-endian Game Boy global ROM checksum
+# (`0x014E..0x014F`) summing every ROM byte except `0x014E` and `0x014F`.
+task compute-gameboy-global-checksum
+  take rom, like bytes
+  like number
+
+  firm total, bytes-length(rom)
+  flex sum, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case and(is-unequal(index, 0x014E), is-unequal(index, 0x014F))
+      save sum, bitwise-and(add(sum, byte-at-or(rom, index, 0)), 0xFFFF)
+
+    save index, add(index, 1)
+
+  back sum
+
+# Build the 80-byte Game Boy cartridge header (`0x0100..0x014F`) with
+# entry stub (`nop; jp entry-address`), 48-byte DMG boot logo, title,
+# hardware flags, exact `0x014D` header checksum, and 2-byte global
+# checksum slot (`0x014E..0x014F`).
+task build-gameboy-header
+  take configuration, like gameboy-header-configuration
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  # 0x0100..0x0103: entry point (`nop; jp entry-address`)
+  write-u8(sink, 0x00)
+  write-u8(sink, 0xC3)
+  write-u16-le(sink, require-z80-u16(configuration.entry-address))
+
+  # 0x0104..0x0133: 48-byte Nintendo DMG boot logo
+  walk gameboy-boot-logo
+    take logo-byte
+
+    write-u8(sink, logo-byte)
+
+  # 0x0134..0x014C (25 checksummed header bytes)
+  flex metadata, make list
+  firm title-length, rune-count(configuration.title)
+  flex rune-index, 0
+
+  walk case, is-below(rune-index, 15)
+    flex code, 0
+
+    case is-below(rune-index, title-length)
+      save code, bitwise-and(rune-code-at(configuration.title, rune-index), 0x7F)
+
+    metadata.push(code)
+    save rune-index, add(rune-index, 1)
+
+  metadata.push(bitwise-and(configuration.cgb-flag, 0xFF))
+  metadata.push(0x30)
+  metadata.push(0x30)
+  metadata.push(0x00)
+  metadata.push(bitwise-and(configuration.cartridge-type, 0xFF))
+  metadata.push(bitwise-and(configuration.rom-size-code, 0xFF))
+  metadata.push(bitwise-and(configuration.ram-size-code, 0xFF))
+  metadata.push(bitwise-and(configuration.destination-code, 0xFF))
+  metadata.push(bitwise-and(configuration.old-licensee-code, 0xFF))
+  metadata.push(bitwise-and(configuration.mask-rom-version, 0xFF))
+
+  flex header-checksum, 0
+
+  walk metadata
+    take octet
+
+    write-u8(sink, octet)
+    save header-checksum
+      bitwise-and(subtract(subtract(header-checksum, octet), 1), 0xFF)
+
+  # 0x014D: exact header checksum; 0x014E..0x014F: global checksum placeholder
+  write-u8(sink, header-checksum)
+  write-u8(sink, 0x00)
+  write-u8(sink, 0x00)
+
+  back finish-bytes(sink)
+
+# Build a complete 32 KiB (32,768-byte) Game Boy DMG ROM image with
+# zeroed RST/IRQ vectors (`0x0000..0x00FF`), valid 80-byte cartridge
+# header (`0x0100..0x014F`), `program-code` placed at `0x0150`, exact
+# `0x014D` header checksum, and exact big-endian `0x014E..0x014F`
+# global checksum.
+task build-gameboy-rom
+  take configuration, like gameboy-header-configuration
+  take program-code, like bytes
+  like bytes
+
+  firm code-length, bytes-length(program-code)
+  firm maximum-code-length, subtract(32768, 0x0150)
+
+  case is-above(code-length, maximum-code-length)
+    halt z80-encode-error
+      bind detail, 'Game Boy 32 KiB ROM code exceeds 32,432 bytes'
+
+  firm header, build-gameboy-header(configuration)
+  firm draft-sink, make-byte-sink()
+  flex pad-zero, 0
+
+  walk case, is-below(pad-zero, 0x0100)
+    write-u8(draft-sink, 0x00)
+    save pad-zero, add(pad-zero, 1)
+
+  write-bytes(draft-sink, header)
+  write-bytes(draft-sink, program-code)
+
+  firm tail-length, subtract(maximum-code-length, code-length)
+  flex tail-index, 0
+
+  walk case, is-below(tail-index, tail-length)
+    write-u8(draft-sink, 0x00)
+    save tail-index, add(tail-index, 1)
+
+  firm draft-rom, finish-bytes(draft-sink)
+  firm global-checksum, compute-gameboy-global-checksum(draft-rom)
+  firm global-high, bitwise-and(unsigned-shift-right(global-checksum, 8), 0xFF)
+  firm global-low, bitwise-and(global-checksum, 0xFF)
+
+  firm final-sink, make-byte-sink()
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, 32768)
+    fork
+      case is-equal(byte-index, 0x014E)
+        write-u8(final-sink, global-high)
+      miss
+        fork
+          case is-equal(byte-index, 0x014F)
+            write-u8(final-sink, global-low)
+          miss
+            write-u8(final-sink, byte-at-or(draft-rom, byte-index, 0))
+
+    save byte-index, add(byte-index, 1)
+
+  back finish-bytes(final-sink)

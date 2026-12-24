@@ -1,0 +1,1754 @@
+# TOML 1.0 (https://toml.io/en/v1.0.0), read and written in
+# Term, so every backend reads a document into the same value,
+# with its keys in the order they were written, and writes a
+# value back the same way. A text that is not TOML raises
+# `toml-mismatch` with the code point position and the reason.
+#
+# A date or time stays the text it was written as
+# (`1979-05-27T07:32:00Z`), with a space or `t` between date and
+# time written `T` and `z` written `Z`: it is the caller's to
+# read with `calendar`. An integer is a `number`, a float a
+# `decimal` (`inf` and `nan` included).
+mark stable
+
+load @fate/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @fate/base/text
+  find starts-with
+  find substring
+  find last-index-of
+  find index-of
+  find rune-count
+
+load @fate/base/text/number
+  find parse-integer
+  find parse-float
+  find host-parse-float
+
+load @fate/base/list
+  find list
+  find length
+  find get
+
+load @fate/base/hash
+  find hash
+  find get-or
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/exception
+  find mismatch
+
+form toml
+  case toml-table
+    link entries, like list, like toml-entry
+  case toml-array
+    link items, like list, like toml
+  case toml-text
+    link value, like text
+  case toml-integer
+    link value, like number
+  case toml-float
+    link value, like float
+  case toml-boolean
+    link value, like boolean
+  case toml-date-time
+    link value, like text
+
+form toml-entry
+  link name, like text
+  link value, like toml
+
+form toml-mismatch
+  like mismatch
+    bind note, 'Not TOML'
+    link at, like number
+    link reason, like text
+
+# where a read stands in the runes: one object, since every task
+# it is handed moves it on
+form toml-cursor, mark shared
+  link at, like number
+
+task refuse-toml, mark private
+  take at, like number
+  take reason, like text
+  like number
+
+  halt toml-mismatch
+    bind thing, 'toml'
+    bind at, at
+    bind reason, reason
+
+# the value of `name` in a table, or none (and none for anything
+# but a table)
+task toml-field
+  take value, like toml
+  take name, like text
+  like maybe, like toml
+
+  sift value
+    case toml-table
+      walk entries
+        take site, name entry
+
+        case is-equal(entry.name, read name)
+          back make some, bind value, entry.value
+
+      back make none
+
+    case toml-array
+      back make none
+    case toml-text
+      back make none
+    case toml-integer
+      back make none
+    case toml-float
+      back make none
+    case toml-boolean
+      back make none
+    case toml-date-time
+      back make none
+
+# ---------------------------------------------------------------- the scanner:
+# runes and a cursor held in a list
+task at-rune, mark private
+  take r, like list, like number
+  take at, like number
+  like number
+
+  case and(is-minimum(at, 0), is-below(at, length(r)))
+    back get(r, at)
+
+  back subtract(0, 1)
+
+task peek, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  take ahead, like number
+  like number
+
+  back at-rune(r, add(cursor.at, ahead))
+
+task place, mark private
+  take cursor, like toml-cursor
+  like number
+
+  back cursor.at
+
+task move, mark private
+  take cursor, like toml-cursor
+  take count, like number
+  like number
+
+  save cursor.at, add(place(cursor), count)
+  back place(cursor)
+
+task skip-blank, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like number
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case
+    fall call subtract, read(limit), read turns
+    and
+      or(is-equal(peek(r, cursor, 0), 32), is-equal(peek(r, cursor, 0), 9))
+      is-below(turns, limit)
+
+    save turns, add(turns, 1)
+    call move, cursor, 1
+
+  back place(cursor)
+
+# a comment runs to the end of the line; a control character
+# inside one is refused, as the spec asks
+task skip-comment, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like number
+
+  case is-equal(peek(r, cursor, 0), 35)
+    # a cursor walk: each turn reads a rune or more, or the
+    # next decides to stop, so no more turns are taken than
+    # twice the runes
+    flex turns, 0
+    firm limit, add(multiply(r.length, 2), 8)
+
+    walk case
+      fall call subtract, read(limit), read turns
+      and
+        is-unequal(peek(r, cursor, 0), 10)
+        is-minimum(peek(r, cursor, 0), 0)
+        is-below(turns, limit)
+
+      save turns, add(turns, 1)
+      firm c, peek(r, cursor, 0)
+      case
+        or
+          and
+            is-below(c, 32)
+            is-unequal(c, 9)
+            is-unequal(c, 13)
+          is-equal(c, 127)
+
+        refuse-toml place(cursor), 'a control character in a comment', halt kink
+      call move, cursor, 1
+
+  back place(cursor)
+
+# a line break (LF or CRLF) at the cursor, consumed; whether
+# there was one
+task take-newline, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like boolean
+
+  case is-equal(peek(r, cursor, 0), 10)
+    call move, cursor, 1
+    back true
+
+  case and(is-equal(peek(r, cursor, 0), 13), is-equal(peek(r, cursor, 1), 10))
+    call move, cursor, 2
+    back true
+
+  back false
+
+# what may follow a key/value or a header: blanks, a comment,
+# then the end of the line or of the text
+task end-line, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like number
+
+  skip-blank(r, cursor)
+  skip-comment r, cursor, halt kink
+
+  case is-below(peek(r, cursor, 0), 0)
+    back place(cursor)
+
+  case not(take-newline(r, cursor))
+    refuse-toml place(cursor), 'the line goes on after its value', halt kink
+
+  back place(cursor)
+
+# blanks, comments and line breaks, as between the items of an
+# array
+task skip-space, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like number
+
+  flex going, true
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(going, is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    skip-blank(r, cursor)
+    skip-comment r, cursor, halt kink
+    case not(take-newline(r, cursor))
+      save going, false
+
+  back place(cursor)
+
+task is-bare-key-rune, mark private
+  take c, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(c, 65), is-maximum(c, 90)
+      and is-minimum(c, 97), is-maximum(c, 122)
+      and is-minimum(c, 48), is-maximum(c, 57)
+      is-equal(c, 95)
+      is-equal(c, 45)
+
+task hex-value, mark private
+  take c, like number
+  like number
+
+  case and(is-minimum(c, 48), is-maximum(c, 57))
+    back subtract(c, 48)
+  case and(is-minimum(c, 97), is-maximum(c, 102))
+    back subtract(c, 87)
+  case and(is-minimum(c, 65), is-maximum(c, 70))
+    back subtract(c, 55)
+
+  back subtract(0, 1)
+
+# one escape after a backslash in a basic string, the cursor on
+# the letter; the text it stands for
+task read-escape, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like text
+
+  firm letter, peek(r, cursor, 0)
+  firm start, place(cursor)
+
+  call move, cursor, 1
+
+  fork
+    case is-equal(letter, 98)
+      back rune-to-text(8)
+    case is-equal(letter, 116)
+      back rune-to-text(9)
+    case is-equal(letter, 110)
+      back rune-to-text(10)
+    case is-equal(letter, 102)
+      back rune-to-text(12)
+    case is-equal(letter, 114)
+      back rune-to-text(13)
+    case is-equal(letter, 34)
+      back rune-to-text(34)
+    case is-equal(letter, 92)
+      back rune-to-text(92)
+    case or(is-equal(letter, 117), is-equal(letter, 85))
+      flex width, 4
+
+      case is-equal(letter, 85)
+        save width, 8
+
+      flex value, 0
+      flex k, 0
+
+      walk case, is-below(k, width)
+        fall call subtract, read(width), read k
+        firm digit, hex-value(peek(r, cursor, 0))
+        case is-below(digit, 0)
+          refuse-toml place(cursor)
+            'a hexadecimal digit was expected in a unicode escape'
+            halt kink
+        save value, add(multiply(value, 16), digit)
+        call move, cursor, 1
+        save k, add(k, 1)
+
+      case
+        or
+          is-above(value, 1114111)
+          and is-minimum(value, 55296), is-maximum(value, 57343)
+
+        refuse-toml start, 'a unicode escape names no scalar value', halt kink
+
+      back rune-to-text(value)
+
+  refuse-toml start, 'this escape is not in TOML', halt kink
+  back ''
+
+# a code point a string may hold as itself: not a control
+# character but tab
+task is-string-rune, mark private
+  take c, like number
+  like boolean
+
+  back
+    and is-minimum(c, 0), or(is-equal(c, 9), and(is-minimum(c, 32), is-unequal(c, 127)))
+
+# a basic string "..." or a literal string '...', single line,
+# the cursor on the opening quote
+task read-string, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like text
+
+  firm quote, peek(r, cursor, 0)
+  firm start, place(cursor)
+
+  call move, cursor, 1
+
+  flex out, ''
+  flex going, true
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(going, is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    firm c, peek(r, cursor, 0)
+    fork
+      case is-equal(c, quote)
+        call move, cursor, 1
+
+        save going, false
+      case and(is-equal(c, 92), is-equal(quote, 34))
+        call move, cursor, 1
+
+        firm piece, read-escape(r, cursor, halt kink)
+        save out, '{out}{piece}'
+      case is-string-rune(c)
+        firm piece, rune-to-text(c)
+        save out, '{out}{piece}'
+
+        call move, cursor, 1
+      miss
+        case
+          or
+            is-below(c, 0)
+            is-equal(c, 10)
+            is-equal(c, 13)
+
+          refuse-toml start, 'a string is not closed on its line', halt kink
+
+        refuse-toml place(cursor), 'a control character in a string', halt kink
+
+  back out
+
+# a multi-line string """...""" or '''...''', the cursor on the
+# first of the three quotes
+task read-long-string, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like text
+
+  firm quote, peek(r, cursor, 0)
+  firm start, place(cursor)
+
+  call move, cursor, 3
+
+  # a line break right after the opening quotes is not part of
+  # the string
+  take-newline(r, cursor)
+
+  flex out, ''
+  flex going, true
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(going, is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    firm c, peek(r, cursor, 0)
+    fork
+      case
+        and
+          is-equal(c, quote)
+          is-equal(peek(r, cursor, 1), quote)
+          is-equal(peek(r, cursor, 2), quote)
+
+        # up to two more quotes just before the closing three
+        # belong to the string
+        flex extra, 0
+
+        walk case
+          fall call subtract, code(2), read extra
+          and(is-below(extra, 2), is-equal(peek(r, cursor, add(extra, 3)), quote))
+
+          save extra, add(extra, 1)
+
+        flex k, 0
+
+        walk case, is-below(k, extra)
+          fall call subtract, read(extra), read k
+          firm piece, rune-to-text(quote)
+          save out, '{out}{piece}'
+          save k, add(k, 1)
+
+        call move, cursor, add(extra, 3)
+
+        save going, false
+      case and(is-equal(c, 92), is-equal(quote, 34))
+        call move, cursor, 1
+
+        # a backslash at the end of a line, blanks allowed
+        # before the break, trims the break and the white
+        # space after it
+        firm before, place(cursor)
+
+        skip-blank(r, cursor)
+
+        fork
+          case or(is-equal(peek(r, cursor, 0), 10), is-equal(peek(r, cursor, 0), 13))
+            skip-space-only(r, cursor)
+          case is-above(place(cursor), before)
+            refuse-toml before
+              'a backslash before blanks must end the line'
+              halt kink
+          miss
+            firm piece, read-escape(r, cursor, halt kink)
+            save out, '{out}{piece}'
+      case take-newline(r, cursor)
+        firm piece, rune-to-text(10)
+        save out, '{out}{piece}'
+      case is-string-rune(c)
+        firm piece, rune-to-text(c)
+        save out, '{out}{piece}'
+
+        call move, cursor, 1
+      miss
+        case is-below(c, 0)
+          refuse-toml start, 'a multi-line string is not closed', halt kink
+
+        refuse-toml place(cursor), 'a control character in a string', halt kink
+
+  back out
+
+# line breaks and blanks only, for a line-ending backslash
+task skip-space-only, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like number
+
+  flex going, true
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(going, is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    skip-blank(r, cursor)
+    case not(take-newline(r, cursor))
+      save going, false
+
+  back place(cursor)
+
+# one key segment: bare, "basic" or 'literal'
+task read-simple-key, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like text
+
+  firm c, peek(r, cursor, 0)
+
+  case or(is-equal(c, 34), is-equal(c, 39))
+    case and(is-equal(peek(r, cursor, 1), c), is-equal(peek(r, cursor, 2), c))
+      refuse-toml place(cursor), 'a key cannot be a multi-line string', halt kink
+
+    back read-string(r, cursor, halt kink)
+
+  flex out, ''
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(is-bare-key-rune(peek(r, cursor, 0)), is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    firm piece, rune-to-text(peek(r, cursor, 0))
+    save out, '{out}{piece}'
+    call move, cursor, 1
+
+  case is-absent(out)
+    refuse-toml place(cursor), 'a key was expected', halt kink
+
+  back out
+
+# a dotted key, as its segments
+task read-key, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like list, like text
+
+  flex parts, make list
+
+  skip-blank(r, cursor)
+  parts.push call read-simple-key, r, cursor, halt kink
+  skip-blank(r, cursor)
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(is-equal(peek(r, cursor, 0), 46), is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    call move, cursor, 1
+    skip-blank(r, cursor)
+    parts.push call read-simple-key, r, cursor, halt kink
+    skip-blank(r, cursor)
+
+  back parts
+
+# ---------------------------------------------------------------- values
+task is-digit, mark private
+  take c, like number
+  like boolean
+
+  back and(is-minimum(c, 48), is-maximum(c, 57))
+
+# the token a number, a date or a word is written as: up to a
+# space, a comma, a bracket, a brace, a comment or a break
+task read-token, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like text
+
+  flex out, ''
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(is-token-rune(peek(r, cursor, 0)), is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    firm piece, rune-to-text(peek(r, cursor, 0))
+    save out, '{out}{piece}'
+    call move, cursor, 1
+
+  back out
+
+task is-token-rune, mark private
+  take c, like number
+  like boolean
+
+  back
+    and
+      is-above(c, 32)
+      is-unequal(c, 44)
+      is-unequal(c, 93)
+      is-unequal(c, 125)
+      is-unequal(c, 35)
+      is-unequal(c, 127)
+
+# whether `token` is digits and the given separators at the
+# given places, e.g. "dddd-dd-dd"
+task fits-shape, mark private
+  take token, like list, like number
+  take shape, like list, like number
+  like boolean
+
+  case is-below(length(token), length(shape))
+    back false
+
+  flex k, 0
+
+  walk shape
+    take site, name want
+    firm c, at-rune(token, k)
+    fork
+      case is-equal(read(want), 100)
+        case not(is-digit(c))
+          back false
+      miss
+        case is-unequal(c, read want)
+          back false
+
+    save k, add(k, 1)
+
+  back true
+
+# a date, a time, or both, checked: `YYYY-MM-DD`, `HH:MM:SS`
+# with an optional fraction, an optional `Z` or offset
+task read-date-time, mark private
+  take text, like text
+  take at, like number
+  like text
+
+  firm t, to-runes(read text)
+  firm n, length(t)
+
+  flex out, ''
+  flex i, 0
+  firm has-date, fits-shape(t, to-runes('dddd-dd-dd'))
+
+  case has-date
+    firm month
+      add(multiply(subtract(at-rune(t, 5), 48), 10), subtract(at-rune(t, 6), 48))
+    firm day
+      add(multiply(subtract(at-rune(t, 8), 48), 10), subtract(at-rune(t, 9), 48))
+
+    case
+      or
+        is-below(month, 1)
+        is-above(month, 12)
+        is-below(day, 1)
+        is-above(day, 31)
+
+      refuse-toml at, 'a date is out of range', halt kink
+
+    save out, substring(read(text), 0, 10)
+    save i, 10
+
+    case is-equal(i, n)
+      back out
+
+    firm sep, at-rune(t, 10)
+
+    case
+      not
+        or
+          is-equal(sep, 84)
+          is-equal(sep, 116)
+          is-equal(sep, 32)
+
+      refuse-toml add(at, 10), 'a date and its time are joined by T', halt kink
+
+    save out, '{out}T'
+    save i, 11
+
+  flex rest, to-runes(substring(read(text), i))
+
+  case not(fits-shape(read(rest), to-runes('dd:dd:dd')))
+    refuse-toml add(at, i), 'a time is HH:MM:SS', halt kink
+
+  firm hour
+    add multiply(subtract(at-rune(read(rest), 0), 48), 10)
+      subtract(at-rune(read(rest), 1), 48)
+  firm minute
+    add multiply(subtract(at-rune(read(rest), 3), 48), 10)
+      subtract(at-rune(read(rest), 4), 48)
+  firm second
+    add multiply(subtract(at-rune(read(rest), 6), 48), 10)
+      subtract(at-rune(read(rest), 7), 48)
+
+  case
+    or
+      is-above(hour, 23)
+      is-above(minute, 59)
+      is-above(second, 60)
+
+    refuse-toml add(at, i), 'a time is out of range', halt kink
+
+  firm time, substring(read(text), i, add(i, 8))
+
+  save out, '{out}{time}'
+  flex j, 8
+  firm m, length(read rest)
+
+  case is-equal(at-rune(read(rest), j), 46)
+    flex digits, 0
+    save j, add(j, 1)
+
+    # past the end there is no digit (`at-rune` answers -1
+    # there), which the test states where the prover sees it
+    walk case, and(is-below(j, read rest.length), is-digit(at-rune(read(rest), j)))
+      fall call subtract, read(rest.length), read j
+      firm piece, rune-to-text(at-rune(read(rest), j))
+      save digits, add(digits, 1)
+      save j, add(j, 1)
+
+    case is-equal(digits, 0)
+      refuse-toml add(at, add(i, j))
+        'a digit was expected after the point'
+        halt kink
+
+    save out, substring(read(text), 0, add(i, j))
+    save out, replace-separator(out)
+
+  case is-below(j, m)
+    # an offset, only after a date
+    case not(has-date)
+      refuse-toml add(at, add(i, j))
+        'a time without a date has no offset'
+        halt kink
+
+    firm z, at-rune(read(rest), j)
+
+    case and(or(is-equal(z, 90), is-equal(z, 122)), is-equal(add(j, 1), m))
+      back '{out}Z'
+
+    firm offset, to-runes(substring(read(text), add(i, add(j, 1))))
+
+    case
+      and
+        or(is-equal(z, 43), is-equal(z, 45))
+        is-equal(length(offset), 5)
+        fits-shape(offset, to-runes('dd:dd'))
+
+      firm tail, substring(read(text), add(i, j))
+      back '{out}{tail}'
+
+    refuse-toml add(at, add(i, j)), 'an offset is Z or +HH:MM', halt kink
+
+  back out
+
+# the date and time as read, with the date-time separator
+# written `T` (substring keeps the code points as they were)
+task replace-separator, mark private
+  take text, like text
+  like text
+
+  firm t, to-runes(read text)
+
+  case and(is-above(length(t), 10), is-equal(at-rune(t, 4), 45))
+    firm date, substring(read(text), 0, 10)
+    firm time, substring(read(text), 11)
+
+    back '{date}T{time}'
+
+  back read text
+
+# digits in base `radix` with single underscores between them;
+# the text with the underscores taken out
+task strip-underscores, mark private
+  take text, like text
+  take at, like number
+  like text
+
+  firm t, to-runes(read text)
+
+  flex out, ''
+  flex previous, 95
+  flex k, 0
+
+  walk t
+    take site, name c
+
+    fork
+      case is-equal(c, 95)
+        case or(is-equal(previous, 95), is-equal(at-rune(t, add(k, 1)), 95))
+          refuse-toml add(at, k)
+            'an underscore must sit between two digits'
+            halt kink
+
+        case
+          or
+            is-below(hex-value(at-rune(t, add(k, 1))), 0)
+            is-below(hex-value(previous), 0)
+
+          refuse-toml add(at, k)
+            'an underscore must sit between two digits'
+            halt kink
+      miss
+        firm piece, rune-to-text(c)
+        save out, '{out}{piece}'
+
+    save previous, c
+    save k, add(k, 1)
+
+  back out
+
+# a number token: an integer in base 10, 16, 8 or 2, or a float,
+# `inf` and `nan` with an optional sign
+task read-number-token, mark private
+  take token, like text
+  take at, like number
+  like toml
+
+  firm t, to-runes(token)
+
+  flex first, at-rune(t, 0)
+  flex body, token
+  flex sign, ''
+
+  case or(is-equal(first, 43), is-equal(first, 45))
+    save sign, rune-to-text(first)
+    save body, substring(token, 1)
+
+  case or(is-equal(body, 'inf'), is-equal(body, 'nan'))
+    flex word, 'Infinity'
+
+    case is-equal(body, 'nan')
+      save word, 'NaN'
+      save sign, ''
+
+    back make toml-float, bind value, host-parse-float('{sign}{word}')
+
+  # 0x 0o 0b, no sign
+  firm b, to-runes(body)
+
+  case
+    and
+      is-equal(at-rune(b, 0), 48)
+      or
+        is-equal(at-rune(b, 1), 120)
+        is-equal(at-rune(b, 1), 111)
+        is-equal(at-rune(b, 1), 98)
+
+    case is-present(sign)
+      refuse-toml at
+        'a hexadecimal, octal or binary integer has no sign'
+        halt kink
+
+    flex radix, 16
+
+    fork
+      case is-equal(at-rune(b, 1), 111)
+        save radix, 8
+      case is-equal(at-rune(b, 1), 98)
+        save radix, 2
+
+    flex digits, strip-underscores(substring(body, 2), add(at, 2), halt kink)
+
+    case starts-with(digits, '+')
+      refuse-toml at
+        'a hexadecimal, octal or binary integer has no sign'
+        halt kink
+
+    back make toml-integer, bind value, read-integer(digits, radix, at, halt kink)
+
+  # decimal: no leading zero before more digits
+  case and(is-equal(at-rune(b, 0), 48), is-digit(at-rune(b, 1)))
+    refuse-toml at, 'a decimal number has no leading zero', halt kink
+
+  case
+    or
+      is-minimum(index-of(body, '.'), 0)
+      is-minimum(index-of(body, 'e'), 0)
+      is-minimum(index-of(body, 'E'), 0)
+
+    firm plain, strip-underscores(body, at, halt kink)
+
+    # every point must have a digit on both sides
+    firm p, to-runes(plain)
+    flex k, 0
+
+    walk p
+      take site, name c
+
+      case is-equal(c, 46)
+        case
+          or
+            is-equal(is-digit(at-rune(p, subtract(k, 1))), false)
+            is-equal(is-digit(at-rune(p, add(k, 1))), false)
+
+          refuse-toml at, 'a point needs a digit on each side', halt kink
+
+      save k, add(k, 1)
+
+    # parse-float takes a minus and no plus
+    case is-equal(sign, '+')
+      save sign, ''
+
+    back make toml-float, bind value, read-float('{sign}{plain}', at, halt kink)
+
+  back make toml-integer, bind value, read-integer('{sign}{body}', 10, at, halt kink)
+
+task read-integer, mark private
+  take text, like text
+  take radix, like number
+  take at, like number
+  like number
+
+  firm plain, strip-underscores(read(text), at, halt kink)
+
+  fork
+    mark unsafe
+    flex value, parse-integer(plain, radix)
+    back value
+
+  halt take
+    take problem
+    back refuse-toml(at, 'this is not a number', halt kink)
+
+task read-float, mark private
+  take text, like text
+  take at, like number
+  like float
+
+  fork
+    mark unsafe
+    flex value, parse-float(read text)
+    back value
+
+  halt take
+    take problem
+    refuse-toml at, 'this is not a number', halt kink
+
+    back 0.0
+
+# one value at the cursor
+task read-value, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like toml
+
+  firm c, peek(r, cursor, 0)
+  firm at, place(cursor)
+
+  case or(is-equal(c, 34), is-equal(c, 39))
+    case and(is-equal(peek(r, cursor, 1), c), is-equal(peek(r, cursor, 2), c))
+      back make toml-text, bind value, read-long-string(r, cursor, halt kink)
+
+    back make toml-text, bind value, read-string(r, cursor, halt kink)
+
+  case is-equal(c, 91)
+    call move, cursor, 1
+
+    flex items, make list
+    flex going, true
+
+    # a cursor walk: each turn reads a rune or more, or the
+    # next decides to stop, so no more turns are taken than
+    # twice the runes
+    flex turns, 0
+    firm limit, add(multiply(r.length, 2), 8)
+
+    walk case, and(going, is-below(turns, limit))
+      fall call subtract, read(limit), read turns
+      save turns, add(turns, 1)
+      skip-space r, cursor, halt kink
+      fork
+        case is-equal(peek(r, cursor, 0), 93)
+          call move, cursor, 1
+
+          save going, false
+        miss
+          items.push call read-value, r, cursor, halt kink
+          skip-space r, cursor, halt kink
+
+          firm next, peek(r, cursor, 0)
+
+          fork
+            case is-equal(read(next), 44)
+              call move, cursor, 1
+            case is-equal(read(next), 93)
+              call move, cursor, 1
+
+              save going, false
+            miss
+              refuse-toml place(cursor)
+                'an array item is followed by a comma or the closing bracket'
+                halt kink
+
+    back make toml-array, bind items, items
+
+  case is-equal(c, 123)
+    back read-inline-table(r, cursor, halt kink)
+
+  flex token, read-token(r, cursor)
+
+  case is-equal(token, 'true')
+    back make toml-boolean, bind value, true
+  case is-equal(token, 'false')
+    back make toml-boolean, bind value, false
+
+  case is-absent(token)
+    refuse-toml at, 'a value was expected', halt kink
+
+  firm t, to-runes(token)
+
+  # a date, maybe with its time after one space
+  case fits-shape(t, to-runes('dddd-dd-dd'))
+    case
+      and
+        is-equal(length(t), 10)
+        is-equal(peek(r, cursor, 0), 32)
+        is-digit(peek(r, cursor, 1))
+        is-digit(peek(r, cursor, 2))
+        is-equal(peek(r, cursor, 3), 58)
+
+      call move, cursor, 1
+
+      firm time, read-token(r, cursor)
+      save token, '{token} {time}'
+
+    back make toml-date-time, bind value, read-date-time(token, at, halt kink)
+
+  case fits-shape(t, to-runes('dd:dd'))
+    back make toml-date-time, bind value, read-date-time(token, at, halt kink)
+
+  back read-number-token(token, at, halt kink)
+
+# ---------------------------------------------------------------- building tables
+# from paths the registry while a document is read: each path
+# the kind of thing there, in the order paths were first made
+form toml-registry
+  link order, like list, like text
+  link kinds
+    like hash
+      like text
+      like number
+  link counts
+    like hash
+      like text
+      like number
+  link leaves
+    like hash
+      like text
+      like toml
+
+# kinds: 1 a table a header defined, 2 a table made on the way
+# to a header, 3 an array of tables, 4 a value, 5 a table made
+# by a dotted key
+task kind-of, mark private
+  take registry, like toml-registry
+  take path, like text
+  like number
+
+  back get-or(registry.kinds, path, 0)
+
+task set-kind, mark private
+  take registry, like toml-registry
+  take path, like text
+  take kind, like number
+  like number
+
+  case is-equal(kind-of(registry, path), 0)
+    registry.order.push(path)
+
+  registry.kinds.set(path, kind)
+  back kind
+
+task separator, mark private
+  like text
+
+  back rune-to-text(1)
+
+task join-path, mark private
+  take prefix, like text
+  take name, like text
+  like text
+
+  case is-absent(prefix)
+    back read name
+
+  firm gap, separator()
+  back '{prefix}{gap}{name}'
+
+# a path inside an array of tables names its element as a
+# segment of its own
+task element-name, mark private
+  take index, like number
+  like text
+
+  firm mark, rune-to-text(2)
+  back '{mark}{index}'
+
+task check-key, mark private
+  take name, like text
+  take at, like number
+  like text
+
+  case
+    or
+      is-minimum(index-of(read(name), rune-to-text(1)), 0)
+      is-minimum(index-of(read(name), rune-to-text(2)), 0)
+
+    refuse-toml at, 'a key may not hold U+0001 or U+0002', halt kink
+
+  back read name
+
+# the path a header's segments reach from the top, through the
+# last element of any array of tables on the way
+task resolve-header, mark private
+  take registry, like toml-registry
+  take parts, like list, like text
+  take at, like number
+  like text
+
+  flex path, ''
+  flex k, 0
+  firm last, subtract(length(parts), 1)
+
+  walk parts
+    take site, name part
+    save path
+      join-path path, call check-key, part, at, halt kink
+
+    case is-below(k, last)
+      firm kind, kind-of(registry, path)
+
+      fork
+        case is-equal(kind, 3)
+          save path
+            join-path path
+              element-name(subtract(get-or(registry.counts, path, 1), 1))
+        case is-equal(kind, 4)
+          refuse-toml at, 'a header goes through a key that is a value', halt kink
+        case is-equal(kind, 0)
+          set-kind(registry, path, 2)
+
+    save k, add(k, 1)
+
+  back path
+
+# a key/value line inside the table at `table`
+task assign, mark private
+  take registry, like toml-registry
+  take table, like text
+  take parts, like list, like text
+  take value, like toml
+  take at, like number
+  like text
+
+  flex path, table
+  flex k, 0
+  firm last, subtract(length(parts), 1)
+
+  walk parts
+    take site, name part
+    save path
+      join-path path, call check-key, part, at, halt kink
+
+    case is-below(k, last)
+      firm kind, kind-of(registry, path)
+
+      fork
+        case is-equal(kind, 0)
+          set-kind(registry, path, 5)
+        case is-equal(kind, 2)
+          registry.kinds.set(path, 5)
+        case is-unequal(kind, 5)
+          refuse-toml at, 'a dotted key goes through a key already defined', halt kink
+
+    save k, add(k, 1)
+
+  case is-unequal(kind-of(registry, path), 0)
+    refuse-toml at, 'this key is defined twice', halt kink
+
+  set-kind(registry, path, 4)
+  registry.leaves.set(path, value)
+
+  back path
+
+# the last segment of a path, and everything before it
+task last-segment, mark private
+  take path, like text
+  like text
+
+  firm cut, last-index-of(path, separator())
+
+  case is-below(cut, 0)
+    back path
+
+  back substring(path, add(cut, 1))
+
+task parent-path, mark private
+  take path, like text
+  like text
+
+  firm cut, last-index-of(path, separator())
+
+  case is-below(cut, 0)
+    back ''
+
+  back substring(path, 0, cut)
+
+# the entries of the table at `prefix`, in the order their paths
+# were made
+task build-table, mark private
+  take registry, like toml-registry
+  take prefix, like text
+  like list, like toml-entry
+
+  flex entries, make list
+
+  walk registry.order
+    take site, name path
+
+    case is-equal(parent-path(path), prefix)
+      firm name, last-segment(path)
+      firm kind, kind-of(registry, path)
+      flex value, make toml-table, bind entries, build-table(registry, path)
+
+      fork
+        case is-equal(kind, 4)
+          save value, get-or(registry.leaves, path, value)
+        case is-equal(kind, 3)
+          flex items, make list
+          firm count, get-or(registry.counts, path, 0)
+          flex index, 0
+
+          walk case, is-below(index, count)
+            fall call subtract, read(count), read index
+            items.push
+              make toml-table
+                bind entries
+                  build-table(registry, join-path(path, element-name(index)))
+            save index, add(index, 1)
+
+          save value, make toml-array, bind items, items
+
+      entries.push
+        make toml-entry
+          bind name, read name
+          bind value, value
+
+  back entries
+
+task empty-registry, mark private
+  like toml-registry
+
+  back
+    make toml-registry
+      bind order, make list
+      bind kinds, make hash
+      bind counts, make hash
+      bind leaves, make hash
+
+# an inline table { a = 1, b.c = 2 }, the cursor on the brace:
+# one line, no trailing comma
+task read-inline-table, mark private
+  take r, like list, like number
+  take cursor, like toml-cursor
+  like toml
+
+  call move, cursor, 1
+
+  firm registry, empty-registry()
+
+  skip-blank(r, cursor)
+
+  case is-equal(peek(r, cursor, 0), 125)
+    call move, cursor, 1
+    back make toml-table, bind entries, make list
+
+  flex going, true
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(going, is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    firm at, place(cursor)
+    firm parts, read-key(r, cursor, halt kink)
+    case is-unequal(peek(r, cursor, 0), 61)
+      refuse-toml place(cursor), 'a key is followed by =', halt kink
+    call move, cursor, 1
+    skip-blank(r, cursor)
+    assign registry
+      ''
+      parts
+      call read-value, r, cursor, halt kink
+      at
+      halt kink
+    skip-blank(r, cursor)
+    firm next, peek(r, cursor, 0)
+    fork
+      case is-equal(read(next), 44)
+        call move, cursor, 1
+        skip-blank(r, cursor)
+
+        case is-equal(peek(r, cursor, 0), 125)
+          refuse-toml place(cursor)
+            'an inline table has no comma after its last entry'
+            halt kink
+      case is-equal(read(next), 125)
+        call move, cursor, 1
+
+        save going, false
+      miss
+        refuse-toml place(cursor)
+          'an inline table entry is followed by a comma or the closing brace, on the same line'
+          halt kink
+
+  back make toml-table, bind entries, build-table(registry, '')
+
+# a whole TOML document, as its top table
+task parse
+  take text, like text
+  like toml
+
+  firm r, to-runes(read text)
+  firm cursor, make toml-cursor, bind at, 0
+
+  # a byte order mark is allowed first
+  case is-equal(peek(r, cursor, 0), 65279)
+    call move, cursor, 1
+
+  firm registry, empty-registry()
+
+  flex table, ''
+  flex going, true
+
+  # a cursor walk: each turn reads a rune or more, or the next
+  # decides to stop, so no more turns are taken than twice the
+  # runes
+  flex turns, 0
+  firm limit, add(multiply(r.length, 2), 8)
+
+  walk case, and(going, is-below(turns, limit))
+    fall call subtract, read(limit), read turns
+    save turns, add(turns, 1)
+    skip-space r, cursor, halt kink
+    firm c, peek(r, cursor, 0)
+    firm at, place(cursor)
+    fork
+      case is-below(c, 0)
+        save going, false
+      case is-equal(c, 91)
+        firm array, is-equal(peek(r, cursor, 1), 91)
+
+        fork
+          case array
+            call move, cursor, 2
+          miss
+            call move, cursor, 1
+
+        firm parts, read-key(r, cursor, halt kink)
+
+        case is-unequal(peek(r, cursor, 0), 93)
+          refuse-toml place(cursor), 'a header is closed by ]', halt kink
+
+        call move, cursor, 1
+
+        case array
+          case is-unequal(peek(r, cursor, 0), 93)
+            refuse-toml place(cursor)
+              'an array of tables header is closed by ]]'
+              halt kink
+
+          call move, cursor, 1
+
+        flex path, resolve-header(registry, parts, at, halt kink)
+        firm kind, kind-of(registry, path)
+
+        fork
+          case array
+            fork
+              case is-equal(kind, 0)
+                set-kind(registry, path, 3)
+                registry.counts.set(path, 1)
+              case is-equal(kind, 3)
+                registry.counts.set path, add(get-or(registry.counts, path, 0), 1)
+              miss
+                refuse-toml at
+                  'an array of tables is already something else'
+                  halt kink
+
+            save table
+              join-path path
+                element-name(subtract(get-or(registry.counts, path, 1), 1))
+
+            set-kind(registry, table, 1)
+          miss
+            fork
+              case is-equal(kind, 0)
+                set-kind(registry, path, 1)
+              case is-equal(kind, 2)
+                registry.kinds.set(path, 1)
+              case is-equal(kind, 1)
+                refuse-toml at, 'this table is defined twice', halt kink
+              case is-equal(kind, 5)
+                refuse-toml at, 'this table was defined by dotted keys', halt kink
+              miss
+                refuse-toml at, 'this table is already something else', halt kink
+
+            save table, path
+
+        end-line r, cursor, halt kink
+      miss
+        firm parts, read-key(r, cursor, halt kink)
+
+        case is-unequal(peek(r, cursor, 0), 61)
+          refuse-toml place(cursor), 'a key is followed by =', halt kink
+
+        call move, cursor, 1
+        skip-blank(r, cursor)
+        assign registry
+          table
+          parts
+          call read-value, r, cursor, halt kink
+          at
+          halt kink
+        end-line r, cursor, halt kink
+
+  back make toml-table, bind entries, build-table(registry, '')
+
+# ---------------------------------------------------------------- writing
+task write-key, mark private
+  take name, like text
+  like text
+
+  firm r, to-runes(read name)
+  flex bare, is-above(length(r), 0)
+
+  walk r
+    take site, name c
+
+    case not(is-bare-key-rune(c))
+      save bare, false
+
+  case bare
+    back read name
+
+  back write-string(read name)
+
+task write-string, mark private
+  take value, like text
+  like text
+
+  firm backslash, rune-to-text(92)
+  firm quote, rune-to-text(34)
+  flex out, ''
+
+  walk to-runes(value)
+    take site, name c
+
+    fork
+      case is-equal(c, 34)
+        save out, '{out}{backslash}{quote}'
+      case is-equal(c, 92)
+        save out, '{out}{backslash}{backslash}'
+      case is-equal(c, 10)
+        save out, '{out}{backslash}n'
+      case is-equal(c, 9)
+        save out, '{out}{backslash}t'
+      case is-equal(c, 13)
+        save out, '{out}{backslash}r'
+      case or(is-below(c, 32), is-equal(c, 127))
+        firm hex, write-hex-4(c)
+        save out, '{out}{backslash}u{hex}'
+      miss
+        firm piece, rune-to-text(c)
+        save out, '{out}{piece}'
+
+  back '{quote}{out}{quote}'
+
+task write-hex-4, mark private
+  take value, like number
+  like text
+
+  flex digits, '0123456789ABCDEF'
+  firm d, to-runes(digits)
+
+  flex out, ''
+  flex rest, value
+  flex k, 0
+
+  walk case, is-below(k, 4)
+    fall call subtract, code(4), read k
+    firm piece
+      rune-to-text
+        at-rune(d, subtract(read(rest), multiply(divide(read(rest), 16), 16)))
+    save out, '{piece}{out}'
+    save rest, divide(read(rest), 16)
+    save k, add(k, 1)
+
+  back out
+
+task write-float, mark private
+  take value, like float
+  like text
+
+  firm shown, '{value}'
+
+  case is-equal(shown, 'Infinity')
+    back 'inf'
+  case is-equal(shown, '-Infinity')
+    back '-inf'
+  case is-equal(shown, 'NaN')
+    back 'nan'
+
+  # a float needs a point or an exponent, or TOML reads it as an
+  # integer
+  case or(is-minimum(index-of(shown, '.'), 0), is-minimum(index-of(shown, 'e'), 0))
+    back shown
+
+  back '{shown}.0'
+
+# a value written inline: arrays and tables included
+task write-inline, mark private
+  take value, like toml
+  like text
+
+  sift value
+    case toml-text
+      back write-string(value)
+    case toml-integer
+      back '{value}'
+    case toml-float
+      back write-float(value)
+    case toml-boolean
+      case value
+        back 'true'
+
+      back 'false'
+    case toml-date-time
+      back value
+
+    case toml-array
+      flex out, '['
+      flex first, true
+
+      walk items
+        take site, name item
+        firm written, write-inline(item)
+        fork
+          case first
+            save out, '{out}{written}'
+          miss
+            save out, '{out}, {written}'
+
+        save first, false
+
+      back '{out}]'
+
+    case toml-table
+      flex out, '\{'
+      flex first, true
+
+      walk entries
+        take site, name entry
+        firm key, write-key(entry.name)
+        firm written, write-inline(entry.value)
+
+        fork
+          case first
+            save out, '{out} {key} = {written}'
+          miss
+            save out, '{out}, {key} = {written}'
+
+        save first, false
+
+      case first
+        back '\{\}'
+
+      back '{out} \}'
+
+task is-table, mark private
+  take value, like toml
+  like boolean
+
+  sift value
+    case toml-table
+      back true
+    case toml-array
+      back false
+    case toml-text
+      back false
+    case toml-integer
+      back false
+    case toml-float
+      back false
+    case toml-boolean
+      back false
+    case toml-date-time
+      back false
+
+# whether a value is written as an array of tables: a non-empty
+# array of nothing but tables
+task is-table-array, mark private
+  take value, like toml
+  like boolean
+
+  sift value
+    case toml-array
+      case is-equal(length(items), 0)
+        back false
+
+      walk items
+        take site, name item
+
+        case not(is-table(item))
+          back false
+
+      back true
+
+    case toml-table
+      back false
+    case toml-text
+      back false
+    case toml-integer
+      back false
+    case toml-float
+      back false
+    case toml-boolean
+      back false
+    case toml-date-time
+      back false
+
+task entries-of, mark private
+  take value, like toml
+  like list, like toml-entry
+
+  sift value
+    case toml-table
+      back entries
+    case toml-array
+      back make list
+    case toml-text
+      back make list
+    case toml-integer
+      back make list
+    case toml-float
+      back make list
+    case toml-boolean
+      back make list
+    case toml-date-time
+      back make list
+
+task items-of, mark private
+  take value, like toml
+  like list, like toml
+
+  sift value
+    case toml-array
+      back items
+    case toml-table
+      back make list
+    case toml-text
+      back make list
+    case toml-integer
+      back make list
+    case toml-float
+      back make list
+    case toml-boolean
+      back make list
+    case toml-date-time
+      back make list
+
+# the body of a table: its plain entries, then each table under
+# a header, then each array of tables
+task write-table, mark private
+  take entries, like list, like toml-entry
+  take path, like text
+  like text
+
+  firm lf, rune-to-text(10)
+  flex out, ''
+
+  walk entries
+    take site, name entry
+
+    case not(or(is-table(entry.value), is-table-array(entry.value)))
+      firm key, write-key(entry.name)
+      firm written, write-inline(entry.value)
+      save out, '{out}{key} = {written}{lf}'
+
+  walk entries
+    take site, name entry
+    firm key, write-key(entry.name)
+    flex full, key
+
+    case is-present(path)
+      save full, '{path}.{key}'
+
+    fork
+      case is-table(entry.value)
+        flex body, write-table(entries-of(entry.value), full)
+        save out, '{out}{lf}[{full}]{lf}{body}'
+      case is-table-array(entry.value)
+        walk items-of(entry.value)
+          take site, name item
+          flex body, write-table(entries-of(item), full)
+          save out, '{out}{lf}[[{full}]]{lf}{body}'
+
+  back out
+
+# a table as a TOML document: plain entries first, then a header
+# per table and per array of tables, keys bare where they can be
+# and quoted where they cannot
+task format
+  take value, like toml
+  like text
+
+  back write-table(entries-of(value), '')

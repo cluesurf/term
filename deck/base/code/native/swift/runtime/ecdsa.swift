@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 // ECDSA over Apple CryptoKit (NIST P-256, P-384, P-521). Refuses unsupported curves fail-closed.
-// Reached only through @term/base/cryptography/ecdsa.
+// Reached only through @fate/base/cryptography/ecdsa.
 enum ecdsa {
     static func generatePrivatePem(_ curveName: String) -> String {
         switch curveName {

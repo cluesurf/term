@@ -1,6 +1,6 @@
 # Minimal Dependent Proof Kernel
 
-A self-contained, zero-compiler-dependency dependent type kernel written in pure Term using only `@term/base/*`. It replaces a multi-thousand-line native inductive datatype engine with one strictly positive `W`-type eliminator (`W-rec`), proving `0 != 1`, function extensionality from quotients, natural number induction, and length-indexed vectors via fording with zero axioms.
+A self-contained, zero-compiler-dependency dependent type kernel written in pure Term using only `@fate/base/*`. It replaces a multi-thousand-line native inductive datatype engine with one strictly positive `W`-type eliminator (`W-rec`), proving `0 != 1`, function extensionality from quotients, natural number induction, and length-indexed vectors via fording with zero axioms.
 
 ## Eight Orthogonal Primitives
 

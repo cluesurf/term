@@ -1,0 +1,134 @@
+# Pure-Term verification of Track A compiler 4-format binary cache
+# (`binary-store.term`).
+load @fate/base/bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/cache/binary-store
+  find binary-cache-get
+  find binary-cache-read-text-with-fallback
+  find binary-cache-remove
+  find binary-cache-write-text
+  find compact-binary-cache
+  find make-binary-cache-store
+
+test 'binary-store put get remove torn-tail recovery compaction fallback'
+  firm store
+    make-binary-cache-store
+      bind compiler-version, '0.4.2'
+      bind cache-epoch, 'epoch-42'
+      bind compaction-threshold-bytes, 4096
+
+  want
+    binary-cache-write-text
+      bind store
+      bind kind, 'mill'
+      bind content-key, 'hash-alpha'
+      bind payload-text, '{"unit":"alpha"}'
+  want
+    binary-cache-write-text
+      bind store
+      bind kind, 'output'
+      bind content-key, 'hash-beta'
+      bind payload-text, '{"unit":"beta"}'
+
+  # Hit from local.roll
+  firm first-hit
+    binary-cache-get
+      bind store
+      bind kind, 'mill'
+      bind content-key, 'hash-alpha'
+
+  sift first-hit
+    case some
+      take envelope
+      want is-same(envelope.payload-text, '{"unit":"alpha"}')
+    case none
+      want false
+
+  # Simulate torn tail at EOF on local.roll -> recovers valid prefix
+  firm clean-length, bytes-length(store.roll-bytes)
+  firm partial-tail
+    bytes-slice
+      bind value, store.roll-bytes
+      bind start, 0
+      bind end, subtract(clean-length, 10)
+  save store.roll-bytes, partial-tail
+
+  firm recovered-hit
+    binary-cache-get
+      bind store
+      bind kind, 'mill'
+      bind content-key, 'hash-alpha'
+
+  sift recovered-hit
+    case some
+      take envelope
+      want is-same(envelope.payload-text, '{"unit":"alpha"}')
+    case none
+      want false
+  want is-above(store.recovered-torn-bytes, 0)
+
+  # Compact into immutable local.rack and read via O(log N) B+tree
+  firm compacted, compact-binary-cache(store)
+  want compacted.valid
+  want is-same(compacted.entry-count, 1)
+  want is-above(compacted.rack-bytes-length, 128)
+
+  firm rack-hit
+    binary-cache-get
+      bind store
+      bind kind, 'mill'
+      bind content-key, 'hash-alpha'
+
+  sift rack-hit
+    case some
+      take envelope
+      want is-same(envelope.payload-text, '{"unit":"alpha"}')
+    case none
+      want false
+  want is-above(store.rack-hits, 0)
+
+  # Remove via tombstone in local.roll masks immutable local.rack entry
+  want
+    binary-cache-remove
+      bind store
+      bind kind, 'mill'
+      bind content-key, 'hash-alpha'
+
+  firm removed-hit
+    binary-cache-get
+      bind store
+      bind kind, 'mill'
+      bind content-key, 'hash-alpha'
+
+  sift removed-hit
+    case some
+      take ignored
+      want false
+    case none
+      want true
+
+  # Dual-read legacy fallback on miss
+  firm legacy-result
+    binary-cache-read-text-with-fallback
+      bind store
+      bind kind, 'mill'
+      bind content-key, 'legacy-key'
+      bind legacy-read
+        task
+          take kind-name, like text
+          take cache-key, like text
+          like maybe, like text
+          back make some, bind value, '{"legacy":"ok"}'
+
+  sift legacy-result
+    case some
+      take payload
+      want is-same(payload, '{"legacy":"ok"}')
+    case none
+      want false
+  want is-same(store.legacy-hits, 1)

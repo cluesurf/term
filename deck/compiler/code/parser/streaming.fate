@@ -1,0 +1,310 @@
+# Read a `.tree` source a top-level group at a time, without
+# holding the whole file. The unit is a completed top-level
+# group (note/project/term/feed/decision/tree-stream-unit.md).
+# There is one parser, and this is not a second one: a group's
+# BOUNDARY is found by line (a top-level group ends where the
+# next column-0 line begins), and a slice that does not parse
+# yet is not a complete group, so the reader keeps reading. That
+# is slower than counting angle brackets and cannot disagree
+# with the grammar.
+#
+# Ported from parser/stream.ts (self-hosting, 2026-10-06), which
+# stays as the face: it turns a whole text or an iterable of
+# lines into the line-pulling task this takes, and closes an
+# iterable the walk stopped early.
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find trim
+  find trim-start
+
+load ./tree
+  find node
+  find root-node
+  find parse
+
+load ./token
+  find token-source
+  find grammar-names-of
+
+load ./diagnostic
+  find diagnostic
+
+form stream-result
+  mark tag, name kind
+  # a completed top-level group
+  case group
+    link group, like node
+    link lines, like number
+  # the input ended
+  case end
+  # the input ended in the middle of a construct, or a group
+  # does not parse
+  case kink
+    link diagnostics, like list, like diagnostic
+    link lines, like number
+
+# Does a line begin a new top-level group? A group's head sits
+# at column 0, so a line starting with a space or a tab
+# continues the one above it, and a blank line belongs to
+# whatever came before. A comment never opens one, whatever
+# column it sits in
+task opens-group, mark private
+  take line, like text
+  like boolean
+
+  case
+    or
+      is-equal(trim(line), '')
+      starts-with(line, ' ')
+      starts-with(line, '\t')
+
+    back false
+
+  back not(starts-with(line, '#'))
+
+task is-note-line, mark private
+  take line, like text
+  like boolean
+
+  back or(is-equal(trim(line), ''), starts-with(trim-start(line), '#'))
+
+task all-notes, mark private
+  take held, like list, like text
+  like boolean
+
+  walk held
+    take line
+
+    case not(is-note-line(line))
+      back false
+
+  back true
+
+task parse-held, mark private
+  take file, like text
+  take held, like list, like text
+  take grammars, like list, like text
+  like maybe, like node
+
+  firm source
+    make token-source
+      bind file, file
+      bind text, join(held, '\n')
+      bind grammars, make some, grammars
+  firm parsed, parse(source)
+
+  case not(parsed.ok)
+    back make none
+
+  sift parsed.tree
+    case root
+      case is-equal(nodes.length, 1)
+        firm only, get(nodes, 0)
+
+        sift only
+          case group
+            back make some, only
+          miss firm nothing, 0
+
+  back make none
+
+# the group `held` holds, parsed, or none when it is not
+# complete yet
+task complete, mark private
+  take file, like text
+  take held, like list, like text
+  take grammars, like list, like text
+  like maybe, like node
+
+  case all-notes(held)
+    back make none
+
+  back parse-held(file, held, grammars)
+
+task group-result, mark private
+  take group, like node
+  take lines, like number
+  like stream-result
+
+  back
+    make stream-result.group
+      bind group, group
+      bind lines, lines
+
+# THE BOUNDARY RULE, WRITTEN ONCE, AS A STEPPING RECORD
+# (decision 066 section 1, item 0377), the shape
+# compile/block-split.tree proves: a walk holds the file's name
+# and the current group's lines, `step-groups` reads one line
+# and answers the group that line completes, and `end-groups`
+# answers what the held lines come to once the lines run out.
+# `walk-groups` and `list-groups` are two loops over those two,
+# so a Term caller needs no closure
+form group-walk, mark shared
+  link file, like text
+  # the lines of the group being read
+  link held, like list, like text
+  # imported grammar names accumulated from earlier `load` groups
+  link grammars, like list, like text
+
+task make-group-walk
+  take file, like text
+  like group-walk
+
+  back
+    make group-walk
+      bind file, file
+      bind held, make list
+      bind grammars, make list
+
+# read one line. A new group starts here only if what is held is
+# already a complete one: the held group comes back. Held lines
+# that do not parse are an unclosed construct (a `text <...>`
+# spanning lines), and this column-0 line is its content
+task step-groups
+  take reading, like group-walk
+  take line, like text
+  like maybe, like stream-result
+
+  firm held, reading.held
+  flex done, make none
+
+  case and(is-above(held.length, 0), opens-group(line))
+    sift complete(reading.file, held, reading.grammars)
+      case some
+        take group
+        firm closed, group-result(group, held.length)
+        walk grammar-names-of(held)
+          take imported
+          reading.grammars.push(imported)
+        save done, make some, closed
+        save reading.held, make list
+      case none
+        firm nothing, 0
+
+  reading.held.push(line)
+  back done
+
+# what the held lines come to once the lines run out: the last
+# group then the end, the end alone, or a kink
+task end-groups
+  take reading, like group-walk
+  like list, like stream-result
+
+  firm held, reading.held
+  flex out, make list
+  firm ended, make stream-result.end
+
+  case is-equal(held.length, 0)
+    out.push(ended)
+    back out
+
+  sift complete(reading.file, held, reading.grammars)
+    case some
+      take group
+      out.push(group-result(group, held.length))
+      out.push(ended)
+
+      back out
+    case none
+      firm nothing, 0
+
+  # Trailing lines that are only comments or blanks are not a
+  # group and are not a failure: a file may end with a comment.
+  # Anything else that will not parse ended mid-construct, and
+  # saying so is the point
+  case all-notes(held)
+    out.push(ended)
+    back out
+
+  firm source
+    make token-source
+      bind file, reading.file
+      bind text, join(held, '\n')
+      bind grammars, make some, reading.grammars
+  firm parsed, parse(source)
+  flex found, make list
+
+  case not(parsed.ok)
+    save found, parsed.diagnostics
+
+  firm kink
+    make stream-result.kink
+      bind diagnostics, found
+      bind lines, held.length
+
+  out.push(kink)
+  back out
+
+# The groups of a source, in order, each handed over as soon as
+# it is complete. A consumer may stop after any one of them, by
+# `give` answering false, and pays only for what it read: the
+# reader holds the current group's lines and nothing else.
+# `next-line` hands the source's lines one at a time, none at
+# the end
+task walk-groups
+  take file, like text
+  take next-line, like task, like maybe, like text
+  take give
+    like task
+      take result, like stream-result
+      like boolean
+
+  firm reading, make-group-walk(file)
+  flex going, true
+
+  walk case, going
+    sift next-line()
+      case some
+        take line
+
+        sift step-groups(reading, line)
+          case some
+            take result
+
+            case not(give(result))
+              back
+          case none
+            firm nothing, 0
+
+      case none
+        save going, false
+
+  walk end-groups(reading)
+    take result
+
+    case not(give(result))
+      back
+
+# every result for a list of lines, the end (or the kink) last:
+# what `walk-groups` gives a consumer that never stops
+task list-groups
+  take file, like text
+  take lines, like list, like text
+  like list, like stream-result
+
+  firm reading, make-group-walk(file)
+  firm out, make list
+
+  walk lines
+    take line
+
+    sift step-groups(reading, line)
+      case some
+        take result
+        out.push(result)
+      case none
+        firm nothing, 0
+
+  walk end-groups(reading)
+    take result
+    out.push(result)
+
+  back out

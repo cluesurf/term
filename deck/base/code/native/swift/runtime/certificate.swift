@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 // X.509 certificate inspection and chain verification over Apple Security framework.
-// Reached only through @term/base/cryptography/certificate.
+// Reached only through @fate/base/cryptography/certificate.
 enum certificate {
     private static func decodePem(_ pemText: String) -> Data? {
         let body = pemText

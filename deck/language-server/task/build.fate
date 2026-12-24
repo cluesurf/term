@@ -1,0 +1,411 @@
+# `node ../../host/line.js run build.term -- build [--watch]`
+# from this folder: bundle both halves of the VS Code extension
+# with esbuild, into make/: make/extension.js the VS Code
+# client, the port of code/extension.term
+# (host/port/code/extension.ts, which port-build writes),
+# CommonJS, `vscode` left external since VS Code provides it
+# make/server.js the Term language server,
+# host/port/code/pump.ts `serveStdio`, self-contained, with
+# every `@fate/*` import resolved through the Term package's
+# tsconfig paths and inlined
+#
+# Run by `term run`. esbuild is this package's own (its
+# devDependency), loaded from this folder.
+#
+# NOT host/. This folder is also the `@fate/language-server`
+# deck, and host/ is where `term build` writes the deck's own
+# output and what `term clean` deletes, so the extension bundles
+# beside it rather than into it.
+#
+# THE ROOT is TERM_ROOT when it is set, else the nearest folder
+# at or above the working directory that holds term/root.ts
+# under task/ (the rule every Term tool reads its root by), and
+# this folder is its deck/language-server.
+load @fate/base/console
+  find log
+  find error
+
+load @fate/base/environment
+  find variable
+  find directory
+
+load @fate/base/file/blocking
+  find exists, name disk-exists
+  find stat, name disk-stat
+  find list, name disk-list
+  find entry-kind
+
+load @fate/base/text
+  find trim
+  find ends-with
+  find starts-with
+
+bind node-fs, name 'node:fs'
+
+bind node-path, name 'node:path'
+
+bind build-host, name '@fate/language-server/code/runtime/build-host'
+
+# this package's esbuild, required from its own folder
+task server-esbuild, mark private
+  take package-dir, like text
+  like dynamic
+
+  back build-host.load-esbuild(package-dir)
+
+# the options both bundles share. Both are minified CJS, where
+# `import.meta` is empty. make/code/resolve.ts reads
+# `import.meta.url` to walk up to the stdlib, and
+# `fileURLToPath(undefined)` throws, so the bundle's own file
+# url stands in for it
+task server-shared, mark private
+  like dynamic
+
+  back build-host.shared-bundle-options()
+
+# the client's units are the Term root's host/unit/ (port-build
+# --units), and node resolution from there reaches only the
+# root's node_modules, which has no vscode-languageclient: it is
+# this package's own dependency. So a bare import that the
+# unit's own folders miss is looked up in this package's
+# node_modules too, and `@fate/language-server/*` runtime host
+# modules resolve through the Term root's tsconfig paths
+task server-extension-options, mark private
+  take shared, like dynamic
+  take package-dir, like text
+  take term, like text
+  like dynamic
+
+  back build-host.extension-bundle-options(shared, package-dir, term)
+
+# esbuild reaches the graph through one DYNAMIC import,
+# call/code/make.ts `callMake` loading build-parallel.ts for
+# `term build --parallel`, which the server never calls (it
+# imports only `projectResolver` and `findTreeFiles` from that
+# module). Bundled, esbuild's own `require.resolve("esbuild")`
+# warns and would fail with no node_modules in the .vsix;
+# external, the `require` sits inside that import's lazy
+# initializer and is never run. test/server/wire.term starts
+# make/server.js itself and asks it to initialize.
+task server-server-options, mark private
+  take shared, like dynamic
+  take package-dir, like text
+  take term, like text
+  like dynamic
+
+  back build-host.server-bundle-options(shared, package-dir, term)
+
+# both bundles built side by side, and both awaited to the end
+# before the first failure is raised: Promise.all rejected on
+# the first, so the process exited while the other was still
+# writing its file
+task server-build-both
+  mark private
+  mark async
+  take esbuild, like dynamic
+  take extension, like dynamic
+  take server, like dynamic
+  like dynamic
+
+  back
+    build-host.build-both-bundles(esbuild, extension, server, wait true)
+
+task server-watch-both
+  mark private
+  mark async
+  take esbuild, like dynamic
+  take extension, like dynamic
+  take server, like dynamic
+  like dynamic
+
+  back
+    build-host.watch-both-bundles(esbuild, extension, server, wait true)
+
+task server-resolved-from, mark private
+  take base, like text
+  take given, like text
+  like text
+
+  back build-host.resolve-path-from(base, given)
+
+task run-port-build, mark private
+  take term-dir, like text
+  take launch-file, like text
+  like number
+
+  back build-host.run-port-build(term-dir, launch-file)
+
+task is-dir-kind, mark private
+  take kind, like entry-kind
+  like boolean
+
+  sift kind
+    case directory
+      back true
+    miss back false
+
+task is-source-file, mark private
+  take name, like text
+  like boolean
+
+  case ends-with(name, '.fate')
+    back true
+  case ends-with(name, '.term')
+    back true
+
+  back ends-with(name, '.tree')
+
+task is-skipped-dir, mark private
+  take name, like text
+  like boolean
+
+  case starts-with(name, '.')
+    back true
+  case is-equal(name, 'node_modules')
+    back true
+  case is-equal(name, 'host')
+    back true
+
+  back is-equal(name, 'tmp')
+
+task max-float, mark private
+  take a, like float
+  take b, like float
+  like float
+
+  case is-above(b, a)
+    back b
+
+  back a
+
+# newest mtime (ms) of any `.term` / `.tree` source file under
+# `dir`
+task newest-source-mtime, mark private
+  take dir, like text
+  like float
+
+  case not(disk-exists(dir))
+    back 0.0
+
+  flex best, 0.0
+
+  fork
+    mark unsafe
+    walk disk-list(dir)
+      take entry
+
+      firm name, entry.name
+
+      case is-skipped-dir(name)
+        turn next
+
+      firm full, node-path.join(dir, name)
+
+      fork
+        case is-dir-kind(entry.kind)
+          firm sub, newest-source-mtime(full)
+          save best, max-float(best, sub)
+        miss
+          case is-source-file(name)
+            firm info, disk-stat(full)
+            save best, max-float(best, info.changed)
+
+  halt take
+    take problem
+
+  back best
+
+# oldest mtime (ms) among the generated
+# `host/port/code/{extension,pump}.ts` entries, or 0.0 if either
+# generated entry is missing
+task oldest-port-mtime, mark private
+  take server-dir, like text
+  like float
+
+  firm ext-port, node-path.join(server-dir, 'host', 'port', 'code', 'extension.ts')
+  firm pump-port, node-path.join(server-dir, 'host', 'port', 'code', 'pump.ts')
+
+  case not(disk-exists(ext-port))
+    back 0.0
+  case not(disk-exists(pump-port))
+    back 0.0
+
+  fork
+    mark unsafe
+    firm ext-stat, disk-stat(ext-port)
+    firm pump-stat, disk-stat(pump-port)
+
+    case is-below(ext-stat.changed, pump-stat.changed)
+      back ext-stat.changed
+
+    back pump-stat.changed
+
+  halt take
+    take problem
+
+    back 0.0
+
+# safeguard against bundling stale `host/port/` files: compare
+# generated port timestamps against
+# `deck/{language-server,compiler,cli}/code/` and refresh via
+# `port-build --units` when missing or older (set
+# `FATE_SKIP_PORT_REFRESH=1` or `TERM_SKIP_PORT_REFRESH=1` to skip)
+task ensure-fresh-port, mark private
+  take term-directory, like text
+  take server-dir, like text
+
+  flex skip, trim(variable('FATE_SKIP_PORT_REFRESH'))
+
+  case is-absent(skip)
+    save skip, trim(variable('TERM_SKIP_PORT_REFRESH'))
+
+  case is-equal(skip, '1')
+    back
+
+  firm port-mtime, oldest-port-mtime(server-dir)
+  flex manifest-mtime, 0.0
+  flex manifest-file, node-path.join(term-directory, '.base', '@fate', 'code', 'port-build.json')
+
+  case not(disk-exists(manifest-file))
+    save manifest-file, node-path.join(term-directory, '.base', '@term', 'code', 'port-build.json')
+
+  case disk-exists(manifest-file)
+    fork
+      mark unsafe
+      firm manifest-stat, disk-stat(manifest-file)
+      save manifest-mtime, manifest-stat.changed
+
+    halt take
+      take problem
+
+  firm effective-port-mtime, max-float(port-mtime, manifest-mtime)
+  firm lsp-mtime, newest-source-mtime(node-path.join(server-dir, 'code'))
+  firm compiler-mtime, newest-source-mtime(node-path.join(term-directory, 'deck', 'compiler', 'code'))
+  firm cli-mtime, newest-source-mtime(node-path.join(term-directory, 'deck', 'command', 'code'))
+  firm src-mtime, max-float(lsp-mtime, max-float(compiler-mtime, cli-mtime))
+
+  firm missing, is-equal(port-mtime, 0.0)
+  firm stale, is-above(src-mtime, effective-port-mtime)
+
+  case and(not(missing), not(stale))
+    back
+
+  fork
+    case missing
+      log('host/port/code/ missing; refreshing ported TypeScript via port-build --units...')
+    miss
+      log('host/port/code/ is older than deck/language-server, compiler, or cli code; refreshing via port-build --units...')
+
+  firm launch-file, node-path.join(term-directory, 'task', 'launch.mjs')
+
+  fork
+    case disk-exists(launch-file)
+      firm status, run-port-build(term-directory, launch-file)
+
+      case is-unequal(status, 0)
+        error('warning: port-build --units failed; run pnpm make:port from the Term root to refresh host/port/ before bundling')
+    miss
+      error('warning: host/port/ is stale and task/launch.mjs was not found; run pnpm make:port from the Term root before bundling')
+
+# FATE_ROOT or TERM_ROOT when set, else the nearest folder at
+# or above the working directory holding the root marker, else
+# the working directory
+task term-root
+  like text
+
+  flex named, trim(variable('FATE_ROOT'))
+
+  case is-absent(named)
+    save named, trim(variable('TERM_ROOT'))
+
+  case is-present(named)
+    back server-resolved-from(directory(), named)
+
+  firm start, directory()
+
+  flex at, start
+  flex found, ''
+  flex looking, true
+
+  walk case, looking
+    firm has-compiler-deck
+      or
+        node-fs.exists-sync(node-path.join(at, 'deck', 'compiler', 'deck.fate'))
+        node-fs.exists-sync(node-path.join(at, 'deck', 'compiler', 'deck.term'))
+    firm has-root-deck
+      and
+        or
+          node-fs.exists-sync(node-path.join(at, 'deck.fate'))
+          node-fs.exists-sync(node-path.join(at, 'deck.term'))
+          node-fs.exists-sync(node-path.join(at, 'deck.tree'))
+        node-fs.exists-sync(node-path.join(at, 'deck'))
+
+    fork
+      case or(has-compiler-deck, has-root-deck)
+        save found, at
+        save looking, false
+      miss
+        firm up, node-path.dirname(at)
+
+        fork
+          case is-equal(up, at)
+            save looking, false
+          miss
+            save at, up
+
+  case is-absent(found)
+    back start
+
+  back found
+
+task build-extension, mark async
+  take watch, like boolean
+
+  firm term-directory, term-root()
+  firm server-dir, node-path.join(term-directory, 'deck', 'language-server')
+
+  ensure-fresh-port(term-directory, server-dir)
+
+  firm esbuild, server-esbuild(server-dir)
+  firm shared, server-shared()
+
+  firm extension
+    server-extension-options
+      bind shared, shared
+      bind package-dir, server-dir
+      bind term, term-directory
+
+  firm server
+    server-server-options
+      bind shared, shared
+      bind package-dir, server-dir
+      bind term, term-directory
+
+  fork
+    case watch
+      server-watch-both
+        bind esbuild, esbuild
+        bind extension, extension
+        bind server, server
+        wait true
+
+      log('watching extension + server...')
+    miss
+      server-build-both
+        bind esbuild, esbuild
+        bind extension, extension
+        bind server, server
+        wait true
+
+      log('built make/extension.js + make/server.js')
+
+# ---------------------------------------------------------------- the console
+# Bundle the VS Code extension and the language server into
+# make/
+hook build
+  # rebuild both on every change
+  take watch
+    like boolean
+    bind false
+
+  task build-extension

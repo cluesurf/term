@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Repeatable refresh runner for `@term/platform` bindings.
+ * Repeatable refresh runner for `@fate/platform` bindings.
  *
  * Invokes the four standalone `*-doc-definition-parser` repositories to
  * regenerate `deck/platform/code/` for TypeScript/JavaScript/Browser/Node,
@@ -127,7 +127,7 @@ function main() {
 
   const startedAt = Date.now()
   console.log(
-    `Refreshing @term/platform bindings (${selected.map(s => s.key).join(', ')}) -> ${outputDirectory}`,
+    `Refreshing @fate/platform bindings (${selected.map(s => s.key).join(', ')}) -> ${outputDirectory}`,
   )
 
   for (const spec of selected) {

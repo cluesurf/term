@@ -1,0 +1,443 @@
+# base runtime fixes: concurrent file watchers never starve the
+# Rust pool, process run hands back and drains large
+# stdin/stdout without deadlock, and crypto guards negative
+# sizes and RFC 5869 HKDF bounds
+
+load ../support/running
+  find build-text
+  find built-program
+
+load ../support/temp
+  find temp-folder
+
+load @fate/base/process/run
+  find run
+  find run-result
+
+load @fate/base/file/directory
+  find make, name make-folder
+
+load @fate/base/list
+  find push
+
+load @fate/base/text
+  find contains
+
+firm limit, 20000
+
+# one case's run: `state` <ran>, <skipped>, <failed> (did not
+# build) or <hung> (past the limit)
+form runtime-run
+  link state, like text
+  link reason, like text, fall ''
+  link code, like number, fall -1
+  link output, like text, fall ''
+  link error, like text, fall ''
+
+form runtime-state, mark shared
+  link folder, like text
+
+firm state-now, make runtime-state, bind folder, ''
+
+task work-folder, mark async
+  take seed, like number
+  like text
+
+  case is-absent(state-now.folder)
+    firm made, temp-folder('term-base-runtime-native-')
+    save state-now.folder, made
+
+  back state-now.folder
+
+# 5 concurrent file watchers open and awaiting next-event while
+# file/write (aio hand-back) triggers all 5
+task watch-pool-program
+  take base, like text
+  like text
+
+  back
+    role fate
+      load @fate/base/task
+        find spawn
+        find handle
+
+      load @fate/base/clock
+        find delay
+
+      load @fate/base/file
+        find write, name file-write
+
+      load @fate/base/file/watch
+        find watch, name watch-path
+        find next, name next-event
+        find close, name close-watch
+        find watcher
+
+      load @fate/base/text
+        find ends-with
+
+      task wait-file
+        mark async
+        take eye, like watcher
+        take suffix, like text
+        like number
+        flex left, 8
+        walk test
+          hook test
+            is-above(left, 0)
+          hook hold
+            flex event, next-event(eye)
+            fork test, is-equal(event.kind, <>)
+              hold
+                back 0
+            fork test, ends-with(event.path, suffix)
+              hold
+                back 1
+            save left, subtract(left, 1)
+        back 0
+
+      task write-all
+        mark async
+        like number
+        call delay(150)
+        call file-write(<{base}/w1/f1.txt>, <1>)
+        call file-write(<{base}/w2/f2.txt>, <2>)
+        call file-write(<{base}/w3/f3.txt>, <3>)
+        call file-write(<{base}/w4/f4.txt>, <4>)
+        call file-write(<{base}/w5/f5.txt>, <5>)
+        back 5
+
+      task run
+        mark async
+        like text
+        flex e1, watch-path(<{base}/w1>, false)
+        flex e2, watch-path(<{base}/w2>, false)
+        flex e3, watch-path(<{base}/w3>, false)
+        flex e4, watch-path(<{base}/w4>, false)
+        flex e5, watch-path(<{base}/w5>, false)
+        flex j1, tick wait-file(e1, <f1.txt>)
+        flex j2, tick wait-file(e2, <f2.txt>)
+        flex j3, tick wait-file(e3, <f3.txt>)
+        flex j4, tick wait-file(e4, <f4.txt>)
+        flex j5, tick wait-file(e5, <f5.txt>)
+        flex w, tick write-all()
+        flex n1
+          call wait
+            read j1
+            wait true
+        flex n2
+          call wait
+            read j2
+            wait true
+        flex n3
+          call wait
+            read j3
+            wait true
+        flex n4
+          call wait
+            read j4
+            wait true
+        flex n5
+          call wait
+            read j5
+            wait true
+        flex nw
+          call wait
+            read w
+            wait true
+        call close-watch(e1)
+        call close-watch(e2)
+        call close-watch(e3)
+        call close-watch(e4)
+        call close-watch(e5)
+        flex total, add(add(add(n1, n2), add(n3, n4)), n5)
+        back <ok \{total\} \{nw\}>
+
+# a ticked clock job beats while process/run waits on sleep 0.4
+task run-concurrent-program
+  like text
+
+  back
+    role fate
+      load @fate/base/task
+        find spawn
+        find handle
+
+      load @fate/base/clock
+        find delay
+        find current-time
+
+      load @fate/base/process/run
+        find run, name run-cmd
+
+      load @fate/base/list
+        find list
+
+      task beat
+        mark async
+        like number
+        call delay(40)
+        call delay(40)
+        call delay(40)
+        call delay(40)
+        back current-time()
+
+      task run
+        mark async
+        like text
+        flex args, make list
+        call args.push(<-c>)
+        call args.push(<sleep 0.4>)
+        flex clock, tick beat()
+        flex answer, run-cmd(</bin/sh>, args)
+        flex finished, current-time()
+        flex beaten
+          call wait
+            read clock
+            wait true
+        flex during
+          fork test, is-below(beaten, finished)
+            hold, <during>
+            miss, <after>
+        back <\{answer.code\} \{during\}>
+
+# run-with-input with 256 KiB payload (> 64 KiB pipe buffer)
+# echoed back through cat, plus timeout when child ignores stdin
+task with-input-program
+  like text
+
+  back
+    role fate
+      load @fate/base/process/run
+        find run-with-input
+        find command-timeout
+        find command-absence
+
+      load @fate/base/list
+        find list
+
+      task make-payload
+        like text
+        flex s0, <aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>
+        flex s1, <\{s0\}\{s0\}>
+        flex s2, <\{s1\}\{s1\}>
+        flex s3, <\{s2\}\{s2\}>
+        flex s4, <\{s3\}\{s3\}>
+        flex s5, <\{s4\}\{s4\}>
+        flex s6, <\{s5\}\{s5\}>
+        flex s7, <\{s6\}\{s6\}>
+        flex s8, <\{s7\}\{s7\}>
+        flex s9, <\{s8\}\{s8\}>
+        flex s10, <\{s9\}\{s9\}>
+        flex s11, <\{s10\}\{s10\}>
+        back <\{s11\}\{s11\}>
+
+      task run
+        mark async
+        like text
+        flex payload, make-payload()
+        flex cat-args, make list
+        call cat-args.push(<-c>)
+        call cat-args.push(<cat>)
+        flex echoed, run-with-input(</bin/sh>, cat-args, payload)
+        flex matched
+          fork test, is-equal(echoed.output, payload)
+            hold, <same>
+            miss, <diff>
+        flex sleep-args, make list
+        call sleep-args.push(<-c>)
+        call sleep-args.push(<sleep 5>)
+        flex timed, <no>
+        fork
+          mark unsafe
+          call run-with-input(</bin/sh>, sleep-args, payload, bind(limit, 400))
+        halt take
+          take cause
+          sift cause
+            case command-timeout
+              save timed, <timeout>
+            case command-absence
+              save timed, <absent>
+            case failure
+              save timed, <failure>
+        back <\{echoed.code\} \{matched\} \{timed\}>
+
+# crypto guards: negative random-bytes returns empty without
+# panicking; HKDF allows exact RFC 5869 max 8160
+task crypto-valid-program
+  like text
+
+  back
+    role fate
+      load @fate/base/cryptography/random
+        find bytes, name random-bytes
+
+      load @fate/base/cryptography/derive
+        find hkdf
+
+      load @fate/base/bytes
+        find from-text
+        find length, name byte-length
+
+      task run
+        mark async
+        like text
+        flex neg, random-bytes(-5)
+        flex neg-len, byte-length(neg)
+        flex max-key
+          call hkdf
+            call from-text('secret')
+            call from-text('salt')
+            call from-text('info')
+            8160
+            wait true
+        flex max-len, byte-length(max-key)
+        back '\{neg-len\} \{max-len\}'
+
+# crypto guard: HKDF rejects length 8161 (above RFC 5869 255 *
+# 32 = 8160) instead of wrapping u8 counter
+task crypto-hkdf-over-program
+  like text
+
+  back
+    role fate
+      load @fate/base/cryptography/derive
+        find hkdf
+
+      load @fate/base/bytes
+        find from-text
+        find length, name byte-length
+
+      task run
+        mark async
+        like text
+        flex over-key
+          call hkdf
+            call from-text('secret')
+            call from-text('salt')
+            call from-text('info')
+            8161
+            wait true
+        back '\{byte-length(over-key)\}'
+
+task run-limited, mark async
+  take built, like built-program
+  like run-result
+
+  flex rest, make list
+  flex at, 0
+
+  walk built.command
+    take part, like text
+
+    case is-above(at, 0)
+      rest.push part
+
+    save at, add(at, 1)
+
+  back run(built.command.0, rest, bind(limit, limit))
+
+task run-or-hung, mark async
+  take built, like built-program
+  like runtime-run
+
+  fork
+    mark unsafe
+    firm ran, run-limited(built)
+    back
+      make runtime-run
+        bind state, 'ran'
+        bind code, ran.code
+        bind output, ran.output
+        bind error, ran.error
+
+  halt take
+    take cause
+    back
+      make runtime-run
+        bind state, 'hung'
+        bind reason, 'hung past {limit} ms'
+
+task run-rust-case, mark async
+  take name, like text
+  take program, like text
+  like runtime-run
+
+  firm folder, work-folder(0)
+  firm built, build-text(program, 'rust', folder, name)
+
+  case is-equal(built.state, 'skipped')
+    back
+      make runtime-run
+        bind state, 'skipped'
+        bind reason, built.reason
+  case is-equal(built.state, 'failed')
+    back
+      make runtime-run
+        bind state, 'failed'
+        bind reason, '{built.stage}: {built.reason}'
+
+  back run-or-hung(built)
+
+test 'rust: 5 concurrent file watchers do not deadlock the 4-thread hand-back pool'
+  flex base, '{work-folder(0)}/watch-dirs'
+
+  make-folder('{base}/w1')
+  make-folder('{base}/w2')
+  make-folder('{base}/w3')
+  make-folder('{base}/w4')
+  make-folder('{base}/w5')
+
+  flex got, run-rust-case('watch-pool', watch-pool-program(base))
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-absent(got.reason)
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, 'ok 5 5')
+
+test 'rust: process run hands back so a concurrent clock job beats during sleep'
+  flex got, run-rust-case('run-concurrent', run-concurrent-program())
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-absent(got.reason)
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, '0 during')
+
+test 'rust: run-with-input drains 256 KiB stdin/stdout without deadlock and enforces timeout'
+  flex got, run-rust-case('with-input', with-input-program())
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-absent(got.reason)
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, '0 same timeout')
+
+test 'rust: crypto guards negative random-bytes size and allows RFC 5869 HKDF max 8160'
+  flex got, run-rust-case('crypto-valid', crypto-valid-program())
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-absent(got.reason)
+  want is-equal(got.state, 'ran')
+  want is-equal(got.code, 0)
+  want is-equal(got.output, '0 8160')
+
+test 'rust: crypto refuses HKDF length 8161 past RFC 5869 maximum instead of wrapping u8'
+  flex got, run-rust-case('crypto-hkdf-over', crypto-hkdf-over-program())
+
+  case is-equal(got.state, 'skipped')
+    skip got.reason
+
+  want is-absent(got.reason)
+  want is-equal(got.state, 'ran')
+  want is-unequal(got.code, 0)
+  want contains(got.error, 'exceeds RFC 5869 maximum 8160')

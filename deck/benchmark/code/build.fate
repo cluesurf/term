@@ -1,0 +1,528 @@
+# Build one implementation of a benchmark for one target, in
+# release, into a process the runner can start.
+#
+# The Term program goes through `term make --emit <target>`,
+# which writes the runtime prelude and the emitted code, and a
+# per-target `main` is appended that reads the size from the
+# first argument, calls `run` and prints what it answers. A hand
+# version is a complete program with its own `main`, built with
+# the SAME release command as Term's output on that target
+# (note/project/term/compiler/codegen/measurement.md, Build
+# profiles). No debug build is ever timed. A missing toolchain
+# is a skip with its reason, never a silent pass.
+load @fate/base/process/run
+  find run, name run-process
+  find run-result
+
+load @fate/base/list
+  find list
+  find push
+  find join
+  find get
+
+load @fate/base/text
+  find trim
+  find split
+  find index-of
+  find substring
+  find contains, name text-contains
+  find starts-with
+  find rune-count
+  find replace-all
+
+load ./host
+  find platform-name
+  find arch-name
+
+load ./disk
+  find file-text
+  find file-save
+  find file-size
+  find make-folder
+
+# a process the runner can start, or why there is none
+form built
+  # `ok`, `unbuilt` (it failed on an installed toolchain) or
+  # `skipped` (no toolchain)
+  link status, like text
+  link note, like text
+  link command, like text
+  link arguments, like list, like text
+  link size, like number
+  # the toolchain's version line, and the exact build command
+  link toolchain, like text
+  link line, like text
+
+# the architecture a target's programs run as, against the
+# machine's own. A program built for another architecture runs
+# under emulation (Rosetta on macOS), and every time it gives
+# includes the emulation
+form build-arch
+  # as the toolchain names it: `x86_64-apple-darwin`,
+  # `arm64-apple-macosx26.0`, `aarch64`, `arm64`. Empty when
+  # unread
+  link named, like text
+  # in node's names, `arm64` or `x64`
+  link family, like text
+  link native, like text
+  link emulated, like boolean
+
+# the tool a target is built with
+task tool-of
+  take target, like text
+  like text
+
+  case is-equal(target, 'node')
+    back 'node'
+  case is-equal(target, 'rust')
+    back 'rustc'
+  case is-equal(target, 'swift')
+    back 'swiftc'
+
+  back 'kotlinc'
+
+task has-tool, mark async
+  take target, like text
+  like boolean
+
+  flex words, make list
+  words.push(tool-of(target))
+
+  firm found, run-process('which', words, wait true)
+  back is-equal(found.code, 0)
+
+# the toolchain's own version line, kept with every case
+task tool-version, mark async
+  take target, like text
+  like text
+
+  flex words, make list
+  flex flag, '--version'
+
+  case is-equal(target, 'kotlin')
+    save flag, '-version'
+
+  words.push(flag)
+
+  firm found, run-process(tool-of(target), words, wait true)
+  firm lines, split(trim('{found.output}{found.error}'), '\n')
+
+  back get(lines, 0)
+
+# what a command printed on both streams, or empty when it
+# failed
+task said-by, mark async
+  take command, like text
+  take line, like text
+  like text
+
+  firm found, run-process(command, split(line, ' '), wait true)
+
+  case is-unequal(found.code, 0)
+    back ''
+
+  back '{found.output}\n{found.error}'
+
+# the machine's own architecture, in node's names. On macOS the
+# hardware is asked, because a node started under Rosetta is
+# told `x64` by `os.arch()` on an `arm64` machine
+task native-arch, mark async
+  like text
+
+  case is-equal(platform-name(), 'darwin')
+    firm said, said-by('sysctl', '-n hw.optional.arm64')
+    firm lines, split(trim(said), '\n')
+
+    case is-equal(trim(get(lines, 0)), '1')
+      back 'arm64'
+
+  back arch-name()
+
+# whether the runner's own process is translated:
+# `sysctl.proc_translated` is 1 under Rosetta, 0 natively, and
+# absent off macOS
+task runner-translated, mark async
+  like boolean
+
+  case is-unequal(platform-name(), 'darwin')
+    back false
+
+  firm said, said-by('sysctl', '-n sysctl.proc_translated')
+  firm lines, split(trim(said), '\n')
+
+  back is-equal(trim(get(lines, 0)), '1')
+
+# an architecture name in node's names: `aarch64` and `arm64`
+# are `arm64`, `x86_64` and `amd64` are `x64`
+task arch-family
+  take name, like text
+  like text
+
+  case or(starts-with(read(name), 'aarch64'), starts-with(read(name), 'arm64'))
+    back 'arm64'
+  case
+    or
+      starts-with(read(name), 'x86_64')
+      starts-with(read(name), 'x64')
+      starts-with(read(name), 'amd64')
+
+    back 'x64'
+
+  back read name
+
+# the rest of the first line that starts with `key`, after
+# trimming, or empty
+task value-after
+  take body, like text
+  take key, like text
+  like text
+
+  walk split(body, '\n')
+    take site, name raw
+    firm line, trim(raw)
+    case starts-with(line, key)
+      back trim(substring(line, rune-count(key), rune-count(line)))
+
+  back ''
+
+# the architecture a target's built program runs as, as its
+# toolchain names it. Rust: the `host:` line of `rustc -vV`,
+# since the runner passes no `--target`. Swift: `target.triple`
+# of `swiftc -print-target-info`. Kotlin: the JVM's `os.arch`,
+# since `java` runs the jar. Node: `process.arch` of the `node`
+# that runs the program
+task program-arch, mark async
+  take target, like text
+  like text
+
+  case is-equal(target, 'node')
+    firm said, said-by('node', '-p process.arch')
+    back trim(said)
+
+  case is-equal(target, 'rust')
+    firm said, said-by('rustc', '-vV')
+    back value-after(said, 'host:')
+
+  case is-equal(target, 'swift')
+    firm said, said-by('swiftc', '-print-target-info')
+    firm quoted, value-after(said, '"triple":')
+
+    back replace-all(replace-all(quoted, '"', ''), ',', '')
+
+  firm said, said-by('java', '-XshowSettings:properties -version')
+  back value-after(said, 'os.arch =')
+
+# a target's architecture against the machine's
+task check-arch, mark async
+  take target, like text
+  take native, like text
+  like build-arch
+
+  firm named, program-arch(target)
+  firm family, arch-family(named)
+
+  back
+    make build-arch
+      bind named, named
+      bind family, family
+      bind native, native
+      bind emulated, and(is-present(named), is-unequal(family, native))
+
+# the Rust host triple native to a machine
+task rust-host-for
+  take native, like text
+  like text
+
+  flex chip, 'x86_64'
+
+  case is-equal(native, 'arm64')
+    save chip, 'aarch64'
+
+  flex system, 'unknown-linux-gnu'
+
+  case is-equal(platform-name(), 'darwin')
+    save system, 'apple-darwin'
+
+  case is-equal(platform-name(), 'win32')
+    save system, 'pc-windows-msvc'
+
+  back '{chip}-{system}'
+
+# how to make a target native, for the warning
+task arch-fix
+  take target, like text
+  take native, like text
+  like text
+
+  case is-equal(target, 'rust')
+    firm host, rust-host-for(native)
+    back 'rustup toolchain install stable-{host}, then rustup default stable-{host}'
+
+  case is-equal(target, 'swift')
+    back 'put a swiftc built for {native} first on PATH, and run the shell natively rather than under Rosetta'
+  case is-equal(target, 'kotlin')
+    back 'put a JDK built for {native} first on PATH (java -XshowSettings:properties -version names its os.arch)'
+
+  back 'put a node built for {native} first on PATH (node -p process.arch names it)'
+
+# the toolchain text a case carries: the version line, then what
+# its programs run as
+task toolchain-text
+  take version, like text
+  take arch, like build-arch
+  like text
+
+  case is-absent(arch.named)
+    back '{version} (architecture unread)'
+  case arch.emulated
+    back '{version} ({arch.named}, emulated)'
+
+  back '{version} ({arch.named}, native)'
+
+# the source extension of a target
+task extension-of
+  take target, like text
+  like text
+
+  case is-equal(target, 'node')
+    back 'ts'
+  case is-equal(target, 'rust')
+    back 'rs'
+  case is-equal(target, 'swift')
+    back 'swift'
+
+  back 'kt'
+
+# whether the emitted `run` can raise: then it comes back a
+# `Result` on Rust and `throws` on Swift
+task run-raises
+  take source, like text
+  take target, like text
+  like boolean
+
+  flex marker, 'func run('
+
+  case is-equal(target, 'rust')
+    save marker, 'fn run('
+
+  firm at, index-of(source, marker)
+
+  case is-below(at, 0)
+    back false
+
+  flex head, substring(source, at, add(at, 160))
+  firm open, index-of(read(head), '\{')
+
+  case is-above(open, 0)
+    save head, substring(read(head), 0, open)
+
+  case is-equal(target, 'rust')
+    back text-contains(read(head), 'Result<')
+
+  back text-contains(read(head), 'throws')
+
+# the entry appended to Term's output: read the size, call
+# `run`, print the answer. A `run` that can raise is unwrapped,
+# because a benchmark that swallowed a failure would be timing
+# the failure path
+task main-for
+  take target, like text
+  take raises, like boolean
+  like text
+
+  case is-equal(target, 'node')
+    back '\nconsole.log(run(Number(process.argv[2])))\n'
+
+  case is-equal(target, 'rust')
+    flex unwrap, ''
+
+    case raises
+      save unwrap, '.unwrap()'
+
+    back '\nfn main() \{\n    let size: i64 = std::env::args().nth(1).expect("size").parse().expect("size");\n    let out = run(size){unwrap};\n    println!("\{\}", out);\n\}\n'
+
+  case is-equal(target, 'swift')
+    flex attempt, ''
+
+    case raises
+      save attempt, 'try! '
+
+    back '\nlet size = Int(CommandLine.arguments[1])!\nprint({attempt}run(size))\n'
+
+  back '\nfun main(args: Array<String>) \{\n    println(run(args[0].toLong()))\n\}\n'
+
+# the first part of a failed tool's output, enough to say why
+task failure-of
+  take found, like run-result
+  like text
+
+  firm whole, trim('{found.error}{found.output}')
+  back substring(whole, 0, 1200)
+
+task unbuilt
+  take note, like text
+  take toolchain, like text
+  take line, like text
+  like built
+
+  back
+    make built
+      bind status, 'unbuilt'
+      bind note, read note
+      bind command, ''
+      bind arguments, make list
+      bind size, 0
+      bind toolchain, toolchain
+      bind line, line
+
+# build one source file for its target in release, into `dir`,
+# as `name`
+task build-source, mark async
+  take term-root, like text
+  take source, like text
+  take target, like text
+  take dir, like text
+  take name, like text
+  take toolchain, like text
+  like built
+
+  make-folder(dir)
+
+  flex words, make list
+  flex tool, tool-of(target)
+  flex command, ''
+  flex launch, make list
+  flex product, ''
+
+  case is-equal(target, 'node')
+    # both sides through the same esbuild call: ESM, node20,
+    # minified
+    save tool, '{term-root}/node_modules/.bin/esbuild'
+    save product, '{dir}/{name}.mjs'
+
+    words.push(source)
+    words.push('--bundle')
+    words.push('--platform=node')
+    words.push('--format=esm')
+    words.push('--target=node20')
+    words.push('--minify')
+    words.push('--outfile={product}')
+    words.push('--log-level=error')
+
+    save command, 'node'
+
+    launch.push(product)
+
+  case is-equal(target, 'rust')
+    # the release profile of
+    # note/project/term/compiler/codegen/rust.md: fat LTO, one
+    # codegen unit, stripped, and unwind on panic as every
+    # Term rust build (item 1979): the job runtime carries a
+    # raise out of a job by unwinding
+    save product, '{dir}/{name}'
+
+    words.push('--edition')
+    words.push('2021')
+    words.push('-C')
+    words.push('opt-level=3')
+    words.push('-C')
+    words.push('lto=fat')
+    words.push('-C')
+    words.push('codegen-units=1')
+    words.push('-C')
+    words.push('panic=unwind')
+    words.push('-C')
+    words.push('strip=symbols')
+    words.push('-A')
+    words.push('warnings')
+    words.push(source)
+    words.push('-o')
+    words.push(product)
+
+    save command, product
+
+  case is-equal(target, 'swift')
+    save product, '{dir}/{name}'
+
+    words.push('-O')
+    words.push('-wmo')
+    words.push('-suppress-warnings')
+    words.push(source)
+    words.push('-o')
+    words.push(product)
+
+    save command, product
+
+  case is-equal(target, 'kotlin')
+    # a jar started with `java -jar`: the JVM's start is
+    # inside the timer on both sides, the process boundary
+    save product, '{dir}/{name}.jar'
+
+    words.push(source)
+    words.push('-jvm-target')
+    words.push('21')
+    words.push('-include-runtime')
+    words.push('-nowarn')
+    words.push('-d')
+    words.push(product)
+
+    save command, 'java'
+
+    launch.push('-jar')
+    launch.push(product)
+
+  firm joined, join(words, ' ')
+  firm line, '{tool} {joined}'
+  firm done, run-process(tool, words, wait true)
+
+  case is-unequal(done.code, 0)
+    back unbuilt('{tool} failed: {done.error}{done.output}', toolchain, line)
+
+  back
+    make built
+      bind status, 'ok'
+      bind note, ''
+      bind command, command
+      bind arguments, launch
+      bind size, file-size(product)
+      bind toolchain, toolchain
+      bind line, line
+
+# a Term program for a target: emitted by `term make --emit`, a
+# `main` appended, then built like a hand version
+task build-term, mark async
+  take term-root, like text
+  take file, like text
+  take target, like text
+  take dir, like text
+  take name, like text
+  take toolchain, like text
+  like built
+
+  make-folder(dir)
+
+  firm extension, extension-of(target)
+  firm source, '{dir}/{name}.{extension}'
+  flex words, make list
+
+  words.push('{term-root}/host/line.js')
+  words.push('make')
+  words.push('--emit')
+  words.push(target)
+  words.push(file)
+  words.push('--out')
+  words.push(source)
+
+  firm emitted, run-process('node', words, wait true)
+
+  case is-unequal(emitted.code, 0)
+    back
+      unbuilt 'term make --emit {target} refused it: {emitted.error}{emitted.output}'
+        toolchain
+        'term make --emit {target} {file}'
+
+  firm body, file-text(source)
+  firm entry, main-for(target, run-raises(body, target))
+
+  file-save(source, '{body}{entry}')
+  back build-source(term-root, source, target, dir, read(name), toolchain)

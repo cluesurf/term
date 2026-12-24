@@ -1,0 +1,698 @@
+# Declarative Tier 2 Typed Foreign Bridge Contracts (`bridge`) and
+# cross-target host interface emitters for Rust, TypeScript, Swift,
+# and Kotlin. Enforces strict boundary ABI safety (forbidding
+# `dynamic`/`unknown`, requiring explicit targets, and propagating
+# thread-safety and typed error contracts across all targets).
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find push
+  find join
+  find length
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find replace-all
+  find substring
+  find to-upper-case
+  find rune-count
+
+load @fate/base/text-builder
+  find text-builder
+  find make-text-builder
+
+# Supported runtime targets for a Tier 2 bridge contract.
+form bridge-target
+  case node
+  case browser
+  case cloudflare
+  case rust
+  case swift
+  case kotlin
+  case wasi
+
+# Parameter ownership semantics across a foreign boundary.
+form bridge-ownership
+  case borrowed
+  case owned
+
+# Boundary-safe ABI type universe allowed across a `bridge` contract.
+form bridge-abi-type
+  case void
+  case boolean
+  case number
+  case float
+  case text
+  case bytes
+  case maybe-value
+    link inner-type, like bridge-abi-type
+  case list-value
+    link element-type, like bridge-abi-type
+  case abi-record
+    link form-name, like text
+  case opaque-handle
+    link handle-name, like text
+  case forbidden-dynamic
+
+# Single parameter of a bridge operation.
+form bridge-parameter
+  link name, like text
+  link parameter-type, like bridge-abi-type
+  link ownership, like bridge-ownership
+
+# Single typed operation declared inside a `bridge` contract.
+form bridge-operation
+  link name, like text
+  link parameters, like list, like bridge-parameter
+  link return-type, like bridge-abi-type
+  link error-form, like maybe, like text
+  link capabilities, like list, like text
+  link is-async, like boolean
+  link is-pure, like boolean
+  link is-deterministic, like boolean
+  link is-thread-safe, like boolean
+  link floating-point-unsafe, like boolean
+
+# Explicit declaration explaining why a target is unsupported.
+form unsupported-target
+  link target, like bridge-target
+  link reason, like text
+
+# Checksummed native package/crate dependency declared in `deck.term`.
+form native-dependency
+  link target, like bridge-target
+  link package-name, like text
+  link version, like text
+  link digest, like text
+
+# Complete declarative Tier 2 foreign bridge contract.
+form bridge-contract
+  link name, like text
+  link origin-deck, like text
+  link targets, like list, like bridge-target
+  link unsupported, like list, like unsupported-target
+  link operations, like list, like bridge-operation
+  link dependencies, like list, like native-dependency
+
+# Structured validation failure on a bridge contract.
+form bridge-validation-error
+  link operation-name, like text
+  link reason, like text
+
+# Return the canonical lowercase string key of a `bridge-target`.
+task target-key
+  take target, like bridge-target
+  like text
+
+  sift target
+    case node
+      back 'node'
+    case browser
+      back 'browser'
+    case cloudflare
+      back 'cloudflare'
+    case rust
+      back 'rust'
+    case swift
+      back 'swift'
+    case kotlin
+      back 'kotlin'
+    case wasi
+      back 'wasi'
+
+# Convert kebab-case to `snake_case`.
+task to-snake-case
+  mark private
+  take value, like text
+  like text
+
+  back replace-all(value, '-', '_')
+
+# Convert kebab-case to `PascalCase`.
+task to-pascal-case
+  take value, like text
+  like text
+
+  firm parts, split(value, '-')
+  firm builder, make-text-builder()
+
+  walk parts
+    take piece
+    case is-above(rune-count(piece), 0)
+      firm head-rune, to-upper-case(substring(piece, 0, 1))
+      firm tail-text, substring(piece, 1, rune-count(piece))
+      builder.append(head-rune)
+      builder.append(tail-text)
+
+  back builder.finish()
+
+# Convert kebab-case to `camelCase`.
+task to-camel-case
+  take value, like text
+  like text
+
+  firm parts, split(value, '-')
+  firm builder, make-text-builder()
+  flex index, 0
+
+  walk parts
+    take piece
+    case is-above(rune-count(piece), 0)
+      fork
+        case is-equal(index, 0)
+          builder.append(piece)
+        miss
+          firm head-rune, to-upper-case(substring(piece, 0, 1))
+          firm tail-text, substring(piece, 1, rune-count(piece))
+          builder.append(head-rune)
+          builder.append(tail-text)
+    save index, add(index, 1)
+
+  back builder.finish()
+
+# Return true when `abi-type` contains a forbidden dynamic/unknown type.
+task contains-forbidden-dynamic
+  mark roam
+  take abi-type, like bridge-abi-type
+  like boolean
+
+  sift abi-type
+    case forbidden-dynamic
+      back true
+    case maybe-value
+      take inner-type
+      back contains-forbidden-dynamic(inner-type)
+    case list-value
+      take element-type
+      back contains-forbidden-dynamic(element-type)
+    miss
+      back false
+
+# Validate a `bridge-contract` fail-closed, returning all violations.
+task validate-bridge-contract
+  mark roam
+  take contract, like bridge-contract
+  like list, like bridge-validation-error
+
+  flex errors, make list
+
+  case is-absent(contract.name)
+    errors.push
+      make bridge-validation-error
+        bind operation-name, '<contract>'
+        bind reason, 'bridge name must not be empty'
+
+  case is-absent(contract.origin-deck)
+    errors.push
+      make bridge-validation-error
+        bind operation-name, '<contract>'
+        bind reason, 'origin-deck must be declared for capability and purity scoping'
+
+  case is-equal(length(contract.targets), 0)
+    errors.push
+      make bridge-validation-error
+        bind operation-name, '<contract>'
+        bind reason, 'bridge must declare at least one supported target'
+
+  flex supported-map, make hash
+
+  walk contract.targets
+    take target
+    firm key, target-key(target)
+    fork
+      case supported-map.has(key)
+        errors.push
+          make bridge-validation-error
+            bind operation-name, '<contract>'
+            bind reason, 'duplicate supported target: {key}'
+      miss
+        supported-map.set(key, true)
+
+  walk contract.unsupported
+    take item
+    firm key, target-key(item.target)
+    case supported-map.has(key)
+      errors.push
+        make bridge-validation-error
+          bind operation-name, '<contract>'
+          bind reason, 'target "{key}" cannot appear in both targets and unsupported'
+    case is-absent(item.reason)
+      errors.push
+        make bridge-validation-error
+          bind operation-name, '<contract>'
+          bind reason, 'unsupported target "{key}" must explain why it is unsupported'
+
+  flex seen-operations, make hash
+
+  walk contract.operations
+    take operation
+
+    fork
+      case seen-operations.has(operation.name)
+        errors.push
+          make bridge-validation-error
+            bind operation-name, operation.name
+            bind reason, 'duplicate bridge operation name'
+      miss
+        seen-operations.set(operation.name, true)
+
+    walk operation.parameters
+      take parameter
+      case contains-forbidden-dynamic(parameter.parameter-type)
+        errors.push
+          make bridge-validation-error
+            bind operation-name, operation.name
+            bind reason, 'parameter "{parameter.name}" uses forbidden dynamic boundary type'
+
+    case contains-forbidden-dynamic(operation.return-type)
+      errors.push
+        make bridge-validation-error
+          bind operation-name, operation.name
+          bind reason, 'return type uses forbidden dynamic boundary type'
+
+    case
+      and
+        operation.is-pure
+        is-above(length(operation.capabilities), 0)
+
+      errors.push
+        make bridge-validation-error
+          bind operation-name, operation.name
+          bind reason, 'pure bridge operation cannot require host capabilities'
+
+  back errors
+
+# Return true when `ownership` is borrowed (`loan`).
+task ownership-is-borrowed
+  mark private
+  take ownership, like bridge-ownership
+  like boolean
+
+  sift ownership
+    case borrowed
+      back true
+    case owned
+      back false
+
+# Render a `bridge-abi-type` for Rust (`loan` -> `&str`/`&[u8]`/`&[T]`).
+task render-rust-abi-type
+  mark private
+  mark roam
+  take abi-type, like bridge-abi-type
+  take ownership, like bridge-ownership
+  like text
+
+  firm is-borrowed, ownership-is-borrowed(ownership)
+
+  sift abi-type
+    case void
+      back '()'
+    case boolean
+      back 'bool'
+    case number
+      back 'i64'
+    case float
+      back 'f64'
+    case text
+      fork
+        case is-borrowed
+          back '&str'
+        miss
+          back 'String'
+    case bytes
+      fork
+        case is-borrowed
+          back '&[u8]'
+        miss
+          back 'Vec<u8>'
+    case maybe-value
+      take inner-type
+      firm inner, render-rust-abi-type(inner-type, make bridge-ownership.owned)
+      back 'Option<{inner}>'
+    case list-value
+      take element-type
+      firm inner, render-rust-abi-type(element-type, make bridge-ownership.owned)
+      fork
+        case is-borrowed
+          back '&[{inner}]'
+        miss
+          back 'Vec<{inner}>'
+    case abi-record
+      take form-name
+      firm pascal, to-pascal-case(form-name)
+      fork
+        case is-borrowed
+          back '&{pascal}'
+        miss
+          back pascal
+    case opaque-handle
+      take handle-name
+      firm pascal, to-pascal-case(handle-name)
+      fork
+        case is-borrowed
+          back '&{pascal}'
+        miss
+          back pascal
+    case forbidden-dynamic
+      back 'compile_error!("forbidden dynamic bridge type")'
+
+# Render a `bridge-abi-type` for TypeScript interfaces.
+task render-typescript-abi-type
+  mark private
+  mark roam
+  take abi-type, like bridge-abi-type
+  take ownership, like bridge-ownership
+  like text
+
+  firm is-borrowed, ownership-is-borrowed(ownership)
+
+  sift abi-type
+    case void
+      back 'void'
+    case boolean
+      back 'boolean'
+    case number
+      back 'number'
+    case float
+      back 'number'
+    case text
+      back 'string'
+    case bytes
+      back 'Uint8Array'
+    case maybe-value
+      take inner-type
+      firm inner, render-typescript-abi-type(inner-type, make bridge-ownership.owned)
+      back '{inner} | undefined'
+    case list-value
+      take element-type
+      firm inner, render-typescript-abi-type(element-type, make bridge-ownership.owned)
+      fork
+        case is-borrowed
+          back 'readonly {inner}[]'
+        miss
+          back '{inner}[]'
+    case abi-record
+      take form-name
+      back to-pascal-case(form-name)
+    case opaque-handle
+      take handle-name
+      back to-pascal-case(handle-name)
+    case forbidden-dynamic
+      back 'never'
+
+# Render a `bridge-abi-type` for Swift 6 protocols.
+task render-swift-abi-type
+  mark private
+  mark roam
+  take abi-type, like bridge-abi-type
+  like text
+
+  sift abi-type
+    case void
+      back 'Void'
+    case boolean
+      back 'Bool'
+    case number
+      back 'Int64'
+    case float
+      back 'Double'
+    case text
+      back 'String'
+    case bytes
+      back 'Data'
+    case maybe-value
+      take inner-type
+      firm inner, render-swift-abi-type(inner-type)
+      back '{inner}?'
+    case list-value
+      take element-type
+      firm inner, render-swift-abi-type(element-type)
+      back '[{inner}]'
+    case abi-record
+      take form-name
+      back to-pascal-case(form-name)
+    case opaque-handle
+      take handle-name
+      back to-pascal-case(handle-name)
+    case forbidden-dynamic
+      back 'Never'
+
+# Render a `bridge-abi-type` for Kotlin interfaces.
+task render-kotlin-abi-type
+  mark private
+  mark roam
+  take abi-type, like bridge-abi-type
+  like text
+
+  sift abi-type
+    case void
+      back 'Unit'
+    case boolean
+      back 'Boolean'
+    case number
+      back 'Long'
+    case float
+      back 'Double'
+    case text
+      back 'String'
+    case bytes
+      back 'ByteArray'
+    case maybe-value
+      take inner-type
+      firm inner, render-kotlin-abi-type(inner-type)
+      back '{inner}?'
+    case list-value
+      take element-type
+      firm inner, render-kotlin-abi-type(element-type)
+      back 'List<{inner}>'
+    case abi-record
+      take form-name
+      back to-pascal-case(form-name)
+    case opaque-handle
+      take handle-name
+      back to-pascal-case(handle-name)
+    case forbidden-dynamic
+      back 'Nothing'
+
+# Return true if every operation in `contract` is marked thread-safe.
+task contract-is-thread-safe
+  mark private
+  take contract, like bridge-contract
+  like boolean
+
+  case is-equal(length(contract.operations), 0)
+    back false
+
+  walk contract.operations
+    take operation
+    case not(operation.is-thread-safe)
+      back false
+
+  back true
+
+# Emit compiler-verified Rust bridge trait (`TermBridge<Name>`).
+task emit-rust-bridge-trait
+  mark roam
+  take contract, like bridge-contract
+  like text
+
+  firm trait-name, 'TermBridge{to-pascal-case(contract.name)}'
+  firm builder, make-text-builder()
+
+  builder.append-line('// Generated by Term from {contract.origin-deck} (DO NOT EDIT)')
+
+  fork
+    case contract-is-thread-safe(contract)
+      builder.append-line('pub trait {trait-name}: Send + Sync {')
+    miss
+      builder.append-line('pub trait {trait-name} {')
+
+  walk contract.operations
+    take operation
+    firm method-name, to-snake-case(operation.name)
+    flex rendered-parameters, make list
+
+    walk operation.parameters
+      take parameter
+      firm parameter-name, to-snake-case(parameter.name)
+      firm parameter-type-text
+        render-rust-abi-type(parameter.parameter-type, parameter.ownership)
+      rendered-parameters.push('{parameter-name}: {parameter-type-text}')
+
+    firm parameter-list, join(rendered-parameters, ', ')
+    firm base-return
+      render-rust-abi-type(operation.return-type, make bridge-ownership.owned)
+
+    flex full-return, base-return
+
+    sift operation.error-form
+      case some
+        take value, name error-name
+        firm error-pascal, to-pascal-case(error-name)
+        save full-return, 'Result<{base-return}, {error-pascal}>'
+      case none
+        save full-return, base-return
+
+    flex async-prefix, ''
+
+    case operation.is-async
+      save async-prefix, 'async '
+
+    builder.append-line('    {async-prefix}fn {method-name}({parameter-list}) -> {full-return};')
+
+  builder.append-line('}')
+
+  back builder.finish()
+
+# Emit compiler-verified TypeScript bridge interface (`TermBridge<Name>`).
+task emit-typescript-bridge-interface
+  mark roam
+  take contract, like bridge-contract
+  like text
+
+  firm interface-name, 'TermBridge{to-pascal-case(contract.name)}'
+  firm builder, make-text-builder()
+
+  builder.append-line('// Generated by Term from {contract.origin-deck} (DO NOT EDIT)')
+  builder.append-line('export interface {interface-name} {')
+
+  walk contract.operations
+    take operation
+    firm method-name, to-camel-case(operation.name)
+    flex rendered-parameters, make list
+
+    walk operation.parameters
+      take parameter
+      firm parameter-name, to-camel-case(parameter.name)
+      firm parameter-type-text
+        render-typescript-abi-type(parameter.parameter-type, parameter.ownership)
+      rendered-parameters.push('{parameter-name}: {parameter-type-text}')
+
+    firm parameter-list, join(rendered-parameters, ', ')
+    firm base-return
+      render-typescript-abi-type(operation.return-type, make bridge-ownership.owned)
+
+    flex result-return, base-return
+
+    sift operation.error-form
+      case some
+        take value, name error-name
+        firm error-pascal, to-pascal-case(error-name)
+        save result-return, 'TermResult<{base-return}, {error-pascal}>'
+      case none
+        save result-return, base-return
+
+    case operation.is-async
+      save result-return, 'Promise<{result-return}>'
+
+    builder.append-line('  {method-name}({parameter-list}): {result-return}')
+
+  builder.append-line('}')
+
+  back builder.finish()
+
+# Emit compiler-verified Swift 6 bridge protocol (`TermBridge<Name>`).
+task emit-swift-bridge-protocol
+  mark roam
+  take contract, like bridge-contract
+  like text
+
+  firm protocol-name, 'TermBridge{to-pascal-case(contract.name)}'
+  firm builder, make-text-builder()
+
+  builder.append-line('// Generated by Term from {contract.origin-deck} (DO NOT EDIT)')
+
+  fork
+    case contract-is-thread-safe(contract)
+      builder.append-line('public protocol {protocol-name}: Sendable {')
+    miss
+      builder.append-line('public protocol {protocol-name} {')
+
+  walk contract.operations
+    take operation
+    firm method-name, to-camel-case(operation.name)
+    flex rendered-parameters, make list
+
+    walk operation.parameters
+      take parameter
+      firm parameter-name, to-camel-case(parameter.name)
+      firm parameter-type-text, render-swift-abi-type(parameter.parameter-type)
+      flex modifier, ''
+      case ownership-is-borrowed(parameter.ownership)
+        save modifier, 'borrowing '
+      rendered-parameters.push('{parameter-name}: {modifier}{parameter-type-text}')
+
+    firm parameter-list, join(rendered-parameters, ', ')
+    firm return-type, render-swift-abi-type(operation.return-type)
+
+    flex effects, ''
+
+    case operation.is-async
+      save effects, '{effects} async'
+
+    sift operation.error-form
+      case some
+        take value, name error-name
+        firm error-pascal, to-pascal-case(error-name)
+        save effects, '{effects} throws({error-pascal})'
+      case none
+        save effects, effects
+
+    builder.append-line('    static func {method-name}({parameter-list}){effects} -> {return-type}')
+
+  builder.append-line('}')
+
+  back builder.finish()
+
+# Emit compiler-verified Kotlin bridge interface (`TermBridge<Name>`).
+task emit-kotlin-bridge-interface
+  mark roam
+  take contract, like bridge-contract
+  like text
+
+  firm interface-name, 'TermBridge{to-pascal-case(contract.name)}'
+  firm builder, make-text-builder()
+
+  builder.append-line('// Generated by Term from {contract.origin-deck} (DO NOT EDIT)')
+  builder.append-line('interface {interface-name} {')
+
+  walk contract.operations
+    take operation
+    firm method-name, to-camel-case(operation.name)
+    flex rendered-parameters, make list
+
+    walk operation.parameters
+      take parameter
+      firm parameter-name, to-camel-case(parameter.name)
+      firm parameter-type-text, render-kotlin-abi-type(parameter.parameter-type)
+      rendered-parameters.push('{parameter-name}: {parameter-type-text}')
+
+    firm parameter-list, join(rendered-parameters, ', ')
+    firm base-return, render-kotlin-abi-type(operation.return-type)
+
+    flex full-return, base-return
+
+    sift operation.error-form
+      case some
+        take value, name error-name
+        firm error-pascal, to-pascal-case(error-name)
+        save full-return, 'TermResult<{base-return}, {error-pascal}>'
+      case none
+        save full-return, base-return
+
+    flex suspend-prefix, ''
+
+    case operation.is-async
+      save suspend-prefix, 'suspend '
+
+    builder.append-line('    {suspend-prefix}fun {method-name}({parameter-list}): {full-return}')
+
+  builder.append-line('}')
+
+  back builder.finish()

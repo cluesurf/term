@@ -1,0 +1,1644 @@
+# Structured AST-preserving refactor runner for `term refactor`.
+#
+# Supports three deterministic rewrite rules:
+#
+# - `receiver-calls`: converts free/aliased collection and text wrappers to receiver methods
+# - `strengthen-rule`: tightens weak `have`/`must` clauses and adds missing zero-divisor guards
+# - `flatten-boolean`: simplifies redundant boolean negations and nested single-branch guards
+#
+# Every candidate rewrite is re-parsed and re-milled against the
+# compiler AST and checked for import invariance before emitting
+# a unified diff or writing under `--apply`.
+load @fate/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-count
+  find rune-at
+  find rune-code-at
+  find substring
+  find starts-with
+  find ends-with
+  find contains
+  find index-of
+  find split
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/path
+  find join, name path-join
+  find resolve-path
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find write-path
+  find stat, name path-stat
+  find list, name list-directory
+
+load @fate/base/json
+  find format, name json-format
+  find make-object, name json-object
+  find make-array, name json-array
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-text
+  find from-number, name json-number
+  find from-boolean, name json-boolean
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse
+
+load @fate/compiler/compile/minting
+  find mill
+
+load @fate/compiler/format/milled-meaning
+  find imports-of
+
+load @fate/command/work/output/printer
+  find print-data
+
+# ---- public forms ----
+form refactor-rule, mark text
+  case receiver-calls
+    text 'receiver-calls'
+  case strengthen-rule
+    text 'strengthen-rule'
+  case flatten-boolean
+    text 'flatten-boolean'
+
+form refactor-format, mark text
+  case line
+    text 'line'
+  case json
+    text 'json'
+
+form refactor-change
+  link file-path, like text
+  link line-number, like number
+  link rule-name, like text
+  link before-line, like text
+  link after-line, like text
+  link rationale, like text
+
+form refactor-verdict
+  link safe, like boolean
+  link parse-preserved, like boolean
+  link imports-preserved, like boolean
+  link ast-verified, like boolean
+  link reason, like text
+
+form refactor-file-result
+  link file-path, like text
+  link rule-name, like text
+  link changed, like boolean
+  link applied, like boolean
+  link original-source, like text
+  link updated-source, like text
+  link unified-diff, like text
+  link changes, like list, like refactor-change
+  link verdict, like refactor-verdict
+
+form refactor-request
+  link project-root, like text
+  link paths, like list, like text
+  link rule-name, like text
+  link dry-run, like boolean
+  link apply, like boolean
+  link output-format, like text
+
+form refactor-run-result
+  link ok, like boolean
+  link rule-name, like text
+  link dry-run, like boolean
+  link applied-count, like number
+  link changed-count, like number
+  link refused-count, like number
+  link files, like list, like refactor-file-result
+  link rendered, like text
+
+# ---- internal forms ----
+form parsed-call-span
+  link found, like boolean
+  link start-index, like number
+  link close-index, like number
+  link arguments, like list, like text
+
+form rule-rewrite-output
+  link lines, like list, like text
+  link changes, like list, like refactor-change
+
+# ---- small text and line helpers ----
+task newline-text, mark private
+  like text
+
+  back rune-to-text(10)
+
+task is-identifier-rune, mark private
+  take code-point, like number
+  like boolean
+
+  firm is-lower
+    and
+      is-minimum(code-point, 97)
+      is-maximum(code-point, 122)
+  firm is-upper
+    and
+      is-minimum(code-point, 65)
+      is-maximum(code-point, 90)
+  firm is-digit
+    and
+      is-minimum(code-point, 48)
+      is-maximum(code-point, 57)
+  firm is-punctuation
+    or
+      is-equal(code-point, 45)
+      is-equal(code-point, 95)
+
+  back
+    or
+      is-lower
+      is-upper
+      is-digit
+      is-punctuation
+
+task is-receiver-safe, mark private
+  take candidate, like text
+  like boolean
+
+  firm cleaned, trim(candidate)
+  firm total, rune-count(cleaned)
+
+  case is-equal(total, 0)
+    back false
+
+  flex position, 0
+
+  walk case, is-below(position, total)
+    firm code-point, rune-code-at(cleaned, position)
+    firm allowed
+      or
+        is-identifier-rune(code-point)
+        is-equal(code-point, 46)
+
+    case not(allowed)
+      back false
+
+    save position, add(position, 1)
+
+  back true
+
+task leading-spaces-count, mark private
+  take source-line, like text
+  like number
+
+  firm total, rune-count(source-line)
+  flex position, 0
+
+  walk case, is-below(position, total)
+    case is-unequal(rune-code-at(source-line, position), 32)
+      halt
+
+    save position, add(position, 1)
+
+  back position
+
+task make-spaces, mark private
+  take count, like number
+  like text
+
+  flex pieces, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    pieces.push(' ')
+
+    save index, add(index, 1)
+
+  back join(pieces, '')
+
+task split-lines, mark private
+  take source-text, like text
+  like list, like text
+
+  back split(source-text, newline-text())
+
+task join-lines, mark private
+  take lines, like list, like text
+  like text
+
+  back join(lines, newline-text())
+
+task is-comment-or-blank, mark private
+  take source-line, like text
+  like boolean
+
+  firm cleaned, trim(source-line)
+
+  back
+    or
+      is-absent(cleaned)
+      starts-with(cleaned, '#')
+
+task is-declaration-or-import-line, mark private
+  take source-line, like text
+  like boolean
+
+  firm cleaned, trim(source-line)
+  firm is-import
+    or
+      starts-with(cleaned, 'load ')
+      starts-with(cleaned, 'find ')
+  firm is-declaration
+    or
+      starts-with(cleaned, 'task ')
+      starts-with(cleaned, 'bind ')
+
+  back or(is-import, is-declaration)
+
+# Find the first occurrence of `callee(` outside single-quoted
+# literals and parse balanced arguments.
+task find-call-span, mark private
+  take source-line, like text
+  take callee, like text
+  take search-from, like number
+  like parsed-call-span
+
+  firm total, rune-count(source-line)
+  firm needle, '{callee}('
+  firm needle-length, rune-count(needle)
+
+  flex position, 0
+  flex in-single-quote, false
+  flex escaped, false
+
+  walk case, is-below(position, total)
+    firm current, rune-at(source-line, position)
+
+    case escaped
+      save escaped, false
+      save position, add(position, 1)
+
+      turn next
+
+    case and(in-single-quote, is-equal(current, '\\'))
+      save escaped, true
+      save position, add(position, 1)
+
+      turn next
+
+    case is-equal(current, '\'')
+      save in-single-quote, not(in-single-quote)
+      save position, add(position, 1)
+
+      turn next
+
+    case and(not(in-single-quote), is-equal(current, '#'))
+      halt
+
+    case
+      and
+        not(in-single-quote)
+        is-minimum(position, search-from)
+        is-maximum(add(position, needle-length), total)
+
+      firm slice-text
+        substring(source-line, position, add(position, needle-length))
+
+      case is-equal(slice-text, needle)
+        flex boundary-okay, true
+
+        case is-above(position, 0)
+          firm previous-code, rune-code-at(source-line, subtract(position, 1))
+
+          case
+            or
+              is-identifier-rune(previous-code)
+              is-equal(previous-code, 46)
+
+            save boundary-okay, false
+
+        case boundary-okay
+          firm parsed-arguments
+            extract-balanced-arguments source-line, add(position, needle-length)
+
+          case parsed-arguments.found
+            back
+              make parsed-call-span
+                bind found, true
+                bind start-index, position
+                bind close-index, parsed-arguments.close-index
+                bind arguments, parsed-arguments.arguments
+
+    save position, add(position, 1)
+
+  back
+    make parsed-call-span
+      bind found, false
+      bind start-index, -1
+      bind close-index, -1
+      bind arguments, make list
+
+task extract-balanced-arguments, mark private
+  take source-line, like text
+  take open-after, like number
+  like parsed-call-span
+
+  firm total, rune-count(source-line)
+
+  flex position, open-after
+  flex depth, 1
+  flex in-single-quote, false
+  flex escaped, false
+  flex chunk-start, open-after
+  flex arguments, make list
+
+  walk case, is-below(position, total)
+    firm current, rune-at(source-line, position)
+
+    case escaped
+      save escaped, false
+      save position, add(position, 1)
+
+      turn next
+
+    case and(in-single-quote, is-equal(current, '\\'))
+      save escaped, true
+      save position, add(position, 1)
+
+      turn next
+
+    case is-equal(current, '\'')
+      save in-single-quote, not(in-single-quote)
+      save position, add(position, 1)
+
+      turn next
+
+    case not(in-single-quote)
+      case is-equal(current, '(')
+        save depth, add(depth, 1)
+
+      case is-equal(current, ')')
+        save depth, subtract(depth, 1)
+
+        case is-equal(depth, 0)
+          firm final-piece, trim(substring(source-line, chunk-start, position))
+
+          case
+            or
+              is-present(final-piece)
+              is-above(arguments.length, 0)
+
+            arguments.push(final-piece)
+
+          back
+            make parsed-call-span
+              bind found, true
+              bind start-index, open-after
+              bind close-index, position
+              bind arguments, arguments
+
+      case and(is-equal(depth, 1), is-equal(current, ','))
+        arguments.push(trim(substring(source-line, chunk-start, position)))
+
+        save chunk-start, add(position, 1)
+
+    save position, add(position, 1)
+
+  back
+    make parsed-call-span
+      bind found, false
+      bind start-index, -1
+      bind close-index, -1
+      bind arguments, make list
+
+task replace-span, mark private
+  take source-line, like text
+  take start-index, like number
+  take close-index, like number
+  take replacement, like text
+  like text
+
+  firm prefix, substring(source-line, 0, start-index)
+  firm suffix, substring(source-line, add(close-index, 1))
+
+  back '{prefix}{replacement}{suffix}'
+
+# ---- rule 1: receiver-calls ----
+task rewrite-wrapper-on-line, mark private
+  take source-line, like text
+  take wrapper-name, like text
+  take method-name, like text
+  take expected-arity, like number
+  take is-property, like boolean
+  like text
+
+  flex working, source-line
+  flex cursor, 0
+  flex steps, 0
+
+  walk case, is-below(steps, 16)
+    firm found, find-call-span(working, wrapper-name, cursor)
+
+    case not(found.found)
+      halt
+
+    case is-unequal(found.arguments.length, expected-arity)
+      save cursor, add(found.start-index, 1)
+      save steps, add(steps, 1)
+
+      turn next
+
+    firm receiver, get(found.arguments, 0)
+
+    case not(is-receiver-safe(receiver))
+      save cursor, add(found.start-index, 1)
+      save steps, add(steps, 1)
+
+      turn next
+
+    flex replacement, ''
+
+    fork
+      case is-property
+        save replacement, '{receiver}.{method-name}'
+      miss
+        flex tail-arguments, make list
+        flex argument-index, 1
+
+        walk case, is-below(argument-index, found.arguments.length)
+          tail-arguments.push(get(found.arguments, argument-index))
+
+          save argument-index, add(argument-index, 1)
+
+        firm joined-arguments, join(tail-arguments, ', ')
+        save replacement, '{receiver}.{method-name}({joined-arguments})'
+
+    save working
+      replace-span(working, found.start-index, found.close-index, replacement)
+    save cursor, add(found.start-index, rune-count(replacement))
+    save steps, add(steps, 1)
+
+  back working
+
+task apply-receiver-calls-rule, mark private
+  take file-path, like text
+  take lines, like list, like text
+  like rule-rewrite-output
+
+  flex updated-lines, make list
+  flex changes, make list
+  flex line-index, 0
+
+  walk lines
+    take original-line
+    flex next-line, original-line
+    case
+      and
+        not(is-comment-or-blank(original-line))
+        not(is-declaration-or-import-line(original-line))
+
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'list-contains', 'contains', 2, false)
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'list-push', 'push', 2, false)
+      save next-line, rewrite-wrapper-on-line(next-line, 'list-get', 'get', 2, false)
+      save next-line, rewrite-wrapper-on-line(next-line, 'list-pop', 'pop', 1, false)
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'list-length', 'length', 1, true)
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'list-is-empty', 'is-empty', 1, false)
+      save next-line, rewrite-wrapper-on-line(next-line, 'push', 'push', 2, false)
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'text-contains', 'contains', 2, false)
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'text-trim', 'trim', 1, false)
+      save next-line
+        rewrite-wrapper-on-line next-line, 'text-starts-with', 'starts-with', 2, false
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'text-ends-with', 'ends-with', 2, false)
+      save next-line, rewrite-wrapper-on-line(next-line, 'hash-has', 'has', 2, false)
+      save next-line, rewrite-wrapper-on-line(next-line, 'hash-set', 'set', 3, false)
+      save next-line
+        rewrite-wrapper-on-line(next-line, 'hash-remove', 'remove', 2, false)
+
+    updated-lines.push(next-line)
+
+    case is-unequal(next-line, original-line)
+      changes.push
+        make refactor-change
+          bind file-path, file-path
+          bind line-number, add(line-index, 1)
+          bind rule-name, 'receiver-calls'
+          bind before-line, original-line
+          bind after-line, next-line
+          bind rationale, 'convert free wrapper call to receiver method syntax'
+
+    save line-index, add(line-index, 1)
+
+  back
+    make rule-rewrite-output
+      bind lines, updated-lines
+      bind changes, changes
+
+# ---- rule 2: strengthen-rule ----
+task simplify-negated-comparison, mark private
+  take source-line, like text
+  take inner-name, like text
+  take strengthened-name, like text
+  like text
+
+  flex working, source-line
+  flex cursor, 0
+  flex steps, 0
+
+  walk case, is-below(steps, 12)
+    firm outer, find-call-span(working, 'not', cursor)
+
+    case not(outer.found)
+      halt
+
+    case is-unequal(outer.arguments.length, 1)
+      save cursor, add(outer.start-index, 1)
+      save steps, add(steps, 1)
+
+      turn next
+
+    firm inner-argument, get(outer.arguments, 0)
+    firm inner-call, find-call-span(inner-argument, inner-name, 0)
+
+    fork
+      case
+        and
+          inner-call.found
+          is-equal(inner-call.start-index, 0)
+          is-equal(add(inner-call.close-index, 1), rune-count(inner-argument))
+          is-equal(inner-call.arguments.length, 2)
+
+        firm left-value, get(inner-call.arguments, 0)
+        firm right-value, get(inner-call.arguments, 1)
+        firm replacement, '{strengthened-name}({left-value}, {right-value})'
+        save working
+          replace-span(working, outer.start-index, outer.close-index, replacement)
+        save cursor, add(outer.start-index, rune-count(replacement))
+      miss
+        save cursor, add(outer.start-index, 1)
+
+    save steps, add(steps, 1)
+
+  back working
+
+task strengthen-negative-one-bound, mark private
+  take source-line, like text
+  like text
+
+  flex working, source-line
+  flex cursor, 0
+  flex steps, 0
+
+  walk case, is-below(steps, 8)
+    firm found, find-call-span(working, 'is-above', cursor)
+
+    case not(found.found)
+      halt
+
+    fork
+      case
+        and
+          is-equal(found.arguments.length, 2)
+          is-equal(get(found.arguments, 1), '-1')
+
+        firm target-value, get(found.arguments, 0)
+        firm replacement, 'is-minimum({target-value}, 0)'
+        save working
+          replace-span(working, found.start-index, found.close-index, replacement)
+        save cursor, add(found.start-index, rune-count(replacement))
+      miss
+        save cursor, add(found.start-index, 1)
+
+    save steps, add(steps, 1)
+
+  back working
+
+task extract-take-parameter-name, mark private
+  take cleaned-line, like text
+  like text
+
+  case not(starts-with(cleaned-line, 'take '))
+    back ''
+
+  firm after-keyword, trim(substring(cleaned-line, 5))
+  firm comma-position, index-of(after-keyword, ',')
+
+  case is-above(comma-position, 0)
+    back trim(substring(after-keyword, 0, comma-position))
+
+  back after-keyword
+
+task apply-strengthen-rule, mark private
+  take file-path, like text
+  take lines, like list, like text
+  like rule-rewrite-output
+
+  flex updated-lines, make list
+  flex changes, make list
+  flex index, 0
+  firm total, lines.length
+
+  walk case, is-below(index, total)
+    firm original-line, get(lines, index)
+    firm cleaned, trim(original-line)
+
+    # Normalize weak negated/offset predicates on contract and
+    # rule lines.
+    flex rewritten, original-line
+
+    case
+      or
+        starts-with(cleaned, 'have ')
+        starts-with(cleaned, 'must ')
+
+      save rewritten
+        simplify-negated-comparison
+          bind source-line, rewritten
+          bind inner-name, 'is-equal'
+          bind strengthened-name, 'is-unequal'
+      save rewritten
+        simplify-negated-comparison
+          bind source-line, rewritten
+          bind inner-name, 'is-same'
+          bind strengthened-name, 'is-different'
+      save rewritten
+        simplify-negated-comparison
+          bind source-line, rewritten
+          bind inner-name, 'is-unequal'
+          bind strengthened-name, 'is-equal'
+      save rewritten
+        simplify-negated-comparison
+          bind source-line, rewritten
+          bind inner-name, 'is-different'
+          bind strengthened-name, 'is-same'
+      save rewritten
+        simplify-negated-comparison(rewritten, 'is-below', 'is-minimum')
+      save rewritten
+        simplify-negated-comparison(rewritten, 'is-above', 'is-maximum')
+      save rewritten, strengthen-negative-one-bound(rewritten)
+
+    updated-lines.push(rewritten)
+
+    case is-unequal(rewritten, original-line)
+      changes.push
+        make refactor-change
+          bind file-path, file-path
+          bind line-number, add(index, 1)
+          bind rule-name, 'strengthen-rule'
+          bind before-line, original-line
+          bind after-line, rewritten
+          bind rationale, 'normalize contract predicate into direct comparison form'
+
+    # Inspect task headers for unguarded division by a
+    # parameter and insert `have is-unequal(<param>, 0)`.
+    case
+      and
+        is-equal(leading-spaces-count(original-line), 0)
+        starts-with(cleaned, 'task ')
+
+      flex scan, add(index, 1)
+      flex parameters, make list
+      flex existing-guards, make list
+      flex divisors, make list
+      flex insert-after, index
+
+      walk case, is-below(scan, total)
+        firm candidate, get(lines, scan)
+        firm candidate-trimmed, trim(candidate)
+
+        case
+          and
+            is-present(candidate-trimmed)
+            is-equal(leading-spaces-count(candidate), 0)
+
+          halt
+
+        case is-equal(leading-spaces-count(candidate), 2)
+          case starts-with(candidate-trimmed, 'take ')
+            firm parameter-name
+              extract-take-parameter-name(candidate-trimmed)
+
+            case is-present(parameter-name)
+              parameters.push(parameter-name)
+
+            save insert-after, scan
+
+          case starts-with(candidate-trimmed, 'like ')
+            save insert-after, scan
+
+          case starts-with(candidate-trimmed, 'have ')
+            existing-guards.push(candidate-trimmed)
+
+            save insert-after, scan
+
+        firm divide-call, find-call-span(candidate, 'divide', 0)
+
+        case
+          and
+            divide-call.found
+            is-equal(divide-call.arguments.length, 2)
+
+          firm divisor-name, get(divide-call.arguments, 1)
+
+          case
+            and
+              parameters.contains(divisor-name)
+              not(divisors.contains(divisor-name))
+
+            divisors.push(divisor-name)
+
+        save scan, add(scan, 1)
+
+      # Copy lines up through `insert-after`, then inject
+      # any missing non-zero divisor guards.
+      case is-above(divisors.length, 0)
+        flex copy-index, add(index, 1)
+
+        walk case, is-maximum(copy-index, insert-after)
+          firm header-line, get(lines, copy-index)
+          firm header-trimmed, trim(header-line)
+          flex next-header, header-line
+
+          case
+            or
+              starts-with(header-trimmed, 'have ')
+              starts-with(header-trimmed, 'must ')
+
+            save next-header
+              simplify-negated-comparison next-header
+                'is-equal'
+                'is-unequal'
+            save next-header
+              simplify-negated-comparison next-header
+                'is-below'
+                'is-minimum'
+            save next-header, strengthen-negative-one-bound(next-header)
+
+          updated-lines.push(next-header)
+
+          case is-unequal(next-header, header-line)
+            changes.push
+              make refactor-change
+                bind file-path, file-path
+                bind line-number, add(copy-index, 1)
+                bind rule-name, 'strengthen-rule'
+                bind before-line, header-line
+                bind after-line, next-header
+                bind rationale
+                  'normalize contract predicate into direct comparison form'
+
+          save copy-index, add(copy-index, 1)
+
+        walk divisors
+          take divisor-name
+          flex already-guarded, false
+
+          walk existing-guards
+            take guard-line
+
+            case
+              or
+                contains(guard-line, 'is-unequal({divisor-name}, 0)')
+                contains(guard-line, 'is-above({divisor-name}, 0)')
+
+              save already-guarded, true
+
+          case not(already-guarded)
+            firm added-guard, '  have is-unequal({divisor-name}, 0)'
+
+            updated-lines.push(added-guard)
+            changes.push
+              make refactor-change
+                bind file-path, file-path
+                bind line-number, add(insert-after, 2)
+                bind rule-name, 'strengthen-rule'
+                bind before-line, ''
+                bind after-line, added-guard
+                bind rationale
+                  'insert non-zero divisor precondition for checked division'
+
+        save index, add(insert-after, 1)
+        turn next
+
+    save index, add(index, 1)
+
+  back
+    make rule-rewrite-output
+      bind lines, updated-lines
+      bind changes, changes
+
+# ---- rule 3: flatten-boolean ----
+task eliminate-double-negation, mark private
+  take source-line, like text
+  like text
+
+  flex working, source-line
+  flex cursor, 0
+  flex steps, 0
+
+  walk case, is-below(steps, 12)
+    firm outer, find-call-span(working, 'not', cursor)
+
+    case not(outer.found)
+      halt
+
+    case is-equal(outer.arguments.length, 1)
+      firm inner-text, get(outer.arguments, 0)
+      firm inner, find-call-span(inner-text, 'not', 0)
+
+      case
+        and
+          inner.found
+          is-equal(inner.start-index, 0)
+          is-equal(add(inner.close-index, 1), rune-count(inner-text))
+          is-equal(inner.arguments.length, 1)
+
+        firm unwrapped, get(inner.arguments, 0)
+        save working
+          replace-span(working, outer.start-index, outer.close-index, unwrapped)
+        save cursor, outer.start-index
+        save steps, add(steps, 1)
+
+        turn next
+
+    save cursor, add(outer.start-index, 1)
+    save steps, add(steps, 1)
+
+  back working
+
+task simplify-boolean-identity, mark private
+  take source-line, like text
+  like text
+
+  flex working, source-line
+  flex cursor, 0
+  flex steps, 0
+
+  # Simplify `is-equal(expr, true)` -> `expr` and
+  # `is-equal(expr, false)` -> `not(expr)`.
+  walk case, is-below(steps, 12)
+    firm found, find-call-span(working, 'is-equal', cursor)
+
+    case not(found.found)
+      halt
+
+    case is-equal(found.arguments.length, 2)
+      firm left-value, get(found.arguments, 0)
+      firm right-value, get(found.arguments, 1)
+
+      case is-equal(right-value, 'true')
+        save working
+          replace-span(working, found.start-index, found.close-index, left-value)
+        save cursor, found.start-index
+        save steps, add(steps, 1)
+
+        turn next
+
+      case is-equal(right-value, 'false')
+        firm negated, 'not({left-value})'
+        save working
+          replace-span(working, found.start-index, found.close-index, negated)
+        save cursor, add(found.start-index, rune-count(negated))
+        save steps, add(steps, 1)
+
+        turn next
+
+    save cursor, add(found.start-index, 1)
+    save steps, add(steps, 1)
+
+  # Simplify `and(expr, true)` -> `expr` and `or(expr, false)`
+  # -> `expr`.
+  save cursor, 0
+  save steps, 0
+
+  walk case, is-below(steps, 12)
+    firm found, find-call-span(working, 'and', cursor)
+
+    case not(found.found)
+      halt
+
+    fork
+      case
+        and
+          is-equal(found.arguments.length, 2)
+          is-equal(get(found.arguments, 1), 'true')
+
+        firm kept, get(found.arguments, 0)
+        save working
+          replace-span(working, found.start-index, found.close-index, kept)
+        save cursor, found.start-index
+      miss
+        save cursor, add(found.start-index, 1)
+
+    save steps, add(steps, 1)
+
+  save cursor, 0
+  save steps, 0
+
+  walk case, is-below(steps, 12)
+    firm found, find-call-span(working, 'or', cursor)
+
+    case not(found.found)
+      halt
+
+    fork
+      case
+        and
+          is-equal(found.arguments.length, 2)
+          is-equal(get(found.arguments, 1), 'false')
+
+        firm kept, get(found.arguments, 0)
+        save working
+          replace-span(working, found.start-index, found.close-index, kept)
+        save cursor, found.start-index
+      miss
+        save cursor, add(found.start-index, 1)
+
+    save steps, add(steps, 1)
+
+  back working
+
+task block-end-index, mark private
+  take lines, like list, like text
+  take start-index, like number
+  take parent-indent, like number
+  like number
+
+  flex scan, add(start-index, 1)
+
+  walk case, is-below(scan, lines.length)
+    firm current, get(lines, scan)
+    firm trimmed-current, trim(current)
+
+    case is-present(trimmed-current)
+      case is-maximum(leading-spaces-count(current), parent-indent)
+        halt
+
+    save scan, add(scan, 1)
+
+  back scan
+
+task apply-flatten-boolean-rule, mark private
+  take file-path, like text
+  take lines, like list, like text
+  like rule-rewrite-output
+
+  # Pass 1: per-line boolean expression simplifications.
+  flex pass-one-lines, make list
+  flex changes, make list
+  flex line-index, 0
+
+  walk lines
+    take original-line
+    flex next-line, original-line
+    case not(is-comment-or-blank(original-line))
+      save next-line, eliminate-double-negation(next-line)
+      save next-line
+        simplify-negated-comparison
+          bind source-line, next-line
+          bind inner-name, 'is-equal'
+          bind strengthened-name, 'is-unequal'
+      save next-line
+        simplify-negated-comparison
+          bind source-line, next-line
+          bind inner-name, 'is-same'
+          bind strengthened-name, 'is-different'
+      save next-line
+        simplify-negated-comparison
+          bind source-line, next-line
+          bind inner-name, 'is-unequal'
+          bind strengthened-name, 'is-equal'
+      save next-line
+        simplify-negated-comparison
+          bind source-line, next-line
+          bind inner-name, 'is-different'
+          bind strengthened-name, 'is-same'
+      save next-line, simplify-negated-comparison(next-line, 'is-below', 'is-minimum')
+      save next-line, simplify-negated-comparison(next-line, 'is-above', 'is-maximum')
+      save next-line, simplify-boolean-identity(next-line)
+      save next-line, eliminate-double-negation(next-line)
+
+    pass-one-lines.push(next-line)
+
+    case is-unequal(next-line, original-line)
+      changes.push
+        make refactor-change
+          bind file-path, file-path
+          bind line-number, add(line-index, 1)
+          bind rule-name, 'flatten-boolean'
+          bind before-line, original-line
+          bind after-line, next-line
+          bind rationale, 'simplify redundant boolean expression'
+
+    save line-index, add(line-index, 1)
+
+  # Pass 2: collapse nested single-branch
+  # `fork test, a / hold / fork test, b / hold` staircases.
+  flex flattened-lines, make list
+  flex index, 0
+  firm total, pass-one-lines.length
+
+  walk case, is-below(index, total)
+    firm outer-line, get(pass-one-lines, index)
+    firm outer-trimmed, trim(outer-line)
+    firm outer-indent, leading-spaces-count(outer-line)
+
+    case
+      and
+        starts-with(outer-trimmed, 'fork test, ')
+        is-below(add(index, 3), total)
+
+      firm hold-line, get(pass-one-lines, add(index, 1))
+      firm inner-line, get(pass-one-lines, add(index, 2))
+      firm inner-hold-line, get(pass-one-lines, add(index, 3))
+      firm outer-end, block-end-index(pass-one-lines, index, outer-indent)
+      firm inner-indent, add(outer-indent, 4)
+      firm inner-end, block-end-index(pass-one-lines, add(index, 2), inner-indent)
+      flex has-outer-sibling, false
+      flex check-sibling, add(index, 2)
+
+      walk case, is-below(check-sibling, outer-end)
+        firm candidate, get(pass-one-lines, check-sibling)
+        firm candidate-trimmed, trim(candidate)
+
+        case
+          and
+            is-present(candidate-trimmed)
+            is-equal(leading-spaces-count(candidate), add(outer-indent, 2))
+
+          save has-outer-sibling, true
+
+        save check-sibling, add(check-sibling, 1)
+
+      flex has-inner-sibling, false
+      flex check-inner, add(index, 4)
+
+      walk case, is-below(check-inner, inner-end)
+        firm candidate, get(pass-one-lines, check-inner)
+        firm candidate-trimmed, trim(candidate)
+
+        case
+          and
+            is-present(candidate-trimmed)
+            is-equal(leading-spaces-count(candidate), add(inner-indent, 2))
+
+          save has-inner-sibling, true
+
+        save check-inner, add(check-inner, 1)
+
+      case
+        and
+          is-equal(trim(hold-line), 'hold')
+          is-equal(leading-spaces-count(hold-line), add(outer-indent, 2))
+          starts-with(trim(inner-line), 'fork test, ')
+          is-equal(leading-spaces-count(inner-line), inner-indent)
+          is-equal(trim(inner-hold-line), 'hold')
+          is-equal(leading-spaces-count(inner-hold-line), add(inner-indent, 2))
+          not(has-outer-sibling)
+          not(has-inner-sibling)
+          is-equal(inner-end, outer-end)
+
+        firm left-condition, trim(substring(outer-trimmed, 11))
+        firm right-condition, trim(substring(trim(inner-line), 11))
+        firm combined-line
+          '{make-spaces(outer-indent)}fork test, and({left-condition}, {right-condition})'
+
+        flattened-lines.push(combined-line)
+        flattened-lines.push(hold-line)
+
+        flex body-index, add(index, 4)
+
+        walk case, is-below(body-index, inner-end)
+          firm body-line, get(pass-one-lines, body-index)
+
+          fork
+            case is-minimum(leading-spaces-count(body-line), 4)
+              flattened-lines.push(substring(body-line, 4))
+            miss
+              flattened-lines.push(body-line)
+
+          save body-index, add(body-index, 1)
+
+        changes.push
+          make refactor-change
+            bind file-path, file-path
+            bind line-number, add(index, 1)
+            bind rule-name, 'flatten-boolean'
+            bind before-line, outer-line
+            bind after-line, combined-line
+            bind rationale
+              'flatten nested single-branch guard into conjunctive fork test'
+
+        save index, outer-end
+        turn next
+
+    flattened-lines.push(outer-line)
+
+    save index, add(index, 1)
+
+  back
+    make rule-rewrite-output
+      bind lines, flattened-lines
+      bind changes, changes
+
+# ---- unified diff generation ----
+task build-unified-diff, mark private
+  take file-path, like text
+  take before-source, like text
+  take after-source, like text
+  like text
+
+  case is-equal(before-source, after-source)
+    back ''
+
+  firm before-lines, split-lines(before-source)
+  firm after-lines, split-lines(after-source)
+  flex output-lines, make list
+
+  output-lines.push('--- a/{file-path}')
+  output-lines.push('+++ b/{file-path}')
+  output-lines.push('@@ -1,{before-lines.length} +1,{after-lines.length} @@')
+
+  flex before-index, 0
+  flex after-index, 0
+
+  walk case
+    or
+      is-below(before-index, before-lines.length)
+      is-below(after-index, after-lines.length)
+
+    fork
+      case
+        and
+          is-below(before-index, before-lines.length)
+          is-below(after-index, after-lines.length)
+
+        firm before-line, get(before-lines, before-index)
+        firm after-line, get(after-lines, after-index)
+
+        fork
+          case is-equal(before-line, after-line)
+            output-lines.push(' {before-line}')
+
+            save before-index, add(before-index, 1)
+            save after-index, add(after-index, 1)
+          miss
+            output-lines.push('-{before-line}')
+            output-lines.push('+{after-line}')
+
+            save before-index, add(before-index, 1)
+            save after-index, add(after-index, 1)
+      miss
+        fork
+          case is-below(before-index, before-lines.length)
+            output-lines.push('-{get(before-lines, before-index)}')
+
+            save before-index, add(before-index, 1)
+          miss
+            output-lines.push('+{get(after-lines, after-index)}')
+
+            save after-index, add(after-index, 1)
+
+  back join-lines(output-lines)
+
+# ---- AST verification ----
+task verify-refactor-safety, mark private
+  take file-path, like text
+  take original-source, like text
+  take updated-source, like text
+  like refactor-verdict
+
+  firm before-parse
+    parse
+      make token-source
+        bind file, file-path
+        bind text, original-source
+  firm after-parse
+    parse
+      make token-source
+        bind file, file-path
+        bind text, updated-source
+
+  case not(before-parse.ok)
+    back
+      make refactor-verdict
+        bind safe, false
+        bind parse-preserved, false
+        bind imports-preserved, false
+        bind ast-verified, false
+        bind reason, 'original source failed to parse cleanly'
+  case not(after-parse.ok)
+    back
+      make refactor-verdict
+        bind safe, false
+        bind parse-preserved, false
+        bind imports-preserved, false
+        bind ast-verified, false
+        bind reason, 'refactored candidate failed to parse cleanly'
+
+  firm before-imports, imports-of(file-path, original-source)
+  firm after-imports, imports-of(file-path, updated-source)
+  firm same-imports, is-equal(before-imports, after-imports)
+
+  case not(same-imports)
+    back
+      make refactor-verdict
+        bind safe, false
+        bind parse-preserved, true
+        bind imports-preserved, false
+        bind ast-verified, false
+        bind reason, 'refactored candidate altered module imports'
+
+  firm empty-role, like maybe, like text
+    make none
+  firm milled, mill(after-parse.tree, file-path, empty-role, true)
+
+  case not(milled.ok)
+    back
+      make refactor-verdict
+        bind safe, false
+        bind parse-preserved, true
+        bind imports-preserved, true
+        bind ast-verified, false
+        bind reason, 'refactored candidate failed compiler AST milling'
+
+  back
+    make refactor-verdict
+      bind safe, true
+      bind parse-preserved, true
+      bind imports-preserved, true
+      bind ast-verified, true
+      bind reason, 'parsed, milled, and preserved module imports cleanly'
+
+# ---- synchronous tree collection ----
+task is-skipped-directory, mark private
+  take entry-name, like text
+  like boolean
+
+  firm first-pair
+    or
+      is-equal(entry-name, 'node_modules')
+      is-equal(entry-name, 'host')
+  firm second-pair
+    or
+      is-equal(entry-name, '.git')
+      is-equal(entry-name, '.base')
+  firm third-pair
+    or
+      is-equal(entry-name, 'target')
+      is-equal(entry-name, 'link')
+
+  back
+    or
+      first-pair
+      second-pair
+      third-pair
+
+task collect-term-files-under, mark private
+  take target-path, like text
+  take collected, like list, like text
+  like void
+
+  case not(path-exists(target-path))
+    back
+
+  firm entry-stat, path-stat(target-path)
+  firm entry-kind, entry-stat.kind
+
+  sift entry-kind
+    case file
+      case
+        or
+          ends-with(target-path, '.term')
+          ends-with(target-path, '.tree')
+
+        collected.push(target-path)
+
+    case directory
+      walk list-directory(target-path)
+        take entry
+
+        case not(is-skipped-directory(entry.name))
+          collect-term-files-under(path-join(target-path, entry.name), collected)
+
+    miss back
+
+# ---- public entry points ----
+task parse-refactor-rule
+  take rule-name, like text
+  like maybe, like refactor-rule
+
+  firm cleaned, trim(rule-name)
+
+  case is-equal(cleaned, 'receiver-calls')
+    firm rule-value, make receiver-calls
+    back make some, bind value, rule-value
+
+  case is-equal(cleaned, 'strengthen-rule')
+    firm rule-value, make strengthen-rule
+    back make some, bind value, rule-value
+
+  case is-equal(cleaned, 'flatten-boolean')
+    firm rule-value, make flatten-boolean
+    back make some, bind value, rule-value
+
+  back make none
+
+task refactor-source
+  take file-path, like text
+  take source-text, like text
+  take rule-name, like text
+  like refactor-file-result
+
+  firm parsed-rule, parse-refactor-rule(rule-name)
+
+  sift parsed-rule
+    case none
+      back
+        make refactor-file-result
+          bind file-path, file-path
+          bind rule-name, rule-name
+          bind changed, false
+          bind applied, false
+          bind original-source, source-text
+          bind updated-source, source-text
+          bind unified-diff, ''
+          bind changes, make list
+          bind verdict
+            make refactor-verdict
+              bind safe, false
+              bind parse-preserved, false
+              bind imports-preserved, false
+              bind ast-verified, false
+              bind reason, 'unknown refactor rule: {rule-name}'
+
+    case some
+      take value, name active-rule
+      firm lines, split-lines(source-text)
+      flex outcome
+        make rule-rewrite-output
+          bind lines, lines
+          bind changes, make list
+
+      sift active-rule
+        case receiver-calls
+          save outcome, apply-receiver-calls-rule(file-path, lines)
+        case strengthen-rule
+          save outcome, apply-strengthen-rule(file-path, lines)
+        case flatten-boolean
+          save outcome, apply-flatten-boolean-rule(file-path, lines)
+
+      firm updated-source, join-lines(outcome.lines)
+      firm did-change, is-unequal(updated-source, source-text)
+      firm verdict, verify-refactor-safety(file-path, source-text, updated-source)
+      firm diff-text, build-unified-diff(file-path, source-text, updated-source)
+
+      back
+        make refactor-file-result
+          bind file-path, file-path
+          bind rule-name, rule-name
+          bind changed, did-change
+          bind applied, false
+          bind original-source, source-text
+          bind updated-source, updated-source
+          bind unified-diff, diff-text
+          bind changes, outcome.changes
+          bind verdict, verdict
+
+task refactor-file
+  take file-path, like text
+  take rule-name, like text
+  take dry-run, like boolean
+  take apply, like boolean
+  like refactor-file-result
+
+  firm source-text, read-whole(file-path)
+  firm candidate, refactor-source(file-path, source-text, rule-name)
+  flex did-apply, false
+
+  case
+    and
+      apply
+      not(dry-run)
+      candidate.changed
+      candidate.verdict.safe
+
+    save did-apply, write-path(file-path, candidate.updated-source)
+
+  back
+    make refactor-file-result
+      bind file-path, candidate.file-path
+      bind rule-name, candidate.rule-name
+      bind changed, candidate.changed
+      bind applied, did-apply
+      bind original-source, candidate.original-source
+      bind updated-source, candidate.updated-source
+      bind unified-diff, candidate.unified-diff
+      bind changes, candidate.changes
+      bind verdict, candidate.verdict
+
+task format-refactor-json
+  take run-result, like refactor-run-result
+  like text
+
+  flex root-object, json-object()
+  save root-object, json-set(root-object, 'ok', json-boolean(run-result.ok))
+  save root-object, json-set(root-object, 'rule', json-text(run-result.rule-name))
+  save root-object, json-set(root-object, 'dry_run', json-boolean(run-result.dry-run))
+  save root-object
+    json-set root-object
+      'changed_count'
+      json-number(to-decimal(run-result.changed-count))
+  save root-object
+    json-set root-object
+      'applied_count'
+      json-number(to-decimal(run-result.applied-count))
+  save root-object
+    json-set root-object
+      'refused_count'
+      json-number(to-decimal(run-result.refused-count))
+  flex files-array, json-array()
+
+  walk run-result.files
+    take file-entry
+    flex item-object, json-object()
+    save item-object, json-set(item-object, 'file', json-text(file-entry.file-path))
+    save item-object, json-set(item-object, 'changed', json-boolean(file-entry.changed))
+    save item-object, json-set(item-object, 'applied', json-boolean(file-entry.applied))
+    save item-object
+      json-set(item-object, 'safe', json-boolean(file-entry.verdict.safe))
+    save item-object
+      json-set item-object
+        'parse_preserved'
+        json-boolean(file-entry.verdict.parse-preserved)
+    save item-object
+      json-set item-object
+        'imports_preserved'
+        json-boolean(file-entry.verdict.imports-preserved)
+    save item-object
+      json-set item-object
+        'ast_verified'
+        json-boolean(file-entry.verdict.ast-verified)
+    save item-object
+      json-set(item-object, 'reason', json-text(file-entry.verdict.reason))
+    save item-object, json-set(item-object, 'diff', json-text(file-entry.unified-diff))
+    flex changes-array, json-array()
+
+    walk file-entry.changes
+      take change-entry
+      flex change-object, json-object()
+      save change-object
+        json-set change-object
+          'line'
+          json-number(to-decimal(change-entry.line-number))
+      save change-object
+        json-set(change-object, 'rule', json-text(change-entry.rule-name))
+      save change-object
+        json-set(change-object, 'before', json-text(change-entry.before-line))
+      save change-object
+        json-set(change-object, 'after', json-text(change-entry.after-line))
+      save change-object
+        json-set(change-object, 'rationale', json-text(change-entry.rationale))
+      save changes-array, json-push(changes-array, change-object)
+
+    save item-object, json-set(item-object, 'changes', changes-array)
+    save files-array, json-push(files-array, item-object)
+
+  save root-object, json-set(root-object, 'files', files-array)
+  back json-format(root-object)
+
+task format-refactor-line
+  take run-result, like refactor-run-result
+  like text
+
+  flex lines, make list
+  flex mode-label, 'apply'
+
+  case run-result.dry-run
+    save mode-label, 'dry-run'
+
+  lines.push 'refactor rule={run-result.rule-name} mode={mode-label} changed={run-result.changed-count} applied={run-result.applied-count} refused={run-result.refused-count}'
+
+  walk run-result.files
+    take file-entry
+    flex status-label, 'unchanged'
+    fork
+      case not(file-entry.verdict.safe)
+        save status-label, 'refused'
+      miss
+        fork
+          case file-entry.applied
+            save status-label, 'applied'
+          miss
+            case file-entry.changed
+              save status-label, 'planned'
+
+    lines.push('  {status-label} {file-entry.file-path} ({file-entry.verdict.reason})')
+
+    case is-present(file-entry.unified-diff)
+      lines.push(file-entry.unified-diff)
+
+  back join-lines(lines)
+
+task run-refactor
+  take request, like refactor-request
+  like refactor-run-result
+
+  flex target-files, make list
+
+  fork
+    case is-above(request.paths.length, 0)
+      walk request.paths
+        take raw-path
+        firm resolved, resolve-path(request.project-root, raw-path)
+
+        collect-term-files-under(resolved, target-files)
+    miss
+      collect-term-files-under(request.project-root, target-files)
+
+  firm sorted-files, sort(target-files, from-texts)
+  firm effective-dry-run, or(request.dry-run, not(request.apply))
+
+  flex results, make list
+  flex changed-count, 0
+  flex applied-count, 0
+  flex refused-count, 0
+
+  walk sorted-files
+    take file-path
+    firm outcome
+      refactor-file(file-path, request.rule-name, effective-dry-run, request.apply)
+
+    results.push(outcome)
+
+    case outcome.changed
+      save changed-count, add(changed-count, 1)
+
+    case outcome.applied
+      save applied-count, add(applied-count, 1)
+
+    case not(outcome.verdict.safe)
+      save refused-count, add(refused-count, 1)
+
+  firm is-okay, is-equal(refused-count, 0)
+  firm interim
+    make refactor-run-result
+      bind ok, is-okay
+      bind rule-name, request.rule-name
+      bind dry-run, effective-dry-run
+      bind applied-count, applied-count
+      bind changed-count, changed-count
+      bind refused-count, refused-count
+      bind files, results
+      bind rendered, ''
+  flex rendered-text, ''
+
+  fork
+    case is-equal(trim(request.output-format), 'json')
+      save rendered-text, format-refactor-json(interim)
+    miss
+      save rendered-text, format-refactor-line(interim)
+
+  back
+    make refactor-run-result
+      bind ok, is-okay
+      bind rule-name, request.rule-name
+      bind dry-run, effective-dry-run
+      bind applied-count, applied-count
+      bind changed-count, changed-count
+      bind refused-count, refused-count
+      bind files, results
+      bind rendered, rendered-text
+
+task call-refactor
+  take request, like refactor-request
+  like refactor-run-result
+
+  firm outcome, run-refactor(request)
+
+  print-data('{outcome.rendered}{newline-text()}')
+  back outcome

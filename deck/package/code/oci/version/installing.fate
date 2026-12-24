@@ -1,0 +1,880 @@
+# `term load` from an OCI registry, artifact format v2. Ported
+# from deck/package/code/oci/install.ts: listOciVersions,
+# readOciVersion, installOciVersion.
+#
+# Resolving reads one manifest and one small config per version,
+# verifies both against the request and the lockfile (steps 1 to
+# 3, artifact-format.term's verify-deck-config), and asks the
+# trust policy whether the signer may publish the scope.
+# Installing then fetches the one archive layer, holds its sha256
+# and size to the signed archive before a byte of it is inflated
+# (step 4, check-archive-layer), unpacks it under the unpacked
+# limit (archive.term's unpack-archive, which refuses a `.` path,
+# a link and a `.term-digest` entry), validates file-count and
+# byte caps against tar/zip bombs, deduplicates every file through
+# the shared content-addressed hard-link store (with atomic temp
+# staging and EXDEV copy fallback) into a staging folder beside
+# the destination, writes the marker `.term-digest` there LAST,
+# and renames the staging folder into place. A folder carries a
+# marker only when it was unpacked whole, so a destination whose
+# marker reads the version's manifest digest exactly is installed
+# already, and nothing is fetched.
+#
+# What a lockfile pins, and what each pin defends against:
+#
+# hash the manifest digest. A tag moved to other bytes fails the
+# install, loudly, instead of installing them key the signer's
+# public key. A version re-signed by another key fails, even one
+# the scope's key set allows, because a key the set gained after
+# the lock was written is a key nobody reviewed for this lock
+#
+# The decisions:
+#
+# - every task takes positional parameters: list-oci-versions(transport,
+# repository); read-oci-version(transport, repository, package,
+# reference, scope, keys-repository, host, trust-dir, expect,
+# warn, env), install-oci-version(transport, repository, version,
+# dest, cache). The ones a caller may leave out (expect, warn,
+# env, cache) are need-false maybes: the lockfile's pins
+# (version-expect), the warning a first use says, the environment
+# TERM_TRUSTED_KEYS is read from (none: the process's), the store
+# an online install keeps. The environment is last, so the
+# installs that read the process's leave it out
+#
+# - the transport and the cache are registry-transport.term's form oci-transport,
+# called with its own records
+#
+# - a read version is the form oci-version, an install's answer the form
+# install-outcome; on TypeScript each is the original's record.
+# The manifest and config are artifact-format.term's (a
+# parsed-manifest, the config a
+#     @fate/base/json value read through its guarded accessors)
+# - links for resolution are read from the signed config only, and nothing from
+# manifest annotations
+#
+# - with a cache (an online install), the config, the archive and the tagged
+# manifest are kept in it, so an offline
+#     install reads the store as a registry
+# - files, folders, the rename, the mode and the staging name (uuid version 4) are
+# @fate/base's. A file's mode is set
+# after it is written (file/permission's write, the exact mode),
+# where the original's writeFile gave the mode on
+#     create under the process umask: the same bits under the usual umask 022
+#   - every OciError is a halt of oci-failure
+load @fate/package/oci/address
+  find is-digest
+  find version-of-tag
+
+load @fate/package/oci/failure
+  find oci-failure
+
+load @fate/package/oci/artifact-format
+  find config-limit
+  find archive-limit
+  find unpacked-limit
+  find check-archive-layer
+  find parse-deck-config
+  find parse-deck-manifest
+  find parsed-manifest
+  find verify-deck-config
+  find json-field
+  find text-of
+  find whole-or-none
+  find shown
+
+load @fate/package/oci/archive
+  find archive-marker
+  find archive-entry
+  find check-archive-path
+  find unpack-archive
+  find no-bytes
+
+load @fate/package/file-store
+  find get-file-path
+  find init-store
+
+load @fate/package/content-hash
+  find hash-buffer
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/bytes
+  find length, name length-of
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text
+  find contains
+  find starts-with
+
+load @fate/package/oci/key-trust
+  find trusted-keys
+  find trusted-key-set
+
+load @fate/package/oci/registry/transport
+  find oci-transport
+  find blob-request
+  find blob-upload
+  find manifest-request
+  find manifest-upload
+  find tag-request
+  find fetched-manifest
+  find manifest-media-type
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/list
+  find list
+
+load @fate/base/json
+  find from-text, name json-of-text
+  find make-null, name json-null
+
+load @fate/base/uuid
+  find version4
+
+load @fate/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+
+load @fate/base/file
+  find read, name read-text
+  find write, name write-text
+  find write-bytes
+  find move, name move-path
+
+load @fate/base/file/blocking
+  find exists, name oci-path-exists
+  find list, name oci-list-directory
+  find path-entry
+  find read-bytes, name oci-read-file-bytes
+  find rename-path
+
+load @fate/base/file/link
+  find make, name create-hard-link
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/file/permission
+  find write, name write-mode
+
+# what a lockfile pins of a version: the manifest digest, the
+# signer's key, the version. The empty text is no pin
+form version-expect
+  link digest, like text
+    need false
+  link key, like text
+    need false
+  link version, like text
+    need false
+
+# a version read and verified: the manifest's digest and bytes
+# as served, the manifest read, the signed config and its bytes,
+# and the key set that trusted the signer, none where the scope
+# publishes none
+form oci-version
+  link digest, like text
+  link manifest, like parsed-manifest
+  link manifest-bytes, like bytes
+  link config, like dynamic
+  link config-bytes, like bytes
+  link trust, like maybe, like trusted-key-set
+    need false
+
+# what an install did: whether the archive was fetched, its
+# size, and how many entries were unpacked
+form install-outcome
+  link fetched, like boolean
+  link bytes, like number
+  link files, like number
+
+# a descriptor's size as a blob request carries it: none where
+# it states no whole number
+task size-of, mark private
+  take descriptor, like dynamic
+  like maybe, like number
+
+  firm size, whole-or-none(json-field(descriptor, 'size'))
+
+  case is-below(size, 0)
+    back make none
+
+  back make some, size
+
+# the blob a descriptor names, read under `limit` bytes
+task get-described, mark private
+  take transport, like oci-transport
+  take repository, like text
+  take descriptor, like dynamic
+  take limit, like number
+  like bytes
+
+  firm size, size-of(descriptor)
+  firm asked
+    make blob-request
+      bind repository, repository
+      bind digest, text-of(json-field(descriptor, 'digest'))
+      bind size, size
+      bind limit, limit
+
+  back transport.get-blob(asked)
+
+# every version a repository's tags carry, in the order the
+# registry listed them
+task list-oci-versions
+  take transport, like oci-transport
+  take repository, like text
+  like list, like text
+
+  firm tags, transport.list-tags make tag-request, bind repository, repository
+  flex out, make list
+
+  walk tags
+    take tag, like text
+
+    sift version-of-tag(tag)
+      case some
+        take version
+        out.push(version)
+      case none
+        firm skipped, tag
+
+  back out
+
+# one version read and verified: the manifest (against the
+# pinned digest when there is one), the config's bytes against
+# the manifest, its signature over the v2 statement, the
+# manifest's layer against the signed archive, and the signer
+# against the lockfile's key pin and the scope's key set
+task read-oci-version
+  take transport, like oci-transport
+  take repository, like text
+  take package-name, like text
+  take reference, like text
+  take scope, like text
+  take keys-repository, like text
+  take host, like text
+  take trust-dir, like text
+  take expect, like maybe, like version-expect
+    need false
+  take warn
+    like maybe
+      like task
+        take message, like text
+        like void
+    need false
+  take env, like maybe, like dynamic
+    need false
+  like oci-version
+
+  # the pins, the empty text where the lockfile names none
+  flex pinned, ''
+  flex pinned-key, ''
+  flex pinned-version, ''
+
+  sift expect
+    case some
+      take asked
+      save pinned, asked.digest
+      save pinned-key, asked.key
+      save pinned-version, asked.version
+    case none
+      firm unpinned, 0
+
+  firm found
+    transport.get-manifest
+      make manifest-request
+        bind repository, repository
+        bind reference, reference
+  flex fetched
+    make fetched-manifest
+      bind digest, ''
+      bind media-type, ''
+      bind bytes, no-bytes()
+
+  sift found
+    case some
+      take held
+      save fetched, held
+    case none
+      firm label, transport.label
+
+      halt oci-failure
+        bind thing, '{package-name}: {label}/{repository} has no {reference}'
+        bind status, 404
+
+  firm served, fetched.digest
+
+  case
+    and
+      not(is-absent(pinned))
+      not(is-equal(served, pinned))
+
+    halt oci-failure
+      bind thing
+        '{package-name}@{reference} has moved: lock.term pins {pinned}, the registry now serves {served}. A published version must never change. If this is expected, delete the entry from lock.term and load again'
+
+  firm manifest, parse-deck-manifest(fetched.bytes)
+  firm config-bytes
+    get-described
+      bind transport, transport
+      bind repository, repository
+      bind descriptor, manifest.config
+      bind limit, config-limit()
+  firm config, parse-deck-config(config-bytes)
+
+  # the tag, the version and the pin as JSON values, null for
+  # none (verify-deck-config's reading)
+  flex tag, json-null()
+
+  case not(is-digest(reference))
+    save tag, json-of-text(reference)
+
+  flex wanted, json-null()
+
+  case not(is-absent(pinned-version))
+    save wanted, json-of-text(pinned-version)
+
+  flex pin, json-null()
+
+  case not(is-absent(pinned))
+    save pin, json-of-text(pinned)
+
+  verify-deck-config
+    bind config, config
+    bind manifest, manifest
+    bind package-name, package-name
+    bind tag, tag
+    bind version, wanted
+    bind config-bytes, config-bytes
+    bind pin, pin
+
+  firm version, shown(json-field(config, 'version'))
+  firm key, text-of(json-field(config, 'key'))
+
+  case
+    and
+      not(is-absent(pinned-key))
+      not(is-equal(key, pinned-key))
+
+    halt oci-failure
+      bind thing
+        '{package-name}@{version} is signed by a different key than lock.term pins. If the scope rotated its keys on purpose, delete the entry from lock.term and load again'
+
+  # trusted-keys answers a maybe, sifted here: the version carries
+  # the trusted key set itself, or none, as the original's `trust`
+  # did. The environment is the caller's, or JSON null for the
+  # process's
+  flex given-env, json-null()
+
+  sift env
+    case some
+      take chosen
+      save given-env, chosen
+    case none
+      firm process-env, 0
+
+  flex trust, make none
+  flex trusting, false
+  firm found-trust
+    trusted-keys
+      bind transport, transport
+      bind repository, keys-repository
+      bind scope, scope
+      bind host, host
+      bind trust-dir, trust-dir
+      bind env, given-env
+
+  sift found-trust
+    case some
+      take trusted
+      save trust, make some, trusted
+      save trusting, true
+
+      case not(trusted.keys.contains(key))
+        firm source, trusted.source
+
+        halt oci-failure
+          bind thing
+            '{package-name}@{version} is signed by a key outside the key set of {scope} ({source})'
+
+    case none
+      save trusting, false
+
+  case and(not(trusting), is-absent(pinned-key))
+    sift warn
+      case some
+        take warning
+        warning '{scope} publishes no key set: trusting the signer of {package-name}@{version} on first use, pinned in lock.term'
+      case none
+        firm quiet, 0
+
+  back
+    make oci-version
+      bind digest, served
+      bind manifest, manifest
+      bind manifest-bytes, fetched.bytes
+      bind config, config
+      bind config-bytes, config-bytes
+      bind trust, trust
+
+# Hard cap on the number of archive entries accepted per package
+# against inode/file-count tar bombs.
+task max-archive-files
+  like number
+
+  back 10000
+
+task is-oci-folder-entry, mark private
+  take entry, like path-entry
+  like boolean
+
+  sift entry.kind
+    case directory
+      back true
+    miss
+      back false
+
+task is-oci-file-entry, mark private
+  take entry, like path-entry
+  like boolean
+
+  sift entry.kind
+    case file
+      back true
+    miss
+      back false
+
+task remove-quietly, mark private
+  take place, like text
+  like void
+
+  fork
+    mark unsafe
+    remove-all(place)
+
+  halt take
+    take ignored
+    void
+
+task copy-folder-recursive, mark private
+  mark roam
+  take source, like text
+  take destination, like text
+  like void
+
+  make-folder(destination)
+
+  walk oci-list-directory(source)
+    take entry
+    firm from-path, path-join(source, entry.name)
+    firm to-path, path-join(destination, entry.name)
+
+    fork
+      case is-oci-folder-entry(entry)
+        copy-folder-recursive(from-path, to-path)
+      case is-oci-file-entry(entry)
+        write-bytes(to-path, oci-read-file-bytes(from-path))
+      miss
+        void
+
+# Atomically write `data` into the shared content-addressed store
+# under `~/.base/@fate/code/tree/<prefix>/<sha512>` using a
+# temporary sibling file + rename, returning its store path.
+task store-bytes-atomically, mark private
+  take data, like bytes
+  like text
+
+  firm digest-hex, hash-buffer(data)
+  firm store-path, get-file-path(digest-hex)
+
+  case oci-path-exists(store-path)
+    back store-path
+
+  make-folder(path-directory(store-path))
+
+  firm temporary-path, '{store-path}.{version4()}.tmp'
+
+  fork
+    mark unsafe
+    write-bytes(temporary-path, data)
+    firm moved, rename-path(temporary-path, store-path)
+
+    case not(moved)
+      remove-quietly(temporary-path)
+
+      case not(oci-path-exists(store-path))
+        write-bytes(store-path, data)
+
+  halt take
+    take store-error
+    remove-quietly(temporary-path)
+
+    case not(oci-path-exists(store-path))
+      halt kink, store-error
+
+  back store-path
+
+# Hard-link `target-path` to the shared content-addressed store
+# copy of `data`, falling back to a direct write on EXDEV or EPERM.
+task link-file-from-store, mark private
+  take target-path, like text
+  take data, like bytes
+  take executable, like boolean
+  like void
+
+  firm store-path, store-bytes-atomically(data)
+
+  remove-quietly(target-path)
+
+  flex linked, false
+
+  fork
+    mark unsafe
+    create-hard-link
+      bind from, store-path
+      bind to, target-path
+      bind hard, true
+    save linked, true
+
+  halt take
+    take link-error
+    save linked, false
+
+  case not(linked)
+    write-bytes(target-path, data)
+
+  flex mode, 420
+
+  case executable
+    save mode, 493
+
+  write-mode(target-path, mode)
+
+# Deduplicate every file under `directory` into the shared
+# content-addressed store and replace it with a hard link,
+# falling back to a regular copy on EXDEV or EPERM.
+task link-to-store, mark roam
+  take directory, like text
+  like void
+
+  init-store()
+
+  walk oci-list-directory(directory)
+    take entry
+    firm full-path, path-join(directory, entry.name)
+
+    fork
+      case is-oci-folder-entry(entry)
+        link-to-store(full-path)
+      case is-oci-file-entry(entry)
+        firm data, oci-read-file-bytes(full-path)
+        firm store-path, store-bytes-atomically(data)
+
+        remove-quietly(full-path)
+
+        fork
+          mark unsafe
+          create-hard-link
+            bind from, store-path
+            bind to, full-path
+            bind hard, true
+
+        halt take
+          take link-error
+          write-bytes(full-path, data)
+      miss
+        void
+
+# Validate unpacked archive entries against path traversal (`..`,
+# leading `/`, `\`, `:`, NUL bytes, `.term-digest`), disallowed
+# entry kinds (symlinks, hard links, devices), duplicate paths,
+# file-count bombs, and unpacked byte-size bombs.
+task validate-archive-entries
+  take entries, like list, like archive-entry
+  take maximum-files, like number
+  take maximum-bytes, like number
+  like void
+
+  halt oci-failure
+
+  case is-above(entries.length, maximum-files)
+    halt oci-failure
+      bind thing, 'archive contains {entries.length} entries, over the limit of {maximum-files}'
+
+  firm nul-character, rune-to-text(0)
+  flex seen-paths
+    like hash
+      like text
+      like boolean
+    make hash
+  flex total-bytes, 0
+
+  walk entries
+    take entry, like archive-entry
+
+    case contains(entry.path, nul-character)
+      halt oci-failure
+        bind thing, 'archive path contains a NUL byte'
+
+    check-archive-path(entry.path)
+
+    case seen-paths.has(entry.path)
+      halt oci-failure
+        bind thing, 'archive path {entry.path} appears twice'
+
+    seen-paths.set(entry.path, true)
+
+    case and(is-unequal(entry.kind, 'file'), is-unequal(entry.kind, 'directory'))
+      halt oci-failure
+        bind thing, 'archive entry {entry.path} has disallowed kind {entry.kind}'
+
+    case is-equal(entry.kind, 'file')
+      firm entry-size, length-of(entry.bytes)
+
+      case is-above(entry-size, subtract(maximum-bytes, total-bytes))
+        halt oci-failure
+          bind thing, 'archive unpacked bytes exceed the limit of {maximum-bytes}'
+
+      save total-bytes, add(total-bytes, entry-size)
+
+# every unpacked entry written under `root`: validated against
+# path traversal and limits first, deduplicated through the
+# shared content-addressed hard-link store (with EXDEV copy
+# fallback), and confined strictly inside `root`.
+task write-entries, mark private
+  take root, like text
+  take entries, like list, like archive-entry
+  like void
+
+  validate-archive-entries(entries, max-archive-files(), unpacked-limit())
+  init-store()
+  make-folder(root)
+
+  firm resolved-root, resolve-path(root, '.')
+  firm root-prefix, '{resolved-root}/'
+
+  walk entries
+    take entry, like archive-entry
+    firm place, path-join(root, entry.path)
+    firm resolved-place, resolve-path(resolved-root, entry.path)
+
+    case not(starts-with(resolved-place, root-prefix))
+      halt oci-failure
+        bind thing, 'archive path {entry.path} escapes install root'
+
+    fork
+      case is-equal(entry.kind, 'directory')
+        make-folder(place)
+      miss
+        make-folder(path-directory(place))
+        link-file-from-store(place, entry.bytes, entry.executable)
+
+# the unpacked files written into `staging`, the marker last,
+# then `staging` renamed onto `dest` (with EXDEV recursive copy
+# fallback). On a failure the staging folder is removed before
+# the failure is raised again.
+task try-install, mark private
+  take entries, like list, like archive-entry
+  take digest, like text
+  take staging, like text
+  take dest, like text
+  like void
+
+  fork
+    mark unsafe
+    write-entries(staging, entries)
+    write-text(path-join(staging, archive-marker()), '{digest}\n')
+    make-folder(path-directory(dest))
+    remove-all(dest)
+
+    flex moved, false
+
+    fork
+      mark unsafe
+      move-path(staging, dest)
+      save moved, true
+
+    halt take
+      take move-error
+      save moved, false
+
+    case not(moved)
+      copy-folder-recursive(staging, dest)
+      remove-all(staging)
+
+  halt take
+    take problem
+
+    fork
+      mark unsafe
+      remove-all(staging)
+
+    halt take
+      take left
+      void
+
+    halt kink, problem
+
+# the marker a folder holds, or none when there is none to read
+task marker-of, mark private
+  take dest, like text
+  like maybe, like text
+
+  fork
+    mark unsafe
+    firm held, read-text(path-join(dest, archive-marker()))
+    back make some, held
+
+  halt take
+    take problem
+    back make none
+
+# A verified version (read-oci-version's answer) unpacked at
+# `dest`. Skipped, with nothing fetched, when `dest` holds a
+# marker reading the version's manifest digest exactly.
+# Otherwise the one archive layer is fetched under the archive
+# limit, held to the signed archive's sha256 and size before it
+# is inflated, unpacked under the unpacked limit, written to a
+# fresh folder beside `dest` with the marker last, and renamed
+# into place, so a failed install never leaves half a package
+# and never a marker. The answer says whether anything was
+# fetched, how many bytes, and how many entries
+task install-oci-version
+  take transport, like oci-transport
+  take repository, like text
+  take version, like oci-version
+  take dest, like text
+  take cache, like maybe, like oci-transport
+    need false
+  like install-outcome
+
+  firm digest, version.digest
+  firm marker-text, '{digest}\n'
+
+  sift marker-of(dest)
+    case some
+      take held
+
+      case is-equal(held, marker-text)
+        back
+          make install-outcome
+            bind fetched, false
+            bind bytes, 0
+            bind files, 0
+
+    case none
+      firm unmarked, 0
+
+  firm config, version.config
+  firm named, shown(json-field(config, 'package'))
+  firm signed-version, shown(json-field(config, 'version'))
+  firm signed, json-field(config, 'archive')
+  firm room, archive-limit()
+  firm size, whole-or-none(json-field(signed, 'size'))
+
+  case is-above(size, room)
+    halt oci-failure
+      bind thing
+        'the archive of {named}@{signed-version} is {size} bytes, over the limit of {room}'
+
+  firm archive-bytes
+    get-described
+      bind transport, transport
+      bind repository, repository
+      bind descriptor, signed
+      bind limit, room
+
+  check-archive-layer(archive-bytes, config)
+
+  firm entries, unpack-archive(archive-bytes, unpacked-limit())
+  firm staging, '{dest}.tmp-{version4()}'
+
+  try-install
+    bind entries, entries
+    bind digest, digest
+    bind staging, staging
+    bind dest, dest
+
+  # keep what an offline install reads: the config, the archive
+  # and the tagged manifest
+  sift cache
+    case some
+      take store
+      firm listed, version.manifest.config
+
+      store.put-blob
+        make blob-upload
+          bind repository, repository
+          bind digest, text-of(json-field(listed, 'digest'))
+          bind bytes, version.config-bytes
+      store.put-blob
+        make blob-upload
+          bind repository, repository
+          bind digest, text-of(json-field(signed, 'digest'))
+          bind bytes, archive-bytes
+      store.put-manifest
+        make manifest-upload
+          bind repository, repository
+          bind reference, text-of(json-field(config, 'tag'))
+          bind bytes, version.manifest-bytes
+          bind media-type, manifest-media-type()
+
+    case none
+      firm uncached, 0
+
+  back
+    make install-outcome
+      bind fetched, true
+      bind bytes, length-of(archive-bytes)
+      bind files, entries.length
+
+# Typed options form replacing the 11-parameter `read-oci-version` call
+form fetch-options
+  link transport, like oci-transport
+  link repository, like text
+  link package-name, like text
+  link reference, like text
+  link scope, like text
+  link keys-repository, like text
+  link host, like text
+  link trust-directory, like text
+  link expect, like maybe, like version-expect, fall make none
+  link warn
+    like maybe
+      like task
+        take message, like text
+        like void
+    fall make none
+  link environment, like maybe, like dynamic, fall make none
+
+task fetch
+  take options, like fetch-options
+  like oci-version
+
+  back
+    read-oci-version
+      bind transport, options.transport
+      bind repository, options.repository
+      bind package-name, options.package-name
+      bind reference, options.reference
+      bind scope, options.scope
+      bind keys-repository, options.keys-repository
+      bind host, options.host
+      bind trust-dir, options.trust-directory
+      bind expect, options.expect
+      bind warn, options.warn
+      bind env, options.environment

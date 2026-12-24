@@ -1,0 +1,1640 @@
+# Stage 4 Tier 1 SSA-Aware Iterated Register Coalescing (IRC) +
+# Live-Range Splitting + Constant Rematerialization, AND Tier C
+# Whole-Program Interprocedural Zero-Page / Static Register
+# Allocator for 8-bit/16-bit Retro CPUs (`6502`, `z80`, `avr`).
+#
+# Tier 1 (`allocate-coalescing`):
+#
+# - Live-range splitting around hot loops for cold loop-crossing
+#   passengers so inner loops retain maximum physical registers.
+# - George & Briggs Iterated Register Coalescing over the exact
+#   liveness interference graph (preserving fixed-ABI pins and
+#   call-site clobber exclusion).
+# - Biased graph coloring + stack spill-slot coloring + zero-spill
+#   constant rematerialization (`mov-imm` re-emission).
+#
+# Tier C (`allocate-zero-page-program`):
+#
+# - Whole-program static call-graph & cycle/recursion detection.
+# - Intra-function byte-granular live-range zero-page packing.
+# - Bottom-up DAG high-water-mark placement so non-overlapping
+#   sibling callees share zero-page bytes while every caller sits
+#   strictly disjoint from all transitive callees with ZERO stack
+#   push/pop overhead.
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+  find get-or
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/machine/lir/form
+  find reg-class
+  find vreg
+  find operand
+  find lir-op
+  find target-spec
+  find lir-inst
+  find lir-block
+  find lir-function
+  find lir-module
+  find make-vreg
+  find make-inst
+  find is-call-op
+  find reg-class-equal
+
+load ./liveness
+  find live-range
+  find live-interval
+  find liveness-result
+  find compute-liveness
+  find intervals-overlap
+
+load ./linear-scan
+  find register-assignment
+  find alloc-result
+  find reg-pool-for
+  find assigned-preg-of
+  find collect-used-callee-saved
+  find verify-allocation
+  find rewrite-allocated-function
+
+# Extended Tier 1 allocation output including split and coalesce
+# diagnostics.
+form tier1-alloc-result
+  link alloc, like alloc-result
+  link splits-inserted, like number
+  link coalesced-pairs, like number
+
+# Outcome of the hot-loop live-range splitting pre-pass.
+form split-pass-result
+  link function, like lir-function
+  link splits-inserted, like number
+
+# Move edge `(dst-id, src-id)` candidate for coalescing.
+form move-edge
+  link dst-id, like number
+  link src-id, like number
+  link active, like boolean
+
+# Mutable graph-coloring IRC state (shared under D1 semantics).
+form irc-state, mark shared
+  link node-ids, like list, like number
+  link intervals-by-id
+    like hash
+      like number
+      like live-interval
+  link adj
+    like hash
+      like number
+      like list, like number
+  link alias
+    like hash
+      like number
+      like number
+  link status
+    like hash
+      like number
+      like number
+  link clobbers
+    like hash
+      like number
+      like list, like number
+  link weights
+    like hash
+      like number
+      like number
+  link fixed-pins
+    like hash
+      like number
+      like number
+  link remats
+    like hash
+      like number
+      like number
+  link moves, like list, like move-edge
+  link select-stack, like list, like number
+  link coalesced-pairs, like number
+
+# Static zero-page allocation assigned to one retro function.
+form zp-function-allocation
+  link function-name, like text
+  link base-address, like number
+  link byte-size, like number
+  link call-depth, like number
+  link is-recursive, like boolean
+  link vreg-addresses
+    like hash
+      like number
+      like number
+  link stack-push-pop-count, like number
+
+# Whole-program Tier C zero-page allocation outcome.
+form zp-program-result
+  link allocations, like list, like zp-function-allocation
+  link allocation-by-name
+    like hash
+      like text
+      like zp-function-allocation
+  link total-zero-page-bytes, like number
+  link within-budget, like boolean
+  link has-overlap-conflict, like boolean
+  link total-stack-pushes, like number
+
+# Local intra-function zero-page layout before interprocedural
+# DAG placement.
+form local-zp-layout
+  link byte-size, like number
+  link local-offsets
+    like hash
+      like number
+      like number
+
+# Return true if `needle` appears in `items`.
+task has-num, mark private
+  take items, like list, like number
+  take needle, like number
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+# Return true if `needle` appears in `items`.
+task has-text, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+# Return a new number list with `value` appended if absent.
+task list-add-num, mark private
+  take items, like list, like number
+  take value, like number
+  like list, like number
+
+  case has-num(items, value)
+    back items
+
+  flex out, make list
+  walk items
+    take x
+    out.push(x)
+
+  out.push(value)
+  back out
+
+# Return union of two deduplicated number lists.
+task list-union-num, mark private
+  take left, like list, like number
+  take right, like list, like number
+  like list, like number
+
+  flex seen, make hash
+  flex out, make list
+
+  walk left
+    take x
+
+    case not(seen.has(x))
+      seen.set(x, true)
+      out.push(x)
+
+  walk right
+    take x
+
+    case not(seen.has(x))
+      seen.set(x, true)
+      out.push(x)
+
+  back out
+
+# =============================================================
+# Part A: Tier 1 Hot-Loop Splitting + George/Briggs IRC + Remat
+# =============================================================
+
+# Split cold loop-crossing live ranges at single-predecessor
+# loop-exit blocks so variables unused inside hot loops do not
+# force inner-loop values to spill under high pressure.
+task split-around-hot-loops
+  take func, like lir-function
+  take target, like target-spec
+  like split-pass-result
+
+  firm live, compute-liveness(func, target)
+  firm pool-limit, target.allocatable-gprs.length
+
+  # Index block metadata and track which vregs are referenced
+  # inside any loop (`loop-depth >= 1`).
+  flex block-depth-by-id, make hash
+  flex used-in-loop, make hash
+  flex max-loop-pressure, 0
+  flex b-idx, 0
+
+  walk func.blocks
+    take blk
+    block-depth-by-id.set(blk.id, blk.loop-depth)
+
+    case is-above(blk.loop-depth, 0)
+      firm bl, live.blocks.get(b-idx)
+
+      case is-above(bl.live-in.length, max-loop-pressure)
+        save max-loop-pressure, bl.live-in.length
+
+      walk blk.insts
+        take inst
+
+        walk inst.uses
+          take u
+          used-in-loop.set(u.id, true)
+
+        walk inst.defs
+          take d
+          used-in-loop.set(d.id, true)
+
+    save b-idx, add(b-idx, 1)
+
+  # Only insert splits when hot-loop register pressure exceeds
+  # available physical registers.
+  case is-maximum(max-loop-pressure, pool-limit)
+    back
+      make split-pass-result
+        bind function, func
+        bind splits-inserted, 0
+
+  # Index interval lookup for width & class of candidate vregs.
+  flex iv-by-id, make hash
+
+  walk live.intervals
+    take iv
+    iv-by-id.set(iv.vreg-id, iv)
+
+  flex next-vreg, func.next-vreg-id
+  flex next-inst, func.next-inst-id
+  flex splits-inserted, 0
+  flex new-blocks, make list
+  flex idx, 0
+
+  walk func.blocks
+    take blk
+    firm bl, live.blocks.get(idx)
+    flex is-loop-exit, false
+
+    case
+      and
+        is-equal(blk.loop-depth, 0)
+        is-equal(blk.predecessors.length, 1)
+
+      firm pred-id, blk.predecessors.get(0)
+      firm pred-depth, get-or(block-depth-by-id, pred-id, 0)
+
+      case is-above(pred-depth, 0)
+        save is-loop-exit, true
+
+    case not(is-loop-exit)
+      new-blocks.push(blk)
+
+      save idx, add(idx, 1)
+      turn next
+
+    # Collect cold loop-crossing vregs live into this exit block
+    # that were NEVER referenced inside any hot loop.
+    flex split-map, make hash
+    flex prefix-insts, make list
+
+    walk bl.live-in
+      take vid
+
+      case
+        and
+          not(used-in-loop.has(vid))
+          iv-by-id.has(vid)
+
+        firm dummy-iv, live.intervals.get(0)
+        firm iv, get-or(iv-by-id, vid, dummy-iv)
+        flex is-fixed-or-remat, false
+
+        sift iv.fixed-preg
+          case some
+            save is-fixed-or-remat, true
+          case none
+            save is-fixed-or-remat, is-fixed-or-remat
+
+        sift iv.remat-imm
+          case some
+            save is-fixed-or-remat, true
+          case none
+            save is-fixed-or-remat, is-fixed-or-remat
+
+        case not(is-fixed-or-remat)
+          firm orig-reg
+            make-vreg
+              bind id, vid
+              bind reg-class, iv.reg-class
+              bind width, iv.width
+          firm fresh-reg
+            make-vreg
+              bind id, next-vreg
+              bind reg-class, iv.reg-class
+              bind width, iv.width
+          save next-vreg, add(next-vreg, 1)
+
+          split-map.set(vid, fresh-reg)
+
+          flex defs, make list
+          defs.push(fresh-reg)
+
+          flex uses, make list
+          uses.push(orig-reg)
+
+          flex ops, make list
+
+          ops.push make operand.reg, bind value, fresh-reg
+          ops.push make operand.reg, bind value, orig-reg
+          prefix-insts.push
+            make-inst
+              bind id, next-inst
+              bind op, make lir-op.mov
+              bind defs, defs
+              bind uses, uses
+              bind operands, ops
+              bind width, iv.width
+
+          save next-inst, add(next-inst, 1)
+          save splits-inserted, add(splits-inserted, 1)
+
+    # Rewrite uses inside this exit block to read the split
+    # copy.
+    flex out-insts, make list
+    walk prefix-insts
+      take pi
+      out-insts.push(pi)
+
+    walk blk.insts
+      take inst
+      flex new-uses, make list
+
+      walk inst.uses
+        take u
+
+        fork
+          case split-map.has(u.id)
+            new-uses.push(get-or(split-map, u.id, u))
+          miss
+            new-uses.push(u)
+
+      out-insts.push
+        make lir-inst
+          bind id, inst.id
+          bind op, inst.op
+          bind defs, inst.defs
+          bind uses, new-uses
+          bind operands, inst.operands
+          bind width, inst.width
+          bind cond, inst.cond
+          bind target-block, inst.target-block
+          bind fallthrough-block, inst.fallthrough-block
+          bind callee, inst.callee
+          bind trap, inst.trap
+          bind clobbers, inst.clobbers
+          bind is-copy, inst.is-copy
+
+    new-blocks.push
+      make lir-block
+        bind id, blk.id
+        bind label, blk.label
+        bind insts, out-insts
+        bind predecessors, blk.predecessors
+        bind successors, blk.successors
+        bind loop-depth, blk.loop-depth
+        bind is-cold, blk.is-cold
+
+    save idx, add(idx, 1)
+
+  firm out-func
+    make lir-function
+      bind name, func.name
+      bind params, func.params
+      bind return-width, func.return-width
+      bind return-is-float, func.return-is-float
+      bind blocks, new-blocks
+      bind next-vreg-id, next-vreg
+      bind next-inst-id, next-inst
+      bind is-leaf, func.is-leaf
+      bind stack-slots, func.stack-slots
+      bind frame-size, func.frame-size
+      bind zero-page-bytes, func.zero-page-bytes
+
+  back
+    make split-pass-result
+      bind function, out-func
+      bind splits-inserted, splits-inserted
+
+# Follow union-find alias chain (bounded by node count).
+task find-alias, mark private
+  take state, like irc-state
+  take vid, like number
+  like number
+
+  firm limit, add(state.node-ids.length, 2)
+
+  flex cur, vid
+  flex step, 0
+
+  walk case, is-below(step, limit)
+    firm parent, get-or(state.alias, cur, cur)
+
+    case is-unequal(parent, cur)
+      save cur, parent
+
+    save step, add(step, 1)
+
+  back cur
+
+# Return true if two root nodes currently have an interference
+# edge in `state.adj`.
+task nodes-interfere, mark private
+  take state, like irc-state
+  take u, like number
+  take v, like number
+  like boolean
+
+  firm neighbors, get-or(state.adj, u, make list)
+  back has-num(neighbors, v)
+
+# Return available color count `K` for node `u`.
+task color-budget-for, mark private
+  take state, like irc-state
+  take u, like number
+  take target, like target-spec
+  like number
+
+  firm dummy, state.intervals-by-id.get(state.node-ids.get(0))
+  firm iv, get-or(state.intervals-by-id, u, dummy)
+
+  back reg-pool-for(iv.reg-class, target).length
+
+# Count how many physical registers in `u`'s pool are clobbered.
+task clobber-count-for, mark private
+  take state, like irc-state
+  take u, like number
+  take target, like target-spec
+  like number
+
+  firm dummy, state.intervals-by-id.get(state.node-ids.get(0))
+  firm iv, get-or(state.intervals-by-id, u, dummy)
+  firm pool, reg-pool-for(iv.reg-class, target)
+  firm clobs, get-or(state.clobbers, u, make list)
+  flex count, 0
+
+  walk clobs
+    take p
+
+    case has-num(pool, p)
+      save count, add(count, 1)
+
+  back count
+
+# Effective degree of active node `u`: active interfering
+# neighbors PLUS clobbered registers inside `u`'s color pool.
+task effective-degree, mark private
+  take state, like irc-state
+  take u, like number
+  take target, like target-spec
+  like number
+
+  firm neighbors, get-or(state.adj, u, make list)
+  flex deg, clobber-count-for(state, u, target)
+
+  walk neighbors
+    take nb
+    firm root-nb, find-alias(state, nb)
+    firm st, get-or(state.status, root-nb, 0)
+
+    # Status 0 = active in graph; 1 = stacked; 2 = coalesced.
+    case and(is-equal(st, 0), is-unequal(root-nb, u))
+      save deg, add(deg, 1)
+
+  back deg
+
+# Return true if `u` is currently incident to any active move
+# edge.
+task is-move-related, mark private
+  take state, like irc-state
+  take u, like number
+  like boolean
+
+  walk state.moves
+    take mv
+
+    case mv.active
+      firm a, find-alias(state, mv.dst-id)
+      firm b, find-alias(state, mv.src-id)
+
+      case
+        and
+          is-unequal(a, b)
+          or(is-equal(a, u), is-equal(b, u))
+
+        back true
+
+  back false
+
+# Briggs conservative coalescing test: merging `u` and `v` is
+# guaranteed not to introduce a new spill if the combined
+# neighborhood has strictly fewer than `K` significant-degree
+# nodes AND at least one non-clobbered register remains.
+task passes-briggs, mark private
+  take state, like irc-state
+  take u, like number
+  take v, like number
+  take target, like target-spec
+  like boolean
+
+  firm k, color-budget-for(state, u, target)
+  firm combined-clobs
+    list-union-num get-or(state.clobbers, u, make list)
+      get-or(state.clobbers, v, make list)
+  firm dummy, state.intervals-by-id.get(state.node-ids.get(0))
+  firm iv-u, get-or(state.intervals-by-id, u, dummy)
+  firm pool, reg-pool-for(iv-u.reg-class, target)
+  flex pool-clob-count, 0
+
+  walk combined-clobs
+    take c
+
+    case has-num(pool, c)
+      save pool-clob-count, add(pool-clob-count, 1)
+
+  case is-minimum(pool-clob-count, k)
+    back false
+
+  firm combined-nb
+    list-union-num(get-or(state.adj, u, make list), get-or(state.adj, v, make list))
+  flex high-deg, pool-clob-count
+
+  walk combined-nb
+    take nb
+    firm root-nb, find-alias(state, nb)
+    firm st, get-or(state.status, root-nb, 0)
+
+    case
+      and
+        is-equal(st, 0)
+        and is-unequal(root-nb, u), is-unequal(root-nb, v)
+
+      firm nb-k, color-budget-for(state, root-nb, target)
+      firm nb-deg, effective-degree(state, root-nb, target)
+
+      case is-minimum(nb-deg, nb-k)
+        save high-deg, add(high-deg, 1)
+
+  back is-below(high-deg, k)
+
+# Return true if any interfering neighbor of `node` (resolved
+# through union-find aliases) is pinned to physical register
+# `pre-reg` in the same register class. Guards against distinct
+# fixed-pin vreg IDs that share the same physical register (e.g.
+# two ABI `X0` / `RAX` / `D0` pins at different program points).
+task has-neighbor-pinned-to, mark private
+  take state, like irc-state
+  take node, like number
+  take pre-reg, like number
+  like boolean
+
+  case is-below(pre-reg, 0)
+    back false
+
+  firm dummy, state.intervals-by-id.get(state.node-ids.get(0))
+  firm iv-node, get-or(state.intervals-by-id, node, dummy)
+  firm neighbors, get-or(state.adj, node, make list)
+
+  walk neighbors
+    take nb
+    firm root-nb, find-alias(state, nb)
+
+    case
+      and
+        is-unequal(root-nb, node)
+        state.fixed-pins.has(root-nb)
+
+      firm nb-reg, get-or(state.fixed-pins, root-nb, -1)
+
+      case is-equal(nb-reg, pre-reg)
+        firm iv-nb, get-or(state.intervals-by-id, root-nb, dummy)
+
+        case reg-class-equal(iv-node.reg-class, iv-nb.reg-class)
+          back true
+
+  back false
+
+# George conservative coalescing test for precolored node `pre`
+# and uncolored node `v`: every active neighbor `t` of `v`
+# either already interferes with `pre` or has
+# `effective-degree(t) < K`, `pre`'s physical register is not
+# clobbered across `v`, AND no neighbor of `v` is pinned to the
+# same physical register as `pre`.
+task passes-george, mark private
+  take state, like irc-state
+  take pre, like number
+  take v, like number
+  take target, like target-spec
+  like boolean
+
+  firm pre-reg, get-or(state.fixed-pins, pre, -1)
+
+  case is-below(pre-reg, 0)
+    back false
+
+  firm v-clobs, get-or(state.clobbers, v, make list)
+
+  case has-num(v-clobs, pre-reg)
+    back false
+
+  case has-neighbor-pinned-to(state, v, pre-reg)
+    back false
+
+  firm neighbors, get-or(state.adj, v, make list)
+
+  walk neighbors
+    take nb
+    firm root-nb, find-alias(state, nb)
+    firm st, get-or(state.status, root-nb, 0)
+
+    case
+      and
+        is-equal(st, 0)
+        and is-unequal(root-nb, pre), is-unequal(root-nb, v)
+
+      firm already-adj, nodes-interfere(state, root-nb, pre)
+      firm t-k, color-budget-for(state, root-nb, target)
+      firm t-deg, effective-degree(state, root-nb, target)
+
+      case and(not(already-adj), is-minimum(t-deg, t-k))
+        back false
+
+  back true
+
+# Merge node `victim` into representative `keeper` in `state`.
+task combine-nodes, mark private
+  take state, like irc-state
+  take keeper, like number
+  take victim, like number
+  like void
+
+  state.alias.set(victim, keeper)
+  state.status.set(victim, 2)
+
+  # Union adjacency sets symmetrically onto `keeper`.
+  firm victim-nbs, get-or(state.adj, victim, make list)
+  flex keeper-nbs, get-or(state.adj, keeper, make list)
+
+  walk victim-nbs
+    take nb
+    firm root-nb, find-alias(state, nb)
+    case
+      and
+        is-unequal(root-nb, keeper)
+        is-unequal(root-nb, victim)
+
+      save keeper-nbs, list-add-num(keeper-nbs, root-nb)
+      firm nb-adj, get-or(state.adj, root-nb, make list)
+
+      state.adj.set(root-nb, list-add-num(nb-adj, keeper))
+
+  state.adj.set(keeper, keeper-nbs)
+
+  # Merge clobber sets and spill weights.
+  firm merged-clobs
+    list-union-num get-or(state.clobbers, keeper, make list)
+      get-or(state.clobbers, victim, make list)
+
+  state.clobbers.set(keeper, merged-clobs)
+
+  firm w-keep, get-or(state.weights, keeper, 10)
+  firm w-vic, get-or(state.weights, victim, 10)
+
+  state.weights.set(keeper, add(w-keep, w-vic))
+
+  # If only one side is rematerializable, the merged value is no
+  # longer a single-def constant.
+  case
+    not
+      and(state.remats.has(keeper), state.remats.has(victim))
+
+    case state.remats.has(keeper)
+      state.remats.remove(keeper)
+
+  save state.coalesced-pairs, add(state.coalesced-pairs, 1)
+
+# Try to simplify one active low-degree non-move-related node.
+task try-simplify-step, mark private
+  take state, like irc-state
+  take target, like target-spec
+  like boolean
+
+  walk state.node-ids
+    take nid
+    firm st, get-or(state.status, nid, 0)
+    firm is-pre, state.fixed-pins.has(nid)
+
+    case and(is-equal(st, 0), not(is-pre))
+      firm k, color-budget-for(state, nid, target)
+      firm deg, effective-degree(state, nid, target)
+
+      case
+        and
+          is-below(deg, k)
+          not(is-move-related(state, nid))
+
+        state.status.set(nid, 1)
+        state.select-stack.push(nid)
+
+        back true
+
+  back false
+
+# Try to coalesce one safe active move edge via George/Briggs.
+task try-coalesce-step, mark private
+  take state, like irc-state
+  take target, like target-spec
+  like boolean
+
+  firm count, state.moves.length
+  flex idx, 0
+
+  walk case, is-below(idx, count)
+    firm mv, state.moves.get(idx)
+
+    case mv.active
+      firm u, find-alias(state, mv.dst-id)
+      firm v, find-alias(state, mv.src-id)
+      firm st-u, get-or(state.status, u, 0)
+      firm st-v, get-or(state.status, v, 0)
+
+      # Retire trivial, stacked, or interfering moves.
+      fork
+        case
+          or
+            is-equal(u, v)
+            or(is-unequal(st-u, 0), is-unequal(st-v, 0))
+
+          state.moves.set idx
+            make move-edge
+              bind dst-id, mv.dst-id
+              bind src-id, mv.src-id
+              bind active, false
+        miss
+          firm pre-u, state.fixed-pins.has(u)
+          firm pre-v, state.fixed-pins.has(v)
+          firm interferes, nodes-interfere(state, u, v)
+          flex pin-conflict, false
+
+          case and(pre-u, not(pre-v))
+            firm u-reg, get-or(state.fixed-pins, u, -1)
+            firm v-clobs, get-or(state.clobbers, v, make list)
+
+            case
+              or
+                has-num(v-clobs, u-reg)
+                has-neighbor-pinned-to(state, v, u-reg)
+
+              save pin-conflict, true
+
+          case and(pre-v, not(pre-u))
+            firm v-reg, get-or(state.fixed-pins, v, -1)
+            firm u-clobs, get-or(state.clobbers, u, make list)
+
+            case
+              or
+                has-num(u-clobs, v-reg)
+                has-neighbor-pinned-to(state, u, v-reg)
+
+              save pin-conflict, true
+
+          fork
+            case
+              or
+                interferes
+                or(and(pre-u, pre-v), pin-conflict)
+
+              state.moves.set idx
+                make move-edge
+                  bind dst-id, mv.dst-id
+                  bind src-id, mv.src-id
+                  bind active, false
+            miss
+              fork
+                case pre-u
+                  case passes-george(state, u, v, target)
+                    combine-nodes(state, u, v)
+                    state.moves.set idx
+                      make move-edge
+                        bind dst-id, mv.dst-id
+                        bind src-id, mv.src-id
+                        bind active, false
+
+                    back true
+                miss
+                  fork
+                    case pre-v
+                      case passes-george(state, v, u, target)
+                        combine-nodes(state, v, u)
+                        state.moves.set idx
+                          make move-edge
+                            bind dst-id, mv.dst-id
+                            bind src-id, mv.src-id
+                            bind active, false
+
+                        back true
+                    miss
+                      case passes-briggs(state, u, v, target)
+                        combine-nodes(state, u, v)
+                        state.moves.set idx
+                          make move-edge
+                            bind dst-id, mv.dst-id
+                            bind src-id, mv.src-id
+                            bind active, false
+
+                        back true
+
+    save idx, add(idx, 1)
+
+  back false
+
+# Freeze moves incident to one low-degree move-related node so
+# simplification can proceed.
+task try-freeze-step, mark private
+  take state, like irc-state
+  take target, like target-spec
+  like boolean
+
+  flex chosen, -1
+  flex chosen-deg, 1000000
+
+  walk state.node-ids
+    take nid
+    firm st, get-or(state.status, nid, 0)
+    firm is-pre, state.fixed-pins.has(nid)
+
+    case and(is-equal(st, 0), not(is-pre))
+      firm k, color-budget-for(state, nid, target)
+      firm deg, effective-degree(state, nid, target)
+
+      case
+        and
+          is-below(deg, k)
+          and is-move-related(state, nid), is-below(deg, chosen-deg)
+
+        save chosen, nid
+        save chosen-deg, deg
+
+  case is-below(chosen, 0)
+    back false
+
+  firm count, state.moves.length
+  flex idx, 0
+
+  walk case, is-below(idx, count)
+    firm mv, state.moves.get(idx)
+
+    case mv.active
+      firm a, find-alias(state, mv.dst-id)
+      firm b, find-alias(state, mv.src-id)
+
+      case or(is-equal(a, chosen), is-equal(b, chosen))
+        state.moves.set idx
+          make move-edge
+            bind dst-id, mv.dst-id
+            bind src-id, mv.src-id
+            bind active, false
+
+    save idx, add(idx, 1)
+
+  back true
+
+# Select one high-degree potential spill node minimizing
+# `spill-weight / degree` (always favoring rematerializable
+# constants first) and push it onto `select-stack`.
+task try-potential-spill-step, mark private
+  take state, like irc-state
+  take target, like target-spec
+  like boolean
+
+  flex best-id, -1
+  flex best-score, 1000000000
+
+  walk state.node-ids
+    take nid
+    firm st, get-or(state.status, nid, 0)
+    firm is-pre, state.fixed-pins.has(nid)
+
+    case and(is-equal(st, 0), not(is-pre))
+      firm deg, effective-degree(state, nid, target)
+      flex denom, deg
+
+      case is-below(denom, 1)
+        save denom, 1
+
+      firm w, get-or(state.weights, nid, 10)
+      flex score, divide(multiply(w, 100), denom)
+
+      case state.remats.has(nid)
+        save score, 0
+
+      case is-below(score, best-score)
+        save best-id, nid
+        save best-score, score
+
+  case is-below(best-id, 0)
+    back false
+
+  state.status.set(best-id, 1)
+  state.select-stack.push(best-id)
+
+  back true
+
+# Run Tier 1 SSA-Aware Iterated Register Coalescing with
+# hot-loop live-range splitting and zero-spill constant
+# rematerialization.
+task allocate-coalescing
+  take func, like lir-function
+  take target, like target-spec
+  like tier1-alloc-result
+
+  firm split-res, split-around-hot-loops(func, target)
+  firm work-func, split-res.function
+  firm live, compute-liveness(work-func, target)
+
+  # Fast empty-function guard.
+  case is-equal(live.intervals.length, 0)
+    firm empty-alloc
+      make alloc-result
+        bind function, work-func
+        bind assignments, make hash
+        bind used-callee-saved, make list
+        bind spill-slot-count, 0
+        bind spills-emitted, 0
+        bind reloads-emitted, 0
+        bind remats-emitted, 0
+        bind moves-coalesced, 0
+        bind conflicts, 0
+        bind clobber-violations, 0
+
+    back
+      make tier1-alloc-result
+        bind alloc, empty-alloc
+        bind splits-inserted, split-res.splits-inserted
+        bind coalesced-pairs, 0
+
+  firm state
+    make irc-state
+      bind node-ids, make list
+      bind intervals-by-id, make hash
+      bind adj, make hash
+      bind alias, make hash
+      bind status, make hash
+      bind clobbers, make hash
+      bind weights, make hash
+      bind fixed-pins, make hash
+      bind remats, make hash
+      bind moves, make list
+      bind select-stack, make list
+      bind coalesced-pairs, 0
+
+  # Initialize graph nodes from live intervals.
+  walk live.intervals
+    take iv
+    state.node-ids.push(iv.vreg-id)
+    state.intervals-by-id.set(iv.vreg-id, iv)
+    state.adj.set(iv.vreg-id, make list)
+    state.alias.set(iv.vreg-id, iv.vreg-id)
+    state.status.set(iv.vreg-id, 0)
+    state.clobbers.set(iv.vreg-id, iv.clobbered-pregs)
+    state.weights.set(iv.vreg-id, iv.spill-weight)
+
+    sift iv.fixed-preg
+      case some
+        state.fixed-pins.set(iv.vreg-id, value)
+      case none
+        save state.coalesced-pairs, state.coalesced-pairs
+
+    sift iv.remat-imm
+      case some
+        state.remats.set(iv.vreg-id, value)
+      case none
+        save state.coalesced-pairs, state.coalesced-pairs
+
+  # Build exact symmetric interference edges between overlapping
+  # intervals of the same register class.
+  firm iv-count, live.intervals.length
+  flex i, 0
+
+  walk case, is-below(i, iv-count)
+    firm iv-a, live.intervals.get(i)
+    flex j, add(i, 1)
+
+    walk case, is-below(j, iv-count)
+      firm iv-b, live.intervals.get(j)
+
+      case intervals-overlap(iv-a, iv-b)
+        firm a-adj, get-or(state.adj, iv-a.vreg-id, make list)
+        firm b-adj, get-or(state.adj, iv-b.vreg-id, make list)
+
+        state.adj.set(iv-a.vreg-id, list-add-num(a-adj, iv-b.vreg-id))
+        state.adj.set(iv-b.vreg-id, list-add-num(b-adj, iv-a.vreg-id))
+
+      save j, add(j, 1)
+
+    save i, add(i, 1)
+
+  # Collect non-interfering same-class copy instructions as
+  # coalescing candidates.
+  flex move-bias, make hash
+
+  walk work-func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      case
+        and
+          inst.is-copy
+          and is-equal(inst.defs.length, 1), is-equal(inst.uses.length, 1)
+
+        firm d, inst.defs.get(0)
+        firm u, inst.uses.get(0)
+
+        case
+          and
+            is-unequal(d.id, u.id)
+            reg-class-equal(d.reg-class, u.reg-class)
+
+          case
+            and
+              state.intervals-by-id.has(d.id)
+              state.intervals-by-id.has(u.id)
+
+            case not(nodes-interfere(state, d.id, u.id))
+              state.moves.push
+                make move-edge
+                  bind dst-id, d.id
+                  bind src-id, u.id
+                  bind active, true
+              move-bias.set d.id
+                list-add-num(get-or(move-bias, d.id, make list), u.id)
+              move-bias.set u.id
+                list-add-num(get-or(move-bias, u.id, make list), d.id)
+
+  # Main Appel-George IRC Simplify / Coalesce / Freeze / Spill
+  # worklist loop (strictly bounded for verified termination).
+  firm max-steps, add(multiply(iv-count, 4), 16)
+
+  flex step, 0
+  flex finished, false
+
+  walk case, is-below(step, max-steps)
+    case not(finished)
+      fork
+        case try-simplify-step(state, target)
+          save finished, false
+        miss
+          fork
+            case try-coalesce-step(state, target)
+              save finished, false
+            miss
+              fork
+                case try-freeze-step(state, target)
+                  save finished, false
+                miss
+                  fork
+                    case try-potential-spill-step(state, target)
+                      save finished, false
+                    miss
+                      save finished, true
+
+    save step, add(step, 1)
+
+  # Select phase: assign precolored fixed roots first, then pop
+  # `select-stack` with biased coloring and spill-slot coloring.
+  flex root-assign, make hash
+  flex slot-colors, make hash
+  flex max-slot-used, -1
+
+  walk state.node-ids
+    take nid
+    firm root, find-alias(state, nid)
+    case
+      and
+        is-equal(root, nid)
+        state.fixed-pins.has(nid)
+
+      firm p, get-or(state.fixed-pins, nid, 0)
+
+      root-assign.set nid
+        make register-assignment.assigned-register
+          bind register, p
+
+  flex pop-idx, state.select-stack.length
+
+  walk case, is-above(pop-idx, 0)
+    save pop-idx, subtract(pop-idx, 1)
+    firm u, state.select-stack.get(pop-idx)
+    firm dummy-iv, live.intervals.get(0)
+    firm iv-u, get-or(state.intervals-by-id, u, dummy-iv)
+    firm pool, reg-pool-for(iv-u.reg-class, target)
+
+    # Collect colors blocked by neighbors or call clobbers.
+    flex blocked, make hash
+
+    walk get-or(state.clobbers, u, make list)
+      take c
+      blocked.set(c, true)
+
+    walk get-or(state.adj, u, make list)
+      take nb
+      firm root-nb, find-alias(state, nb)
+      firm nb-p, assigned-preg-of(root-assign, root-nb)
+
+      case is-minimum(nb-p, 0)
+        blocked.set(nb-p, true)
+
+    # Try biased move peer color first.
+    flex chosen, -1
+
+    walk get-or(move-bias, u, make list)
+      take peer
+
+      case is-below(chosen, 0)
+        firm peer-root, find-alias(state, peer)
+        firm peer-p, assigned-preg-of(root-assign, peer-root)
+
+        case
+          and
+            is-minimum(peer-p, 0)
+            and has-num(pool, peer-p), not(blocked.has(peer-p))
+
+          save chosen, peer-p
+
+    # Otherwise pick first free legal register from pool.
+    case is-below(chosen, 0)
+      walk pool
+        take cand
+
+        case and(is-below(chosen, 0), not(blocked.has(cand)))
+          save chosen, cand
+
+    fork
+      case is-minimum(chosen, 0)
+        root-assign.set u
+          make register-assignment.assigned-register
+            bind register, chosen
+      miss
+        # Zero-spill constant rematerialization when
+        # available!
+        fork
+          case state.remats.has(u)
+            firm imm-val, get-or(state.remats, u, 0)
+
+            root-assign.set u
+              make register-assignment.assigned-rematerialized
+                bind immediate, imm-val
+          miss
+            # Greedy stack spill-slot coloring across
+            # interfering spilled neighbors so non-overlapping
+            # spills share slots.
+            flex used-slots, make hash
+
+            walk get-or(state.adj, u, make list)
+              take nb
+              firm root-nb, find-alias(state, nb)
+              case slot-colors.has(root-nb)
+                firm s, get-or(slot-colors, root-nb, 0)
+
+                used-slots.set(s, true)
+
+            flex slot-id, 0
+            flex found-slot, false
+            firm slot-limit, add(iv-count, 2)
+            flex probe, 0
+
+            walk case, is-below(probe, slot-limit)
+              case and(not(found-slot), not(used-slots.has(probe)))
+                save slot-id, probe
+                save found-slot, true
+
+              save probe, add(probe, 1)
+
+            slot-colors.set(u, slot-id)
+
+            case is-above(slot-id, max-slot-used)
+              save max-slot-used, slot-id
+
+            root-assign.set u
+              make register-assignment.assigned-slot
+                bind slot, slot-id
+
+  # Propagate representative colors to every coalesced member.
+  flex final-assign, make hash
+
+  firm fallback-assign
+    make register-assignment.assigned-slot
+      bind slot, 0
+
+  walk state.node-ids
+    take nid
+    firm root, find-alias(state, nid)
+    firm entry, get-or(root-assign, root, fallback-assign)
+
+    final-assign.set(nid, entry)
+
+  firm verified, verify-allocation(live.intervals, final-assign)
+  firm callee-used, collect-used-callee-saved(final-assign, live.intervals, target)
+  firm rewritten, rewrite-allocated-function(work-func, final-assign, target)
+  firm slot-count, add(max-slot-used, 1)
+  firm base-alloc
+    make alloc-result
+      bind function, rewritten.function
+      bind assignments, final-assign
+      bind used-callee-saved, callee-used
+      bind spill-slot-count, slot-count
+      bind spills-emitted, rewritten.spills-emitted
+      bind reloads-emitted, rewritten.reloads-emitted
+      bind remats-emitted, rewritten.remats-emitted
+      bind moves-coalesced, rewritten.moves-coalesced
+      bind conflicts, verified.conflicts
+      bind clobber-violations, verified.clobber-violations
+
+  back
+    make tier1-alloc-result
+      bind alloc, base-alloc
+      bind splits-inserted, split-res.splits-inserted
+      bind coalesced-pairs, state.coalesced-pairs
+
+# =============================================================
+# Part B: Tier C Whole-Program Retro Zero-Page Allocator
+# =============================================================
+
+# Byte footprint of one virtual register on a retro target.
+task zp-bytes-for-width, mark private
+  take width, like number
+  like number
+
+  case is-maximum(width, 8)
+    back 1
+
+  back divide(add(width, 7), 8)
+
+# Check whether byte range `[a-start, a-start + a-size)`
+# overlaps `[b-start, b-start + b-size)`.
+task byte-ranges-overlap, mark private
+  take a-start, like number
+  take a-size, like number
+  take b-start, like number
+  take b-size, like number
+  like boolean
+
+  case or(is-maximum(a-size, 0), is-maximum(b-size, 0))
+    back false
+
+  firm a-end, add(a-start, a-size)
+  firm b-end, add(b-start, b-size)
+
+  back
+    and
+      is-below(a-start, b-end)
+      is-below(b-start, a-end)
+
+# Pack all virtual registers of one retro function into minimal
+# local zero-page byte offsets using live-interval coloring so
+# non-overlapping temps inside the same function share bytes.
+task pack-function-zero-page, mark private
+  take func, like lir-function
+  take target, like target-spec
+  like local-zp-layout
+
+  firm live, compute-liveness(func, target)
+
+  flex offsets, make hash
+  flex sizes, make hash
+  flex placed, make list
+  flex peak-bytes, 0
+
+  walk live.intervals
+    take iv
+    firm sz, zp-bytes-for-width(iv.width)
+
+    sizes.set(iv.vreg-id, sz)
+
+    # Probe byte offset `0..limit` for the lowest slot disjoint
+    # from all overlapping already-placed intervals.
+    firm limit, add(peak-bytes, add(sz, 16))
+    flex chosen-off, peak-bytes
+    flex found, false
+    flex cand, 0
+
+    walk case, is-below(cand, limit)
+      case not(found)
+        flex collides, false
+
+        walk placed
+          take prev
+
+          case and(not(collides), intervals-overlap(iv, prev))
+            firm p-off, get-or(offsets, prev.vreg-id, 0)
+            firm p-sz, get-or(sizes, prev.vreg-id, 1)
+
+            case byte-ranges-overlap(cand, sz, p-off, p-sz)
+              save collides, true
+
+        case not(collides)
+          save chosen-off, cand
+          save found, true
+
+      save cand, add(cand, 1)
+
+    offsets.set(iv.vreg-id, chosen-off)
+    placed.push(iv)
+
+    firm end-byte, add(chosen-off, sz)
+
+    case is-above(end-byte, peak-bytes)
+      save peak-bytes, end-byte
+
+  # Ensure formal parameters without body uses still reserve
+  # bytes.
+  walk func.params
+    take param
+
+    case not(offsets.has(param.vreg.id))
+      firm sz, zp-bytes-for-width(param.width)
+
+      offsets.set(param.vreg.id, peak-bytes)
+
+      save peak-bytes, add(peak-bytes, sz)
+
+  back
+    make local-zp-layout
+      bind byte-size, peak-bytes
+      bind local-offsets, offsets
+
+# Collect direct internal callees invoked by `func`.
+task collect-callees, mark private
+  take func, like lir-function
+  take known-names
+    like hash
+      like text
+      like boolean
+  like list, like text
+
+  flex callees, make list
+
+  walk func.blocks
+    take blk
+
+    walk blk.insts
+      take inst
+
+      case is-call-op(inst.op)
+        sift inst.callee
+          case some
+            case
+              and
+                known-names.has(value)
+                not(has-text(callees, value))
+
+              callees.push(value)
+
+          case none
+            save callees, callees
+
+  back callees
+
+# Compute the transitive callee closure of `start-name` via
+# bounded BFS over `call-graph`.
+task transitive-callees, mark private
+  take start-name, like text
+  take call-graph
+    like hash
+      like text
+      like list, like text
+  take func-count, like number
+  like list, like text
+
+  flex visited, make hash
+  flex reached, make list
+  flex frontier, get-or(call-graph, start-name, make list)
+  firm bfs-limit, add(func-count, 2)
+  flex step, 0
+
+  walk case, is-below(step, bfs-limit)
+    flex next-frontier, make list
+
+    walk frontier
+      take name
+
+      case not(visited.has(name))
+        visited.set(name, true)
+        reached.push(name)
+
+        walk get-or(call-graph, name, make list)
+          take child
+
+          case not(visited.has(child))
+            next-frontier.push(child)
+
+    save frontier, next-frontier
+    save step, add(step, 1)
+
+  back reached
+
+# Whole-program interprocedural zero-page static register
+# allocator for 8-bit/16-bit retro CPUs (`6502`, `z80`, `avr`).
+#
+# Computes static call-graph depth, detects recursion, packs
+# each function's local live intervals into minimal zero-page
+# bytes, and places every non-recursive caller strictly above
+# all of its callees so sibling leaves reuse the exact same
+# zero-page bytes with ZERO stack push/pop overhead!
+task allocate-zero-page-program
+  take module, like lir-module
+  like zp-program-result
+
+  firm target, module.target
+  firm func-count, module.functions.length
+  flex known-names, make hash
+
+  walk module.functions
+    take fn
+    known-names.set(fn.name, true)
+
+  # Build call graph + pack intra-function zero-page layouts.
+  flex call-graph, make hash
+  flex local-layouts, make hash
+
+  walk module.functions
+    take fn
+    call-graph.set(fn.name, collect-callees(fn, known-names))
+    local-layouts.set(fn.name, pack-function-zero-page(fn, target))
+
+  # Detect recursive functions via transitive reachability to
+  # self.
+  flex recursive-map, make hash
+  flex trans-map, make hash
+
+  walk module.functions
+    take fn
+    firm trans, transitive-callees(fn.name, call-graph, func-count)
+
+    trans-map.set(fn.name, trans)
+    recursive-map.set(fn.name, has-text(trans, fn.name))
+
+  # Bottom-up DAG high-water-mark placement:
+  #
+  # - Every leaf starts at `target.zero-page-start` (sharing ZP!).
+  # - Every caller `F` starts at `max_{C in callees(F)} (base[C] + size[C])`.
+  flex base-addr, make hash
+  flex depth-map, make hash
+
+  walk module.functions
+    take fn
+    base-addr.set(fn.name, target.zero-page-start)
+    depth-map.set(fn.name, 0)
+
+  firm empty-layout
+    make local-zp-layout
+      bind byte-size, 0
+      bind local-offsets, make hash
+  firm relax-limit, add(func-count, 2)
+  flex pass, 0
+
+  walk case, is-below(pass, relax-limit)
+    walk module.functions
+      take fn
+      firm is-rec, get-or(recursive-map, fn.name, false)
+      case not(is-rec)
+        flex cur-base, get-or(base-addr, fn.name, target.zero-page-start)
+        flex cur-depth, get-or(depth-map, fn.name, 0)
+
+        walk get-or(call-graph, fn.name, make list)
+          take callee-name
+          firm callee-rec, get-or(recursive-map, callee-name, false)
+          case not(callee-rec)
+            firm c-base, get-or(base-addr, callee-name, target.zero-page-start)
+            firm c-layout, get-or(local-layouts, callee-name, empty-layout)
+            firm c-end, add(c-base, c-layout.byte-size)
+            firm c-depth, add(get-or(depth-map, callee-name, 0), 1)
+
+            case is-above(c-end, cur-base)
+              save cur-base, c-end
+
+            case is-above(c-depth, cur-depth)
+              save cur-depth, c-depth
+
+        base-addr.set(fn.name, cur-base)
+        depth-map.set(fn.name, cur-depth)
+
+    save pass, add(pass, 1)
+
+  # Materialize final per-function zero-page allocations.
+  flex allocations, make list
+  flex alloc-by-name, make hash
+  flex peak-end, target.zero-page-start
+  flex total-pushes, 0
+
+  walk module.functions
+    take fn
+    firm layout, get-or(local-layouts, fn.name, empty-layout)
+    firm fn-base, get-or(base-addr, fn.name, target.zero-page-start)
+    firm fn-depth, get-or(depth-map, fn.name, 0)
+    firm is-rec, get-or(recursive-map, fn.name, false)
+    flex abs-addrs, make hash
+
+    walk layout.local-offsets.keys()
+      take vid
+      firm local-off, get-or(layout.local-offsets, vid, 0)
+
+      abs-addrs.set(vid, add(fn-base, local-off))
+
+    flex push-count, 0
+
+    case is-rec
+      save push-count, layout.byte-size
+
+    save total-pushes, add(total-pushes, push-count)
+    firm fn-end, add(fn-base, layout.byte-size)
+
+    case is-above(fn-end, peak-end)
+      save peak-end, fn-end
+
+    firm entry
+      make zp-function-allocation
+        bind function-name, fn.name
+        bind base-address, fn-base
+        bind byte-size, layout.byte-size
+        bind call-depth, fn-depth
+        bind is-recursive, is-rec
+        bind vreg-addresses, abs-addrs
+        bind stack-push-pop-count, push-count
+
+    allocations.push(entry)
+    alloc-by-name.set(fn.name, entry)
+
+  # Fail-closed verification: prove ZERO zero-page overlap
+  # between every non-recursive caller and every transitive
+  # callee!
+  flex has-conflict, false
+  firm dummy-alloc
+    make zp-function-allocation
+      bind function-name, ''
+      bind base-address, 0
+      bind byte-size, 0
+      bind call-depth, 0
+      bind is-recursive, false
+      bind vreg-addresses, make hash
+      bind stack-push-pop-count, 0
+
+  walk allocations
+    take caller-alloc
+
+    case not(caller-alloc.is-recursive)
+      walk get-or(trans-map, caller-alloc.function-name, make list)
+        take callee-name
+        firm callee-alloc, get-or(alloc-by-name, callee-name, dummy-alloc)
+        case not(callee-alloc.is-recursive)
+          case
+            byte-ranges-overlap
+              bind a-start, caller-alloc.base-address
+              bind a-size, caller-alloc.byte-size
+              bind b-start, callee-alloc.base-address
+              bind b-size, callee-alloc.byte-size
+
+            save has-conflict, true
+
+  firm total-zp-bytes, subtract(peak-end, target.zero-page-start)
+  firm fits-budget, is-maximum(total-zp-bytes, target.zero-page-size)
+
+  back
+    make zp-program-result
+      bind allocations, allocations
+      bind allocation-by-name, alloc-by-name
+      bind total-zero-page-bytes, total-zp-bytes
+      bind within-budget, fits-budget
+      bind has-overlap-conflict, has-conflict
+      bind total-stack-pushes, total-pushes

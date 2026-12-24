@@ -1,0 +1,706 @@
+# HTTP client. One primitive per backend (fetch, reqwest,
+# URLSession, java.net.http) answers the status, the body and the
+# headers; this module builds the response from them, so every
+# backend gives the same one. Async on every target.
+#
+# `header` is a map of name to value, and may be empty. WITHOUT
+# IT NOTHING AUTHENTICATED CAN BE CALLED: every API worth
+# reaching wants `Authorization`, and any that takes a body
+# wants `Content-Type`.
+#
+# `timeout` is the milliseconds to wait for the whole answer,
+# 30,000 when left out. Past it the call raises `timeout`
+# (`waited` is the milliseconds); a server that cannot be
+# reached raises `outage` (`thing` is the url). Any status, 404
+# and 500 included, is an answer, not a raise.
+#
+# `request`, `fetch` and `post` send a text body and answer the
+# whole `http-response`, redirects followed. For a body of any
+# bytes (a blob a registry stores, or a server-sent event
+# stream), `open-exchange` sends `body` as bytes and answers an
+# `http-exchange`: the status and the headers, the body not yet
+# read. `read-exchange` then reads the body whole against a
+# limit, `read-exchange-part` reads it piece by piece as bytes
+# arrive, and `cancel-exchange` lets it go unread. `redirect`
+# says what a 301, 302, 303, 307 or 308 does: `follow` (the
+# default) follows it as `request` does, `manual` answers it as
+# it is, its `location` header for the caller to follow, and
+# `refuse` raises `refusal`.
+mark stable
+
+load @fate/base/native/{platform}/network/http
+  find send-request
+  find exchange-open
+  find exchange-read
+  find exchange-read-part
+  find exchange-fault
+  find exchange-cancel
+
+load @fate/base/network/response
+  find http-response
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+  find length
+  find get
+  find sort
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find utf8-stream-decoder
+  find make-utf8-stream-decoder
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text/number
+  find read-number
+
+load @fate/base/float
+  find to-number
+
+load @fate/base/maybe
+  find maybe
+  find unwrap-or
+
+load @fate/base/exception
+  find timeout
+  find outage
+  find excess
+  find refusal
+  find absence
+  find exclusion
+  find defect
+
+# the response headers the backend answered from place `from` of
+# `got` on (a lower-case name, then its value): a header the
+# server sent twice is one entry, the values joined with ", ";
+# then the names in code point order
+task headers-of, mark private
+  take got, like list, like text
+  take from, like number
+  like hash
+    like text
+    like text
+
+  flex seen, make hash
+  flex names, make list
+
+  # the length read once for the measure; the writes in the body
+  # leave the prover unsure of every list's size, so the list's
+  # own length is tested on each turn too
+  firm count, length(got)
+  flex k, from
+
+  walk case, and(is-below(add(k, 1), count), is-below(add(k, 1), got.length))
+    fall call subtract, read(count), read k
+    firm name, get(got, k)
+    firm value, get(got, add(k, 1))
+    fork
+      case seen.has(read name)
+        firm before, seen.get(read name)
+
+        seen.set(read(name), '{before}, {value}')
+      miss
+        seen.set(read(name), value)
+        names.push(read name)
+    save k, add(k, 2)
+
+  flex headers, make hash
+
+  walk sort(names, from-texts)
+    take site, name name
+    headers.set(read(name), seen.get(read name))
+
+  back headers
+
+# a number the backend reports as digits, read without a raise
+# (0 when it is none), so a caller's `fork case` names only what
+# this module raises
+task digits-of, mark private
+  take value, like text
+  like number
+
+  firm number, read-number(value)
+  back to-number(unwrap-or(number, 0.0))
+
+task request, mark async
+  take method, like text
+  take url, like text
+  take body, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  like http-response
+
+  firm got, send-request(method, url, body, header, timeout, wait true)
+  flex outcome, 'outage'
+
+  case is-above(length(got), 0)
+    save outcome, get(got, 0)
+
+  case is-equal(outcome, 'timeout')
+    halt timeout
+      bind thing, url
+      bind waited, timeout
+  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
+    halt outage, bind thing, url
+
+  # the status and the body, read while the three places are
+  # known to be there
+  firm status-text, get(got, 1)
+  save body, get(got, 2)
+  firm headers, headers-of(got, 3)
+
+  # the host reports the status as digits; read without a raise,
+  # so a caller's `fork case` names only timeout and outage
+  back
+    make http-response
+      bind status, digits-of(status-text)
+      bind body, body
+      bind headers, headers
+
+# a GET. Named `fetch`, not `get`: names are package-global, and
+# a top-level `get` shadows list `get` in every build that loads
+# this module
+task fetch, mark async
+  take url, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  like http-response
+
+  back request('GET', url, '', header, timeout, halt kink)
+
+task post, mark async
+  take url, like text
+  take body, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  like http-response
+
+  back request('POST', url, body, header, timeout, halt kink)
+
+task put, mark async
+  take url, like text
+  take body, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  like http-response
+
+  back request('PUT', url, body, header, timeout, halt kink)
+
+task patch, mark async
+  take url, like text
+  take body, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  like http-response
+
+  back request('PATCH', url, body, header, timeout, halt kink)
+
+task delete, mark async
+  take url, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  like http-response
+
+  back request('DELETE', url, '', header, timeout, halt kink)
+
+task head, mark async
+  take url, like text
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  like http-response
+
+  back request('HEAD', url, '', header, timeout, halt kink)
+
+form http-method
+  case get
+  case post
+  case put
+  case patch
+  case delete
+  case head
+  case options
+
+form redirect-mode
+  case follow
+  case manual
+  case reject
+
+task method-name
+  take method, like http-method
+  like text
+
+  sift method
+    case get
+      back 'GET'
+    case post
+      back 'POST'
+    case put
+      back 'PUT'
+    case patch
+      back 'PATCH'
+    case delete
+      back 'DELETE'
+    case head
+      back 'HEAD'
+    case options
+      back 'OPTIONS'
+
+# a streaming HTTP response: the status plus the raw platform
+# response in the opaque `dock` handle. `read` in
+# `http/response` drains the body once, as text, bytes or json.
+form response
+  link status, like number
+  link dock
+
+# An answer whose body is not read yet: the status and the
+# headers (each name in lower case, a header the server sent
+# twice joined with ", ", as `http-response` holds them), the
+# url asked and the timeout it was asked with, and `ticket`, the
+# number the backend holds the open body by. Read it whole with
+# `read-exchange`, piece by piece with `read-exchange-part`, or
+# let it go with `cancel-exchange`: until then the backend holds
+# its connection.
+form http-exchange
+  link status, like number
+  link headers
+    like hash
+      like text
+      like text
+  link url, like text
+  link timeout, like number
+  link ticket, like number
+
+# whether a status is one a redirect answers with: 301, 302,
+# 303, 307 or 308, the statuses fetch follows
+task is-redirect-status, mark private
+  take status, like number
+  like boolean
+
+  back
+    or
+      is-equal(status, 301)
+      is-equal(status, 302)
+      is-equal(status, 303)
+      is-equal(status, 307)
+      is-equal(status, 308)
+
+# send `body` as bytes (empty sends none) and answer the status
+# and the headers, the body left to `read-exchange`,
+# `read-exchange-part` or `cancel-exchange`. `redirect` is
+# `follow`, `manual` or `refuse` (any other raises `exclusion`);
+# a refused redirect is let go unread and raises `refusal`,
+# `reason` naming its status. Raises `timeout` and `outage` as
+# `request` does
+task open-exchange, mark async
+  take method, like text
+  take url, like text
+  take body, like bytes
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take timeout, like number
+    fall 30000
+  take redirect, like text
+    fall text 'follow'
+  like http-exchange
+
+  case
+    and
+      is-unequal(redirect, 'follow')
+      is-unequal(redirect, 'manual')
+      is-unequal(redirect, 'refuse')
+
+    halt exclusion
+      bind thing, 'redirect'
+      bind value, redirect
+
+  firm got
+    exchange-open method
+      url
+      body
+      header
+      timeout
+      is-equal(redirect, 'follow')
+      wait true
+  flex outcome, 'outage'
+
+  case is-above(length(got), 0)
+    save outcome, get(got, 0)
+
+  case is-equal(outcome, 'timeout')
+    halt timeout
+      bind thing, url
+      bind waited, timeout
+  case or(is-unequal(outcome, 'ok'), is-below(length(got), 3))
+    halt outage, bind thing, url
+
+  # the ticket and the status, read while the three places are
+  # known to be there
+  firm ticket-text, get(got, 1)
+  firm status-text, get(got, 2)
+  firm opened
+    make http-exchange
+      bind status, digits-of(status-text)
+      bind headers, headers-of(got, 3)
+      bind url, url
+      bind timeout, timeout
+      bind ticket, digits-of(ticket-text)
+
+  case and(is-equal(redirect, 'refuse'), is-redirect-status(opened.status))
+    exchange-cancel(opened.ticket)
+
+    halt refusal
+      bind thing, url
+      bind reason, 'redirect {status-text}'
+
+  back opened
+
+# the body of an exchange as bytes, read once. A body over
+# `limit` bytes raises `excess` with `limit`, and is let go: at
+# once when its `content-length` says so (`actual` is that
+# length), else the moment the read passes the limit (`actual`
+# is the bytes read then, `limit` and one), so a server cannot
+# make it hold more. Raises `absence` for a body already read or
+# let go, and `timeout` and `outage` for a read that broke off
+task read-exchange, mark async
+  take exchange, like http-exchange
+  take limit, like number
+  like bytes
+
+  case exchange.headers.has('content-length')
+    firm declared, digits-of(exchange.headers.get('content-length'))
+
+    case is-above(declared, limit)
+      exchange-cancel(exchange.ticket)
+
+      halt excess
+        bind thing, exchange.url
+        bind limit, limit
+        bind actual, declared
+
+  firm got, exchange-read(exchange.ticket, add(limit, 1), wait true)
+  firm fault, exchange-fault(exchange.ticket)
+  flex kind, 'gone'
+
+  case is-above(length(fault), 0)
+    save kind, get(fault, 0)
+
+  case is-equal(kind, 'gone')
+    halt absence, bind thing, exchange.url
+  case is-equal(kind, 'timeout')
+    halt timeout
+      bind thing, exchange.url
+      bind waited, exchange.timeout
+  case is-present(kind)
+    halt outage, bind thing, exchange.url
+
+  firm size, bytes-length(got)
+
+  case is-above(read(size), limit)
+    exchange-cancel(exchange.ticket)
+
+    halt excess
+      bind thing, exchange.url
+      bind limit, limit
+      bind actual, read size
+
+  back got
+
+# the next bytes of an exchange's body as they arrive, at most
+# `size` bytes (at least 1). Answers the empty bytes at the
+# body's end (and lets the exchange go). When a connection drops
+# mid-stream, any bytes already received are answered first, and
+# only the read after them raises `outage`. `timeout` is the
+# milliseconds to wait for this piece (the exchange's own
+# deadline when left out); past it, or past the exchange's
+# overall deadline, the exchange is let go and `timeout` is
+# raised. Raises `absence` for a body already ended or let go,
+# and `exclusion` when `size` is below 1
+task read-exchange-part, mark async
+  take exchange, like http-exchange
+  take size, like number
+  take timeout, like number
+    fall -1
+  like bytes
+
+  case is-below(read(size), 1)
+    halt exclusion
+      bind thing, 'size'
+      bind value, '{size}'
+
+  firm got, exchange-read-part(exchange.ticket, read(size), timeout, wait true)
+  firm fault, exchange-fault(exchange.ticket)
+  flex kind, 'gone'
+
+  case is-above(length(fault), 0)
+    save kind, get(fault, 0)
+
+  case is-equal(kind, 'gone')
+    halt absence, bind thing, exchange.url
+  case is-equal(kind, 'timeout-part')
+    halt timeout
+      bind thing, exchange.url
+      bind waited, timeout
+  case is-equal(kind, 'timeout')
+    halt timeout
+      bind thing, exchange.url
+      bind waited, exchange.timeout
+  case is-present(kind)
+    halt outage, bind thing, exchange.url
+
+  back got
+
+# let the body of an exchange go unread; its connection is the
+# backend's again. Nothing happens to one already read or let go
+task cancel-exchange
+  take exchange, like http-exchange
+
+  exchange-cancel(exchange.ticket)
+
+# Options for opt-in streaming UTF-8 HTTP response consumption
+# across every backend: bounds each incremental read by
+# `high-water-mark` bytes for slow-reader backpressure,
+# preserves split multi-byte UTF-8 scalars across chunk
+# boundaries, enforces per-chunk and overall monotonic
+# deadlines, and supports cancellation.
+form http-stream-options
+  link high-water-mark, like number
+    fall 65536
+  link chunk-timeout-milliseconds, like number
+    fall -1
+  link overall-timeout-milliseconds, like number
+    fall 30000
+  link redirect, like text
+    fall text 'follow'
+  link strict-utf8, like boolean
+    fall false
+
+# Default streaming options: 64 KiB high-water mark, 30 s
+# overall monotonic deadline, redirects followed, and lossy
+# UTF-8 replacement on malformed bytes.
+task default-http-stream-options
+  like http-stream-options
+
+  back
+    make http-stream-options
+      bind high-water-mark, 65536
+      bind chunk-timeout-milliseconds, -1
+      bind overall-timeout-milliseconds, 30000
+      bind redirect, 'follow'
+      bind strict-utf8, false
+
+# Open streaming UTF-8 HTTP response reader carrying its
+# underlying `http-exchange`, incremental `utf8-stream-decoder`
+# (split-scalar safe), high-water mark, and monotonic per-chunk
+# timeout.
+form http-text-stream, mark shared
+  link exchange, like http-exchange
+  link decoder, like utf8-stream-decoder
+  link high-water-mark, like number
+  link chunk-timeout-milliseconds, like number
+  link strict-utf8, like boolean
+  link closed, like boolean
+  link bytes-read, like number
+
+  # Read the next decoded UTF-8 text chunk (up to
+  # `self.high-water-mark` bytes per pull), skipping empty
+  # intermediate pieces when a multi-byte scalar is split across
+  # chunk boundaries. Returns `none` at end-of-stream and closes
+  # the underlying exchange cleanly.
+  task read-chunk, mark async
+    take self
+    take chunk-timeout, like number
+      fall -2
+    like maybe, like text
+
+    case self.closed
+      back make none
+
+    flex effective-timeout, self.chunk-timeout-milliseconds
+
+    case is-minimum(chunk-timeout, -1)
+      save effective-timeout, chunk-timeout
+
+    walk case, not(self.closed)
+      firm piece
+        read-exchange-part self.exchange
+          self.high-water-mark
+          effective-timeout
+          halt kink
+      firm count, bytes-length(piece)
+
+      case is-equal(count, 0)
+        save self.closed, true
+
+        fork
+          case self.strict-utf8
+            sift self.decoder.finish-strict()
+              case some
+                take trailing
+
+                case is-present(trailing)
+                  back make some, bind value, trailing
+
+                back make none
+
+              case none
+                halt defect
+                  bind thing, self.exchange.url
+                  bind expected, 'complete utf-8 scalar'
+          miss
+            firm trailing, self.decoder.finish-lossy()
+
+            case is-present(trailing)
+              back make some, bind value, trailing
+
+            back make none
+
+      save self.bytes-read, add(self.bytes-read, count)
+
+      fork
+        case self.strict-utf8
+          sift self.decoder.push-strict(piece)
+            case some
+              take decoded
+
+              case is-present(decoded)
+                back make some, bind value, decoded
+
+            case none
+              cancel-exchange(self.exchange)
+
+              save self.closed, true
+
+              halt defect
+                bind thing, self.exchange.url
+                bind expected, 'valid utf-8 sequence'
+        miss
+          firm decoded, self.decoder.push-lossy(piece)
+
+          case is-present(decoded)
+            back make some, bind value, decoded
+
+    back make none
+
+  # Cancel and close the stream idempotently, releasing the
+  # underlying exchange.
+  task cancel
+    take self
+    like void
+
+    case not(self.closed)
+      save self.closed, true
+
+      cancel-exchange(self.exchange)
+
+  # Whether this stream has reached end-of-stream or been
+  # cancelled.
+  task is-closed
+    take self
+    like boolean
+
+    back self.closed
+
+# Open an opt-in streaming UTF-8 HTTP response reader without
+# buffering the whole response body up front. Preserves
+# `request`, `fetch`, and `post` unchanged.
+task open-text-stream, mark async
+  take method, like text
+  take url, like text
+  take body, like text
+    fall text ''
+  take header
+    like hash
+      like text
+      like text
+    need false
+  take options, like http-stream-options
+    fall default-http-stream-options()
+  like http-text-stream
+
+  case is-below(options.high-water-mark, 1)
+    halt exclusion
+      bind thing, 'high-water-mark'
+      bind value, '{options.high-water-mark}'
+
+  firm opened
+    open-exchange method
+      url
+      bytes-from-text(body)
+      header
+      options.overall-timeout-milliseconds
+      options.redirect
+      halt kink
+
+  back
+    make http-text-stream
+      bind exchange, opened
+      bind decoder, make-utf8-stream-decoder()
+      bind high-water-mark, options.high-water-mark
+      bind chunk-timeout-milliseconds, options.chunk-timeout-milliseconds
+      bind strict-utf8, options.strict-utf8
+      bind closed, false
+      bind bytes-read, 0
+
+# Read the next incrementally decoded UTF-8 text chunk from
+# `stream`.
+task read-text-stream-chunk, mark async
+  take stream, like http-text-stream
+  take chunk-timeout, like number
+    fall -2
+  like maybe, like text
+
+  back
+    stream.read-chunk chunk-timeout
+      wait true
+      halt kink
+
+# Cancel and close an open `http-text-stream` idempotently.
+task cancel-text-stream
+  take stream, like http-text-stream
+  like void
+
+  stream.cancel()

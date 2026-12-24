@@ -1,0 +1,1329 @@
+# Tabled SLG typeclass synthesis and diamond-coherence verifier
+# (Lean 4 `SynthInstance` parity).
+#
+# Implements genuine tabled SLG resolution with a goal table and
+# consumer/waiter suspensions so cyclic algebraic hierarchies
+# (`CommRing <-> Ring <-> AddGroup <-> Monoid`) terminate
+# cleanly with zero infinite loops. Supports `input`,
+# `out-param`, and `semi-out-param` parameter modes, priority
+# ordering, `default` fallback instances, and multi-path
+# diamond-coherence checking.
+
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+  find is-greater
+
+# ---- type, mask, instance, and goal representations ----
+
+form slg-type
+  case slg-variable
+    link name, like text
+  case slg-concrete
+    link name, like text
+    link arguments, like list, like slg-type
+
+form slg-goal
+  link mask-name, like text
+  link arguments, like list, like slg-type
+
+form slg-super-edge
+  link parent-mask, like text
+  link projection-name, like text
+  link witness-tag, like text
+
+form slg-mask-declaration
+  link name, like text
+  # Each entry is `'input'`, `'out-param'`, or
+  # `'semi-out-param'`.
+  link parameter-modes, like list, like text
+  link super-masks, like list, like slg-super-edge
+
+form slg-instance-declaration
+  link name, like text
+  link mask-name, like text
+  link head-arguments, like list, like slg-type
+  link prerequisites, like list, like slg-goal
+  link priority, like number
+  link is-default, like boolean
+  link witness-tag, like text
+
+form slg-environment
+  link masks
+    like hash
+      like text
+      like slg-mask-declaration
+  link instances, like list, like slg-instance-declaration
+  link by-head
+    like hash
+      like text
+      like list, like slg-instance-declaration
+
+form slg-answer
+  link resolved-arguments, like list, like slg-type
+  link witness-term, like text
+  link witness-tag, like text
+  link priority, like number
+  link used-default, like boolean
+
+form slg-synthesis-result
+  case slg-synthesized
+    link answer, like slg-answer
+    link tabled-goal-count, like number
+    link suspension-count, like number
+  case slg-not-found
+    link reason, like text
+    link tabled-goal-count, like number
+    link suspension-count, like number
+
+form diamond-path
+  link steps, like list, like text
+  link witness-tag, like text
+  link witness-term, like text
+
+form diamond-coherence-result
+  case diamond-coherent
+    link paths, like list, like diamond-path
+    link canonical-witness-tag, like text
+  case diamond-incoherent
+    link first-path, like diamond-path
+    link second-path, like diamond-path
+    link reason, like text
+
+# ---- public constructors ----
+
+task make-slg-variable
+  take name, like text
+  like slg-type
+
+  back make slg-type.slg-variable, bind name, name
+
+task make-slg-concrete
+  take name, like text
+  take arguments, like list, like slg-type
+  like slg-type
+
+  back
+    make slg-type.slg-concrete
+      bind name, name
+      bind arguments, arguments
+
+task make-slg-atom
+  take name, like text
+  like slg-type
+
+  flex empty-arguments, like list, like slg-type
+    make list
+
+  back make-slg-concrete(name, empty-arguments)
+
+task make-slg-goal
+  take mask-name, like text
+  take arguments, like list, like slg-type
+  like slg-goal
+
+  back
+    make slg-goal
+      bind mask-name, mask-name
+      bind arguments, arguments
+
+task make-slg-super-edge
+  take parent-mask, like text
+  take projection-name, like text
+  take witness-tag, like text
+  like slg-super-edge
+
+  back
+    make slg-super-edge
+      bind parent-mask, parent-mask
+      bind projection-name, projection-name
+      bind witness-tag, witness-tag
+
+task make-slg-mask
+  take name, like text
+  take parameter-modes, like list, like text
+  take super-masks, like list, like slg-super-edge
+  like slg-mask-declaration
+
+  back
+    make slg-mask-declaration
+      bind name, name
+      bind parameter-modes, parameter-modes
+      bind super-masks, super-masks
+
+task make-slg-instance
+  take name, like text
+  take mask-name, like text
+  take head-arguments, like list, like slg-type
+  take prerequisites, like list, like slg-goal
+  take priority, like number
+  take is-default, like boolean
+  take witness-tag, like text
+  like slg-instance-declaration
+
+  back
+    make slg-instance-declaration
+      bind name, name
+      bind mask-name, mask-name
+      bind head-arguments, head-arguments
+      bind prerequisites, prerequisites
+      bind priority, priority
+      bind is-default, is-default
+      bind witness-tag, witness-tag
+
+task make-slg-environment
+  like slg-environment
+
+  flex masks
+    like hash
+      like text
+      like slg-mask-declaration
+    make hash
+  flex instances, like list, like slg-instance-declaration
+    make list
+  flex by-head
+    like hash
+      like text
+      like list, like slg-instance-declaration
+    make hash
+
+  back
+    make slg-environment
+      bind masks, masks
+      bind instances, instances
+      bind by-head, by-head
+
+task slg-register-mask
+  take environment, like slg-environment
+  take declaration, like slg-mask-declaration
+  like slg-environment
+
+  environment.masks.set(declaration.name, declaration)
+  back environment
+
+task slg-index-bucket-push, mark private
+  take by-head
+    like hash
+      like text
+      like list, like slg-instance-declaration
+  take bucket-key, like text
+  take declaration, like slg-instance-declaration
+  like void
+
+  case not(by-head.has(bucket-key))
+    flex fresh-bucket, like list, like slg-instance-declaration
+      make list
+    by-head.set(bucket-key, fresh-bucket)
+
+  firm bucket, by-head.get(bucket-key)
+  bucket.push(declaration)
+
+task slg-head-bucket-key, mark private
+  take mask-name, like text
+  take head-arguments, like list, like slg-type
+  like text
+
+  case is-equal(head-arguments.length, 0)
+    back '{mask-name}::0'
+
+  sift head-arguments.get(0)
+    case slg-concrete
+      take name, name head-name
+      back '{mask-name}::c:{head-name}'
+    case slg-variable
+      back '{mask-name}::*'
+
+task slg-register-instance
+  take environment, like slg-environment
+  take declaration, like slg-instance-declaration
+  like slg-environment
+
+  environment.instances.push(declaration)
+  slg-index-bucket-push(environment.by-head, declaration.mask-name, declaration)
+  firm head-key, slg-head-bucket-key(declaration.mask-name, declaration.head-arguments)
+  slg-index-bucket-push(environment.by-head, head-key, declaration)
+  back environment
+
+task slg-copy-bucket, mark private
+  take by-head
+    like hash
+      like text
+      like list, like slg-instance-declaration
+  take bucket-key, like text
+  like list, like slg-instance-declaration
+
+  flex result, like list, like slg-instance-declaration
+    make list
+
+  case not(by-head.has(bucket-key))
+    back result
+
+  walk by-head.get(bucket-key)
+    take entry
+    result.push(entry)
+
+  back result
+
+task slg-candidate-instances, mark private
+  take environment, like slg-environment
+  take goal, like slg-goal
+  like list, like slg-instance-declaration
+
+  flex empty, like list, like slg-instance-declaration
+    make list
+
+  case not(environment.by-head.has(goal.mask-name))
+    back empty
+
+  case is-equal(goal.arguments.length, 0)
+    firm zero-key, '{goal.mask-name}::0'
+    back slg-copy-bucket(environment.by-head, zero-key)
+
+  firm first-mode, slg-parameter-mode-at(environment, goal.mask-name, 0)
+
+  case is-equal(first-mode, 'out-param')
+    back slg-copy-bucket(environment.by-head, goal.mask-name)
+
+  sift goal.arguments.get(0)
+    case slg-variable
+      back slg-copy-bucket(environment.by-head, goal.mask-name)
+
+    case slg-concrete
+      take name, name head-name
+      firm exact-key, '{goal.mask-name}::c:{head-name}'
+      firm wildcard-key, '{goal.mask-name}::*'
+      firm has-exact, environment.by-head.has(exact-key)
+      firm has-wildcard, environment.by-head.has(wildcard-key)
+
+      case and(has-exact, not(has-wildcard))
+        back slg-copy-bucket(environment.by-head, exact-key)
+
+      case and(not(has-exact), has-wildcard)
+        back slg-copy-bucket(environment.by-head, wildcard-key)
+
+      case and(not(has-exact), not(has-wildcard))
+        back empty
+
+      flex combined, like list, like slg-instance-declaration
+        make list
+
+      walk environment.by-head.get(exact-key)
+        take entry
+        combined.push(entry)
+
+      walk environment.by-head.get(wildcard-key)
+        take entry
+        combined.push(entry)
+
+      back combined
+
+# ---- type printing, unification, and mode-aware keys ----
+
+task slg-type-key, mark roam
+  take target, like slg-type
+  like text
+
+  sift target
+    case slg-variable
+      back '?{name}'
+
+    case slg-concrete
+      case is-equal(arguments.length, 0)
+        back name
+
+      flex parts, like list, like text
+        make list
+
+      walk arguments
+        take argument-type
+        parts.push(slg-type-key(argument-type))
+
+      firm joined, join(parts, ',')
+      back '{name}<{joined}>'
+
+task slg-types-equal
+  mark private
+  mark roam
+  take left, like slg-type
+  take right, like slg-type
+  like boolean
+
+  sift left
+    case slg-variable
+      take name, name left-name
+
+      sift right
+        case slg-variable
+          take name, name right-name
+          back is-equal(left-name, right-name)
+        case slg-concrete
+          back false
+
+    case slg-concrete
+      take name, name left-name
+      take arguments, name left-arguments
+
+      sift right
+        case slg-variable
+          back false
+
+        case slg-concrete
+          take name, name right-name
+          take arguments, name right-arguments
+
+          case is-unequal(left-name, right-name)
+            back false
+
+          case is-unequal(left-arguments.length, right-arguments.length)
+            back false
+
+          flex index, 0
+
+          walk case, is-below(index, left-arguments.length)
+            case not(slg-types-equal(left-arguments.get(index), right-arguments.get(index)))
+              back false
+
+            save index, add(index, 1)
+
+          back true
+
+task slg-apply-substitution, mark roam
+  take target, like slg-type
+  take substitution
+    like hash
+      like text
+      like slg-type
+  like slg-type
+
+  sift target
+    case slg-variable
+      fork
+        case substitution.has(name)
+          back slg-apply-substitution(substitution.get(name), substitution)
+        miss
+          back target
+
+    case slg-concrete
+      flex mapped, like list, like slg-type
+        make list
+
+      walk arguments
+        take argument-type
+        mapped.push(slg-apply-substitution(argument-type, substitution))
+
+      back make-slg-concrete(name, mapped)
+
+task slg-apply-substitution-list
+  mark private
+  mark roam
+  take types, like list, like slg-type
+  take substitution
+    like hash
+      like text
+      like slg-type
+  like list, like slg-type
+
+  flex mapped, like list, like slg-type
+    make list
+
+  walk types
+    take item
+    mapped.push(slg-apply-substitution(item, substitution))
+
+  back mapped
+
+task slg-copy-substitution, mark private
+  take source
+    like hash
+      like text
+      like slg-type
+  like hash
+    like text
+    like slg-type
+
+  flex copy
+    like hash
+      like text
+      like slg-type
+    make hash
+
+  walk keys(source)
+    take key
+    copy.set(key, source.get(key))
+
+  back copy
+
+task slg-contains-variable
+  mark private
+  mark roam
+  take target, like slg-type
+  take variable-name, like text
+  like boolean
+
+  sift target
+    case slg-variable
+      back is-equal(name, variable-name)
+
+    case slg-concrete
+      walk arguments
+        take argument-type
+
+        case slg-contains-variable(argument-type, variable-name)
+          back true
+
+      back false
+
+task slg-unify-types
+  mark private
+  mark roam
+  take left, like slg-type
+  take right, like slg-type
+  take substitution
+    like hash
+      like text
+      like slg-type
+  like boolean
+
+  firm resolved-left, slg-apply-substitution(left, substitution)
+  firm resolved-right, slg-apply-substitution(right, substitution)
+
+  case slg-types-equal(resolved-left, resolved-right)
+    back true
+
+  sift resolved-left
+    case slg-variable
+      case slg-contains-variable(resolved-right, name)
+        back false
+
+      substitution.set(name, resolved-right)
+      back true
+
+    case slg-concrete
+      take name, name left-name
+      take arguments, name left-arguments
+
+      sift resolved-right
+        case slg-variable
+          case slg-contains-variable(resolved-left, name)
+            back false
+
+          substitution.set(name, resolved-left)
+          back true
+
+        case slg-concrete
+          take name, name right-name
+          take arguments, name right-arguments
+
+          case
+            or
+              is-unequal(left-name, right-name)
+              is-unequal(left-arguments.length, right-arguments.length)
+
+            back false
+
+          flex index, 0
+
+          walk case, is-below(index, left-arguments.length)
+            firm ok
+              slg-unify-types
+                bind left, get(left-arguments, index)
+                bind right, get(right-arguments, index)
+                bind substitution, substitution
+            case not(ok)
+              back false
+            save index, add(index, 1)
+
+          back true
+
+task slg-rename-type
+  mark private
+  mark roam
+  take target, like slg-type
+  take suffix, like text
+  like slg-type
+
+  sift target
+    case slg-variable
+      back make-slg-variable('{name}__{suffix}')
+
+    case slg-concrete
+      flex mapped, like list, like slg-type
+        make list
+
+      walk arguments
+        take argument-type
+        mapped.push(slg-rename-type(argument-type, suffix))
+
+      back make-slg-concrete(name, mapped)
+
+task slg-rename-goal
+  mark private
+  mark roam
+  take goal, like slg-goal
+  take suffix, like text
+  like slg-goal
+
+  flex mapped, like list, like slg-type
+    make list
+
+  walk goal.arguments
+    take argument-type
+    mapped.push(slg-rename-type(argument-type, suffix))
+
+  back make-slg-goal(goal.mask-name, mapped)
+
+task slg-parameter-mode-at, mark private
+  take environment, like slg-environment
+  take mask-name, like text
+  take index, like number
+  like text
+
+  case environment.masks.has(mask-name)
+    firm mask-declaration, environment.masks.get(mask-name)
+
+    case is-below(index, mask-declaration.parameter-modes.length)
+      back get(mask-declaration.parameter-modes, index)
+
+  back 'input'
+
+task slg-is-variable-type, mark private
+  take target, like slg-type
+  like boolean
+
+  sift target
+    case slg-variable
+      back true
+    case slg-concrete
+      back false
+
+# Canonical variant key for tabling: `out-param` slots become
+# wildcards (`_`) so goals with identical inputs share one table
+# entry; `semi-out-param` preserves concrete arguments and uses
+# `_` when caller supplies a metavariable.
+task slg-canonical-goal-key
+  mark private
+  mark roam
+  take environment, like slg-environment
+  take goal, like slg-goal
+  like text
+
+  flex parts, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, goal.arguments.length)
+    firm argument-type, get(goal.arguments, index)
+    firm mode, slg-parameter-mode-at(environment, goal.mask-name, index)
+    fork
+      case is-equal(mode, 'out-param')
+        parts.push('_')
+      miss
+        fork
+          case
+            and
+              is-equal(mode, 'semi-out-param')
+              slg-is-variable-type(argument-type)
+
+            parts.push('_')
+          miss
+            parts.push(slg-type-key(argument-type))
+    save index, add(index, 1)
+
+  firm joined, join(parts, ',')
+  back '{goal.mask-name}({joined})'
+
+# Mode-aware head matching:
+#
+# - `input`: unify caller and instance head directly.
+# - `out-param`: instance computes output, unified back into caller.
+# - `semi-out-param`: if caller is concrete, constrains match; if
+#   caller is a variable, solved by instance head.
+task slg-match-goal-with-head
+  mark private
+  mark roam
+  take environment, like slg-environment
+  take goal, like slg-goal
+  take instance-head, like list, like slg-type
+  take substitution
+    like hash
+      like text
+      like slg-type
+  like boolean
+
+  case is-unequal(goal.arguments.length, instance-head.length)
+    back false
+
+  # First pass: unify `input` and concrete `semi-out-param`
+  # arguments.
+  flex index, 0
+
+  walk case, is-below(index, goal.arguments.length)
+    firm mode, slg-parameter-mode-at(environment, goal.mask-name, index)
+    firm caller-argument, get(goal.arguments, index)
+    firm head-argumentument, get(instance-head, index)
+    firm check-now
+      or
+        is-equal(mode, 'input')
+        and
+          is-equal(mode, 'semi-out-param')
+          not(slg-is-variable-type(caller-argument))
+    case check-now
+      case not(slg-unify-types(caller-argument, head-argumentument, substitution))
+        back false
+    save index, add(index, 1)
+
+  # Second pass: unify `out-param` and variable `semi-out-param`
+  # arguments.
+  save index, 0
+
+  walk case, is-below(index, goal.arguments.length)
+    firm mode, slg-parameter-mode-at(environment, goal.mask-name, index)
+    firm caller-argument, get(goal.arguments, index)
+    firm head-argumentument, get(instance-head, index)
+    firm check-output
+      or
+        is-equal(mode, 'out-param')
+        and
+          is-equal(mode, 'semi-out-param')
+          slg-is-variable-type(caller-argument)
+    case check-output
+      case not(slg-unify-types(caller-argument, head-argumentument, substitution))
+        back false
+    save index, add(index, 1)
+
+  back true
+
+# ---- tabled SLG resolution engine with consumer/waiter suspensions ----
+
+form slg-continuation, mark hide
+  link producer-key, like text
+  link original-goal, like slg-goal
+  link rule-name, like text
+  link witness-tag, like text
+  link priority, like number
+  link used-default, like boolean
+  link substitution
+    like hash
+      like text
+      like slg-type
+  link remaining-subgoals, like list, like slg-goal
+  link solved-witnesses, like list, like text
+
+form slg-table-entry, mark hide
+  link goal-key, like text
+  link goal, like slg-goal
+  link answers, like list, like slg-answer
+  link answer-keys
+    like hash
+      like text
+      like boolean
+  link waiters, like list, like slg-continuation
+
+form slg-table-state, mark hide
+  link entries
+    like hash
+      like text
+      like slg-table-entry
+  link worklist, like list, like slg-continuation
+  link rename-counter, like number
+  link suspension-count, like number
+
+# Tabled answers are deduplicated by solved type arguments and
+# defaultness (never by cyclic derivation trace), guaranteeing
+# termination over cyclic mask hierarchies.
+task slg-answer-dedup-key
+  mark private
+  mark roam
+  take answer, like slg-answer
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  walk answer.resolved-arguments
+    take item
+    parts.push(slg-type-key(item))
+
+  firm arguments-key, join(parts, ',')
+  back '{arguments-key}|{answer.used-default}|{answer.priority}'
+
+task slg-sort-instances
+  mark private
+  mark roam
+  take instances, like list, like slg-instance-declaration
+  like list, like slg-instance-declaration
+
+  flex sorted, like list, like slg-instance-declaration
+    make list
+
+  walk instances
+    take instance-declaration
+    sorted.push(instance-declaration)
+
+  # Sort non-default first, then priority descending.
+  flex outer, 1
+
+  walk case, is-below(outer, sorted.length)
+    firm current, get(sorted, outer)
+    flex inner, subtract(outer, 1)
+    flex keep-shifting, true
+    walk case
+      and(keep-shifting, is-minimum(inner, 0))
+
+      firm prior, get(sorted, inner)
+      firm current-beats-prior
+        or
+          and not(current.is-default), prior.is-default
+          and
+            is-equal(current.is-default, prior.is-default)
+            is-above(current.priority, prior.priority)
+      fork
+        case current-beats-prior
+          sorted.set(add(inner, 1), prior)
+
+          save inner, subtract(inner, 1)
+        miss
+          save keep-shifting, false
+    sorted.set(add(inner, 1), current)
+    save outer, add(outer, 1)
+
+  back sorted
+
+task slg-ensure-table-entry
+  mark private
+  mark roam
+  take environment, like slg-environment
+  take table-state, like slg-table-state
+  take goal, like slg-goal
+  take allow-default, like boolean
+  like slg-table-state
+
+  firm goal-key, slg-canonical-goal-key(environment, goal)
+
+  case table-state.entries.has(goal-key)
+    back table-state
+
+  flex empty-answers, like list, like slg-answer
+    make list
+  flex empty-answer-keys
+    like hash
+      like text
+      like boolean
+    make hash
+  flex empty-waiters, like list, like slg-continuation
+    make list
+  firm entry
+    make slg-table-entry
+      bind goal-key, goal-key
+      bind goal, goal
+      bind answers, empty-answers
+      bind answer-keys, empty-answer-keys
+      bind waiters, empty-waiters
+
+  table-state.entries.set(goal-key, entry)
+
+  flex next-counter, table-state.rename-counter
+
+  # 1. Queue direct matching instances via O(1) head-symbol index (sorted by priority).
+  firm candidate-instances, slg-candidate-instances(environment, goal)
+  firm sorted-instances, slg-sort-instances(candidate-instances)
+
+  walk sorted-instances
+    take instance-declaration
+    firm allowed, or(not(instance-declaration.is-default), allow-default)
+
+    case allowed
+      save next-counter, add(next-counter, 1)
+      firm suffix, 'i{next-counter}'
+      flex renamed-head, like list, like slg-type
+        make list
+
+      walk instance-declaration.head-arguments
+        take head-argument
+        renamed-head.push(slg-rename-type(head-argument, suffix))
+
+      flex substitution
+        like hash
+          like text
+          like slg-type
+        make hash
+
+      case slg-match-goal-with-head(environment, goal, renamed-head, substitution)
+        flex renamed-prerequisites, like list, like slg-goal
+          make list
+
+        walk instance-declaration.prerequisites
+          take prerequisite
+          renamed-prerequisites.push(slg-rename-goal(prerequisite, suffix))
+
+        flex no-witnesses, like list, like text
+          make list
+
+        table-state.worklist.push
+          make slg-continuation
+            bind producer-key, goal-key
+            bind original-goal, goal
+            bind rule-name, instance-declaration.name
+            bind witness-tag, instance-declaration.witness-tag
+            bind priority, instance-declaration.priority
+            bind used-default, instance-declaration.is-default
+            bind substitution, substitution
+            bind remaining-subgoals, renamed-prerequisites
+            bind solved-witnesses, no-witnesses
+
+  # 2. Queue superclass projections: any mask `child` with a
+  # super-edge to `goal.mask-name` can synthesize
+  # `goal.mask-name` by first synthesizing `child` with the same
+  # type arguments.
+  walk keys(environment.masks)
+    take child-mask-name
+    firm child-mask, environment.masks.get(child-mask-name)
+
+    walk child-mask.super-masks
+      take super-edge
+
+      case
+        and
+          is-equal(super-edge.parent-mask, goal.mask-name)
+          is-equal(child-mask.parameter-modes.length, goal.arguments.length)
+
+        flex subgoals, like list, like slg-goal
+          make list
+
+        subgoals.push(make-slg-goal(child-mask-name, goal.arguments))
+
+        flex empty-substitution
+          like hash
+            like text
+            like slg-type
+          make hash
+        flex no-witnesses, like list, like text
+          make list
+
+        table-state.worklist.push
+          make slg-continuation
+            bind producer-key, goal-key
+            bind original-goal, goal
+            bind rule-name, super-edge.projection-name
+            bind witness-tag, super-edge.witness-tag
+            bind priority, 50
+            bind used-default, false
+            bind substitution, empty-substitution
+            bind remaining-subgoals, subgoals
+            bind solved-witnesses, no-witnesses
+
+  back
+    make slg-table-state
+      bind entries, table-state.entries
+      bind worklist, table-state.worklist
+      bind rename-counter, next-counter
+      bind suspension-count, table-state.suspension-count
+
+task slg-resume-waiter-with-answer
+  mark private
+  mark roam
+  take environment, like slg-environment
+  take table-state, like slg-table-state
+  take waiter, like slg-continuation
+  take answer, like slg-answer
+  like boolean
+
+  case is-equal(waiter.remaining-subgoals.length, 0)
+    back false
+
+  firm awaited-subgoal, get(waiter.remaining-subgoals, 0)
+  firm next-substitution, slg-copy-substitution(waiter.substitution)
+  firm instantiated-arguments
+    slg-apply-substitution-list(awaited-subgoal.arguments, next-substitution)
+  firm instantiated-subgoal
+    make-slg-goal(awaited-subgoal.mask-name, instantiated-arguments)
+
+  case
+    slg-match-goal-with-head environment
+      instantiated-subgoal
+      answer.resolved-arguments
+      next-substitution
+
+    flex rest-subgoals, like list, like slg-goal
+      make list
+    flex index, 1
+
+    walk case, is-below(index, waiter.remaining-subgoals.length)
+      rest-subgoals.push(get(waiter.remaining-subgoals, index))
+      save index, add(index, 1)
+
+    flex next-witnesses, like list, like text
+      make list
+
+    walk waiter.solved-witnesses
+      take existing
+      next-witnesses.push(existing)
+
+    next-witnesses.push(answer.witness-term)
+
+    firm combined-default
+      or(waiter.used-default, answer.used-default)
+
+    table-state.worklist.push
+      make slg-continuation
+        bind producer-key, waiter.producer-key
+        bind original-goal, waiter.original-goal
+        bind rule-name, waiter.rule-name
+        bind witness-tag, waiter.witness-tag
+        bind priority, waiter.priority
+        bind used-default, combined-default
+        bind substitution, next-substitution
+        bind remaining-subgoals, rest-subgoals
+        bind solved-witnesses, next-witnesses
+
+    back true
+
+  back false
+
+task slg-run-pass
+  mark private
+  mark roam
+  take environment, like slg-environment
+  take root-goal, like slg-goal
+  take allow-default, like boolean
+  take maximum-steps, like number
+  like slg-synthesis-result
+
+  flex entries
+    like hash
+      like text
+      like slg-table-entry
+    make hash
+  flex worklist, like list, like slg-continuation
+    make list
+  flex table-state
+    make slg-table-state
+      bind entries, entries
+      bind worklist, worklist
+      bind rename-counter, 0
+      bind suspension-count, 0
+  save table-state
+    slg-ensure-table-entry(environment, table-state, root-goal, allow-default)
+  flex steps, 0
+
+  walk case
+    and
+      is-above(table-state.worklist.length, 0)
+      is-below(steps, maximum-steps)
+
+    firm continuation, table-state.worklist.pop()
+    save steps, add(steps, 1)
+    fork
+      case is-equal(continuation.remaining-subgoals.length, 0)
+        # Producer derived a complete answer for
+        # `continuation.producer-key`.
+        firm resolved-arguments-list
+          slg-apply-substitution-list continuation.original-goal.arguments
+            continuation.substitution
+        flex witness-text, continuation.rule-name
+
+        case is-above(continuation.solved-witnesses.length, 0)
+          firm joined-witnesses, join(continuation.solved-witnesses, ', ')
+          save witness-text, '{continuation.rule-name}({joined-witnesses})'
+
+        firm answer
+          make slg-answer
+            bind resolved-arguments, resolved-arguments-list
+            bind witness-term, witness-text
+            bind witness-tag, continuation.witness-tag
+            bind priority, continuation.priority
+            bind used-default, continuation.used-default
+        firm entry, table-state.entries.get(continuation.producer-key)
+        firm answer-key, slg-answer-dedup-key(answer)
+
+        case not(entry.answer-keys.has(answer-key))
+          entry.answer-keys.set(answer-key, true)
+          entry.answers.push(answer)
+
+          # Resume every suspended consumer waiting on this
+          # table entry!
+          walk entry.waiters
+            take waiter
+            slg-resume-waiter-with-answer(environment, table-state, waiter, answer)
+      miss
+        # Suspend consumer on the next subgoal in the table.
+        firm raw-subgoal, get(continuation.remaining-subgoals, 0)
+        firm instantiated-arguments
+          slg-apply-substitution-list raw-subgoal.arguments, continuation.substitution
+        firm next-subgoal
+          make-slg-goal(raw-subgoal.mask-name, instantiated-arguments)
+        firm subgoal-key, slg-canonical-goal-key(environment, next-subgoal)
+        firm already-tabled, table-state.entries.has(subgoal-key)
+        save table-state
+          slg-ensure-table-entry environment, table-state, next-subgoal, allow-default
+        firm subgoal-entry, table-state.entries.get(subgoal-key)
+
+        subgoal-entry.waiters.push(continuation)
+
+        case already-tabled
+          save table-state
+            make slg-table-state
+              bind entries, table-state.entries
+              bind worklist, table-state.worklist
+              bind rename-counter, table-state.rename-counter
+              bind suspension-count, add(table-state.suspension-count, 1)
+
+        # Immediately feed all already-known answers to this
+        # consumer.
+        walk subgoal-entry.answers
+          take known-answer
+          slg-resume-waiter-with-answer environment
+            table-state
+            continuation
+            known-answer
+
+  firm root-key, slg-canonical-goal-key(environment, root-goal)
+  firm root-entry, table-state.entries.get(root-key)
+  firm tabled-count, keys(table-state.entries).length
+
+  case is-equal(root-entry.answers.length, 0)
+    back
+      make slg-synthesis-result.slg-not-found
+        bind reason, 'no instance found for {root-key}'
+        bind tabled-goal-count, tabled-count
+        bind suspension-count, table-state.suspension-count
+
+  # Select highest-priority answer (non-default preferred over
+  # default).
+  flex best-answer, get(root-entry.answers, 0)
+  flex index, 1
+
+  walk case, is-below(index, root-entry.answers.length)
+    firm candidate, get(root-entry.answers, index)
+    firm candidate-better
+      or
+        and
+          not(candidate.used-default)
+          best-answer.used-default
+        and
+          is-equal(candidate.used-default, best-answer.used-default)
+          is-above(candidate.priority, best-answer.priority)
+    case candidate-better
+      save best-answer, candidate
+    save index, add(index, 1)
+
+  back
+    make slg-synthesis-result.slg-synthesized
+      bind answer, best-answer
+      bind tabled-goal-count, tabled-count
+      bind suspension-count, table-state.suspension-count
+
+task slg-synthesize, mark roam
+  take environment, like slg-environment
+  take goal, like slg-goal
+  like slg-synthesis-result
+
+  # First attempt non-default synthesis; fall back to `default`
+  # instances only if no non-default solution exists.
+  firm primary, slg-run-pass(environment, goal, false, 512)
+
+  sift primary
+    case slg-synthesized
+      back primary
+    case slg-not-found
+      back slg-run-pass(environment, goal, true, 512)
+
+# ---- diamond-coherence checker ----
+
+task diamond-collect-paths
+  mark private
+  mark roam
+  take environment, like slg-environment
+  take current-mask, like text
+  take target-mask, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  take current-steps, like list, like text
+  take current-term, like text
+  take last-witness-tag, like text
+  take collected, like list, like diamond-path
+  like boolean
+
+  case is-equal(current-mask, target-mask)
+    flex path-copy, like list, like text
+      make list
+
+    walk current-steps
+      take step
+      path-copy.push(step)
+
+    collected.push
+      make diamond-path
+        bind steps, path-copy
+        bind witness-tag, last-witness-tag
+        bind witness-term, current-term
+
+    back true
+
+  case not(environment.masks.has(current-mask))
+    back true
+
+  firm mask-declaration, environment.masks.get(current-mask)
+
+  walk mask-declaration.super-masks
+    take super-edge
+
+    case not(visited.has(super-edge.parent-mask))
+      flex next-visited
+        like hash
+          like text
+          like boolean
+        make hash
+
+      walk keys(visited)
+        take key
+        next-visited.set(key, true)
+
+      next-visited.set(super-edge.parent-mask, true)
+
+      flex next-steps, like list, like text
+        make list
+
+      walk current-steps
+        take step
+        next-steps.push(step)
+
+      next-steps.push '{current-mask}->{super-edge.parent-mask}({super-edge.projection-name})'
+
+      firm next-term, '{super-edge.projection-name}({current-term})'
+
+      diamond-collect-paths
+        bind environment, environment
+        bind current-mask, super-edge.parent-mask
+        bind target-mask, target-mask
+        bind visited, next-visited
+        bind current-steps, next-steps
+        bind current-term, next-term
+        bind last-witness-tag, super-edge.witness-tag
+        bind collected, collected
+
+  back true
+
+task check-diamond-coherence, mark roam
+  take environment, like slg-environment
+  take start-mask, like text
+  take target-mask, like text
+  take type-arguments, like list, like slg-type
+  like diamond-coherence-result
+
+  flex argument-keys, like list, like text
+    make list
+
+  walk type-arguments
+    take item
+    argument-keys.push(slg-type-key(item))
+
+  firm argument-summary, join(argument-keys, ',')
+
+  flex collected, like list, like diamond-path
+    make list
+  flex initial-visited
+    like hash
+      like text
+      like boolean
+    make hash
+
+  initial-visited.set(start-mask, true)
+
+  flex initial-steps, like list, like text
+    make list
+
+  diamond-collect-paths
+    bind environment, environment
+    bind current-mask, start-mask
+    bind target-mask, target-mask
+    bind visited, initial-visited
+    bind current-steps, initial-steps
+    bind current-term, '{start-mask}({argument-summary})'
+    bind last-witness-tag, start-mask
+    bind collected, collected
+
+  # Also check if a direct instance exists on `target-mask` for
+  # `type-arguments` whose witness tag might conflict with the
+  # superclass projection path.
+  firm target-goal, make-slg-goal(target-mask, type-arguments)
+  firm target-candidates, slg-candidate-instances(environment, target-goal)
+
+  walk target-candidates
+    take instance-declaration
+
+    case is-equal(instance-declaration.mask-name, target-mask)
+      flex substitution
+        like hash
+          like text
+          like slg-type
+        make hash
+
+      case slg-match-goal-with-head(environment, target-goal, instance-declaration.head-arguments, substitution)
+        flex direct-steps, like list, like text
+          make list
+
+        direct-steps.push('direct:{instance-declaration.name}')
+        collected.push
+          make diamond-path
+            bind steps, direct-steps
+            bind witness-tag, instance-declaration.witness-tag
+            bind witness-term, instance-declaration.name
+
+  case is-equal(collected.length, 0)
+    back
+      make diamond-coherence-result.diamond-coherent
+        bind paths, collected
+        bind canonical-witness-tag, ''
+
+  # Sort paths deterministically by their joined step text.
+  flex outer, 1
+
+  walk case, is-below(outer, collected.length)
+    firm current, get(collected, outer)
+    firm current-key, join(current.steps, ';')
+    flex inner, subtract(outer, 1)
+    walk case
+      and
+        is-minimum(inner, 0)
+        is-greater(from-texts(join(get(collected, inner).steps, ';'), current-key))
+
+      collected.set(add(inner, 1), get(collected, inner))
+      save inner, subtract(inner, 1)
+    collected.set(add(inner, 1), current)
+    save outer, add(outer, 1)
+
+  firm baseline, get(collected, 0)
+  flex index, 1
+
+  walk case, is-below(index, collected.length)
+    firm candidate, get(collected, index)
+    case is-unequal(candidate.witness-tag, baseline.witness-tag)
+      firm first-summary, join(baseline.steps, ' -> ')
+      firm second-summary, join(candidate.steps, ' -> ')
+
+      back
+        make diamond-coherence-result.diamond-incoherent
+          bind first-path, baseline
+          bind second-path, candidate
+          bind reason
+            'incoherent diamond from {start-mask} to {target-mask}: path [{first-summary}] yields {baseline.witness-tag} while [{second-summary}] yields {candidate.witness-tag}'
+    save index, add(index, 1)
+
+  back
+    make diamond-coherence-result.diamond-coherent
+      bind paths, collected
+      bind canonical-witness-tag, baseline.witness-tag

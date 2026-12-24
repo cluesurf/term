@@ -1,0 +1,4322 @@
+# CODE ACTIONS: the quick fixes for the diagnostics the editor
+# sends back, an import for an unknown name a module exports,
+# the lint fixes in range, and every lint fix at once as
+# `source.fixAll`.
+#
+# A diagnostic carries the fixes `term scan` reports
+# (fixing.term), placed when the diagnostic was: a sure one is
+# the preferred action, which an editor applies on its own key,
+# and a guess is offered beside it. A client that keeps a
+# diagnostic's name and drops the rest still gets what the text
+# alone can answer. The import search reads every reachable
+# module, so it runs only for an unknown name, and its answer
+# per package and name is kept until a `.term` file changes on
+# disk (the server's `exporting`).
+#
+# Ported from server.ts: codeActions and handle's case
+# `textDocument/codeAction`. The decisions:
+#
+# - what the client sends back (its diagnostics, their `data`, a range, `only`) and
+# the lint findings a view keeps are @fate/base/json's values,
+# read as the original read them, and an action carrying the
+# client's own edits
+#     hands them back as they came
+# - an action is a JSON object built field by field in the original's key order
+# (set-field's answer kept), its `changes` keyed by the document's
+# uri, `isPreferred` there only for a sure fix
+#
+# - the fixes are fixing.term's `text-fixes`, `name-in` and `import-fixes`, where
+# server.ts reached them through make/code/fix.ts; the import
+# lookup is package-paths.term's `find-modules-exporting` over
+# navigation.term's `project-disk`, where server.ts called
+# resolve.ts's face of it, and the server's `exporting` keeps
+#     each answer as a JSON array of its import paths
+#   - this file loads no host module
+load @fate/base/list
+  find list
+  find get
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find ends-with
+  find split
+  find trim
+  find substring
+  find index-of
+  find contains
+  find rune-at
+  find rune-count
+  find to-lower-case
+
+load @fate/base/text/unicode
+  find from-runes
+
+load @fate/base/json
+  find get-field
+  find json-kind
+  find as-text
+  find as-number
+  find as-boolean
+  find is-null
+  find is-text
+  find is-array
+  find array-size
+  find array-item
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+  find format
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+  find diagnostic
+  find entry-of
+  find severity
+  find marker
+
+load @fate/compiler/check/guided
+  find repair-source-text
+  find diagnostic-tier
+  find classify-diagnostic-tier
+
+load @fate/compiler/fixing
+  find text-fixes
+  find import-fixes
+  find name-in
+  find units-of
+  find units-text
+
+load @fate/compiler/compile/node
+  find statement
+  find expression
+  find type
+  find binary-op
+  find expression-type
+
+load @fate/compiler/compile/native-env
+  find native-env
+
+load @fate/compiler/compile/cache/store
+  find compile-cache
+  find cache-io
+  find cache-epoch
+  find make-text-hashes
+  find make-compile-cache
+  find cloned-unit
+
+load @fate/compiler/compile/program/entry
+  find compile-result
+  find compile-request
+  find compile-resolver
+  find compile-resolver-of
+  find compile-text
+  find no-deck
+  find no-role
+  find default-lean
+  find no-mark
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/command/context-slice
+  find written-name
+
+load @fate/compiler/package/paths
+  find find-modules-exporting
+  find join-two
+
+load ./geometry
+  find mapping
+  find lsp-position
+  find lsp-range
+  find inner-position
+  find outer-range
+  find content-change
+  find build-line-offset-index
+  find apply-change-indexed
+
+load ./analysis
+  find to-range
+
+load ./symbol/index
+  find symbol-index
+  find expressions-of
+  find calls-of
+
+load ./language-server
+  find language-server
+  find document
+  find document-view
+  find resolve-stdlib-dir
+  find uri-for
+
+load ./server/state
+  find shared-analysis-snapshot
+
+load ./document/analysis
+  find settled
+  find text-edit
+
+load ./navigation
+  find project-root-of
+  find project-disk
+
+load ./server/reply
+  find respond
+  find uri-of
+
+load ./generated-sync
+  find find-generated-workspace-root
+  find generated-command-text
+  find generated-execute-command-name
+  find is-generated-unresolved-load
+
+# ---- the JSON the client sent ----
+# a value's truth as the host read it: null, false, 0 and the
+# empty text are false, anything else true
+task json-truth, mark private
+  take value, like dynamic
+  like boolean
+
+  firm kind, json-kind(value)
+
+  case is-equal(kind, 'null')
+    back false
+  case is-equal(kind, 'boolean')
+    back as-boolean(value)
+  case is-equal(kind, 'number')
+    back is-unequal(as-number(value), to-decimal(0))
+  case is-equal(kind, 'text')
+    back is-unequal(as-text(value), '')
+
+  back true
+
+# `a === b` of two JSON values: the same kind and the same
+# value, two objects or arrays never
+task is-same-json, mark private
+  take one, like dynamic
+  take other, like dynamic
+  like boolean
+
+  firm kind, json-kind(one)
+
+  case is-unequal(kind, json-kind(other))
+    back false
+  case is-equal(kind, 'null')
+    back true
+  case is-equal(kind, 'text')
+    back is-equal(as-text(one), as-text(other))
+  case is-equal(kind, 'number')
+    back is-equal(as-number(one), as-number(other))
+  case is-equal(kind, 'boolean')
+    back is-equal(as-boolean(one), as-boolean(other))
+
+  back false
+
+# `String(value)` of a JSON text or number, as a template
+# literal wrote it
+task json-shown, mark private
+  take value, like dynamic
+  like text
+
+  case is-text(value)
+    back as-text(value)
+
+  back format(value)
+
+# a number field of a JSON object, 0 when it is not a number
+task number-field, mark private
+  take value, like dynamic
+  take key, like text
+  like number
+
+  firm given, get-field(value, key)
+
+  case not(is-equal(json-kind(given), 'number'))
+    back 0
+
+  back to-number(as-number(given))
+
+# the items of a JSON array, none when the value is not one (built
+# typed)
+task json-items, mark private
+  take value, like dynamic
+  like list, like dynamic
+
+  flex out, make list
+
+  case is-array(value)
+    firm size, array-size(value)
+    flex k, 0
+
+    walk case, is-below(k, size)
+      push-onto(out, array-item(value, k))
+
+      save k, add(k, 1)
+
+  back out
+
+task push-onto, mark private
+  take out, like list, like dynamic
+  take item, like dynamic
+  like void
+
+  out.push(item)
+
+# `!only?.length || only.some(kind => kind === 'quickfix' ||
+# kind.startsWith('quickfix.'))`
+task wants-quickfix, mark private
+  take only, like dynamic
+  like boolean
+
+  case not(is-array(only))
+    back is-equal(has-length(only), false)
+
+  case is-equal(array-size(only), 0)
+    back true
+
+  walk json-items(only)
+    take kind
+    firm asked, as-text(kind)
+    case
+      or
+        is-equal(asked, 'quickfix')
+        starts-with(asked, 'quickfix.')
+
+      back true
+
+  back false
+
+# Separate opt-in filter paths for `refactor.extract` and
+# `refactor.rewrite`, strictly outside automatic `quickfix` and
+# `source.fixAll`.
+task wants-refactor-kind, mark private
+  take only, like dynamic
+  take target-kind, like text
+  like boolean
+
+  case not(is-array(only))
+    back is-equal(has-length(only), false)
+
+  case is-equal(array-size(only), 0)
+    back true
+
+  firm dotted, '{target-kind}.'
+
+  walk json-items(only)
+    take kind
+    firm asked, as-text(kind)
+    case
+      or
+        is-equal(asked, 'refactor')
+        is-equal(asked, target-kind)
+        starts-with(asked, dotted)
+
+      back true
+
+  back false
+
+task wants-refactor-extract, mark private
+  take only, like dynamic
+  like boolean
+
+  back wants-refactor-kind(only, 'refactor.extract')
+
+task wants-refactor-rewrite, mark private
+  take only, like dynamic
+  like boolean
+
+  back wants-refactor-kind(only, 'refactor.rewrite')
+
+# `Boolean(only?.length)`
+task has-length, mark private
+  take only, like dynamic
+  like boolean
+
+  case is-array(only)
+    back is-above(array-size(only), 0)
+  case is-text(only)
+    back is-unequal(as-text(only), '')
+
+  back false
+
+# whether an import is searched for a diagnostic: its name as
+# the server placed it is `unknown-name`, or, with no name, its
+# code as a client may send it bare is the compiler's number for
+# an unknown name or that name, or it has no code. server.ts:
+# `named = diag.data?.name ?? (code === undefined ? undefined : ...)`,
+# searched unless `named` is given and not 'unknown-name'
+task asks-import, mark private
+  take diag, like dynamic
+  take code, like number
+  like boolean
+
+  firm name, get-field(get-field(diag, 'data'), 'name')
+
+  case not(is-null(name))
+    back
+      and
+        is-text(name)
+        is-equal(as-text(name), 'unknown-name')
+
+  firm given, get-field(diag, 'code')
+
+  case is-null(given)
+    back true
+  case is-equal(json-kind(given), 'number')
+    back is-equal(as-number(given), to-decimal(code))
+
+  back
+    and
+      is-text(given)
+      is-equal(as-text(given), 'unknown-name')
+
+# an LSP range as the compiler's span: the same zero-based
+# coordinates under the compiler's names
+task to-span
+  take range, like dynamic
+  like span
+
+  firm start, get-field(range, 'start')
+  firm end, get-field(range, 'end')
+
+  back
+    make span
+      bind start
+        make position
+          bind line, number-field(start, 'line')
+          bind column, number-field(start, 'character')
+      bind end
+        make position
+          bind line, number-field(end, 'line')
+          bind column, number-field(end, 'character')
+
+# a compiler span written in JSON,
+# `{ start: { line, column }, end }`, as the compiler's span
+task json-span, mark private
+  take where, like dynamic
+  like span
+
+  firm start, get-field(where, 'start')
+  firm end, get-field(where, 'end')
+
+  back
+    make span
+      bind start
+        make position
+          bind line, number-field(start, 'line')
+          bind column, number-field(start, 'column')
+      bind end
+        make position
+          bind line, number-field(end, 'line')
+          bind column, number-field(end, 'column')
+
+# the finding's span overlaps the asked range, or no range was
+# asked
+task overlaps, mark private
+  take range, like dynamic
+  take where, like dynamic
+  like boolean
+
+  case not(json-truth(range))
+    back true
+
+  firm asked, to-span(range)
+  firm found, json-span(where)
+
+  case is-below(found.end.line, asked.start.line)
+    back false
+  case
+    and
+      is-equal(found.end.line, asked.start.line)
+      is-below(found.end.column, asked.start.column)
+
+    back false
+  case is-above(found.start.line, asked.end.line)
+    back false
+  case
+    and
+      is-equal(found.start.line, asked.end.line)
+      is-above(found.start.column, asked.end.column)
+
+    back false
+
+  back true
+
+# the diagnostic shown for a finding: its code, at its start
+task is-shown-for, mark private
+  take diagnostic, like dynamic
+  take finding, like dynamic
+  like boolean
+
+  case not(is-same-json(get-field(diagnostic, 'code'), get-field(finding, 'code')))
+    back false
+
+  firm shown, get-field(get-field(diagnostic, 'range'), 'start')
+  firm found, get-field(get-field(finding, 'span'), 'start')
+
+  back
+    and
+      is-same-json(get-field(shown, 'line'), get-field(found, 'line'))
+      is-same-json(get-field(shown, 'character'), get-field(found, 'column'))
+
+# `${root}\0${name}`
+task export-key, mark private
+  take root, like text
+  take name, like text
+  like text
+
+  flex nul, make list
+  nul.push(0)
+
+  back '{root}{from-runes(nul)}{name}'
+
+# ---- the actions as JSON ----
+task position-json, mark private
+  take line, like number
+  take character, like number
+  like dynamic
+
+  flex out, set-field(make-object(), 'line', from-number(to-decimal(line)))
+  back set-field(out, 'character', from-number(to-decimal(character)))
+
+task range-json, mark private
+  take range, like lsp-range
+  like dynamic
+
+  flex out
+    set-field make-object()
+      'start'
+      position-json(range.start.line, range.start.character)
+
+  back set-field(out, 'end', position-json(range.end.line, range.end.character))
+
+# the edits as the wire writes them: `{ range, newText }` each
+task edits-json, mark private
+  take edits, like list, like text-edit
+  like dynamic
+
+  flex out, make-array()
+
+  walk edits
+    take one
+    flex edit, set-field(make-object(), 'range', range-json(one.range))
+    save edit, set-field(edit, 'newText', from-text(one.new-text))
+    save out, push-item(out, edit)
+
+  back out
+
+# `{ changes: { [uri]: edits } }`
+task edit-json, mark private
+  take uri, like text
+  take edits, like dynamic
+  like dynamic
+
+  firm changes, set-field(make-object(), uri, edits)
+  back set-field(make-object(), 'changes', changes)
+
+# `{ title, kind: 'quickfix', ...(sure ? { isPreferred: true } : {}), edit: {
+# changes: { [uri]: edits } } }`
+task fix-action, mark private
+  take title, like dynamic
+  take sure, like boolean
+  take edits, like dynamic
+  take uri, like text
+  like dynamic
+
+  flex out, set-field(make-object(), 'title', title)
+  save out, set-field(out, 'kind', from-text('quickfix'))
+
+  case sure
+    save out, set-field(out, 'isPreferred', from-boolean(true))
+
+  back set-field(out, 'edit', edit-json(uri, edits))
+
+# a fix the client sent back on its diagnostic, its title and
+# edits as they came
+task carried-action, mark private
+  take fix, like dynamic
+  take uri, like text
+  like dynamic
+
+  back
+    fix-action get-field(fix, 'title')
+      json-truth(get-field(fix, 'sure'))
+      get-field(fix, 'edits')
+      uri
+
+# `{ title, kind: 'quickfix', edit }`
+task import-action, mark private
+  take title, like text
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+
+  flex out, set-field(make-object(), 'title', from-text(title))
+  save out, set-field(out, 'kind', from-text('quickfix'))
+
+  back set-field(out, 'edit', edit-json(uri, edits-json(edits)))
+
+# `{ title, kind: 'quickfix', diagnostics: shown, edit }`
+task lint-action, mark private
+  take title, like text
+  take shown, like list, like dynamic
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+
+  flex diagnostics, make-array()
+
+  walk shown
+    take one
+    save diagnostics, push-item(diagnostics, one)
+
+  flex out, set-field(make-object(), 'title', from-text(title))
+  save out, set-field(out, 'kind', from-text('quickfix'))
+  save out, set-field(out, 'diagnostics', diagnostics)
+
+  back set-field(out, 'edit', edit-json(uri, edits-json(edits)))
+
+# `{ title: 'Fix all N lint findings', kind: 'source.fixAll', edit }`
+task fix-all-action, mark private
+  take count, like number
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+
+  flex out
+    set-field(make-object(), 'title', from-text('Fix all {count} lint findings'))
+  save out, set-field(out, 'kind', from-text('source.fixAll'))
+
+  back set-field(out, 'edit', edit-json(uri, edits-json(edits)))
+
+# the actions of the kinds asked for:
+# `String(kind).startsWith(asked)` for one of them
+task of-kinds, mark private
+  take actions, like list, like dynamic
+  take only, like dynamic
+  like list, like dynamic
+
+  firm asked, json-items(only)
+  flex out, make list
+
+  walk actions
+    take action
+    firm kind, json-shown(get-field(action, 'kind'))
+    flex kept, false
+
+    walk asked
+      take one
+
+      case starts-with(kind, json-shown(one))
+        save kept, true
+
+        halt
+
+    case kept
+      push-onto(out, action)
+
+  back out
+
+# the import paths a search's answer keeps
+task import-paths, mark private
+  take found, like dynamic
+  like list, like text
+
+  flex out, make list
+  walk json-items(found)
+    take one
+    out.push(as-text(one))
+
+  back out
+
+# ---- typed holes and sift case-splitting ----
+form sum-subject
+  link subject, like text
+  link variants, like list, like text
+
+# Default placeholder literal for an inferred expected type when
+# filling a typed hole.
+task default-value-for-type
+  take type-name, like text
+  like maybe, like text
+
+  flex cleaned, trim(type-name)
+
+  case is-absent(cleaned)
+    back make none
+
+  case
+    or
+      is-equal(cleaned, 'number')
+      is-equal(cleaned, 'integer')
+      is-equal(cleaned, 'size')
+
+    firm value, '0'
+    back make some, value
+
+  case
+    or
+      is-equal(cleaned, 'u8')
+      is-equal(cleaned, 'u16')
+      is-equal(cleaned, 'u32')
+      is-equal(cleaned, 'u64')
+
+    firm value, '0'
+    back make some, value
+
+  case
+    or
+      is-equal(cleaned, 'i8')
+      is-equal(cleaned, 'i16')
+      is-equal(cleaned, 'i32')
+      is-equal(cleaned, 'i64')
+
+    firm value, '0'
+    back make some, value
+
+  case
+    or
+      is-equal(cleaned, 'float')
+      is-equal(cleaned, 'decimal')
+      is-equal(cleaned, 'f32')
+      is-equal(cleaned, 'f64')
+
+    firm value, '0.0'
+    back make some, value
+
+  case
+    or
+      is-equal(cleaned, 'text')
+      is-equal(cleaned, 'string')
+
+    firm value, '\<\>'
+    back make some, value
+
+  case is-equal(cleaned, 'boolean')
+    firm value, 'false'
+    back make some, value
+
+  case
+    or
+      is-equal(cleaned, 'list')
+      starts-with(cleaned, 'list ')
+      starts-with(cleaned, 'list,')
+      starts-with(cleaned, 'list<')
+      starts-with(cleaned, 'list[')
+
+    firm value, 'make list'
+    back make some, value
+
+  case
+    or
+      is-equal(cleaned, 'maybe')
+      starts-with(cleaned, 'maybe ')
+      starts-with(cleaned, 'maybe,')
+      starts-with(cleaned, 'maybe<')
+
+    firm value, 'make none'
+    back make some, value
+
+  case
+    or
+      is-equal(cleaned, 'hash')
+      starts-with(cleaned, 'hash ')
+      starts-with(cleaned, 'hash,')
+      starts-with(cleaned, 'hash<')
+
+    firm value, 'make hash'
+    back make some, value
+
+  back make none
+
+task base-type-word, mark private
+  take shown, like text
+  like text
+
+  flex cleaned, trim(shown)
+
+  case is-absent(cleaned)
+    back ''
+
+  firm space-at, index-of(cleaned, ' ')
+
+  case is-above(space-at, 0)
+    save cleaned, substring(cleaned, 0, space-at)
+
+  firm angle-at, index-of(cleaned, '\<')
+
+  case is-above(angle-at, 0)
+    save cleaned, substring(cleaned, 0, angle-at)
+
+  back cleaned
+
+task sum-form-variants, mark private
+  take program, like list, like statement
+  like hash
+    like text
+    like list, like text
+
+  flex out, make hash
+
+  walk program
+    take stmt
+
+    sift stmt
+      case record-type
+        case is-above(variants.length, 0)
+          flex names, make list
+          walk variants
+            take variant
+            names.push(written-name(variant.name))
+
+          out.set(name, names)
+          out.set(written-name(name), names)
+
+      miss firm nothing, 0
+
+  back out
+
+task first-type-name, mark private
+  take given, like type
+  like text
+
+  sift given
+    case named
+      back written-name(name)
+    miss back ''
+
+task line-leading-spaces, mark private
+  take row, like text
+  like text
+
+  firm units, units-of(row)
+  flex k, 0
+
+  walk case
+    and
+      is-below(k, units.length)
+      or(is-equal(get(units, k), 32), is-equal(get(units, k), 9))
+
+    save k, add(k, 1)
+
+  back substring(row, 0, k)
+
+task sift-skeleton, mark private
+  take subject, like text
+  take variants, like list, like text
+  take indent, like text
+  take returns-value, like boolean
+  like text
+
+  flex arm-body, 'hole'
+
+  case returns-value
+    save arm-body, 'back hole'
+
+  flex out, 'sift {subject}'
+
+  walk variants
+    take variant
+    save out, '{out}\n{indent}  case {variant}\n{indent}    {arm-body}'
+
+  back out
+
+task missing-cases-text, mark private
+  take variants, like list, like text
+  take indent, like text
+  like text
+
+  flex out, ''
+
+  walk variants
+    take variant
+    save out, '{out}\n{indent}  case {variant}\n{indent}    hole'
+
+  back out
+
+task enclosing-sum-subject, mark private
+  take program, like list, like statement
+  take sum-forms
+    like hash
+      like text
+      like list, like text
+  take inner-line, like number
+  take expected-type, like text
+  like maybe, like sum-subject
+
+  firm expected-base, base-type-word(expected-type)
+
+  flex fallback-subject, ''
+  flex fallback-variants, like list, like text
+    make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        case
+          and
+            is-minimum(inner-line, span.start.line)
+            is-maximum(inner-line, span.end.line)
+
+          walk params
+            take param
+
+            sift param.type
+              case some
+                take given
+                firm form-name, first-type-name(given)
+
+                case
+                  and
+                    is-present(form-name)
+                    sum-forms.has(form-name)
+
+                  firm variants, sum-forms.get(form-name)
+
+                  case is-equal(form-name, expected-base)
+                    firm found
+                      make sum-subject
+                        bind subject, written-name(param.name)
+                        bind variants, variants
+
+                    back make some, found
+
+                  case is-absent(fallback-subject)
+                    save fallback-subject, written-name(param.name)
+                    save fallback-variants, variants
+
+              case none
+                firm nothing, 0
+
+      miss firm nothing, 0
+
+  case is-present(fallback-subject)
+    firm found
+      make sum-subject
+        bind subject, fallback-subject
+        bind variants, fallback-variants
+
+    back make some, found
+
+  case
+    and
+      is-present(expected-base)
+      sum-forms.has(expected-base)
+
+    firm found
+      make sum-subject
+        bind subject, expected-base
+        bind variants, sum-forms.get(expected-base)
+
+    back make some, found
+
+  back make none
+
+task enclosing-expected-type, mark private
+  take program, like list, like statement
+  take inner-line, like number
+  like text
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        case
+          and
+            is-minimum(inner-line, span.start.line)
+            is-maximum(inner-line, span.end.line)
+
+          sift result
+            case some
+              take given
+              back show-type(given)
+            case none
+              back ''
+
+      miss firm nothing, 0
+
+  back ''
+
+task overlaps-lsp, mark private
+  take asked-json, like dynamic
+  take other-json, like dynamic
+  like boolean
+
+  case not(json-truth(asked-json))
+    back true
+
+  firm asked, to-span(asked-json)
+  firm other, to-span(other-json)
+
+  case is-below(other.end.line, asked.start.line)
+    back false
+  case
+    and
+      is-equal(other.end.line, asked.start.line)
+      is-below(other.end.column, asked.start.column)
+
+    back false
+  case is-above(other.start.line, asked.end.line)
+    back false
+  case
+    and
+      is-equal(other.start.line, asked.end.line)
+      is-above(other.start.column, asked.end.column)
+
+    back false
+
+  back true
+
+task diag-is-named, mark private
+  take diag, like dynamic
+  take expected-name, like text
+  take expected-code, like number
+  like boolean
+
+  firm name, get-field(get-field(diag, 'data'), 'name')
+
+  case
+    and
+      is-text(name)
+      is-equal(as-text(name), expected-name)
+
+    back true
+
+  firm code, get-field(diag, 'code')
+
+  case
+    and
+      is-equal(json-kind(code), 'number')
+      is-equal(to-number(as-number(code)), expected-code)
+
+    back true
+  case
+    and
+      is-text(code)
+      is-equal(as-text(code), expected-name)
+
+    back true
+
+  back false
+
+task hole-expected-from-message, mark private
+  take message, like text
+  like text
+
+  firm prefix, 'this hole needs a value of type '
+
+  case starts-with(message, prefix)
+    flex tail, trim(substring(message, prefix.length))
+    firm hint-at, index-of(tail, ' (')
+
+    case is-above(hint-at, 0)
+      save tail, trim(substring(tail, 0, hint-at))
+
+    firm nl-at, index-of(tail, '\n')
+
+    case is-above(nl-at, 0)
+      save tail, trim(substring(tail, 0, nl-at))
+
+    back tail
+
+  back ''
+
+task missing-variants-from-message, mark private
+  take message, like text
+  like list, like text
+
+  flex out, make list
+  firm marker, 'does not cover: '
+  flex at, index-of(message, marker)
+
+  case is-below(at, 0)
+    back out
+
+  flex tail, substring(message, add(at, marker.length))
+  firm hint-at, index-of(tail, ' (')
+
+  case is-above(hint-at, 0)
+    save tail, substring(tail, 0, hint-at)
+
+  walk split(tail, ',')
+    take raw
+    flex cleaned, trim(raw)
+    case is-present(cleaned)
+      out.push(cleaned)
+
+  back out
+
+task sift-block-end-line, mark private
+  take lines, like list, like text
+  take start-line, like number
+  take indent-len, like number
+  like number
+
+  flex last, start-line
+  flex at, add(start-line, 1)
+
+  walk case, is-below(at, lines.length)
+    flex row, get(lines, at)
+    firm trimmed, trim(row)
+
+    case not(is-absent(trimmed))
+      firm row-indent, units-of(line-leading-spaces(row)).length
+
+      case is-maximum(row-indent, indent-len)
+        halt
+
+      save last, at
+
+    save at, add(at, 1)
+
+  back last
+
+task offer-generated-quickfix, mark private
+  take actions, like list, like dynamic
+  take offered
+    like hash
+      like text
+      like boolean
+  take diagnostic-item, like dynamic
+  take fallback-root, like text
+
+  firm data-field, get-field(diagnostic-item, 'data')
+  firm flagged, json-truth(get-field(data-field, 'generatedMissing'))
+  firm name-field, get-field(data-field, 'name')
+  flex name-text, ''
+
+  case is-text(name-field)
+    save name-text, as-text(name-field)
+
+  firm message-field, get-field(diagnostic-item, 'message')
+  flex message-text, ''
+
+  case is-text(message-field)
+    save message-text, as-text(message-field)
+
+  case not(or(flagged, is-generated-unresolved-load(name-text, message-text)))
+    back
+
+  flex workspace-root, fallback-root
+  firm root-field, get-field(data-field, 'workspaceRoot')
+
+  case is-text(root-field)
+    firm explicit-root, as-text(root-field)
+
+    case is-present(explicit-root)
+      save workspace-root, explicit-root
+
+  case is-absent(workspace-root)
+    back
+
+  firm action-key, 'generated:{workspace-root}'
+
+  case offered.has(action-key)
+    back
+
+  offered.set(action-key, true)
+
+  firm title, 'Generate missing grammar modules ({generated-command-text()})'
+  flex arguments, make-array()
+  save arguments, push-item(arguments, from-text(workspace-root))
+  flex command-object
+    set-field
+      bind value, make-object()
+      bind key, 'title'
+      bind field, from-text(title)
+  save command-object
+    set-field
+      bind value, command-object
+      bind key, 'command'
+      bind field, from-text(generated-execute-command-name())
+  save command-object
+    set-field
+      bind value, command-object
+      bind key, 'arguments'
+      bind field, arguments
+  flex diagnostics-array, push-item(make-array(), diagnostic-item)
+  flex action
+    set-field
+      bind value, make-object()
+      bind key, 'title'
+      bind field, from-text(title)
+  save action
+    set-field
+      bind value, action
+      bind key, 'kind'
+      bind field, from-text('quickfix')
+  save action
+    set-field
+      bind value, action
+      bind key, 'isPreferred'
+      bind field, from-boolean(true)
+  save action
+    set-field
+      bind value, action
+      bind key, 'diagnostics'
+      bind field, diagnostics-array
+  save action
+    set-field
+      bind value, action
+      bind key, 'command'
+      bind field, command-object
+
+  push-onto(actions, action)
+
+task offer-unique-action, mark private
+  take actions, like list, like dynamic
+  take offered
+    like hash
+      like text
+      like boolean
+  take title, like text
+  take line, like number
+  take col, like number
+  take uri, like text
+  take edits, like list, like text-edit
+  like void
+
+  firm key, '{title}:{line}:{col}'
+
+  case offered.has(key)
+    back
+
+  offered.set(key, true)
+  push-onto(actions, import-action(title, uri, edits))
+
+task add-hole-actions, mark private
+  take actions, like list, like dynamic
+  take offered
+    like hash
+      like text
+      like boolean
+  take uri, like text
+  take lines, like list, like text
+  take view, like document-view
+  take sum-forms
+    like hash
+      like text
+      like list, like text
+  take hole-span, like span
+  take expected, like text
+  like void
+
+  flex target-expected, expected
+  firm inner-pos
+    inner-position view.map
+      make lsp-position
+        bind line, hole-span.start.line
+        bind character, hole-span.start.column
+
+  case is-absent(target-expected)
+    save target-expected, enclosing-expected-type(view.program, inner-pos.line)
+
+  sift default-value-for-type(target-expected)
+    case some
+      take literal
+      flex edits, make list
+
+      edits.push
+        make text-edit
+          bind range, to-range(hole-span)
+          bind new-text, literal
+      offer-unique-action actions
+        offered
+        'Fill hole with default value'
+        hole-span.start.line
+        hole-span.start.column
+        uri
+        edits
+
+    case none
+      firm nothing, 0
+
+  sift enclosing-sum-subject(view.program, sum-forms, inner-pos.line, target-expected)
+    case some
+      take split-target
+      flex row, ''
+
+      case
+        and
+          is-minimum(hole-span.start.line, 0)
+          is-below(hole-span.start.line, lines.length)
+
+        save row, get(lines, hole-span.start.line)
+
+      firm indent, line-leading-spaces(row)
+      firm indent-len, units-of(indent).length
+      firm row-len, units-of(row).length
+      firm returns-value, starts-with(trim(row), 'back ')
+      firm skeleton
+        sift-skeleton split-target.subject, split-target.variants, indent, returns-value
+      firm stmt-start
+        make position
+          bind line, hole-span.start.line
+          bind column, indent-len
+      firm stmt-end
+        make position
+          bind line, hole-span.start.line
+          bind column, row-len
+      firm stmt-span
+        make span
+          bind start, stmt-start
+          bind end, stmt-end
+      flex edits, make list
+
+      edits.push
+        make text-edit
+          bind range, to-range(stmt-span)
+          bind new-text, skeleton
+      offer-unique-action actions
+        offered
+        'Split cases with sift'
+        hole-span.start.line
+        indent-len
+        uri
+        edits
+
+    case none
+      firm nothing, 0
+
+task add-missing-sift-actions, mark private
+  take actions, like list, like dynamic
+  take offered
+    like hash
+      like text
+      like boolean
+  take uri, like text
+  take lines, like list, like text
+  take diag-span, like span
+  take message, like text
+  like void
+
+  firm missing, missing-variants-from-message(message)
+
+  case is-equal(missing.length, 0)
+    back
+
+  flex start-line, diag-span.start.line
+
+  case
+    or
+      is-below(start-line, 0)
+      is-minimum(start-line, lines.length)
+
+    back
+
+  firm head-row, get(lines, start-line)
+  firm indent, line-leading-spaces(head-row)
+  firm indent-len, units-of(indent).length
+  flex end-line, sift-block-end-line(lines, start-line, indent-len)
+  firm end-col, units-of(get(lines, end-line)).length
+  firm insert-pos
+    make position
+      bind line, end-line
+      bind column, end-col
+  firm insert-span
+    make span
+      bind start, insert-pos
+      bind end, insert-pos
+  firm patch, missing-cases-text(missing, indent)
+  flex edits, make list
+
+  edits.push
+    make text-edit
+      bind range, to-range(insert-span)
+      bind new-text, patch
+  offer-unique-action actions
+    offered
+    'Add missing sift cases'
+    start-line
+    indent-len
+    uri
+    edits
+
+task cursor-hole-span, mark private
+  take lines, like list, like text
+  take range-json, like dynamic
+  like maybe, like span
+
+  case not(json-truth(range-json))
+    back make none
+
+  firm asked, to-span(range-json)
+  firm line, asked.start.line
+
+  case
+    or
+      is-below(line, 0)
+      is-minimum(line, lines.length)
+
+    back make none
+
+  flex row, get(lines, line)
+  firm col, asked.start.column
+  firm q-at, index-of(row, '?')
+
+  case
+    and
+      is-minimum(q-at, 0)
+      is-minimum(col, q-at)
+      is-maximum(col, add(q-at, 1))
+
+    firm start
+      make position
+        bind line, line
+        bind column, q-at
+    firm end
+      make position
+        bind line, line
+        bind column, add(q-at, 1)
+    firm found
+      make span
+        bind start, start
+        bind end, end
+
+    back make some, found
+
+  back make none
+
+# Reuse the shared immutable revision snapshot when already
+# settled for the current revision and workspace epoch.
+task settled-action-document, mark private
+  take server, like language-server
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like maybe, like document
+
+  firm requested-uri, uri-of(params)
+
+  case server.documents.has(requested-uri)
+    firm open-document, server.documents.get(requested-uri)
+
+    case
+      and
+        not(open-document.stale)
+        is-equal(open-document.analyzed, open-document.revision)
+
+      sift shared-analysis-snapshot(server, open-document)
+        case some
+          back make some, open-document
+        case none
+          firm missed, true
+
+  firm found, settled(server, params, outbox)
+
+  sift found
+    case some
+      take settled-doc
+      shared-analysis-snapshot(server, settled-doc)
+
+      back found
+    case none
+      back found
+
+# ---- the actions ----
+task code-actions
+  take server, like language-server
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like list, like dynamic
+
+  flex actions, make list
+
+  sift settled-action-document(server, params, outbox)
+    case some
+      take doc
+
+      sift doc.view
+        case some
+          take view
+          firm range, get-field(params, 'range')
+          flex root, ''
+
+          case is-present(doc.path)
+            save root, project-root-of(doc.path)
+
+          # the kinds the editor asked for. A save asks for
+          # `source.fixAll` alone, and a quick fix is never one
+          # of those, so none is computed for it
+          firm only, get-field(get-field(params, 'context'), 'only')
+          flex seen, make hash
+          flex offered, make hash
+          firm doc-lines, split(doc.text, '\n')
+          firm sum-forms, sum-form-variants(view.program)
+          firm hole-kind, make typed-hole
+          firm hole-code, entry-of(hole-kind).code
+          firm exhaustive-kind, make non-exhaustive
+          firm exhaustive-code, entry-of(exhaustive-kind).code
+
+          case wants-quickfix(only)
+            firm context-diags
+              json-items(get-field(get-field(params, 'context'), 'diagnostics'))
+
+            walk context-diags
+              take diag
+              firm carried, get-field(get-field(diag, 'data'), 'fixes')
+              fork
+                case is-null(carried)
+                  firm asked-name, get-field(get-field(diag, 'data'), 'name')
+
+                  case and(is-text(asked-name), json-truth(asked-name))
+                    walk
+                      text-fixes as-text(asked-name)
+                        to-span(get-field(diag, 'range'))
+                        doc.text
+                      take fix
+                      flex edits, make list
+
+                      walk fix.edits
+                        take one
+                        edits.push
+                          make text-edit
+                            bind range, to-range(one.span)
+                            bind new-text, one.text
+
+                      push-onto actions
+                        fix-action(from-text(fix.title), fix.sure, edits-json(edits), doc.uri)
+                miss
+                  walk json-items(carried)
+                    take fix
+                    push-onto(actions, carried-action(fix, doc.uri))
+
+              # typed-hole quick fixes (default value fill and
+              # sum-form `sift` case split)
+              firm diag-msg, as-text(get-field(diag, 'message'))
+              firm diag-span, to-span(get-field(diag, 'range'))
+              firm generated-root
+                find-generated-workspace-root(doc.path, server.workspace-folders)
+
+              offer-generated-quickfix
+                bind actions, actions
+                bind offered, offered
+                bind diagnostic-item, diag
+                bind fallback-root, generated-root
+
+              case
+                or
+                  diag-is-named(diag, 'typed-hole', hole-code)
+                  starts-with(diag-msg, 'this hole needs a value of type ')
+
+                firm expected, hole-expected-from-message(diag-msg)
+
+                add-hole-actions actions
+                  offered
+                  doc.uri
+                  doc-lines
+                  view
+                  sum-forms
+                  diag-span
+                  expected
+
+              # non-exhaustive sift quick fix (insert missing
+              # `case <variant>` arms)
+              case
+                or
+                  diag-is-named(diag, 'non-exhaustive', exhaustive-code)
+                  contains(diag-msg, 'does not cover: ')
+
+                add-missing-sift-actions actions
+                  offered
+                  doc.uri
+                  doc-lines
+                  diag-span
+                  diag-msg
+
+              # auto-import: an unknown name modules export is
+              # offered as a `load` / `find`, one action per
+              # module
+              firm unknown-kind, make unknown-name
+
+              case
+                or
+                  is-absent(root)
+                  is-equal(asks-import(diag, entry-of(unknown-kind).code), false)
+
+                turn next
+
+              firm span-at, to-span(get-field(diag, 'range'))
+              flex wanted, ''
+
+              sift name-in(doc.text, span-at)
+                case some
+                  take given
+                  save wanted, given
+                case none
+                  save wanted, ''
+
+              case or(is-absent(wanted), seen.has(wanted))
+                turn next
+
+              seen.set(wanted, true)
+
+              firm key, export-key(root, wanted)
+
+              case not(server.exporting.has(key))
+                flex exporting, make-array()
+
+                fork
+                  mark unsafe
+                  walk find-modules-exporting(root, wanted, project-disk())
+                    take offer
+                    save exporting
+                      push-item(exporting, from-text(offer.import-path))
+
+                halt take
+                  take problem
+                  save exporting, make-array()
+
+                server.exporting.set(key, exporting)
+
+              firm paths, import-paths(server.exporting.get(key))
+              firm lookup
+                task
+                  take name, like text
+                  like list, like text
+
+                  back paths
+
+              walk import-fixes(doc.text, span-at, lookup)
+                take fix
+                flex edits, make list
+
+                walk fix.edits
+                  take one
+                  edits.push
+                    make text-edit
+                      bind range, to-range(one.span)
+                      bind new-text, one.text
+
+                push-onto(actions, import-action(fix.title, doc.uri, edits))
+
+            # Also check overlapping document diagnostics from
+            # the last analysis when the client sent none
+            walk view.diagnostics
+              take vdiag
+
+              case not(overlaps-lsp(range, get-field(vdiag, 'range')))
+                turn next
+
+              firm vmsg, as-text(get-field(vdiag, 'message'))
+              firm vspan, to-span(get-field(vdiag, 'range'))
+              firm view-generated-root
+                find-generated-workspace-root(doc.path, server.workspace-folders)
+
+              offer-generated-quickfix
+                bind actions, actions
+                bind offered, offered
+                bind diagnostic-item, vdiag
+                bind fallback-root, view-generated-root
+
+              case
+                or
+                  diag-is-named(vdiag, 'typed-hole', hole-code)
+                  starts-with(vmsg, 'this hole needs a value of type ')
+
+                firm expected, hole-expected-from-message(vmsg)
+
+                add-hole-actions actions
+                  offered
+                  doc.uri
+                  doc-lines
+                  view
+                  sum-forms
+                  vspan
+                  expected
+
+              case
+                or
+                  diag-is-named(vdiag, 'non-exhaustive', exhaustive-code)
+                  contains(vmsg, 'does not cover: ')
+
+                add-missing-sift-actions actions
+                  offered
+                  doc.uri
+                  doc-lines
+                  vspan
+                  vmsg
+
+            # Cursor directly on a `?` hole token when no
+            # typed-hole diagnostic was reported for it
+            sift cursor-hole-span(doc-lines, range)
+              case some
+                take qspan
+                add-hole-actions actions
+                  offered
+                  doc.uri
+                  doc-lines
+                  view
+                  sum-forms
+                  qspan
+                  ''
+
+              case none
+                firm nothing, 0
+
+          # lint fixes: the findings of the last analysis (the
+          # same ones shown as diagnostics), each fixable one in
+          # range as a quick fix, and every fixable one at once
+          # as `source.fixAll`
+          flex fixable, make list
+
+          walk view.findings
+            take finding
+
+            case json-truth(get-field(finding, 'fix'))
+              push-onto(fixable, finding)
+
+          walk fixable
+            take finding
+
+            case not(overlaps(range, get-field(finding, 'span')))
+              turn next
+
+            flex shown, make list
+
+            walk view.diagnostics
+              take diagnostic
+
+              case is-shown-for(diagnostic, finding)
+                push-onto(shown, diagnostic)
+
+                halt
+
+            flex edits, make list
+            edits.push(finding-edit(finding))
+
+            firm title
+              '{json-shown(get-field(finding, 'message'))} ({json-shown(get-field(finding, 'code'))})'
+
+            push-onto(actions, lint-action(title, shown, doc.uri, edits))
+
+          case is-above(fixable.length, 1)
+            flex edits, make list
+            walk fixable
+              take finding
+              edits.push(finding-edit(finding))
+
+            push-onto(actions, fix-all-action(fixable.length, doc.uri, edits))
+
+          # Opt-in refactoring actions (strictly separate from
+          # quickfix and source.fixAll)
+          case wants-refactor-rewrite(only)
+            add-embedded-json-preview-actions(actions, doc.uri, doc-lines, range)
+
+            firm receiver-edits
+              plan-receiver-call-edits doc.text
+                view.program
+                view.index
+                view.map
+                range
+
+            case is-above(receiver-edits.length, 0)
+              push-onto actions
+                refactor-edit-action('Use receiver calls', 'refactor.rewrite', doc.uri, receiver-edits)
+
+            firm strengthen-maybe
+              plan-strengthen-rule(doc.text, view.program, view.map, range)
+            flex strengthen-edits, like list, like text-edit
+              make list
+
+            sift strengthen-maybe
+              case some
+                take plan
+
+                case is-above(plan.edits.length, 0)
+                  save strengthen-edits, plan.edits
+
+                  push-onto actions
+                    refactor-edit-action(plan.title, 'refactor.rewrite', doc.uri, plan.edits)
+
+              case none
+                firm skipped, true
+
+            flex preview-edits, like list, like text-edit
+              make list
+
+            fork
+              case is-above(receiver-edits.length, 0)
+                save preview-edits, receiver-edits
+              miss
+                fork
+                  case is-above(strengthen-edits.length, 0)
+                    save preview-edits, strengthen-edits
+                  miss
+                    walk fixable
+                      take finding
+
+                      case overlaps(range, get-field(finding, 'span'))
+                        preview-edits.push(finding-edit(finding))
+
+                        halt
+
+            case is-above(preview-edits.length, 0)
+              add-speculate-preview-action actions
+                doc.uri
+                doc.file
+                root
+                doc.text
+                preview-edits
+
+          case wants-refactor-extract(only)
+            add-repeated-cases-extract-actions(actions, doc.uri, doc-lines, range)
+
+          firm guided-context-diagnostics
+            json-items(get-field(get-field(params, 'context'), 'diagnostics'))
+          firm guided-actions
+            guided-code-actions-for-text doc.uri
+              doc.text
+              range
+              only
+              guided-context-diagnostics
+
+          walk guided-actions
+            take guided-action
+            push-onto(actions, guided-action)
+
+          case has-length(only)
+            back of-kinds(actions, only)
+
+          back actions
+
+        case none
+          back actions
+
+    case none
+      back actions
+
+# ---- opt-in refactoring actions (refactor.rewrite / refactor.extract) ----
+task refactor-command-action, mark private
+  take title, like text
+  take kind, like text
+  take command-name, like text
+  take arguments-array, like dynamic
+  like dynamic
+
+  flex command-object, set-field(make-object(), 'title', from-text(title))
+  save command-object, set-field(command-object, 'command', from-text(command-name))
+  save command-object, set-field(command-object, 'arguments', arguments-array)
+  flex out, set-field(make-object(), 'title', from-text(title))
+  save out, set-field(out, 'kind', from-text(kind))
+
+  back set-field(out, 'command', command-object)
+
+task indent-spaces, mark private
+  take depth, like number
+  like text
+
+  flex out, ''
+  flex at, 0
+
+  walk case, is-below(at, depth)
+    save out, '{out}  '
+    save at, add(at, 1)
+
+  back out
+
+# Render a read-only pretty preview of an embedded JSON string
+# literal while preserving Term `{expr}` interpolation
+# placeholders untouched.
+task format-embedded-json-preview, mark private
+  take raw-literal, like text
+  like text
+
+  flex out, ''
+  flex depth, 0
+  flex in-quote, false
+  flex in-interpolation, false
+  flex escaped, false
+  firm count, rune-count(raw-literal)
+  flex at, 0
+
+  walk case, is-below(at, count)
+    firm one, rune-at(raw-literal, at)
+
+    case escaped
+      save escaped, false
+
+      fork
+        case or(is-equal(one, '\{'), is-equal(one, '\}'))
+          fork
+            case is-equal(one, '\{')
+              save depth, add(depth, 1)
+              save out, '{out}\{\n{indent-spaces(depth)}'
+            miss
+              case is-above(depth, 0)
+                save depth, subtract(depth, 1)
+
+              save out, '{out}\n{indent-spaces(depth)}\}'
+        miss
+          save out, '{out}\\{one}'
+
+      save at, add(at, 1)
+      turn next
+
+    case is-equal(one, '\\')
+      save escaped, true
+      save at, add(at, 1)
+
+      turn next
+
+    case in-interpolation
+      save out, '{out}{one}'
+
+      case is-equal(one, '\}')
+        save in-interpolation, false
+
+      save at, add(at, 1)
+      turn next
+
+    case is-equal(one, '"')
+      save in-quote, not(in-quote)
+      save out, '{out}{one}'
+      save at, add(at, 1)
+
+      turn next
+
+    case in-quote
+      save out, '{out}{one}'
+      save at, add(at, 1)
+
+      turn next
+
+    case is-equal(one, '\{')
+      save in-interpolation, true
+      save out, '{out}\{'
+      save at, add(at, 1)
+
+      turn next
+
+    case is-equal(one, '[')
+      save depth, add(depth, 1)
+      save out, '{out}[\n{indent-spaces(depth)}'
+      save at, add(at, 1)
+
+      turn next
+
+    case is-equal(one, ']')
+      case is-above(depth, 0)
+        save depth, subtract(depth, 1)
+
+      save out, '{out}\n{indent-spaces(depth)}]'
+      save at, add(at, 1)
+
+      turn next
+
+    case is-equal(one, ',')
+      save out, '{out},\n{indent-spaces(depth)}'
+      save at, add(at, 1)
+
+      turn next
+
+    case is-equal(one, ':')
+      save out, '{out}: '
+      save at, add(at, 1)
+
+      turn next
+
+    save out, '{out}{one}'
+    save at, add(at, 1)
+
+  back out
+
+task extract-embedded-json-literal, mark private
+  take line, like text
+  like maybe, like text
+
+  firm open-quote, index-of(line, '\'')
+
+  case is-below(open-quote, 0)
+    back make none
+
+  firm rest, substring(line, add(open-quote, 1))
+  firm close-quote, index-of(rest, '\'')
+
+  case is-below(close-quote, 0)
+    back make none
+
+  firm literal, substring(rest, 0, close-quote)
+
+  case
+    and
+      or(contains(literal, '\\\{"'), contains(literal, '\{"'))
+      contains(literal, '":')
+
+    back make some, literal
+
+  back make none
+
+task add-embedded-json-preview-actions, mark private
+  take actions, like list, like dynamic
+  take uri, like text
+  take lines, like list, like text
+  take range-json, like dynamic
+  like void
+
+  flex start-line, 0
+  flex end-line, subtract(lines.length, 1)
+
+  case json-truth(range-json)
+    firm asked, to-span(range-json)
+    save start-line, asked.start.line
+    save end-line, asked.end.line
+
+  case is-below(start-line, 0)
+    save start-line, 0
+
+  case is-minimum(end-line, lines.length)
+    save end-line, subtract(lines.length, 1)
+
+  flex row, start-line
+
+  walk case, is-maximum(row, end-line)
+    firm line, get(lines, row)
+
+    sift extract-embedded-json-literal(line)
+      case some
+        take literal
+        firm preview, format-embedded-json-preview(literal)
+        flex args, make-array()
+        save args, push-item(args, from-text(preview))
+        save args, push-item(args, from-text(uri))
+        save args, push-item(args, from-number(to-decimal(row)))
+
+        push-onto actions
+          refactor-command-action 'Preview embedded JSON'
+            'refactor.rewrite'
+            'term.previewEmbeddedJson'
+            args
+
+        back
+
+      case none
+        firm nothing, 0
+
+    save row, add(row, 1)
+
+# Deterministic repeated-case detector for `refactor.extract`
+# (preview-only).
+form sibling-statement-span
+  link start-line, like number
+  link end-line, like number
+  link code-lines, like number
+  link fingerprint, like text
+
+task normalize-statement-fingerprint, mark private
+  take line, like text
+  like text
+
+  firm clean, trim(line)
+
+  flex out, ''
+  flex in-quote, false
+  flex in-number, false
+  firm count, rune-count(clean)
+  flex at, 0
+
+  walk case, is-below(at, count)
+    firm one, rune-at(clean, at)
+
+    case is-equal(one, '\'')
+      case not(in-quote)
+        save out, '{out}$S'
+
+      save in-quote, not(in-quote)
+      save in-number, false
+      save at, add(at, 1)
+
+      turn next
+
+    case in-quote
+      save at, add(at, 1)
+      turn next
+
+    firm is-digit
+      and
+        is-minimum(at, 0)
+        contains('0123456789', one)
+
+    case is-digit
+      case not(in-number)
+        save out, '{out}$N'
+        save in-number, true
+
+      save at, add(at, 1)
+      turn next
+
+    save in-number, false
+    save out, '{out}{one}'
+    save at, add(at, 1)
+
+  # Normalize the local binding name on `save <name>, <rhs>` /
+  # `host <name>, <rhs>`
+  case
+    or
+      starts-with(out, 'save ')
+      starts-with(out, 'host ')
+      starts-with(out, 'firm ')
+      starts-with(out, 'flex ')
+
+    firm comma-at, index-of(out, ',')
+
+    case is-above(comma-at, 5)
+      firm head-word, substring(out, 0, 4)
+      firm rhs, substring(out, comma-at)
+
+      back '{head-word} $V{rhs}'
+
+  # Normalize first call argument variable name when matching
+  # repeated test assertions
+  firm open-paren, index-of(out, '(')
+
+  case is-above(open-paren, 0)
+    firm head-prefix, substring(out, 0, add(open-paren, 1))
+    firm rest, substring(out, add(open-paren, 1))
+    firm sep-comma, index-of(rest, ',')
+    firm sep-close, index-of(rest, ')')
+    flex cut, sep-close
+
+    case
+      and
+        is-above(sep-comma, 0)
+        or(is-below(cut, 0), is-below(sep-comma, cut))
+
+      save cut, sep-comma
+
+    case is-above(cut, 0)
+      firm first-arg, trim(substring(rest, 0, cut))
+
+      case
+        and
+          not(contains(first-arg, '('))
+          not(starts-with(first-arg, '$'))
+
+        flex tail, substring(rest, cut)
+        back '{head-prefix}$V{tail}'
+
+  back out
+
+task find-enclosing-body-start, mark private
+  take lines, like list, like text
+  take target-line, like number
+  like number
+
+  flex row, target-line
+
+  case is-minimum(row, lines.length)
+    save row, subtract(lines.length, 1)
+
+  walk case, is-minimum(row, 0)
+    firm clean, trim(get(lines, row))
+
+    case
+      or
+        starts-with(clean, 'test ')
+        starts-with(clean, 'task ')
+
+      back row
+
+    save row, subtract(row, 1)
+
+  back -1
+
+task collect-body-siblings, mark private
+  take lines, like list, like text
+  take header-line, like number
+  like list, like sibling-statement-span
+
+  flex out, make list
+  firm header-indent, units-of(line-leading-spaces(get(lines, header-line))).length
+  firm body-indent, add(header-indent, 2)
+  flex row, add(header-line, 1)
+
+  walk case, is-below(row, lines.length)
+    firm line-text, get(lines, row)
+    firm clean, trim(line-text)
+
+    case or(is-absent(clean), starts-with(clean, '#'))
+      save row, add(row, 1)
+      turn next
+
+    firm row-indent, units-of(line-leading-spaces(line-text)).length
+
+    case is-maximum(row-indent, header-indent)
+      halt
+
+    case is-equal(row-indent, body-indent)
+      firm start-row, row
+      flex end-row, row
+      flex code-count, 1
+      flex fp, normalize-statement-fingerprint(line-text)
+      flex scan, add(row, 1)
+
+      walk case, is-below(scan, lines.length)
+        firm inner-text, get(lines, scan)
+        firm inner-clean, trim(inner-text)
+
+        case
+          or
+            is-absent(inner-clean)
+            starts-with(inner-clean, '#')
+
+          save scan, add(scan, 1)
+          turn next
+
+        firm inner-indent, units-of(line-leading-spaces(inner-text)).length
+
+        case is-maximum(inner-indent, body-indent)
+          halt
+
+        save end-row, scan
+        save code-count, add(code-count, 1)
+        save fp, '{fp}|{normalize-statement-fingerprint(inner-text)}'
+        save scan, add(scan, 1)
+
+      out.push
+        make sibling-statement-span
+          bind start-line, start-row
+          bind end-line, end-row
+          bind code-lines, code-count
+          bind fingerprint, fp
+
+      save row, scan
+      turn next
+
+    save row, add(row, 1)
+
+  back out
+
+task windows-match, mark private
+  take items, like list, like sibling-statement-span
+  take left-start, like number
+  take right-start, like number
+  take window-size, like number
+  like boolean
+
+  flex offset, 0
+
+  walk case, is-below(offset, window-size)
+    firm left-fp, get(items, add(left-start, offset)).fingerprint
+    firm right-fp, get(items, add(right-start, offset)).fingerprint
+
+    case is-unequal(left-fp, right-fp)
+      back false
+
+    save offset, add(offset, 1)
+
+  back true
+
+task add-repeated-cases-extract-actions, mark private
+  take actions, like list, like dynamic
+  take uri, like text
+  take lines, like list, like text
+  take range-json, like dynamic
+  like void
+
+  flex cursor-line, 0
+
+  case json-truth(range-json)
+    save cursor-line, to-span(range-json).start.line
+
+  firm header-line, find-enclosing-body-start(lines, cursor-line)
+
+  case is-below(header-line, 0)
+    back
+
+  firm siblings, collect-body-siblings(lines, header-line)
+
+  case is-below(siblings.length, 6)
+    back
+
+  flex best-window, 0
+  flex best-count, 0
+  flex best-saved, 0
+  flex best-start, 0
+  flex window-size, 2
+
+  walk case
+    and
+      is-maximum(window-size, 12)
+      is-maximum(multiply(window-size, 3), siblings.length)
+
+    flex start-index, 0
+
+    walk case
+      is-maximum(add(start-index, multiply(window-size, 3)), siblings.length)
+
+      flex occurrences, 1
+      flex probe, add(start-index, window-size)
+
+      walk case, is-maximum(add(probe, window-size), siblings.length)
+        fork
+          case windows-match(siblings, start-index, probe, window-size)
+            save occurrences, add(occurrences, 1)
+            save probe, add(probe, window-size)
+          miss
+            save probe, add(probe, 1)
+
+      case is-minimum(occurrences, 3)
+        flex unit-lines, 0
+        flex k, 0
+
+        walk case, is-below(k, window-size)
+          save unit-lines
+            add(unit-lines, get(siblings, add(start-index, k)).code-lines)
+          save k, add(k, 1)
+
+        firm affected, multiply(unit-lines, occurrences)
+        firm saved, subtract(affected, add(unit-lines, occurrences))
+
+        case
+          and
+            is-minimum(saved, 8)
+            is-minimum(multiply(saved, 5), affected)
+            is-above(saved, best-saved)
+
+          save best-saved, saved
+          save best-window, window-size
+          save best-count, occurrences
+          save best-start, start-index
+
+      save start-index, add(start-index, 1)
+
+    save window-size, add(window-size, 1)
+
+  case is-above(best-count, 0)
+    firm first-item, get(siblings, best-start)
+    flex summary, set-field(make-object(), 'uri', from-text(uri))
+    save summary
+      set-field(summary, 'startLine', from-number(to-decimal(first-item.start-line)))
+    save summary
+      set-field(summary, 'groupCount', from-number(to-decimal(best-count)))
+    save summary
+      set-field(summary, 'windowSize', from-number(to-decimal(best-window)))
+    save summary
+      set-field(summary, 'estimatedLinesSaved', from-number(to-decimal(best-saved)))
+    flex args, make-array()
+    save args, push-item(args, summary)
+
+    push-onto actions
+      refactor-command-action 'Extract repeated cases ({best-count} groups of {best-window} statements)'
+        'refactor.extract'
+        'term.previewExtractRepeatedCases'
+        args
+
+# Build an opt-in refactoring CodeAction carrying an explicit
+# `WorkspaceEdit` (never marked `isPreferred`, never offered
+# under `quickfix` or `source.fixAll`).
+task refactor-edit-action, mark private
+  take title, like text
+  take kind, like text
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+
+  flex action-object, set-field(make-object(), 'title', from-text(title))
+  save action-object, set-field(action-object, 'kind', from-text(kind))
+
+  back set-field(action-object, 'edit', edit-json(uri, edits-json(edits)))
+
+# ---- opt-in refactor: Use receiver calls ----
+# Imported alias eligible for receiver-call rewrite when
+# type-safe.
+form receiver-alias
+  link written-callee, like text
+  link method-name, like text
+  link owner-kind, like text
+
+# Resolved call site span and top-level argument slices on a
+# single source line.
+form parsed-call-site
+  link start-character, like number
+  link end-character, like number
+  link arguments, like list, like text
+
+task owner-kind-for-module, mark private
+  take module-path, like text
+  like text
+
+  case or(is-equal(module-path, '@fate/base/list'), is-equal(module-path, '@fate/base/list'))
+    back 'list'
+  case or(is-equal(module-path, '@fate/base/text'), is-equal(module-path, '@fate/base/text'))
+    back 'text'
+  case or(is-equal(module-path, '@fate/base/hash'), is-equal(module-path, '@fate/base/hash'))
+    back 'hash'
+  case or(is-equal(module-path, '@fate/base/bytes'), is-equal(module-path, '@fate/base/bytes'))
+    back 'bytes'
+  case or(is-equal(module-path, '@fate/base/set'), is-equal(module-path, '@fate/base/set'))
+    back 'set'
+
+  back ''
+
+task is-receiver-method, mark private
+  take owner-kind, like text
+  take method-name, like text
+  like boolean
+
+  case is-equal(owner-kind, 'list')
+    firm list-methods, like list, like text
+      make list
+        'contains'
+        'push'
+        'pop'
+        'slice'
+        'reverse'
+        'index-of'
+        'join'
+        'clear'
+
+    back list-methods.contains(method-name)
+
+  case is-equal(owner-kind, 'text')
+    firm text-methods, like list, like text
+      make list
+        'contains'
+        'starts-with'
+        'ends-with'
+        'split'
+        'trim'
+        'trim-start'
+        'trim-end'
+        'substring'
+        'index-of'
+        'replace'
+        'to-lower-case'
+        'to-upper-case'
+
+    back text-methods.contains(method-name)
+
+  case is-equal(owner-kind, 'hash')
+    firm hash-methods, like list, like text
+      make list
+        'has'
+        'get'
+        'set'
+        'remove'
+        'clear'
+        'keys'
+        'values'
+
+    back hash-methods.contains(method-name)
+
+  case is-equal(owner-kind, 'bytes')
+    firm bytes-methods, like list, like text
+      make list, 'slice', 'contains', 'index-of'
+
+    back bytes-methods.contains(method-name)
+
+  case is-equal(owner-kind, 'set')
+    firm set-methods, like list, like text
+      make list
+        'has'
+        'add'
+        'remove'
+        'clear'
+        'values'
+
+    back set-methods.contains(method-name)
+
+  back false
+
+task first-word-of, mark private
+  take slice, like text
+  like text
+
+  firm cleaned, trim(slice)
+  firm units, units-of(cleaned)
+  flex cursor, 0
+
+  walk case, is-below(cursor, units.length)
+    firm unit, get(units, cursor)
+
+    case
+      or
+        is-equal(unit, 32)
+        is-equal(unit, 9)
+        is-equal(unit, 44)
+        is-equal(unit, 40)
+        is-equal(unit, 41)
+
+      halt
+
+    save cursor, add(cursor, 1)
+
+  back units-text(units, 0, cursor)
+
+# Scan `load @fate/base/{list,text,hash,bytes,set}` imports and
+# their `find` aliases (both inline
+# `find contains, name list-contains` and nested `name`).
+task collect-receiver-aliases, mark private
+  take source-lines, like list, like text
+  like hash
+    like text
+    like receiver-alias
+
+  firm aliases
+    like hash
+      like text
+      like receiver-alias
+    make hash
+  firm ambiguous
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex current-owner, ''
+  flex current-load-indent, -1
+  flex pending-method, ''
+  flex pending-find-indent, -1
+
+  walk source-lines
+    take line-text
+    firm trimmed, trim(line-text)
+    case
+      or
+        is-absent(trimmed)
+        starts-with(trimmed, '#')
+
+      turn next
+
+    firm indent, units-of(line-leading-spaces(line-text)).length
+
+    case starts-with(trimmed, 'load ')
+      firm module-path, first-word-of(substring(trimmed, 5))
+      save current-owner, owner-kind-for-module(module-path)
+      save current-load-indent, indent
+      save pending-method, ''
+      save pending-find-indent, -1
+
+      turn next
+
+    case is-maximum(indent, current-load-indent)
+      save current-owner, ''
+      save current-load-indent, -1
+      save pending-method, ''
+      save pending-find-indent, -1
+
+      turn next
+
+    case is-absent(current-owner)
+      turn next
+
+    case
+      and
+        is-present(pending-method)
+        is-above(indent, pending-find-indent)
+        starts-with(trimmed, 'name ')
+
+      firm alias-name, first-word-of(substring(trimmed, 5))
+
+      case is-present(alias-name)
+        firm entry
+          make receiver-alias
+            bind written-callee, alias-name
+            bind method-name, pending-method
+            bind owner-kind, current-owner
+
+        aliases.set(alias-name, entry)
+
+      save pending-method, ''
+      save pending-find-indent, -1
+
+      turn next
+
+    case starts-with(trimmed, 'find ')
+      save pending-method, ''
+      save pending-find-indent, -1
+      firm rest, trim(substring(trimmed, 5))
+      firm comma-at, index-of(rest, ',')
+      flex method-name, first-word-of(rest)
+      flex alias-name, ''
+
+      case is-above(comma-at, 0)
+        save method-name, first-word-of(substring(rest, 0, comma-at))
+        firm tail, trim(substring(rest, add(comma-at, 1)))
+
+        case starts-with(tail, 'name ')
+          save alias-name, first-word-of(substring(tail, 5))
+
+      case not(is-receiver-method(current-owner, method-name))
+        turn next
+
+      fork
+        case is-present(alias-name)
+          firm entry
+            make receiver-alias
+              bind written-callee, alias-name
+              bind method-name, method-name
+              bind owner-kind, current-owner
+
+          aliases.set(alias-name, entry)
+        miss
+          save pending-method, method-name
+          save pending-find-indent, indent
+
+          fork
+            case aliases.has(method-name)
+              ambiguous.set(method-name, true)
+            miss
+              firm entry
+                make receiver-alias
+                  bind written-callee, method-name
+                  bind method-name, method-name
+                  bind owner-kind, current-owner
+
+              aliases.set(method-name, entry)
+
+  walk ambiguous.keys()
+    take duplicate-name
+    aliases.remove(duplicate-name)
+
+  back aliases
+
+task owner-kind-from-type, mark private
+  take given, like type
+  like text
+
+  sift given
+    case array
+      back 'list'
+    case string
+      back 'text'
+    case map
+      back 'hash'
+    case bytes
+      back 'bytes'
+
+    case named
+      firm normalized, written-name(name)
+
+      case
+        or
+          is-equal(normalized, 'list')
+          is-equal(normalized, 'text')
+          is-equal(normalized, 'hash')
+          is-equal(normalized, 'bytes')
+          is-equal(normalized, 'set')
+
+        back normalized
+
+      back ''
+
+    miss back ''
+
+task parameter-owner-kind, mark private
+  take program, like list, like statement
+  take inner-line, like number
+  take variable-name, like text
+  like text
+
+  firm wanted, written-name(variable-name)
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case function
+        case
+          and
+            is-minimum(inner-line, span.start.line)
+            is-maximum(inner-line, span.end.line)
+
+          walk params
+            take parameter
+
+            case is-equal(written-name(parameter.name), wanted)
+              sift parameter.type
+                case some
+                  take declared-type
+                  back owner-kind-from-type(declared-type)
+                case none
+                  back ''
+
+      miss firm skipped, true
+
+  back ''
+
+task receiver-owner-kind, mark private
+  take argument, like expression
+  take program, like list, like statement
+  take inner-line, like number
+  like text
+
+  sift expression-type(argument)
+    case some
+      take inferred
+      firm resolved, owner-kind-from-type(inferred)
+
+      case is-present(resolved)
+        back resolved
+    case none
+      firm unchecked, true
+
+  sift argument
+    case variable
+      back parameter-owner-kind(program, inner-line, name)
+    case array
+      back 'list'
+    case string
+      back 'text'
+    case map
+      back 'hash'
+    miss back ''
+
+task callee-written-name, mark private
+  take callee, like expression
+  like text
+
+  sift callee
+    case variable
+      case is-present(alias)
+        back written-name(alias)
+
+      back written-name(name)
+    miss back ''
+
+task is-callee-shadowed, mark private
+  take index, like symbol-index
+  take inner-line, like number
+  take inner-column, like number
+  take written-callee, like text
+  like boolean
+
+  case index.definitions.has(written-callee)
+    back true
+
+  walk index.definitions.values()
+    take entry
+
+    case is-equal(written-name(entry.name), written-callee)
+      back true
+
+  walk index.scopes
+    take scope
+    firm in-scope
+      and
+        or(is-below(scope.span.start.line, inner-line), and(is-equal(scope.span.start.line, inner-line), is-maximum(scope.span.start.column, inner-column)))
+        or(is-above(scope.span.end.line, inner-line), and(is-equal(scope.span.end.line, inner-line), is-minimum(scope.span.end.column, inner-column)))
+
+    case in-scope
+      walk scope.locals
+        take local
+
+        case is-equal(written-name(local.name), written-callee)
+          back true
+
+  back false
+
+task is-simple-receiver-text, mark private
+  take receiver-text, like text
+  like boolean
+
+  firm cleaned, trim(receiver-text)
+  firm units, units-of(cleaned)
+
+  case is-equal(units.length, 0)
+    back false
+  case
+    and
+      is-equal(get(units, 0), 40)
+      is-equal(get(units, subtract(units.length, 1)), 41)
+
+    back true
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, units.length)
+    firm unit, get(units, cursor)
+    firm letter
+      or
+        and is-minimum(unit, 65), is-maximum(unit, 90)
+        and is-minimum(unit, 97), is-maximum(unit, 122)
+    firm digit, and(is-minimum(unit, 48), is-maximum(unit, 57))
+    firm allowed
+      or
+        letter
+        digit
+        is-equal(unit, 45)
+        is-equal(unit, 95)
+        is-equal(unit, 46)
+
+    case not(allowed)
+      back false
+
+    save cursor, add(cursor, 1)
+
+  back true
+
+# Locate and parse `written-callee(arg0, arg1, ...)` starting at
+# or near `anchor-character` on `line-text` using balanced
+# parenthesis and quote tracking.
+task parse-inline-call-site, mark private
+  take line-text, like text
+  take anchor-character, like number
+  take written-callee, like text
+  like maybe, like parsed-call-site
+
+  firm units, units-of(line-text)
+  firm prefix, '{written-callee}('
+  firm prefix-units, units-of(prefix)
+  flex start-at, anchor-character
+
+  case is-below(start-at, 0)
+    save start-at, 0
+
+  flex matched-at, -1
+  flex probe, start-at
+
+  walk case, is-maximum(add(probe, prefix-units.length), units.length)
+    case is-equal(units-text(units, probe, add(probe, prefix-units.length)), prefix)
+      save matched-at, probe
+
+      halt
+
+    save probe, add(probe, 1)
+
+  case is-below(matched-at, 0)
+    back make none
+
+  firm open-paren, add(matched-at, subtract(prefix-units.length, 1))
+
+  flex depth, 0
+  flex in-quote, false
+  flex escaped, false
+  flex argument-start, add(open-paren, 1)
+  flex close-paren, -1
+  firm arguments, like list, like text
+    make list
+  flex cursor, add(open-paren, 1)
+
+  walk case, is-below(cursor, units.length)
+    firm unit, get(units, cursor)
+
+    case in-quote
+      fork
+        case escaped
+          save escaped, false
+        miss
+          fork
+            case is-equal(unit, 92)
+              save escaped, true
+            miss
+              case is-equal(unit, 39)
+                save in-quote, false
+
+      save cursor, add(cursor, 1)
+      turn next
+
+    case is-equal(unit, 39)
+      save in-quote, true
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    case
+      or
+        is-equal(unit, 40)
+        is-equal(unit, 91)
+        is-equal(unit, 123)
+
+      save depth, add(depth, 1)
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    case is-equal(unit, 41)
+      case is-equal(depth, 0)
+        firm piece, trim(units-text(units, argument-start, cursor))
+
+        case is-present(piece)
+          arguments.push(piece)
+
+        save close-paren, cursor
+
+        halt
+
+      save depth, subtract(depth, 1)
+      save cursor, add(cursor, 1)
+
+      turn next
+
+    case or(is-equal(unit, 93), is-equal(unit, 125))
+      case is-above(depth, 0)
+        save depth, subtract(depth, 1)
+
+      save cursor, add(cursor, 1)
+      turn next
+
+    case and(is-equal(unit, 44), is-equal(depth, 0))
+      arguments.push(trim(units-text(units, argument-start, cursor)))
+
+      save argument-start, add(cursor, 1)
+
+    save cursor, add(cursor, 1)
+
+  case is-below(close-paren, 0)
+    back make none
+
+  firm parsed
+    make parsed-call-site
+      bind start-character, matched-at
+      bind end-character, add(close-paren, 1)
+      bind arguments, arguments
+
+  back make some, parsed
+
+task lsp-ranges-overlap, mark private
+  take first, like lsp-range
+  take second, like lsp-range
+  like boolean
+
+  case is-below(first.end.line, second.start.line)
+    back false
+  case
+    and
+      is-equal(first.end.line, second.start.line)
+      is-maximum(first.end.character, second.start.character)
+
+    back false
+  case is-above(first.start.line, second.end.line)
+    back false
+  case
+    and
+      is-equal(first.start.line, second.end.line)
+      is-minimum(first.start.character, second.end.character)
+
+    back false
+
+  back true
+
+task range-json-overlaps-lsp, mark private
+  take range-json, like dynamic
+  take target, like lsp-range
+  like boolean
+
+  case not(json-truth(range-json))
+    back true
+
+  firm asked, to-span(range-json)
+
+  case is-below(target.end.line, asked.start.line)
+    back false
+  case
+    and
+      is-equal(target.end.line, asked.start.line)
+      is-below(target.end.character, asked.start.column)
+
+    back false
+  case is-above(target.start.line, asked.end.line)
+    back false
+  case
+    and
+      is-equal(target.start.line, asked.end.line)
+      is-above(target.start.character, asked.end.column)
+
+    back false
+
+  back true
+
+# Plan type-safe `Use receiver calls` rewrites (for example
+# `list-contains(xs, v)` -> `xs.contains(v)` and
+# `text-contains(s, p)` -> `s.contains(p)`) within `range-json`.
+task plan-receiver-call-edits
+  take source-text, like text
+  take program, like list, like statement
+  take index, like symbol-index
+  take map, like mapping
+  take range-json, like dynamic
+  like list, like text-edit
+
+  firm source-lines, split(source-text, '\n')
+  firm aliases, collect-receiver-aliases(source-lines)
+  firm planned, like list, like text-edit
+    make list
+
+  case is-equal(aliases.size, 0)
+    back planned
+
+  walk calls-of(program)
+    take call-node
+
+    sift call-node
+      case call
+        case is-below(args.length, 1)
+          turn next
+
+        flex has-named-argument, false
+
+        walk names
+          take label
+
+          case is-present(label)
+            save has-named-argument, true
+
+            halt
+
+        case has-named-argument
+          turn next
+
+        firm written-callee, callee-written-name(callee)
+
+        case not(aliases.has(written-callee))
+          turn next
+
+        firm alias-entry, aliases.get(written-callee)
+
+        case is-callee-shadowed(index, span.start.line, span.start.column, written-callee)
+          turn next
+
+        firm receiver-argument, get(args, 0)
+        firm actual-owner
+          receiver-owner-kind(receiver-argument, program, span.start.line)
+
+        case is-unequal(actual-owner, alias-entry.owner-kind)
+          turn next
+
+        firm outer, outer-range(map, to-range(span))
+
+        case is-unequal(outer.start.line, outer.end.line)
+          turn next
+        case
+          or
+            is-below(outer.start.line, 0)
+            is-minimum(outer.start.line, source-lines.length)
+
+          turn next
+
+        firm line-text, get(source-lines, outer.start.line)
+
+        sift parse-inline-call-site(line-text, outer.start.character, written-callee)
+          case some
+            take parsed
+
+            case is-unequal(parsed.arguments.length, args.length)
+              turn next
+
+            firm receiver-text, get(parsed.arguments, 0)
+
+            case not(is-simple-receiver-text(receiver-text))
+              turn next
+
+            firm exact-start
+              make lsp-position
+                bind line, outer.start.line
+                bind character, parsed.start-character
+            firm exact-end
+              make lsp-position
+                bind line, outer.start.line
+                bind character, parsed.end-character
+            firm exact-range
+              make lsp-range
+                bind start, exact-start
+                bind end, exact-end
+
+            case not(range-json-overlaps-lsp(range-json, exact-range))
+              turn next
+
+            flex overlaps-existing, false
+
+            walk planned
+              take existing
+
+              case lsp-ranges-overlap(existing.range, exact-range)
+                save overlaps-existing, true
+
+                halt
+
+            case overlaps-existing
+              turn next
+
+            firm tail-arguments, like list, like text
+              make list
+            flex argument-index, 1
+
+            walk case, is-below(argument-index, parsed.arguments.length)
+              tail-arguments.push(get(parsed.arguments, argument-index))
+
+              save argument-index, add(argument-index, 1)
+
+            firm joined-tail, join(tail-arguments, ', ')
+            firm rewritten, '{receiver-text}.{alias-entry.method-name}({joined-tail})'
+            firm edit
+              make text-edit
+                bind range, exact-range
+                bind new-text, rewritten
+
+            planned.push(edit)
+
+          case none
+            firm skipped, true
+
+      miss firm skipped, true
+
+  back planned
+
+# ---- opt-in refactor: Speculate edit preview (term_speculate integration) ----
+# In-memory diagnostic delta computed before committing a
+# candidate refactor edit.
+form speculation-preview
+  link candidate-text, like text
+  link baseline-errors, like number
+  link candidate-errors, like number
+  link resolved-errors, like number
+  link introduced-errors, like number
+  link baseline-warnings, like number
+  link candidate-warnings, like number
+  link safe-to-apply, like boolean
+  link summary, like text
+
+task position-precedes, mark private
+  take left, like lsp-position
+  take right, like lsp-position
+  like boolean
+
+  case is-below(left.line, right.line)
+    back true
+
+  back
+    and
+      is-equal(left.line, right.line)
+      is-below(left.character, right.character)
+
+task order-text-edits-reverse, mark private
+  take edits, like list, like text-edit
+  like list, like text-edit
+
+  flex ordered, like list, like text-edit
+    make list
+
+  walk edits
+    take candidate
+    firm next, like list, like text-edit
+      make list
+    flex inserted, false
+
+    walk ordered
+      take existing
+
+      case
+        and
+          not(inserted)
+          position-precedes(existing.range.start, candidate.range.start)
+
+        next.push(candidate)
+
+        save inserted, true
+
+      next.push(existing)
+
+    case not(inserted)
+      next.push(candidate)
+
+    save ordered, next
+
+  back ordered
+
+# Apply a batch of LSP `text-edit` changes strictly in memory
+# via the cached UTF-16 line-offset index without touching disk.
+task apply-text-edits-in-memory
+  take source-text, like text
+  take edits, like list, like text-edit
+  like text
+
+  flex current-index, build-line-offset-index(source-text, 0)
+  firm ordered, order-text-edits-reverse(edits)
+
+  walk ordered
+    take edit
+    firm some-range, make some, edit.range
+    firm change
+      make content-change
+        bind range, some-range
+        bind range-length, make none
+        bind text, edit.new-text
+    firm applied
+      apply-change-indexed(current-index, change, add(current-index.revision, 1))
+    save current-index, applied.index
+
+  back current-index.text
+
+form speculate-cache-box
+  mark shared
+  mark hide
+  link cache, like maybe, like compile-cache
+
+firm speculate-cache-state, make speculate-cache-box, bind cache, make maybe.none
+
+task shared-speculate-cache, mark private
+  like compile-cache
+
+  sift speculate-cache-state.cache
+    case some
+      take existing
+      back existing
+
+    case none
+      firm io
+        make cache-io
+          bind version-of
+            task
+              take kind, like text
+              like text
+
+              read kind
+              back cache-epoch()
+          bind read-entry
+            task
+              take kind, like text
+              take key, like text
+              take shape, like text
+              like maybe, like unknown
+
+              read kind
+              read key
+              read shape
+
+              back make none
+          bind write-entry
+            task
+              take kind, like text
+              take key, like text
+              take value, like unknown
+              like boolean
+
+              read kind
+              read key
+              read value
+
+              back false
+          bind clone-unit
+            task
+              take unit, like unknown
+              like unknown
+
+              back cloned-unit(unit)
+      firm created, make-compile-cache(io, 1024, 256, make-text-hashes())
+      save speculate-cache-state.cache, make some, created
+
+      back created
+
+task run-speculate-compile, mark private
+  take file, like text
+  take source-text, like text
+  take resolver, like maybe, like compile-resolver
+  like compile-result
+
+  firm cache, shared-speculate-cache()
+  firm request
+    make compile-request
+      bind file, file
+      bind source, make some, source-text
+      bind resolver, resolver
+      bind deck-of, no-deck
+      bind role-of, no-role
+      bind lean-of, default-lean
+      bind mark-of, no-mark
+      bind optimize, false
+      bind cache, make some, cache
+
+  back compile-text(request)
+
+task speculate-check-source, mark private
+  take file, like text
+  take root, like text
+  take source-text, like text
+  like compile-result
+
+  sift resolve-stdlib-dir()
+    case some
+      take stdlib-directory
+
+      case is-present(stdlib-directory)
+        fork
+          mark unsafe
+          flex effective-root, root
+          case is-absent(effective-root)
+            save effective-root, stdlib-directory
+          flex manifest-name, 'deck.term'
+
+          case ends-with(file, '.fate')
+            save manifest-name, 'deck.fate'
+
+          firm stdlib-url, uri-for(join-two(stdlib-directory, manifest-name))
+          firm node-environment, make some, make native-env.node
+          firm resolver
+            compile-resolver-of(effective-root, stdlib-url, node-environment)
+          firm some-resolver, make some, resolver
+          back run-speculate-compile(file, source-text, some-resolver)
+
+        halt take
+          take ignored
+          firm fallback, true
+
+    case none
+      firm no-stdlib, true
+
+  back run-speculate-compile(file, source-text, make none)
+
+task speculate-signature, mark private
+  take item, like diagnostic
+  like text
+
+  back '{item.name}|{item.message}'
+
+task count-speculate-signature, mark private
+  take items, like list, like diagnostic
+  take signature, like text
+  like number
+
+  flex total, 0
+
+  walk items
+    take item
+
+    case is-equal(speculate-signature(item), signature)
+      save total, add(total, 1)
+
+  back total
+
+task count-multiset-surplus, mark private
+  take base-items, like list, like diagnostic
+  take target-items, like list, like diagnostic
+  like number
+
+  firm seen
+    like hash
+      like text
+      like boolean
+    make hash
+  flex surplus, 0
+
+  walk target-items
+    take item
+    firm signature, speculate-signature(item)
+    case not(seen.has(signature))
+      seen.set(signature, true)
+
+      firm base-count, count-speculate-signature(base-items, signature)
+      firm target-count, count-speculate-signature(target-items, signature)
+
+      case is-above(target-count, base-count)
+        save surplus, add(surplus, subtract(target-count, base-count))
+
+  back surplus
+
+# Preview diagnostic deltas of applying `edits` strictly in
+# memory (mirroring `term_speculate` semantics with zero disk
+# writes).
+task speculate-edit-preview
+  take file, like text
+  take root, like text
+  take baseline-text, like text
+  take edits, like list, like text-edit
+  like speculation-preview
+
+  firm candidate-text, apply-text-edits-in-memory(baseline-text, edits)
+  firm baseline-result, speculate-check-source(file, root, baseline-text)
+  firm candidate-result, speculate-check-source(file, root, candidate-text)
+  firm resolved-errors
+    count-multiset-surplus(candidate-result.diagnostics, baseline-result.diagnostics)
+  firm introduced-errors
+    count-multiset-surplus(baseline-result.diagnostics, candidate-result.diagnostics)
+  firm safe, is-equal(introduced-errors, 0)
+  flex summary
+    'Safe preview: 0 new errors ({resolved-errors} resolved, {candidate-result.diagnostics.length} total)'
+
+  case not(safe)
+    save summary
+      'Blocked preview: {introduced-errors} new error(s) introduced ({candidate-result.diagnostics.length} total)'
+
+  back
+    make speculation-preview
+      bind candidate-text, candidate-text
+      bind baseline-errors, baseline-result.diagnostics.length
+      bind candidate-errors, candidate-result.diagnostics.length
+      bind resolved-errors, resolved-errors
+      bind introduced-errors, introduced-errors
+      bind baseline-warnings, baseline-result.warnings.length
+      bind candidate-warnings, candidate-result.warnings.length
+      bind safe-to-apply, safe
+      bind summary, summary
+
+task add-speculate-preview-action, mark private
+  take actions, like list, like dynamic
+  take uri, like text
+  take file, like text
+  take root, like text
+  take baseline-text, like text
+  take edits, like list, like text-edit
+  like void
+
+  firm preview, speculate-edit-preview(file, root, baseline-text, edits)
+
+  flex payload, set-field(make-object(), 'uri', from-text(uri))
+  save payload
+    set-field payload
+      'baselineErrors'
+      from-number(to-decimal(preview.baseline-errors))
+  save payload
+    set-field payload
+      'candidateErrors'
+      from-number(to-decimal(preview.candidate-errors))
+  save payload
+    set-field payload
+      'resolvedErrors'
+      from-number(to-decimal(preview.resolved-errors))
+  save payload
+    set-field payload
+      'introducedErrors'
+      from-number(to-decimal(preview.introduced-errors))
+  save payload
+    set-field payload
+      'baselineWarnings'
+      from-number(to-decimal(preview.baseline-warnings))
+  save payload
+    set-field payload
+      'candidateWarnings'
+      from-number(to-decimal(preview.candidate-warnings))
+  save payload, set-field(payload, 'safeToApply', from-boolean(preview.safe-to-apply))
+  save payload, set-field(payload, 'summary', from-text(preview.summary))
+  save payload, set-field(payload, 'edits', edits-json(edits))
+  flex arguments, make-array()
+  save arguments, push-item(arguments, payload)
+
+  push-onto actions
+    refactor-command-action 'Speculate edit preview'
+      'refactor.rewrite'
+      'term.speculateEditPreview'
+      arguments
+
+# ---- opt-in refactor: Strengthen rule (strengthenRule) ----
+# Planned precondition (`have`) tightening and capability
+# (`need`) narrowing edits.
+form strengthen-rule-plan
+  link title, like text
+  link description, like text
+  link added-clauses, like list, like text
+  link narrowed-capabilities, like list, like text
+  link edits, like list, like text-edit
+
+task is-division-operator, mark private
+  take operator, like binary-op
+  like boolean
+
+  sift operator
+    case divide
+      back true
+    case remainder
+      back true
+    miss back false
+
+task is-numeric-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take resolved
+
+      sift resolved
+        case number
+          back true
+        miss back false
+
+    case none
+      back false
+
+task capability-family, mark private
+  take capability-name, like text
+  like text
+
+  flex family, to-lower-case(trim(capability-name))
+  firm colon-at, index-of(family, ':')
+
+  case is-above(colon-at, 0)
+    save family, substring(family, 0, colon-at)
+
+  firm slash-at, index-of(family, '/')
+
+  case is-above(slash-at, 0)
+    save family, substring(family, 0, slash-at)
+
+  back family
+
+task capability-matches-name, mark private
+  take capability-name, like text
+  take called-name, like text
+  like boolean
+
+  firm capability, capability-family(capability-name)
+  firm symbol, to-lower-case(called-name)
+
+  case
+    or
+      is-equal(capability, 'network')
+      is-equal(capability, 'http')
+      is-equal(capability, 'socket')
+
+    back
+      or
+        contains(symbol, 'http')
+        contains(symbol, 'fetch')
+        contains(symbol, 'socket')
+        contains(symbol, 'listen')
+        contains(symbol, 'connect')
+        contains(symbol, 'request')
+        contains(symbol, 'network')
+  case
+    or
+      is-equal(capability, 'disk')
+      is-equal(capability, 'file')
+      is-equal(capability, 'filesystem')
+
+    back
+      or
+        contains(symbol, 'file')
+        contains(symbol, 'disk')
+        contains(symbol, 'read')
+        contains(symbol, 'write')
+        contains(symbol, 'path')
+        contains(symbol, 'directory')
+        contains(symbol, 'remove')
+  case
+    or
+      is-equal(capability, 'process')
+      is-equal(capability, 'shell')
+      is-equal(capability, 'exec')
+
+    back
+      or
+        contains(symbol, 'process')
+        contains(symbol, 'spawn')
+        contains(symbol, 'exec')
+        contains(symbol, 'shell')
+        contains(symbol, 'command')
+  case
+    or
+      is-equal(capability, 'clock')
+      is-equal(capability, 'time')
+
+    back
+      or
+        contains(symbol, 'time')
+        contains(symbol, 'clock')
+        contains(symbol, 'sleep')
+        contains(symbol, 'timer')
+        contains(symbol, 'now')
+  case
+    or
+      is-equal(capability, 'environment')
+      is-equal(capability, 'env')
+
+    back
+      or
+        contains(symbol, 'environment')
+        contains(symbol, 'variable')
+  case
+    or
+      is-equal(capability, 'random')
+      is-equal(capability, 'entropy')
+
+    back
+      or
+        contains(symbol, 'random')
+        contains(symbol, 'entropy')
+        contains(symbol, 'uuid')
+  case
+    or
+      is-equal(capability, 'console')
+      is-equal(capability, 'io')
+      is-equal(capability, 'stdout')
+      is-equal(capability, 'stderr')
+
+    back
+      or
+        contains(symbol, 'print')
+        contains(symbol, 'show')
+        contains(symbol, 'log')
+        contains(symbol, 'console')
+        contains(symbol, 'stdout')
+
+  back contains(symbol, capability)
+
+task collect-function-capabilities, mark private
+  take program, like list, like statement
+  like hash
+    like text
+    like list, like text
+
+  firm map
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case function
+        firm written, written-name(name)
+        firm capabilities, like list, like text
+          make list
+
+        walk declared-capabilities
+          take capability
+          capabilities.push(written-name(capability))
+
+        map.set(written, capabilities)
+
+      miss firm skipped, true
+
+  back map
+
+task collect-body-callee-names, mark private
+  take body, like list, like statement
+  like list, like text
+
+  firm callee-names, like list, like text
+    make list
+
+  walk calls-of(body)
+    take call-node
+
+    sift call-node
+      case call
+        firm called, callee-written-name(callee)
+
+        case
+          and
+            is-present(called)
+            not(callee-names.contains(called))
+
+          callee-names.push(called)
+
+      miss firm skipped, true
+
+  back callee-names
+
+task is-capability-used-by-body, mark private
+  take capability, like text
+  take body-callees, like list, like text
+  take helper-capabilities
+    like hash
+      like text
+      like list, like text
+  like boolean
+
+  walk body-callees
+    take called
+
+    case capability-matches-name(capability, called)
+      back true
+
+    case helper-capabilities.has(called)
+      walk helper-capabilities.get(called)
+        take helper-capability
+
+        case
+          or
+            is-equal(helper-capability, capability)
+            is-equal(capability-family(helper-capability), capability-family(capability))
+
+          back true
+
+  back false
+
+task line-removal-edit, mark private
+  take source-lines, like list, like text
+  take line-number, like number
+  like text-edit
+
+  firm start-position
+    make lsp-position
+      bind line, line-number
+      bind character, 0
+
+  flex end-line, add(line-number, 1)
+  flex end-character, 0
+
+  case is-minimum(end-line, source-lines.length)
+    save end-line, line-number
+    save end-character, units-of(get(source-lines, line-number)).length
+
+  firm end-position
+    make lsp-position
+      bind line, end-line
+      bind character, end-character
+  firm removal-range
+    make lsp-range
+      bind start, start-position
+      bind end, end-position
+
+  back
+    make text-edit
+      bind range, removal-range
+      bind new-text, ''
+
+# Plan `Strengthen rule` (`strengthenRule`) edits for the
+# enclosing `task` or `rule` at `range-json`, suggesting tighter
+# `have` preconditions from call-site facts and division guards
+# plus `need` capability narrowing from body call sites.
+task plan-strengthen-rule
+  take source-text, like text
+  take program, like list, like statement
+  take map, like mapping
+  take range-json, like dynamic
+  like maybe, like strengthen-rule-plan
+
+  firm source-lines, split(source-text, '\n')
+
+  flex target-outer-line, 0
+  flex has-range, false
+
+  case json-truth(range-json)
+    save target-outer-line, to-span(range-json).start.line
+    save has-range, true
+
+  firm target-outer-position
+    make lsp-position
+      bind line, target-outer-line
+      bind character, 0
+  firm target-inner-line, inner-position(map, target-outer-position).line
+  firm helper-capabilities, collect-function-capabilities(program)
+  firm all-calls, calls-of(program)
+
+  walk program
+    take statement-node
+
+    sift statement-node
+      case function
+        firm encloses
+          or
+            not(has-range)
+            and is-minimum(target-inner-line, span.start.line), is-maximum(target-inner-line, span.end.line)
+
+        case not(encloses)
+          turn next
+
+        firm outer, outer-range(map, to-range(span))
+
+        case
+          or
+            is-below(outer.start.line, 0)
+            is-minimum(outer.start.line, source-lines.length)
+
+          turn next
+
+        firm header-line, get(source-lines, outer.start.line)
+        firm header-indent, line-leading-spaces(header-line)
+        firm header-indent-width, units-of(header-indent).length
+        firm body-indent, '{header-indent}  '
+        firm function-written-name, written-name(name)
+        firm existing-have-lines, like list, like text
+          make list
+        flex insert-after-line, outer.start.line
+        firm need-lines, like list, like number
+          make list
+        firm need-names, like list, like text
+          make list
+        flex scan-line, add(outer.start.line, 1)
+        flex last-line, outer.end.line
+
+        case is-minimum(last-line, source-lines.length)
+          save last-line, subtract(source-lines.length, 1)
+
+        walk case, is-maximum(scan-line, last-line)
+          firm row, get(source-lines, scan-line)
+          firm trimmed, trim(row)
+
+          case
+            or
+              is-absent(trimmed)
+              starts-with(trimmed, '#')
+
+            save scan-line, add(scan-line, 1)
+            turn next
+
+          firm row-indent, units-of(line-leading-spaces(row)).length
+
+          case is-maximum(row-indent, header-indent-width)
+            halt
+
+          case
+            or
+              starts-with(trimmed, 'take ')
+              starts-with(trimmed, 'like ')
+              starts-with(trimmed, 'lead ')
+              starts-with(trimmed, 'land ')
+              starts-with(trimmed, 'fall ')
+              starts-with(trimmed, 'hold ')
+              starts-with(trimmed, 'have ')
+              starts-with(trimmed, 'need ')
+              starts-with(trimmed, 'mark ')
+
+            case not(starts-with(trimmed, 'need '))
+              save insert-after-line, scan-line
+
+            case
+              or
+                starts-with(trimmed, 'lead ')
+                starts-with(trimmed, 'have ')
+
+              existing-have-lines.push(trimmed)
+
+            case starts-with(trimmed, 'need ')
+              firm capability-word, first-word-of(substring(trimmed, 5))
+
+              fork
+                case
+                  and
+                    is-present(capability-word)
+                    is-unequal(capability-word, 'true')
+                    is-unequal(capability-word, 'false')
+
+                  need-lines.push(scan-line)
+                  need-names.push(capability-word)
+                miss
+                  save insert-after-line, scan-line
+
+            save scan-line, add(scan-line, 1)
+            turn next
+
+          halt
+
+        # Record already-constrained parameter names from
+        # existing `have` clauses.
+        firm existing-have-count, existing-have-lines.length
+        flex ast-have-count, 0
+
+        walk
+          read have
+          take ignored-have
+          save ast-have-count, add(ast-have-count, 1)
+
+        firm suggested-clauses, like list, like text
+          make list
+        firm guarded-parameters
+          like hash
+            like text
+            like boolean
+          make hash
+
+        # 1. Mine call-site constant integer bounds for each numeric parameter.
+        flex parameter-index, 0
+
+        walk params
+          take parameter
+          firm parameter-written, written-name(parameter.name)
+          flex already-guarded, false
+
+          walk existing-have-lines
+            take have-row
+
+            case contains(have-row, parameter-written)
+              save already-guarded, true
+
+              halt
+
+          case
+            and
+              not(already-guarded)
+              is-numeric-type(parameter.type)
+
+            flex call-count, 0
+            flex all-integer-literals, true
+            flex minimum-literal, 0
+
+            walk all-calls
+              take call-node
+
+              sift call-node
+                case call
+                  case is-equal(callee-written-name(callee), function-written-name)
+                    case is-below(parameter-index, args.length)
+                      save call-count, add(call-count, 1)
+
+                      sift get(args, parameter-index)
+                        case integer
+                          case
+                            or
+                              is-equal(call-count, 1)
+                              is-below(value, minimum-literal)
+
+                            save minimum-literal, value
+
+                        miss save all-integer-literals, false
+
+                miss firm skipped, true
+
+            case
+              and
+                is-above(call-count, 0)
+                all-integer-literals
+
+              fork
+                case is-minimum(minimum-literal, 2)
+                  suggested-clauses.push 'lead is-minimum({parameter-written}, {minimum-literal})'
+                  guarded-parameters.set(parameter-written, true)
+                miss
+                  fork
+                    case is-equal(minimum-literal, 1)
+                      suggested-clauses.push 'lead is-above({parameter-written}, 0)'
+                      guarded-parameters.set(parameter-written, true)
+                    miss
+                      case is-equal(minimum-literal, 0)
+                        suggested-clauses.push 'lead is-minimum({parameter-written}, 0)'
+                        guarded-parameters.set(parameter-written, true)
+
+          save parameter-index, add(parameter-index, 1)
+
+        # 2. Mine division/remainder denominators in the body lacking a non-zero `have`.
+        walk expressions-of(body)
+          take expression-node
+          flex denominator-name, ''
+
+          sift expression-node
+            case binary
+              case is-division-operator(op)
+                sift right
+                  case variable
+                    save denominator-name, written-name(name)
+                  miss firm skipped, true
+
+            case call
+              firm called, callee-written-name(callee)
+
+              case
+                and
+                  or
+                    is-equal(called, 'divide')
+                    is-equal(called, 'remainder')
+                    is-equal(called, 'modulo')
+                  is-minimum(args.length, 2)
+
+                sift get(args, 1)
+                  case variable
+                    save denominator-name, written-name(name)
+                  miss firm skipped, true
+
+            miss firm skipped, true
+
+          case
+            and
+              is-present(denominator-name)
+              not(guarded-parameters.has(denominator-name))
+
+            flex is-parameter, false
+
+            walk params
+              take parameter
+
+              case is-equal(written-name(parameter.name), denominator-name)
+                save is-parameter, true
+
+                halt
+
+            flex already-present, false
+
+            walk existing-have-lines
+              take have-row
+
+              case contains(have-row, denominator-name)
+                save already-present, true
+
+                halt
+
+            case and(is-parameter, not(already-present))
+              suggested-clauses.push('lead is-unequal({denominator-name}, 0)')
+              guarded-parameters.set(denominator-name, true)
+
+        # 3. For `rule` declarations with no call sites and no existing `lead`/`have`, offer a non-negative domain bound.
+        case
+          and
+            is-equal(suggested-clauses.length, 0)
+            is-equal(existing-have-count, 0)
+            is-equal(ast-have-count, 0)
+            starts-with(trim(header-line), 'rule ')
+
+          walk params
+            take parameter
+
+            case is-numeric-type(parameter.type)
+              firm parameter-written, written-name(parameter.name)
+
+              suggested-clauses.push('lead is-minimum({parameter-written}, 0)')
+
+              halt
+
+        # 4. Narrow unused `need <capability>` declarations from body call-site facts.
+        firm body-callees, collect-body-callee-names(body)
+        firm narrowed-capabilities, like list, like text
+          make list
+        firm edits, like list, like text-edit
+          make list
+        flex need-index, 0
+
+        walk need-lines
+          take need-line-number
+          firm capability-name, get(need-names, need-index)
+          fork
+            case
+              not
+                is-capability-used-by-body(capability-name, body-callees, helper-capabilities)
+
+              narrowed-capabilities.push(capability-name)
+              edits.push(line-removal-edit(source-lines, need-line-number))
+            miss
+              case is-above(need-line-number, insert-after-line)
+                save insert-after-line, need-line-number
+
+          save need-index, add(need-index, 1)
+
+        case is-above(suggested-clauses.length, 0)
+          firm anchor-row, get(source-lines, insert-after-line)
+          firm anchor-column, units-of(anchor-row).length
+          firm insert-position
+            make lsp-position
+              bind line, insert-after-line
+              bind character, anchor-column
+          firm insert-range
+            make lsp-range
+              bind start, insert-position
+              bind end, insert-position
+          flex insertion, ''
+
+          walk suggested-clauses
+            take clause
+            save insertion, '{insertion}\n{body-indent}{clause}'
+
+          firm insert-edit
+            make text-edit
+              bind range, insert-range
+              bind new-text, insertion
+
+          edits.push(insert-edit)
+
+        case is-above(edits.length, 0)
+          flex description, 'Tighten rule contract'
+
+          fork
+            case
+              and
+                is-above(suggested-clauses.length, 0)
+                is-above(narrowed-capabilities.length, 0)
+
+              save description
+                'Tighten lead preconditions and narrow unused need capabilities'
+            miss
+              fork
+                case is-above(suggested-clauses.length, 0)
+                  save description
+                    'Add tighter lead precondition from call-site facts'
+                miss
+                  save description
+                    'Narrow unused need capabilities from body call sites'
+
+          firm plan
+            make strengthen-rule-plan
+              bind title, 'Strengthen rule'
+              bind description, description
+              bind added-clauses, suggested-clauses
+              bind narrowed-capabilities, narrowed-capabilities
+              bind edits, edits
+
+          back make some, plan
+
+      miss firm skipped, true
+
+  back make none
+
+# a lint finding's fix as an edit: its span placed, its text as
+# written
+task finding-edit, mark private
+  take finding, like dynamic
+  like text-edit
+
+  firm fix, get-field(finding, 'fix')
+
+  back
+    make text-edit
+      bind range, to-range(json-span(get-field(fix, 'span')))
+      bind new-text, as-text(get-field(fix, 'text'))
+
+# ---- guided syntax repair quickfixes and source.fixAll ----
+
+task full-document-range
+  mark private
+  take source-text, like text
+  like lsp-range
+
+  firm lines, split(source-text, '\n')
+  flex last-line, 0
+  flex last-character, 0
+
+  case is-above(lines.length, 0)
+    save last-line, subtract(lines.length, 1)
+    save last-character, units-of(lines.get(last-line)).length
+
+  firm start-position
+    make lsp-position
+      bind line, 0
+      bind character, 0
+  firm end-position
+    make lsp-position
+      bind line, last-line
+      bind character, last-character
+
+  back
+    make lsp-range
+      bind start, start-position
+      bind end, end-position
+
+task guided-repair-edits
+  take source-text, like text
+  like list, like text-edit
+
+  flex edits, like list, like text-edit
+    make list
+  firm repaired-text, repair-source-text(source-text)
+
+  case is-equal(repaired-text, source-text)
+    back edits
+
+  firm replace-edit
+    make text-edit
+      bind range, full-document-range(source-text)
+      bind new-text, repaired-text
+
+  edits.push(replace-edit)
+
+  back edits
+
+task guided-changed-line-numbers
+  mark private
+  take original-text, like text
+  take repaired-text, like text
+  like list, like number
+
+  firm original-lines, split(original-text, '\n')
+  firm repaired-lines, split(repaired-text, '\n')
+  flex changed, like list, like number
+    make list
+  flex limit, original-lines.length
+
+  case is-above(repaired-lines.length, limit)
+    save limit, repaired-lines.length
+
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    flex left-line, ''
+    flex right-line, ''
+
+    case is-below(index, original-lines.length)
+      save left-line, original-lines.get(index)
+
+    case is-below(index, repaired-lines.length)
+      save right-line, repaired-lines.get(index)
+
+    case is-unequal(left-line, right-line)
+      changed.push(index)
+
+    save index, add(index, 1)
+
+  back changed
+
+task range-overlaps-changed-lines
+  mark private
+  take range-json, like dynamic
+  take changed-lines, like list, like number
+  like boolean
+
+  case not(json-truth(range-json))
+    back true
+
+  firm asked-span, to-span(range-json)
+
+  walk changed-lines
+    take line-number
+    firm in-bounds
+      and
+        is-minimum(line-number, asked-span.start.line)
+        is-maximum(line-number, asked-span.end.line)
+
+    case in-bounds
+      back true
+
+  back false
+
+task classify-lsp-diagnostic-tier
+  take diagnostic-json, like dynamic
+  like diagnostic-tier
+
+  firm data-value, get-field(diagnostic-json, 'data')
+  firm name-value, get-field(data-value, 'name')
+  firm message-value, get-field(diagnostic-json, 'message')
+  firm code-value, get-field(diagnostic-json, 'code')
+  flex diagnostic-name-text, ''
+
+  case is-text(name-value)
+    save diagnostic-name-text, as-text(name-value)
+
+  flex diagnostic-message-text, ''
+
+  case is-text(message-value)
+    save diagnostic-message-text, as-text(message-value)
+
+  flex code-number, 0
+  flex rule-code, like maybe, like text
+    make none
+  firm code-kind, json-kind(code-value)
+
+  fork
+    case is-equal(code-kind, 'number')
+      save code-number, to-number(as-number(code-value))
+    miss
+      case is-text(code-value)
+        firm text-code, as-text(code-value)
+        save rule-code
+          make some
+            bind value, text-code
+
+  firm diagnostic-span, to-span(get-field(diagnostic-json, 'range'))
+  firm empty-markers, like list, like marker
+    make list
+  firm typed-diagnostic
+    make diagnostic
+      bind code, code-number
+      bind rule, rule-code
+      bind name, diagnostic-name-text
+      bind message, diagnostic-message-text
+      bind file, ''
+      bind span, diagnostic-span
+      bind markers, empty-markers
+      bind severity, make severity.error
+
+  back classify-diagnostic-tier(typed-diagnostic)
+
+task has-auto-fixable-context
+  mark private
+  take diagnostics, like list, like dynamic
+  like boolean
+
+  walk diagnostics
+    take diagnostic-item
+    firm tier, classify-lsp-diagnostic-tier(diagnostic-item)
+
+    sift tier
+      case auto-fixable
+        back true
+      miss
+        firm skipped, true
+
+  back false
+
+task guided-fix-all-action
+  mark private
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+
+  flex action
+    set-field(make-object(), 'title', from-text('Fix all with guided repair (term fix)'))
+  save action, set-field(action, 'kind', from-text('source.fixAll'))
+
+  back set-field(action, 'edit', edit-json(uri, edits-json(edits)))
+
+task guided-code-actions-for-text
+  take uri, like text
+  take source-text, like text
+  take range-json, like dynamic
+  take only-json, like dynamic
+  take context-diagnostics, like list, like dynamic
+  like list, like dynamic
+
+  flex results, like list, like dynamic
+    make list
+  firm repaired-text, repair-source-text(source-text)
+
+  case is-equal(repaired-text, source-text)
+    back results
+
+  firm edits, guided-repair-edits(source-text)
+  firm changed-lines, guided-changed-line-numbers(source-text, repaired-text)
+  firm touches-range, range-overlaps-changed-lines(range-json, changed-lines)
+  firm has-auto-fixable, has-auto-fixable-context(context-diagnostics)
+  firm offer-quickfix
+    and
+      wants-quickfix(only-json)
+      or(touches-range, has-auto-fixable)
+
+  case offer-quickfix
+    firm quickfix-title, from-text('Apply guided syntax repair (term fix)')
+    push-onto results
+      fix-action(quickfix-title, true, edits-json(edits), uri)
+
+  push-onto(results, guided-fix-all-action(uri, edits))
+
+  case has-length(only-json)
+    back of-kinds(results, only-json)
+
+  back results
+
+# `term/fixDocument`: apply guided syntax repair to one open document
+# and return the resulting edits and repaired text for `term.fixFile`.
+task fix-document-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  firm requested-uri, uri-of(params)
+  flex changed, false
+  flex repaired-text, ''
+  flex edits, like list, like text-edit
+    make list
+
+  sift settled-action-document(server, params, outbox)
+    case some
+      take settled-document
+      save repaired-text, repair-source-text(settled-document.text)
+
+      case is-unequal(repaired-text, settled-document.text)
+        save changed, true
+        save edits, guided-repair-edits(settled-document.text)
+    case none
+      firm skipped, true
+
+  flex answer, set-field(make-object(), 'uri', from-text(requested-uri))
+  save answer, set-field(answer, 'changed', from-boolean(changed))
+  save answer, set-field(answer, 'repairedText', from-text(repaired-text))
+  save answer, set-field(answer, 'edits', edits-json(edits))
+
+  back respond(message, answer)
+
+task code-action-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  back respond(message, code-actions(server, params, outbox))

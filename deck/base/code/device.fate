@@ -1,0 +1,1031 @@
+# Shared pure device capability contracts below both
+# `@fate/application/view/*` and `@fate/native/device`.
+#
+# Holds pure value forms, typed failure envelopes, opaque file
+# references, idempotent watch handles, and deterministic tagged
+# wire-envelope decoders with zero platform or UI imports.
+mark stable
+
+load @fate/base/list
+  find list
+  find get
+  find length
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find index-of
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @fate/base/text/number
+  find parse-float
+
+# User selection or dismissal outcome. Cancellation is a normal
+# outcome, never a failure.
+form choice
+  suit item
+  case picked
+    link value, like item
+  case cancelled
+
+# User biometric authentication outcome.
+form authentication
+  case confirmed
+    link method, like text
+  case cancelled
+  case not-enrolled
+
+# Structured provider or operating-system failure across device
+# capabilities.
+form native-problem
+  case unavailable
+    link operation, like text
+  case denied
+    link permission, like text
+  case restricted
+    link reason, like text
+  case busy
+  case interrupted
+  case failed
+    link code, like text
+    link message, like text
+
+# Opaque handle to a user-selected document or media item across
+# Android `content://` URIs, Apple security-scoped copies,
+# browser blobs, and desktop paths.
+form file-reference
+  link display-name, like text
+  link media-type, like text
+  link byte-length, like number
+  link handle, like text
+
+# Permission grant status reported by the host platform.
+form permission-grant
+  case granted
+  case limited
+  case denied
+  case not-determined
+  case restricted
+  case unavailable
+
+# Idempotent subscription handle returned by device watch APIs.
+# Calling `.close()` or `.cancel()` multiple times invokes the
+# underlying teardown task at most once.
+form watch-handle, mark shared
+  link active, like boolean
+    fall true
+  link stop, like task
+
+  task close
+    take self
+    like void
+
+    case self.active
+      save self.active, false
+      firm teardown, self.stop
+
+      teardown()
+
+  task cancel
+    take self
+    like void
+
+    self.close()
+
+# Wrap a teardown task in an idempotent `watch-handle`.
+task make-watch-handle
+  take stop, like task
+  like watch-handle
+
+  back
+    make watch-handle
+      bind active, true
+      bind stop, stop
+
+# Biometric sensor hardware reported without showing a prompt.
+form biometric-hardware
+  case face
+  case fingerprint
+  case none
+  case unavailable
+
+# Battery charging state reported by the host platform.
+form battery-charge
+  case charging
+  case full
+  case unplugged
+  case unknown
+
+# Snapshot of the device battery level (`0.0` to `1.0`, or
+# `none` when unknown) and charging state.
+form battery-state
+  link level, like maybe, like float
+  link charge, like battery-charge
+
+# Network transport kind reported by the host platform.
+form network-kind
+  case wifi
+  case cellular
+  case wired
+  case other
+  case none
+
+# Snapshot of device network reachability and active transport
+# kind.
+form network-state
+  link online, like boolean
+  link kind, like network-kind
+
+# Snapshot of geographic coordinates in decimal degrees and
+# horizontal accuracy in meters.
+form location-reading
+  link latitude, like float
+  link longitude, like float
+  link accuracy-meters, like float
+
+# Extract the trailing display name from a path or URI handle.
+task display-name-from-handle, mark private
+  take handle, like text
+  like text
+
+  firm parts, split(handle, '/')
+  firm count, length(parts)
+
+  case is-above(count, 0)
+    firm tail, get(parts, subtract(count, 1))
+
+    case is-present(tail)
+      back tail
+
+  back handle
+
+# Parse a decimal float safely, returning `none` on malformed
+# input.
+task parse-optional-float, mark private
+  take source, like text
+  like maybe, like float
+
+  firm cleaned, trim(source)
+
+  case is-absent(cleaned)
+    back make none
+
+  fork
+    mark unsafe
+    firm parsed, parse-float(cleaned)
+    back make some, bind value, parsed
+
+  halt take
+    take problem
+    read problem
+
+    back make none
+
+# Decode a tagged native vault read envelope (`value:<payload>`,
+# `absent`, `unavailable`, `locked`, `failed:<reason>`) so
+# absent keys, stored empty strings (`value:`), locked vaults,
+# and decryption errors never collide.
+task parse-secret-read-wire
+  take raw, like text
+  like result
+    like maybe, like text
+    like native-problem
+
+  case starts-with(raw, 'value:')
+    firm payload, substring(raw, 6, rune-count(raw))
+    firm found, like maybe, like text
+      make some, bind value, payload
+
+    back make okay, bind value, found
+
+  case is-equal(raw, 'absent')
+    firm empty, like maybe, like text
+      make none
+
+    back make okay, bind value, empty
+
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value, make native-problem.unavailable, bind operation, 'read-secret'
+  case is-equal(raw, 'locked')
+    back
+      make error
+        bind value, make native-problem.restricted, bind reason, 'vault locked'
+
+  case starts-with(raw, 'failed:')
+    firm detail, substring(raw, 7, rune-count(raw))
+
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'secret-read'
+            bind message, detail
+
+  case is-equal(raw, 'failed')
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'secret-read'
+            bind message, 'secret read failed'
+
+  back
+    make error
+      bind value
+        make native-problem.failed
+          bind code, 'secret-read-protocol'
+          bind message, 'unexpected secret wire response: {raw}'
+
+# Decode a tagged native vault write envelope (`saved`,
+# `unavailable`, `locked`, `failed:<reason>`).
+task parse-secret-write-wire
+  take raw, like text
+  like result
+    like boolean
+    like native-problem
+
+  case is-equal(raw, 'saved')
+    back make okay, bind value, true
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value, make native-problem.unavailable, bind operation, 'write-secret'
+  case is-equal(raw, 'locked')
+    back
+      make error
+        bind value, make native-problem.restricted, bind reason, 'vault locked'
+
+  case starts-with(raw, 'failed:')
+    firm detail, substring(raw, 7, rune-count(raw))
+
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'secret-write'
+            bind message, detail
+
+  case is-equal(raw, 'failed')
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'secret-write'
+            bind message, 'secret write failed'
+
+  back
+    make error
+      bind value
+        make native-problem.failed
+          bind code, 'secret-write-protocol'
+          bind message, 'unexpected secret write response: {raw}'
+
+# Decode a tagged native vault removal envelope (`removed` ->
+# `okay(true)`, `absent` -> `okay(false)`, `unavailable`,
+# `locked`, `failed:<reason>`).
+task parse-secret-remove-wire
+  take raw, like text
+  like result
+    like boolean
+    like native-problem
+
+  case is-equal(raw, 'removed')
+    back make okay, bind value, true
+  case is-equal(raw, 'absent')
+    back make okay, bind value, false
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value, make native-problem.unavailable, bind operation, 'remove-secret'
+  case is-equal(raw, 'locked')
+    back
+      make error
+        bind value, make native-problem.restricted, bind reason, 'vault locked'
+
+  case starts-with(raw, 'failed:')
+    firm detail, substring(raw, 7, rune-count(raw))
+
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'secret-remove'
+            bind message, detail
+
+  case is-equal(raw, 'failed')
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'secret-remove'
+            bind message, 'secret remove failed'
+
+  back
+    make error
+      bind value
+        make native-problem.failed
+          bind code, 'secret-remove-protocol'
+          bind message, 'unexpected secret remove response: {raw}'
+
+# Decode a biometric hardware probe wire string (`face`,
+# `fingerprint`, `none`, `unavailable`).
+task parse-biometric-kind-wire
+  take raw, like text
+  like biometric-hardware
+
+  case is-equal(raw, 'face')
+    back make biometric-hardware.face
+  case is-equal(raw, 'fingerprint')
+    back make biometric-hardware.fingerprint
+  case is-equal(raw, 'none')
+    back make biometric-hardware.none
+
+  back make biometric-hardware.unavailable
+
+# Decode a tagged native biometric authentication envelope
+# (`passed`, `passed:<method>`, `cancelled`, `not-enrolled`,
+# `unavailable`, `locked`, `failed:<reason>`).
+task parse-biometric-wire
+  take raw, like text
+  like result
+    like authentication
+    like native-problem
+
+  case is-equal(raw, 'passed')
+    back
+      make okay, bind value, make authentication.confirmed, bind method, 'biometric'
+
+  case starts-with(raw, 'passed:')
+    flex method, substring(raw, 7, rune-count(raw))
+
+    case is-absent(method)
+      save method, 'biometric'
+
+    back make okay, bind value, make authentication.confirmed, bind method, method
+
+  case is-equal(raw, 'cancelled')
+    back make okay, bind value, make authentication.cancelled
+  case is-equal(raw, 'not-enrolled')
+    back make okay, bind value, make authentication.not-enrolled
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value, make native-problem.unavailable, bind operation, 'authenticate'
+  case is-equal(raw, 'locked')
+    back
+      make error
+        bind value, make native-problem.restricted, bind reason, 'biometric lockout'
+
+  case starts-with(raw, 'failed:')
+    firm detail, substring(raw, 7, rune-count(raw))
+
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'biometric'
+            bind message, detail
+
+  case is-equal(raw, 'failed')
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'biometric'
+            bind message, 'biometric authentication failed'
+
+  back
+    make error
+      bind value
+        make native-problem.failed
+          bind code, 'biometric-protocol'
+          bind message, 'unexpected biometric response: {raw}'
+
+# Decode a native document picker wire string (`file <handle>`,
+# `cancelled`, `unavailable`, `busy`, `failed:<reason>`).
+task parse-file-pick-wire
+  take raw, like text
+  like result
+    like choice, like file-reference
+    like native-problem
+
+  case starts-with(raw, 'file ')
+    firm handle, substring(raw, 5, rune-count(raw))
+    firm reference
+      make file-reference
+        bind display-name, display-name-from-handle(handle)
+        bind media-type, 'application/octet-stream'
+        bind byte-length, 0
+        bind handle, handle
+    firm picked, like choice, like file-reference
+      make choice.picked, bind value, reference
+
+    back make okay, bind value, picked
+
+  case is-equal(raw, 'cancelled')
+    firm cancelled, like choice, like file-reference
+      make choice.cancelled
+
+    back make okay, bind value, cancelled
+
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value, make native-problem.unavailable, bind operation, 'pick-file'
+  case is-equal(raw, 'busy')
+    back make error, bind value, make native-problem.busy
+
+  case starts-with(raw, 'failed:')
+    firm detail, substring(raw, 7, rune-count(raw))
+
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'file-pick'
+            bind message, detail
+
+  back
+    make error
+      bind value
+        make native-problem.failed
+          bind code, 'file-pick'
+          bind message, raw
+
+# Decode a battery wire string
+# (`<level|unknown> <charging|full|unplugged|unknown>` or
+# `unavailable`).
+task parse-battery-wire
+  take raw, like text
+  like result
+    like battery-state
+    like native-problem
+
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value, make native-problem.unavailable, bind operation, 'battery-status'
+
+  firm parts, split(trim(raw), ' ')
+
+  case is-below(length(parts), 2)
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'battery-parse'
+            bind message, 'unexpected battery response: {raw}'
+
+  flex level-text, get(parts, 0)
+  flex charge-text, get(parts, 1)
+  flex level, like maybe, like float
+    make none
+
+  case is-unequal(level-text, 'unknown')
+    save level, parse-optional-float(level-text)
+
+  flex charge, like battery-charge
+    make battery-charge.unknown
+
+  fork
+    case is-equal(charge-text, 'charging')
+      save charge, make battery-charge.charging
+    case is-equal(charge-text, 'full')
+      save charge, make battery-charge.full
+    case is-equal(charge-text, 'unplugged')
+      save charge, make battery-charge.unplugged
+
+  back
+    make okay
+      bind value
+        make battery-state
+          bind level, level
+          bind charge, charge
+
+# Decode a network wire string
+# (`<online|offline> <wifi|cellular|wired|other|none>` or
+# `unavailable`).
+task parse-network-wire
+  take raw, like text
+  like result
+    like network-state
+    like native-problem
+
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value, make native-problem.unavailable, bind operation, 'network-status'
+
+  firm parts, split(trim(raw), ' ')
+
+  case is-below(length(parts), 2)
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'network-parse'
+            bind message, 'unexpected network response: {raw}'
+
+  firm state-text, get(parts, 0)
+  flex kind-text, get(parts, 1)
+  firm online, is-equal(state-text, 'online')
+  flex kind, like network-kind
+    make network-kind.none
+
+  fork
+    case is-equal(kind-text, 'wifi')
+      save kind, make network-kind.wifi
+    case is-equal(kind-text, 'cellular')
+      save kind, make network-kind.cellular
+    case is-equal(kind-text, 'wired')
+      save kind, make network-kind.wired
+    case is-equal(kind-text, 'other')
+      save kind, make network-kind.other
+
+  back
+    make okay
+      bind value
+        make network-state
+          bind online, online
+          bind kind, kind
+
+# Decode a location wire string
+# (`<latitude> <longitude> <accuracy>`, `not-determined`,
+# `denied`, `unavailable`, `failed`).
+task parse-location-wire
+  take raw, like text
+  like result
+    like location-reading
+    like native-problem
+
+  case is-equal(raw, 'unavailable')
+    back
+      make error
+        bind value
+          make native-problem.unavailable, bind operation, 'current-position'
+  case is-equal(raw, 'denied')
+    back
+      make error, bind value, make native-problem.denied, bind permission, 'location'
+  case is-equal(raw, 'not-determined')
+    back
+      make error
+        bind value
+          make native-problem.denied, bind permission, 'location-not-determined'
+  case is-equal(raw, 'restricted')
+    back
+      make error
+        bind value, make native-problem.restricted, bind reason, 'location restricted'
+
+  case starts-with(raw, 'failed:')
+    firm detail, substring(raw, 7, rune-count(raw))
+
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'location'
+            bind message, detail
+
+  case is-equal(raw, 'failed')
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'location'
+            bind message, 'location unavailable'
+
+  firm parts, split(trim(raw), ' ')
+
+  case is-below(length(parts), 3)
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'location-parse'
+            bind message, 'unexpected location response: {raw}'
+
+  firm latitude-box, parse-optional-float(get(parts, 0))
+  firm longitude-box, parse-optional-float(get(parts, 1))
+  firm accuracy-box, parse-optional-float(get(parts, 2))
+
+  flex has-all, true
+  flex latitude, 0.0
+  flex longitude, 0.0
+  flex accuracy-meters, 0.0
+
+  sift latitude-box
+    case some
+      take value
+      save latitude, value
+    case none
+      save has-all, false
+
+  sift longitude-box
+    case some
+      take value
+      save longitude, value
+    case none
+      save has-all, false
+
+  sift accuracy-box
+    case some
+      take value
+      save accuracy-meters, value
+    case none
+      save has-all, false
+
+  case not(has-all)
+    back
+      make error
+        bind value
+          make native-problem.failed
+            bind code, 'location-parse'
+            bind message, 'invalid coordinates: {raw}'
+
+  back
+    make okay
+      bind value
+        make location-reading
+          bind latitude, latitude
+          bind longitude, longitude
+          bind accuracy-meters, accuracy-meters
+
+# Decode a permission grant wire string (`granted`, `limited`,
+# `denied`, `not-determined`, `restricted`, `unavailable`).
+task parse-permission-wire
+  take raw, like text
+  like result
+    like permission-grant
+    like native-problem
+
+  case is-equal(raw, 'granted')
+    back make okay, bind value, make permission-grant.granted
+  case is-equal(raw, 'limited')
+    back make okay, bind value, make permission-grant.limited
+  case is-equal(raw, 'denied')
+    back make okay, bind value, make permission-grant.denied
+  case is-equal(raw, 'not-determined')
+    back make okay, bind value, make permission-grant.not-determined
+  case is-equal(raw, 'restricted')
+    back make okay, bind value, make permission-grant.restricted
+  case is-equal(raw, 'unavailable')
+    back make okay, bind value, make permission-grant.unavailable
+
+  back
+    make error
+      bind value
+        make native-problem.failed
+          bind code, 'permission-parse'
+          bind message, 'unexpected permission status: {raw}'
+
+# Format a `native-problem` into a concise human-readable
+# diagnostic string.
+task describe-native-problem
+  take problem, like native-problem
+  like text
+
+  sift problem
+    case unavailable
+      take operation
+      back 'unavailable:{operation}'
+    case denied
+      take permission
+      back 'denied:{permission}'
+    case restricted
+      take reason
+      back 'restricted:{reason}'
+    case busy
+      back 'busy'
+    case interrupted
+      back 'interrupted'
+
+    case failed
+      take code
+      take message
+
+      case is-absent(message)
+        back 'failed:{code}'
+
+      back 'failed:{code}:{message}'
+
+# Encode a `native-problem` back to a tagged wire string for
+# bridge transport.
+task format-native-problem-wire
+  take problem, like native-problem
+  like text
+
+  sift problem
+    case unavailable
+      take operation
+      read operation
+
+      back 'unavailable'
+    case denied
+      take permission
+
+      case is-equal(permission, 'location-not-determined')
+        back 'not-determined'
+
+      back 'denied'
+
+    case restricted
+      take reason
+
+      case
+        or
+          is-equal(reason, 'vault locked')
+          is-equal(reason, 'biometric lockout')
+
+        back 'locked'
+
+      back 'restricted'
+
+    case busy
+      back 'busy'
+    case interrupted
+      back 'interrupted'
+
+    case failed
+      take code
+      take message
+      read code
+
+      case is-absent(message)
+        back 'failed'
+
+      back 'failed:{message}'
+
+# Encode a secret read result back to its tagged wire envelope.
+task format-secret-read-wire
+  take outcome
+    like result
+      like maybe, like text
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take value
+
+      sift value
+        case some
+          take secret
+          back 'value:{secret}'
+        case none
+          back 'absent'
+
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a secret write result back to its tagged wire envelope.
+task format-secret-write-wire
+  take outcome
+    like result
+      like boolean
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take saved
+      read saved
+
+      back 'saved'
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a secret removal result back to its tagged wire
+# envelope.
+task format-secret-remove-wire
+  take outcome
+    like result
+      like boolean
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take removed
+
+      case removed
+        back 'removed'
+
+      back 'absent'
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a biometric hardware probe back to its wire string.
+task format-biometric-kind-wire
+  take hardware, like biometric-hardware
+  like text
+
+  sift hardware
+    case face
+      back 'face'
+    case fingerprint
+      back 'fingerprint'
+    case none
+      back 'none'
+    case unavailable
+      back 'unavailable'
+
+# Encode a biometric authentication result back to its tagged
+# wire envelope.
+task format-biometric-wire
+  take outcome
+    like result
+      like authentication
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take value
+
+      sift value
+        case confirmed
+          take method
+          back 'passed:{method}'
+        case cancelled
+          back 'cancelled'
+        case not-enrolled
+          back 'not-enrolled'
+
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a file picker result back to its wire string.
+task format-file-pick-wire
+  take outcome
+    like result
+      like choice, like file-reference
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take picked
+
+      sift picked
+        case picked
+          take value
+          back 'file {value.handle}'
+        case cancelled
+          back 'cancelled'
+
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a `battery-state` value back to its wire string.
+task format-battery-state-wire
+  take state, like battery-state
+  like text
+
+  flex level-text, 'unknown'
+
+  sift state.level
+    case some
+      take value
+      save level-text, '{value}'
+    case none
+      save level-text, 'unknown'
+
+  flex charge-text, 'unknown'
+
+  sift state.charge
+    case charging
+      save charge-text, 'charging'
+    case full
+      save charge-text, 'full'
+    case unplugged
+      save charge-text, 'unplugged'
+    case unknown
+      save charge-text, 'unknown'
+
+  back '{level-text} {charge-text}'
+
+# Encode a battery query result back to its wire string.
+task format-battery-wire
+  take outcome
+    like result
+      like battery-state
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take state
+      back format-battery-state-wire(state)
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a `network-state` value back to its wire string.
+task format-network-state-wire
+  take state, like network-state
+  like text
+
+  flex status-text, 'offline'
+
+  case state.online
+    save status-text, 'online'
+
+  flex kind-text, 'none'
+
+  sift state.kind
+    case wifi
+      save kind-text, 'wifi'
+    case cellular
+      save kind-text, 'cellular'
+    case wired
+      save kind-text, 'wired'
+    case other
+      save kind-text, 'other'
+    case none
+      save kind-text, 'none'
+
+  back '{status-text} {kind-text}'
+
+# Encode a network query result back to its wire string.
+task format-network-wire
+  take outcome
+    like result
+      like network-state
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take state
+      back format-network-state-wire(state)
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a `location-reading` value back to its wire string.
+task format-location-reading-wire
+  take reading, like location-reading
+  like text
+
+  back '{reading.latitude} {reading.longitude} {reading.accuracy-meters}'
+
+# Encode a location query result back to its wire string.
+task format-location-wire
+  take outcome
+    like result
+      like location-reading
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take reading
+      back format-location-reading-wire(reading)
+    case error
+      take problem
+      back format-native-problem-wire(problem)
+
+# Encode a permission query result back to its wire string.
+task format-permission-wire
+  take outcome
+    like result
+      like permission-grant
+      like native-problem
+  like text
+
+  sift outcome
+    case okay
+      take grant
+
+      sift grant
+        case granted
+          back 'granted'
+        case limited
+          back 'limited'
+        case denied
+          back 'denied'
+        case not-determined
+          back 'not-determined'
+        case restricted
+          back 'restricted'
+        case unavailable
+          back 'unavailable'
+
+    case error
+      take problem
+      back format-native-problem-wire(problem)

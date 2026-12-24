@@ -1,0 +1,1497 @@
+# Exhaustive Positive and Negative Verification Suite for:
+#
+# 1. Pass-by-Pass Typed MIR / IR Verifier (`compile/node/verify-ir.term`)
+#    across all 6 compiler pipeline stages (`post-minting`,
+#    `post-resolution`, `post-typecheck`, `post-erasure`,
+#    `post-optimization`, `pre-emit`).
+# 2. Optimization Translation-Validation CI Hook, Standalone
+#    Independent Kernel Replay, and Compiler Self-Contract Audit.
+# 3. Hermetic Supply-Chain Gate, Deterministic Resource Caps, and
+#    Source Policy Gate (`compile/supply-chain.term`).
+# 4. 3-Stage Bit-Identical Self-Host Fixpoint Gate
+#    (`task/fixpoint-3stage.term`).
+
+load @fate/base/bytes
+  find bytes
+  find from-text, name bytes-from-text
+  find to-byte-list
+  find from-byte-list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/integer/big
+  find big-from-number
+
+load @fate/base/list
+  find list
+  find join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load @fate/compiler/compile/node/base
+  find binary-op
+  find type
+  find expression
+  find statement
+  find function-param
+  find form-field
+  find form-variant
+  find match-case
+  find closure-param
+  find catch-clause
+  find binding
+
+load @fate/compiler/compile/node/verify-ir
+  find ir-stage
+  find ir-violation
+  find optimization-rewrite-check
+  find verify-ir-at-stage
+  find verify-ir-all-stages
+  find verify-optimization-passes
+  find replay-independent-kernel-audit
+  find audit-compiler-self-contracts
+
+load @fate/compiler/compile/supply-chain
+  find make-resource-budget
+  find make-resource-usage
+  find check-budget-step
+  find check-depth-bound
+  find lockfile-entry
+  find package-content
+  find compute-package-sha256
+  find verify-lockfile-integrity
+  find deck-policy
+  find source-unit-snapshot
+  find verify-deck-policy
+
+load @fate/compiler/check/cert-tcb
+  find verification-verdict-name
+  find ring-factor
+  find ring-term
+  find ring-replay-certificate
+  find verified-certificate
+
+load @fate/compiler/check/numeric-semantics
+  find numeric-domain
+  find arithmetic-mode
+
+load @fate/compiler/check/translation-validation
+  find ir-expr
+  find optimization-pass-kind
+
+load @fate/compiler/check/kernel/arena
+  find quantity
+  find transparency-mode
+  find declaration-kind
+  find level-node
+  find kernel-declaration
+  find make-kernel-arena
+  find make-kernel-environment
+  find intern-level
+  find environment-add-declaration
+  find make-sort-node
+  find make-bound-node
+  find make-pi-node
+  find make-lambda-node
+
+load @fate/compiler/check/kernel/tproof
+  find extract-tproof-module
+  find serialize-tproof
+
+load @fate/compiler/check/kernel/independent-verifier
+  find portable-certificate-bundle
+
+load ../../task/fixpoint-3stage
+  find emitted-unit-artifact
+  find stage-build-artifact
+  find verify-fixpoint-equivalence
+  find verify-three-stage-bootstrap
+  find format-fixpoint-report
+
+# ---- Local AST construction helpers ----
+
+task make-file-span, mark private
+  take file-name, like text
+  take line-number, like number
+  like span
+
+  firm start-position
+    make position
+      bind line, line-number
+      bind column, 1
+  firm end-position
+    make position
+      bind line, line-number
+      bind column, 12
+
+  back
+    make span
+      bind start, start-position
+      bind end, end-position
+      bind file, make some, bind value, file-name
+
+task has-violation-code, mark private
+  take violations, like list, like ir-violation
+  take expected-code, like text
+  like boolean
+
+  walk violations
+    take violation
+
+    case is-equal(violation.code, expected-code)
+      back true
+
+  back false
+
+task make-typed-integer, mark private
+  take value, like number
+  take location, like span
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, location
+      bind type, make some, bind value, make type.number
+
+task make-named-type, mark private
+  take type-name, like text
+  like type
+
+  back make type.named, bind name, type-name
+
+task make-number-variable, mark private
+  take name, like text
+  take location, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, location
+      bind type, make some, bind value, make type.number
+      bind binding, make none
+
+task make-typed-variable, mark private
+  take name, like text
+  take resolved-type, like type
+  take location, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, location
+      bind type, make some, bind value, resolved-type
+      bind binding, make none
+
+task make-clean-function, mark private
+  take name, like text
+  take params, like list, like function-param
+  take body, like list, like statement
+  take result-type, like type
+  take is-async, like boolean
+  take is-private, like boolean
+  take raises, like list, like text
+  take location, like span
+  like statement
+
+  back
+    make statement.function
+      bind name, name
+      bind params, params
+      bind body, body
+      bind result, make some, bind value, result-type
+      bind generics, make list
+      bind async, is-async
+      bind private, is-private
+      bind internal, false
+      bind stub, false
+      bind raises, raises
+      bind span, location
+
+task make-ring-monomial, mark private
+  take coefficient, like number
+  take variable-name, like text
+  like ring-term
+
+  flex factors, like list, like ring-factor
+    make list
+
+  case is-above(variable-name.length, 0)
+    factors.push
+      make ring-factor
+        bind variable, variable-name
+        bind power, 1
+
+  back
+    make ring-term
+      bind coefficient, big-from-number(coefficient)
+      bind factors, factors
+
+# ---- Test 1: Clean valid program passes all 6 IR verifier stages ----
+
+test 'valid fully-typed proof-erased runtime program passes all 6 IR stages'
+  firm location, make-file-span('clean-module.term', 1)
+  flex color-variants, like list, like form-variant
+    make list
+
+  color-variants.push
+    make form-variant
+      bind name, 'red'
+      bind fields, make list
+  color-variants.push
+    make form-variant
+      bind name, 'blue'
+      bind fields, make list
+
+  firm color-form
+    make statement.record-type
+      bind name, 'color'
+      bind params, make list
+      bind fields, make list
+      bind variants, color-variants
+      bind pins, make list
+      bind chain, make list
+      bind span, location
+  flex params, like list, like function-param
+    make list
+
+  params.push
+    make function-param
+      bind name, 'shade'
+      bind type, make some, bind value, make type.named, bind name, 'color'
+
+  flex red-body, like list, like statement
+    make list
+
+  red-body.push
+    make statement.return
+      bind value, make some, bind value, make-typed-integer(1, location)
+      bind span, location
+
+  flex blue-body, like list, like statement
+    make list
+
+  blue-body.push
+    make statement.return
+      bind value, make some, bind value, make-typed-integer(2, location)
+      bind span, location
+
+  flex arms, like list, like match-case
+    make list
+
+  arms.push
+    make match-case
+      bind label, 'red'
+      bind body, red-body
+  arms.push
+    make match-case
+      bind label, 'blue'
+      bind body, blue-body
+
+  flex body, like list, like statement
+    make list
+
+  body.push
+    make statement.match
+      bind subject
+        make-typed-variable
+          bind name, 'shade'
+          bind resolved-type, make-named-type('color')
+          bind location, location
+      bind cases, arms
+      bind otherwise, make none
+      bind span, location
+      bind closed, true
+
+  firm score-fn
+    make-clean-function
+      bind name, 'score-color'
+      bind params, params
+      bind body, body
+      bind result-type, make type.number
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+  flex valid-program, like list, like statement
+    make list
+
+  valid-program.push(color-form)
+  valid-program.push(score-fn)
+
+  firm all-reports, verify-ir-all-stages(valid-program)
+
+  want is-equal(all-reports.length, 6)
+
+  walk all-reports
+    take report
+    want report.ok
+    want is-equal(report.violations.length, 0)
+
+# ---- Test 2: Stage 1 (post-minting) catches invalid spans, duplicates, raw CST ----
+
+test 'post-minting catches inverted spans, duplicate decls, raw CST'
+  firm good-span, make-file-span('mint.term', 5)
+  firm inverted-span
+    make span
+      bind start
+        make position
+          bind line, 10
+          bind column, 5
+      bind end
+        make position
+          bind line, 8
+          bind column, 1
+      bind file, make some, bind value, 'mint.term'
+  flex bad-body, like list, like statement
+    make list
+
+  bad-body.push
+    make statement.expression
+      bind expr, make-number-variable('__cst_token_raw', inverted-span)
+      bind span, good-span
+
+  firm first-fn
+    make-clean-function
+      bind name, 'dup-task'
+      bind params, make list
+      bind body, bad-body
+      bind result-type, make type.unit
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, good-span
+  firm second-fn
+    make-clean-function
+      bind name, 'dup-task'
+      bind params, make list
+      bind body, make list
+      bind result-type, make type.unit
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, good-span
+  flex program, like list, like statement
+    make list
+
+  program.push(first-fn)
+  program.push(second-fn)
+
+  firm report, verify-ir-at-stage(program, make ir-stage.post-minting)
+
+  want not(report.ok)
+  want has-violation-code(report.violations, 'invalid-span')
+  want has-violation-code(report.violations, 'raw-cst-leftover')
+  want has-violation-code(report.violations, 'duplicate-top-level-function')
+
+# ---- Test 3: Stage 2 (post-resolution) catches unresolved symbols & private leaks ----
+
+test 'post-resolution catches unresolved identifiers, holes, and mark private leaks'
+  firm owner-span, make-file-span('owner.term', 2)
+  firm caller-span, make-file-span('caller.term', 9)
+  firm private-helper
+    make-clean-function
+      bind name, 'secret-helper'
+      bind params, make list
+      bind body, make list
+      bind result-type, make type.number
+      bind is-async, false
+      bind is-private, true
+      bind raises, make list
+      bind location, owner-span
+  flex caller-body, like list, like statement
+    make list
+
+  caller-body.push
+    make statement.expression
+      bind expr, make-number-variable('ghost-unknown-var', caller-span)
+      bind span, caller-span
+  caller-body.push
+    make statement.expression
+      bind expr
+        make expression.call
+          bind callee, make-number-variable('secret-helper', caller-span)
+          bind args, make list
+          bind span, caller-span
+          bind type, make some, bind value, make type.number
+      bind span, caller-span
+  caller-body.push
+    make statement.expression
+      bind expr
+        make expression.hole
+          bind name, 'unresolved-hole-name'
+          bind span, caller-span
+          bind type, make some, bind value, make type.number
+          bind deferred, false
+      bind span, caller-span
+
+  firm caller-fn
+    make-clean-function
+      bind name, 'public-caller'
+      bind params, make list
+      bind body, caller-body
+      bind result-type, make type.unit
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, caller-span
+  flex program, like list, like statement
+    make list
+
+  program.push(private-helper)
+  program.push(caller-fn)
+
+  firm report, verify-ir-at-stage(program, make ir-stage.post-resolution)
+
+  want not(report.ok)
+  want has-violation-code(report.violations, 'unresolved-symbol')
+  want has-violation-code(report.violations, 'private-symbol-leak')
+  want has-violation-code(report.violations, 'unresolved-hole')
+
+# ---- Test 4: Stage 3 (post-typecheck) metavars, error types, sift ----
+
+test 'post-typecheck catches unzonked metavars, missing types, and non-exhaustive sift'
+  firm location, make-file-span('typecheck.term', 3)
+  flex flag-variants, like list, like form-variant
+    make list
+
+  flag-variants.push
+    make form-variant
+      bind name, 'enabled'
+      bind fields, make list
+  flag-variants.push
+    make form-variant
+      bind name, 'disabled'
+      bind fields, make list
+
+  firm flag-form
+    make statement.record-type
+      bind name, 'toggle-flag'
+      bind params, make list
+      bind fields, make list
+      bind variants, flag-variants
+      bind pins, make list
+      bind chain, make list
+      bind span, location
+  flex params, like list, like function-param
+    make list
+
+  params.push
+    make function-param
+      bind name, 'state'
+      bind type, make some, bind value, make type.named, bind name, 'toggle-flag'
+
+  flex body, like list, like statement
+    make list
+
+  # Unzonked inference metavariable (`type.variable`).
+  body.push
+    make statement.let
+      bind name, 'metavar-binding'
+      bind init
+        make expression.integer
+          bind value, 7
+          bind span, location
+          bind type, make some, bind value, make type.variable, bind id, 42
+      bind mutable, false
+      bind span, location
+      bind type, make some, bind value, make type.named, bind name, '?t42'
+
+  # Missing inferred type (`none`).
+  body.push
+    make statement.expression
+      bind expr
+        make expression.integer
+          bind value, 9
+          bind span, location
+          bind type, make none
+      bind span, location
+
+  # Non-exhaustive `sift` covering only `enabled`, omitting
+  # `disabled`.
+  flex partial-arms, like list, like match-case
+    make list
+
+  partial-arms.push
+    make match-case
+      bind label, 'enabled'
+      bind body, make list
+  body.push
+    make statement.match
+      bind subject
+        make-typed-variable
+          bind name, 'state'
+          bind resolved-type, make-named-type('toggle-flag')
+          bind location, location
+      bind cases, partial-arms
+      bind otherwise, make none
+      bind span, location
+      bind closed, false
+
+  firm bad-fn
+    make-clean-function
+      bind name, 'bad-types'
+      bind params, params
+      bind body, body
+      bind result-type, make type.error
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+  flex program, like list, like statement
+    make list
+
+  program.push(flag-form)
+  program.push(bad-fn)
+
+  firm report, verify-ir-at-stage(program, make ir-stage.post-typecheck)
+
+  want not(report.ok)
+  want has-violation-code(report.violations, 'unzonked-metavariable')
+  want has-violation-code(report.violations, 'missing-inferred-type')
+  want has-violation-code(report.violations, 'poisoned-error-type')
+  want has-violation-code(report.violations, 'non-exhaustive-match')
+
+# ---- Test 5: Stage 4 (post-erasure) fails closed on leaked hold/ghost/past/show ----
+
+test 'post-erasure rejects surviving hold, mark ghost, past, show, and theorem nodes'
+  firm location, make-file-span('erasure.term', 11)
+  flex ghost-params, like list, like function-param
+    make list
+
+  ghost-params.push
+    make function-param
+      bind name, 'witness'
+      bind type, make some, bind value, make type.named, bind name, 'ghost'
+      bind width, 'ghost'
+
+  flex bad-body, like list, like statement
+    make list
+
+  bad-body.push
+    make statement.hold
+      bind expr
+        make expression.boolean
+          bind value, true
+          bind span, location
+          bind type, make some, bind value, make type.boolean
+      bind name, 'surviving-hold'
+      bind proof, make list
+      bind span, location
+      bind origin, make none
+  bad-body.push
+    make statement.expression
+      bind expr, make-number-variable('past', location)
+      bind span, location
+  bad-body.push
+    make statement.throw
+      bind value, make-typed-integer(0, location)
+      bind span, location
+      bind raise, 'hold-halt'
+
+  firm leaked-fn
+    make statement.function
+      bind name, 'leaked-runtime-task'
+      bind params, ghost-params
+      bind body, bad-body
+      bind result, make some, bind value, make type.unit
+      bind generics, make list
+      bind async, false
+      bind private, false
+      bind internal, false
+      bind stub, false
+      bind theorem, true
+      bind raises, make list
+      bind span, location
+  flex program, like list, like statement
+    make list
+
+  program.push(leaked-fn)
+
+  firm report, verify-ir-at-stage(program, make ir-stage.post-erasure)
+
+  want not(report.ok)
+  want has-violation-code(report.violations, 'leaked-proof-declaration')
+  want has-violation-code(report.violations, 'leaked-ghost-parameter')
+  want has-violation-code(report.violations, 'leaked-hold-statement')
+  want has-violation-code(report.violations, 'leaked-proof-expression')
+  want has-violation-code(report.violations, 'leaked-hold-halt')
+
+# ---- Test 6: Stage 5 (post-optimization) linear QTT, SSA, CFG ----
+
+test 'post-optimization catches linear double-move, drop, use-before-def'
+  firm location, make-file-span('opt.term', 20)
+  firm linear-form
+    make statement.record-type
+      bind name, 'file-handle'
+      bind params, make list
+      bind fields, make list
+      bind variants, make list
+      bind pins, make list
+      bind chain, make list
+      bind sole, true
+      bind span, location
+
+  # 6A. Negative: double-move of linear parameter `handle`,
+  # dropped linear `unused-handle`, use-before-def
+  # `early-value`, and unreachable statement after return.
+  flex bad-params, like list, like function-param
+    make list
+
+  bad-params.push
+    make function-param
+      bind name, 'handle'
+      bind type, make some, bind value, make type.named, bind name, 'file-handle'
+      bind width, '1'
+  bad-params.push
+    make function-param
+      bind name, 'unused-handle'
+      bind type, make some, bind value, make type.named, bind name, 'file-handle'
+      bind width, '1'
+
+  flex bad-body, like list, like statement
+    make list
+
+  bad-body.push
+    make statement.expression
+      bind expr, make-number-variable('early-value', location)
+      bind span, location
+  bad-body.push
+    make statement.let
+      bind name, 'early-value'
+      bind init, make-typed-integer(1, location)
+      bind mutable, false
+      bind span, location
+      bind type, make some, bind value, make type.number
+  bad-body.push
+    make statement.expression
+      bind expr
+        make-typed-variable
+          bind name, 'handle'
+          bind resolved-type, make-named-type('file-handle')
+          bind location, location
+      bind span, location
+
+  # Second move and unreachable trailing statement.
+  bad-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make-typed-variable
+              bind name, 'handle'
+              bind resolved-type, make-named-type('file-handle')
+              bind location, location
+      bind span, location
+  bad-body.push
+    make statement.expression
+      bind expr, make-typed-integer(99, location)
+      bind span, location
+
+  firm bad-fn
+    make-clean-function
+      bind name, 'broken-linear'
+      bind params, bad-params
+      bind body, bad-body
+      bind result-type, make type.named, bind name, 'file-handle'
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+  flex bad-program, like list, like statement
+    make list
+
+  bad-program.push(linear-form)
+  bad-program.push(bad-fn)
+
+  firm bad-report, verify-ir-at-stage(bad-program, make ir-stage.post-optimization)
+
+  want not(bad-report.ok)
+  want has-violation-code(bad-report.violations, 'use-before-definition')
+  want has-violation-code(bad-report.violations, 'linear-double-move')
+  want has-violation-code(bad-report.violations, 'dropped-linear-resource')
+  want
+    has-violation-code(bad-report.violations, 'unreachable-code-after-terminator')
+
+  # 6B. Positive: linear parameter consumed exactly once passes
+  # cleanly.
+  flex good-params, like list, like function-param
+    make list
+
+  good-params.push
+    make function-param
+      bind name, 'handle'
+      bind type, make some, bind value, make type.named, bind name, 'file-handle'
+      bind width, '1'
+
+  flex good-body, like list, like statement
+    make list
+
+  good-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make-typed-variable
+              bind name, 'handle'
+              bind resolved-type, make-named-type('file-handle')
+              bind location, location
+      bind span, location
+
+  firm good-fn
+    make-clean-function
+      bind name, 'clean-linear'
+      bind params, good-params
+      bind body, good-body
+      bind result-type, make type.named, bind name, 'file-handle'
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+  flex good-program, like list, like statement
+    make list
+
+  good-program.push(linear-form)
+  good-program.push(good-fn)
+
+  firm good-report, verify-ir-at-stage(good-program, make ir-stage.post-optimization)
+
+  want good-report.ok
+
+# ---- Test 7: Stage 6 (pre-emit) async cycles & raising closures ----
+
+test 'pre-emit catches unboxed mutual async cycles and uncloned raising closures'
+  firm location, make-file-span('pre-emit.term', 30)
+
+  # 7A. Negative: unboxed mutual async cycle
+  # `walk-even <-> walk-odd` + uncloned closure captured across
+  # raising call.
+  flex even-body, like list, like statement
+    make list
+
+  even-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.call
+              bind callee, make-number-variable('walk-odd', location)
+              bind args, make list
+              bind span, location
+              bind type, make some, bind value, make type.number
+      bind span, location
+
+  flex odd-body, like list, like statement
+    make list
+
+  odd-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.call
+              bind callee, make-number-variable('walk-even', location)
+              bind args, make list
+              bind span, location
+              bind type, make some, bind value, make type.number
+      bind span, location
+
+  flex raises-list, like list, like text
+    make list
+
+  raises-list.push('failure')
+
+  firm apply-raising-fn
+    make-clean-function
+      bind name, 'apply-raising'
+      bind params, make list
+      bind body, make list
+      bind result-type, make type.number
+      bind is-async, false
+      bind is-private, false
+      bind raises, raises-list
+      bind location, location
+  flex call-args, like list, like expression
+    make list
+
+  call-args.push
+    make-typed-variable
+      bind name, 'outer-worker'
+      bind resolved-type
+        make type.function
+          bind params, make list
+          bind result, make type.number
+      bind location, location
+
+  flex inner-closure-body, like list, like statement
+    make list
+
+  inner-closure-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.call
+              bind callee, make-number-variable('apply-raising', location)
+              bind args, call-args
+              bind span, location
+              bind type, make some, bind value, make type.number
+              bind propagate, true
+      bind span, location
+
+  flex host-body, like list, like statement
+    make list
+
+  host-body.push
+    make statement.let
+      bind name, 'outer-worker'
+      bind init
+        make expression.closure
+          bind params, make list
+          bind body, make list
+          bind result, make some, bind value, make type.number
+          bind async, false
+          bind span, location
+          bind type
+            make some
+              bind value
+                make type.function
+                  bind params, make list
+                  bind result, make type.number
+      bind mutable, false
+      bind span, location
+      bind type
+        make some
+          bind value
+            make type.function
+              bind params, make list
+              bind result, make type.number
+
+  # Inner closure capturing outer-worker across raising call.
+  host-body.push
+    make statement.let
+      bind name, 'inner-runner'
+      bind init
+        make expression.closure
+          bind params, make list
+          bind body, inner-closure-body
+          bind result, make some, bind value, make type.number
+          bind async, false
+          bind span, location
+          bind type
+            make some
+              bind value
+                make type.function
+                  bind params, make list
+                  bind result, make type.number
+      bind mutable, false
+      bind span, location
+      bind type
+        make some
+          bind value
+            make type.function
+              bind params, make list
+              bind result, make type.number
+
+  flex bad-program, like list, like statement
+    make list
+
+  bad-program.push
+    make-clean-function
+      bind name, 'walk-even'
+      bind params, make list
+      bind body, even-body
+      bind result-type, make type.number
+      bind is-async, true
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+  bad-program.push
+    make-clean-function
+      bind name, 'walk-odd'
+      bind params, make list
+      bind body, odd-body
+      bind result-type, make type.number
+      bind is-async, true
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+
+  # Register raising callee and closure host in program.
+  bad-program.push(apply-raising-fn)
+  bad-program.push
+    make-clean-function
+      bind name, 'closure-host'
+      bind params, make list
+      bind body, host-body
+      bind result-type, make type.unit
+      bind is-async, false
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+
+  firm bad-report, verify-ir-at-stage(bad-program, make ir-stage.pre-emit)
+
+  want not(bad-report.ok)
+  want has-violation-code(bad-report.violations, 'unboxed-async-recursion-cycle')
+  want
+    has-violation-code(bad-report.violations, 'uncloned-closure-crossing-raising-slot')
+
+  # 7B. Positive: boxed mutual async calls pass `pre-emit`
+  # cleanly.
+  flex boxed-even-body, like list, like statement
+    make list
+
+  boxed-even-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.call
+              bind callee, make-number-variable('walk-odd', location)
+              bind args, make list
+              bind span, location
+              bind type, make some, bind value, make type.number
+              bind into
+                make some, bind value, make type.named, bind name, 'boxed-future'
+      bind span, location
+
+  flex boxed-odd-body, like list, like statement
+    make list
+
+  boxed-odd-body.push
+    make statement.return
+      bind value
+        make some
+          bind value
+            make expression.call
+              bind callee, make-number-variable('walk-even', location)
+              bind args, make list
+              bind span, location
+              bind type, make some, bind value, make type.number
+              bind into
+                make some, bind value, make type.named, bind name, 'boxed-future'
+      bind span, location
+
+  flex good-program, like list, like statement
+    make list
+
+  good-program.push
+    make-clean-function
+      bind name, 'walk-even'
+      bind params, make list
+      bind body, boxed-even-body
+      bind result-type, make type.number
+      bind is-async, true
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+  good-program.push
+    make-clean-function
+      bind name, 'walk-odd'
+      bind params, make list
+      bind body, boxed-odd-body
+      bind result-type, make type.number
+      bind is-async, true
+      bind is-private, false
+      bind raises, make list
+      bind location, location
+
+  firm good-report, verify-ir-at-stage(good-program, make ir-stage.pre-emit)
+
+  want good-report.ok
+
+# ---- Test 8: Translation Validation, Independent Kernel, Self-Contracts ----
+
+test 'translation validation, independent kernel replay, and compiler self-contracts'
+  # 8A. Sound constant fold passes; unsound wrapping uint-32
+  # fold rejected.
+  flex sound-rewrites, like list, like optimization-rewrite-check
+    make list
+
+  sound-rewrites.push
+    make optimization-rewrite-check
+      bind pass-kind, make optimization-pass-kind.pass-constant-fold
+      bind source-ir
+        make ir-expr.ir-add
+          bind left, make ir-expr.ir-int, bind value, 2
+          bind right, make ir-expr.ir-int, bind value, 3
+      bind transformed-ir, make ir-expr.ir-int, bind value, 5
+      bind domain, make numeric-domain.machine-int-32
+      bind mode, make arithmetic-mode.mode-checked
+      bind upper-guard, make none
+
+  firm sound-audit
+    verify-optimization-passes
+      make list
+      sound-rewrites
+
+  want sound-audit.ok
+  want is-equal(sound-audit.rejected-passes, 0)
+
+  flex unsound-rewrites, like list, like optimization-rewrite-check
+    make list
+
+  unsound-rewrites.push
+    make optimization-rewrite-check
+      bind pass-kind, make optimization-pass-kind.pass-algebraic-simplify
+      bind source-ir
+        make ir-expr.ir-gt
+          bind left
+            make ir-expr.ir-add
+              bind left, make ir-expr.ir-var, bind name, 'x'
+              bind right, make ir-expr.ir-int, bind value, 1
+          bind right, make ir-expr.ir-var, bind name, 'x'
+      bind transformed-ir, make ir-expr.ir-bool, bind value, true
+      bind domain, make numeric-domain.machine-uint-32
+      bind mode, make arithmetic-mode.mode-wrapping
+      bind upper-guard, make none
+
+  firm unsound-audit
+    verify-optimization-passes
+      make list
+      unsound-rewrites
+
+  want not(unsound-audit.ok)
+  want is-equal(unsound-audit.rejected-passes, 1)
+  want
+    contains(unsound-audit.translation-reports.get(0).counterexample, '4294967295')
+
+  # 8B. Independent second kernel audit accepts valid .tproof
+  # and rejects 1-byte tamper.
+  firm arena, make-kernel-arena()
+  firm environment, make-kernel-environment()
+  firm level-zero, intern-level(arena, make level-node.level-zero)
+  firm type-zero, make-sort-node(arena, level-zero)
+  firm inner-type
+    make-pi-node
+      bind arena, arena
+      bind binder-text, 'x'
+      bind domain-id, make-bound-node(arena, 0)
+      bind body-id, make-bound-node(arena, 1)
+      bind binder-quantity, make many
+  firm identity-type
+    make-pi-node
+      bind arena, arena
+      bind binder-text, 'A'
+      bind domain-id, type-zero
+      bind body-id, inner-type
+      bind binder-quantity, make many
+  firm inner-lambda
+    make-lambda-node
+      bind arena, arena
+      bind binder-text, 'x'
+      bind domain-id, make-bound-node(arena, 0)
+      bind body-id, make-bound-node(arena, 0)
+      bind binder-quantity, make many
+
+  # Proof lambda term and kernel declaration.
+  firm identity-proof
+    make-lambda-node
+      bind arena, arena
+      bind binder-text, 'A'
+      bind domain-id, type-zero
+      bind body-id, inner-lambda
+      bind binder-quantity, make many
+  firm identity-declaration
+    make kernel-declaration
+      bind name, 'identity-theorem'
+      bind kind, make declaration-kind.theorem-declaration
+      bind type-id, identity-type
+      bind value-id, make some, bind value, identity-proof
+      bind universe-parameters, make list
+      bind definition-height, 0
+      bind transparency, make transparency-mode.irreducible
+      bind axiom-bitmask, 0
+      bind proof-erased, false
+
+  environment-add-declaration
+    bind environment, environment
+    bind arena, arena
+    bind declaration, identity-declaration
+
+  flex declarations, like list, like kernel-declaration
+    make list
+
+  declarations.push(identity-declaration)
+
+  firm kernel-abi-hash, 'abcdef0123456789abcdef0123456789'
+  firm module-artifact
+    extract-tproof-module
+      bind module-name, 'hardening-audit'
+      bind kernel-abi-hash, kernel-abi-hash
+      bind import-seals, make list
+      bind arena, arena
+      bind declarations, declarations
+      bind rule-deltas, make list
+      bind preserve-proof-bodies, true
+  firm raw-tproof, serialize-tproof(module-artifact)
+  flex left-ring, like list, like ring-term
+    make list
+
+  left-ring.push(make-ring-monomial(1, 'a'))
+  left-ring.push(make-ring-monomial(1, 'b'))
+
+  flex right-ring, like list, like ring-term
+    make list
+
+  right-ring.push(make-ring-monomial(1, 'b'))
+  right-ring.push(make-ring-monomial(1, 'a'))
+
+  flex certificates, like list, like portable-certificate-bundle
+    make list
+
+  certificates.push
+    make portable-certificate-bundle
+      bind solver-name, 'ring'
+      bind expected-interface-digest, 'ring-audit-v1'
+      bind certificate
+        make verified-certificate.ring-replay
+          bind certificate
+            make ring-replay-certificate
+              bind left-terms, left-ring
+              bind right-terms, right-ring
+              bind scale, big-from-number(1)
+              bind ideal-witnesses, make list
+          bind hypotheses, make list
+
+  firm valid-kernel-audit
+    replay-independent-kernel-audit
+      bind raw-tproof-bytes, raw-tproof
+      bind expected-kernel-abi-hash, kernel-abi-hash
+      bind expected-import-seals, make hash
+      bind certificates, certificates
+      bind enforce-pure-constructive, true
+      bind allowed-axioms, make list
+
+  want valid-kernel-audit.kernel-agree
+  want is-equal(verification-verdict-name(valid-kernel-audit.verdict), 'verified')
+  want is-equal(valid-kernel-audit.verified-theorems, 1)
+  want is-equal(valid-kernel-audit.verified-certificates, 1)
+
+  # Flip 1 byte in raw .tproof bytes -> tamper seal must reject!
+  firm raw-list, to-byte-list(raw-tproof)
+  flex tampered-list, like list, like number
+    make list
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, raw-list.length)
+    firm value, raw-list.get(byte-index)
+
+    fork
+      case is-equal(byte-index, 12)
+        fork
+          case is-equal(value, 255)
+            tampered-list.push(0)
+          miss
+            tampered-list.push(add(value, 1))
+      miss
+        tampered-list.push(value)
+
+    save byte-index, add(byte-index, 1)
+
+  firm tampered-kernel-audit
+    replay-independent-kernel-audit
+      bind raw-tproof-bytes, from-byte-list(tampered-list)
+      bind expected-kernel-abi-hash, kernel-abi-hash
+      bind expected-import-seals, make hash
+      bind certificates, certificates
+      bind enforce-pure-constructive, true
+      bind allowed-axioms, make list
+
+  want not(tampered-kernel-audit.kernel-agree)
+
+  # 8C. Compiler self-contract audit (Pillar 10).
+  firm self-audit, audit-compiler-self-contracts()
+
+  want self-audit.ok
+  want is-equal(self-audit.passed-count, 5)
+  want is-equal(self-audit.failed-count, 0)
+
+# ---- Test 9: Supply-chain resource caps, lockfile SHA-256, and policy gate ----
+
+test 'resource caps, hermetic deck.lock SHA-256 verification, and deck policy gate'
+  # 9A. Resource budget enforcement: within limits passes; step,
+  # memory, timeout, depth reject.
+  firm budget, make-resource-budget(1024, 10, 4, 500)
+  firm usage, make-resource-usage()
+  firm step-ok, check-budget-step(budget, usage, 4, 256, 100)
+
+  want step-ok.ok
+
+  firm depth-ok, check-depth-bound(budget, usage, 4)
+
+  want depth-ok.ok
+
+  firm depth-exceeded, check-depth-bound(budget, usage, 5)
+
+  want not(depth-exceeded.ok)
+  want is-equal(depth-exceeded.violation-kind, 'depth-limit-exceeded')
+
+  firm step-exceeded, check-budget-step(budget, usage, 8, 64, 50)
+
+  want not(step-exceeded.ok)
+  want is-equal(step-exceeded.violation-kind, 'step-limit-exceeded')
+
+  firm memory-usage, make-resource-usage()
+  firm memory-exceeded, check-budget-step(budget, memory-usage, 1, 2048, 10)
+
+  want not(memory-exceeded.ok)
+  want is-equal(memory-exceeded.violation-kind, 'memory-limit-exceeded')
+
+  firm timeout-usage, make-resource-usage()
+  firm timeout-exceeded, check-budget-step(budget, timeout-usage, 1, 64, 600)
+
+  want not(timeout-exceeded.ok)
+  want is-equal(timeout-exceeded.violation-kind, 'timeout-exceeded')
+
+  # 9B. Lockfile SHA-256 integrity: valid offline passes;
+  # tampered & network rejected.
+  firm payload-a, bytes-from-text('deck @fate/base v3.8.0 canonical source')
+  firm digest-a, compute-package-sha256(payload-a)
+  flex good-entries, like list, like lockfile-entry
+    make list
+
+  good-entries.push
+    make lockfile-entry
+      bind package-name, '@fate/base'
+      bind version, '3.8.0'
+      bind expected-sha256, digest-a
+      bind source-kind, 'local'
+
+  flex good-packages, like list, like package-content
+    make list
+
+  good-packages.push
+    make package-content
+      bind package-name, '@fate/base'
+      bind version, '3.8.0'
+      bind payload-bytes, payload-a
+      bind fetched-from-network, false
+
+  firm lock-ok, verify-lockfile-integrity(good-entries, good-packages, true)
+
+  want lock-ok.ok
+  want is-equal(lock-ok.verified-packages, 1)
+
+  flex tampered-packages, like list, like package-content
+    make list
+
+  tampered-packages.push
+    make package-content
+      bind package-name, '@fate/base'
+      bind version, '3.8.0'
+      bind payload-bytes, bytes-from-text('deck @fate/base v3.8.0 tampered source!')
+      bind fetched-from-network, true
+
+  firm lock-bad, verify-lockfile-integrity(good-entries, tampered-packages, true)
+
+  want not(lock-bad.ok)
+  want is-minimum(lock-bad.violations.length, 2)
+
+  # 9C. Deck policy gate: allows native/*/runtime inline role,
+  # rejects outside runtime, rejects `mark open` under strict
+  # mode, enforces `mark base` axiom whitelist.
+  flex allowed-axioms, like list, like text
+    make list
+
+  allowed-axioms.push('prop-extensionality')
+
+  firm policy
+    make deck-policy
+      bind strict-proof-mode, true
+      bind allow-inline-host-roles, false
+      bind allowed-base-axioms, allowed-axioms
+      bind allow-uncertified-oracles, false
+  flex runtime-lines, like list, like text
+    make list
+
+  runtime-lines.push('role rust')
+  runtime-lines.push('  let x = 1;')
+  runtime-lines.push('  let y = 2;')
+
+  flex clean-units, like list, like source-unit-snapshot
+    make list
+
+  clean-units.push
+    make source-unit-snapshot
+      bind path, 'deck/base/code/native/rust/runtime/digest.term'
+      bind source-text, join(runtime-lines, '\n')
+      bind open-claims, make list
+      bind base-axioms, allowed-axioms
+      bind uncertified-oracles, make list
+
+  firm policy-ok, verify-deck-policy(policy, clean-units)
+
+  want policy-ok.ok
+
+  flex bad-axioms, like list, like text
+    make list
+
+  bad-axioms.push('unchecked-choice')
+
+  flex bad-lines, like list, like text
+    make list
+
+  bad-lines.push('task sneaky')
+  bad-lines.push('  mark open')
+  bad-lines.push('  role typescript')
+  bad-lines.push('    const a = 1;')
+  bad-lines.push('    const b = 2;')
+
+  flex bad-units, like list, like source-unit-snapshot
+    make list
+
+  bad-units.push
+    make source-unit-snapshot
+      bind path, 'deck/compiler/code/bad-inline.term'
+      bind source-text, join(bad-lines, '\n')
+      bind open-claims, make list
+      bind base-axioms, bad-axioms
+      bind uncertified-oracles, make list
+
+  firm policy-bad, verify-deck-policy(policy, bad-units)
+
+  want not(policy-bad.ok)
+  want is-equal(policy-bad.violations.length, 3)
+
+# ---- Test 10: 3-Stage Bit-Identical Self-Host Fixpoint Gate ----
+
+test '3-stage fixpoint passes when equal and pinpoints 1-byte divergence'
+  firm stage0-bin, bytes-from-text('TERM-STAGE0-PINNED-BINARY-v3.8.0')
+  firm stage1-bin, bytes-from-text('TERM-STAGE1-BINARY-v3.8.0-rebuilt')
+  firm stage2-bin, bytes-from-text('TERM-STAGE2-BINARY-v3.8.0-fixpoint')
+  firm stage3-bin, bytes-from-text('TERM-STAGE2-BINARY-v3.8.0-fixpoint')
+  firm rust-unit-bytes, bytes-from-text('pub fn verify_ir() -> bool \{ true \}\n')
+  firm ts-unit-bytes
+    bytes-from-text('export function verifyIr(): boolean \{ return true; \}\n')
+
+  # Note: deliberately reverse unit order in stage3 to verify
+  # deterministic sorting!
+  flex stage2-units, like list, like emitted-unit-artifact
+    make list
+
+  stage2-units.push
+    make emitted-unit-artifact
+      bind target, 'rust'
+      bind unit-path, 'compile/node/verify-ir.rs'
+      bind content-bytes, rust-unit-bytes
+  stage2-units.push
+    make emitted-unit-artifact
+      bind target, 'typescript'
+      bind unit-path, 'compile/node/verify-ir.ts'
+      bind content-bytes, ts-unit-bytes
+
+  flex stage3-units, like list, like emitted-unit-artifact
+    make list
+
+  stage3-units.push
+    make emitted-unit-artifact
+      bind target, 'typescript'
+      bind unit-path, 'compile/node/verify-ir.ts'
+      bind content-bytes, ts-unit-bytes
+  stage3-units.push
+    make emitted-unit-artifact
+      bind target, 'rust'
+      bind unit-path, 'compile/node/verify-ir.rs'
+      bind content-bytes, rust-unit-bytes
+
+  firm stage0-art
+    make stage-build-artifact
+      bind stage-name, 'stage0'
+      bind built-by, 'pinned'
+      bind binary-bytes, stage0-bin
+      bind units, make list
+  firm stage1-art
+    make stage-build-artifact
+      bind stage-name, 'stage1'
+      bind built-by, 'stage0'
+      bind binary-bytes, stage1-bin
+      bind units, stage2-units
+  firm stage2-art
+    make stage-build-artifact
+      bind stage-name, 'stage2'
+      bind built-by, 'stage1'
+      bind binary-bytes, stage2-bin
+      bind units, stage2-units
+  firm stage3-art
+    make stage-build-artifact
+      bind stage-name, 'stage3'
+      bind built-by, 'stage2'
+      bind binary-bytes, stage3-bin
+      bind units, stage3-units
+
+  # Verify full stage0 -> stage1 -> stage2 -> stage3 chain.
+  firm bootstrap-ok
+    verify-three-stage-bootstrap
+      bind stage0-artifact, stage0-art
+      bind stage1-artifact, stage1-art
+      bind stage2-artifact, stage2-art
+      bind stage3-artifact, stage3-art
+
+  want bootstrap-ok.ok
+  want bootstrap-ok.provenance-valid
+  want is-equal(bootstrap-ok.stage2-sha256, bootstrap-ok.stage3-sha256)
+  want bootstrap-ok.stage2-to-stage3-report.binary-identical
+  want bootstrap-ok.stage2-to-stage3-report.units-identical
+  want is-equal(bootstrap-ok.stage2-to-stage3-report.compared-unit-count, 2)
+  want is-equal(bootstrap-ok.stage2-to-stage3-report.diverging-unit-count, 0)
+
+  # Negative: 1-byte nondeterministic flip at offset 29 ('t' ->
+  # 'T') in `compile/node/verify-ir.rs`!
+  firm diverged-rust-bytes, bytes-from-text('pub fn verify_ir() -> bool \{ True \}\n')
+  flex diverged-stage3-units, like list, like emitted-unit-artifact
+    make list
+
+  diverged-stage3-units.push
+    make emitted-unit-artifact
+      bind target, 'rust'
+      bind unit-path, 'compile/node/verify-ir.rs'
+      bind content-bytes, diverged-rust-bytes
+  diverged-stage3-units.push
+    make emitted-unit-artifact
+      bind target, 'typescript'
+      bind unit-path, 'compile/node/verify-ir.ts'
+      bind content-bytes, ts-unit-bytes
+
+  firm diverged-stage3-art
+    make stage-build-artifact
+      bind stage-name, 'stage3'
+      bind built-by, 'stage2'
+      bind binary-bytes, stage3-bin
+      bind units, diverged-stage3-units
+  firm diverge-report, verify-fixpoint-equivalence(stage2-art, diverged-stage3-art)
+
+  want not(diverge-report.ok)
+  want diverge-report.binary-identical
+  want not(diverge-report.units-identical)
+  want is-equal(diverge-report.diverging-unit-count, 1)
+
+  sift diverge-report.first-divergence
+    case some
+      take value, name first-div
+      want is-equal(first-div.target, 'rust')
+      want is-equal(first-div.unit-path, 'compile/node/verify-ir.rs')
+      want is-equal(first-div.first-byte-offset, 29)
+      want is-equal(first-div.stage2-byte, 116)
+      want is-equal(first-div.stage3-byte, 84)
+      want is-unequal(first-div.stage2-sha256, first-div.stage3-sha256)
+
+    case none
+      want false
+
+  firm formatted, format-fixpoint-report(diverge-report)
+
+  want contains(formatted, 'compile/node/verify-ir.rs')
+  want contains(formatted, 'offset=29')

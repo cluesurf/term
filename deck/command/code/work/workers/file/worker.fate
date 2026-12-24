@@ -1,0 +1,392 @@
+# The per-file build worker, running over @fate/base/task/worker.
+# Ported from call/code/build-worker.ts.
+#
+# The batch compiler (file-pool.term) fans the project's .term
+# files out across a pool of share-nothing workers running
+# `file-worker-entry`: each worker compiles one whole file at a
+# time through compile/program-entry.term's `compile-text`,
+# sharing `.base/@fate/code/cache` on disk and exchanging JSON
+# text messages through
+# @fate/base/task/worker.
+#
+# Surface: `node:fs`, `node:path`, `node:worker_threads` and all
+# node-only binds are gone, replaced by @fate/base task/worker,
+# json, file/blocking, path, list, float and ./worker-codec.
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/json
+  find from-boolean
+  find from-number
+  find from-text
+  find get-field
+  find is-object
+  find make-null
+  find make-object
+  find parse, name parse-json
+  find set-field
+  find format, name stringify-json
+
+load @fate/base/list
+  find join, name list-join
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find relative-path
+
+load @fate/base/task/worker
+  find receive-from-starter
+  find send-to-starter
+
+load @fate/command/work/output/diagnostic-report
+  find render-diagnostic
+
+load @fate/command/work/build/input
+  find build-input
+  find buildable
+  find place-problem
+
+load @fate/command/work/build/project/resolving
+  find project-resolver
+  find make-project-resolver
+
+load @fate/command/work/build/deck-finding
+  find deck-finder
+  find make-deck-finder
+
+load @fate/command/work/build/role-reading
+  find role-reader
+  find make-role-reader
+  find role-of
+
+load @fate/command/work/build/project/compiling
+  find build-request
+
+load @fate/command/work/preprocess/test-rewriting
+  find placed-diagnostic
+
+load @fate/compiler/compile/program/entry
+  find compile-result
+  find compile-text
+  find emit-typescript
+
+load @fate/compiler/compile/loading-parses
+  find parse-memo
+  find fresh-parse-memo
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+
+load @fate/command/work/cache/compile-store
+  find project-cache
+
+load @fate/command/work/cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
+
+load @fate/command/work/workers/worker-codec
+  find encode-diagnostics
+  find encode-owed-dynamic
+  find encode-text-list
+  find error-message
+  find json-int-or
+  find json-str-or
+
+# What the worker holds between jobs, built once per project
+# root and env and reused for every file it handles
+form file-worker-ready
+  link resolver, like project-resolver
+  link cache, like dynamic
+  link parsed, like parse-memo
+  link finder, like deck-finder
+  link reader, like role-reader
+
+# the key it was built for, its compiler version map from
+# `init`, and what it holds; none until the first job
+form file-worker-held, mark shared
+  link key, like text
+  link version, like dynamic
+  link ready, like maybe, like file-worker-ready
+
+# the name of this worker's entry task for
+# @fate/base/task/worker `start-worker`
+task file-worker-name
+  like text
+
+  back 'file-worker-entry'
+
+task as-placed, mark private
+  take val, like dynamic
+  like placed-diagnostic
+
+  back val
+
+task place-one, mark private
+  take input, like build-input
+  take diag, like diagnostic
+  like diagnostic
+
+  back as-placed(place-problem(input, diag)).diagnostic
+
+task env-or-node, mark private
+  take env, like text
+  like text
+
+  case is-absent(env)
+    back 'node'
+
+  back env
+
+# what the worker holds for `root` and `env`: reused when the
+# key matches, else built afresh
+task make-ready, mark private
+  take held, like file-worker-held
+  take root, like text
+  take env, like text
+  like file-worker-ready
+
+  firm key, '{root}\n{env}'
+
+  case is-equal(held.key, key)
+    sift held.ready
+      case some
+        take kept
+        back kept
+      case none
+        firm nothing, 0
+
+  firm ready
+    make file-worker-ready
+      bind resolver, make-project-resolver(root, env-or-node(env))
+      bind cache, project-cache(root, held.version)
+      bind parsed, fresh-parse-memo(2048)
+      bind finder, make-deck-finder()
+      bind reader, make-role-reader(root)
+
+  save held.ready, make some, ready
+  save held.key, key
+
+  back ready
+
+task role-text, mark private
+  take reader, like role-reader
+  take file, like text
+  like text
+
+  sift role-of(reader, file)
+    case some
+      take role
+      back role
+    case none
+      back ''
+
+task first-said, mark private
+  take result, like compile-result
+  like text
+
+  walk result.diagnostics
+    take first
+    back '{first.name}: {first.message}'
+
+  back 'compile failed'
+
+task send-fault, mark private
+  take id, like number
+  take file, like text
+  take error, like text
+  like void
+
+  firm obj, make-object()
+
+  set-field(obj, 'id', from-number(to-decimal(id)))
+  set-field(obj, 'file', from-text(file))
+  set-field(obj, 'ok', from-boolean(false))
+  set-field(obj, 'error', from-text(error))
+  send-to-starter(stringify-json(obj))
+
+task handle-file-message, mark private
+  take held, like file-worker-held
+  take raw, like text
+  like void
+
+  firm msg, parse-json(raw)
+  firm kind, json-str-or(msg, 'type', '')
+
+  case is-equal(kind, 'init')
+    save held.version, get-field(msg, 'version')
+    back void
+
+  case is-unequal(kind, 'job')
+    back void
+
+  firm id, json-int-or(msg, 'id', 0)
+  firm root, json-str-or(msg, 'root', '')
+  firm file, json-str-or(msg, 'file', '')
+  firm env, json-str-or(msg, 'env', '')
+
+  fork
+    mark unsafe
+    firm ready, make-ready(held, root, env)
+    firm source, read-file(file)
+    firm input, buildable(file, source, role-text(ready.reader, file))
+    sift input
+      case refused
+        take faults
+        send-fault id, file, '{relative-path(root, file)}: {list-join(faults, ' ')}'
+
+        back void
+
+      case readable
+        take text, name unit-text
+        take generated, name was-generated
+        take unit, name preprocessed
+        firm cache, ready.cache
+        firm request
+          build-request file
+            unit-text
+            ready.resolver
+            ready.reader
+            env
+            ready.finder
+            compile-cache-state(cache)
+            compile-cache-clean(cache)
+            make some, ready.parsed
+        firm result, compile-text(request)
+        flex has-sent, false
+        flex sent-text, ''
+
+        fork
+          case was-generated
+            save has-sent, true
+            save sent-text, unit-text
+          miss
+            case is-unequal(unit-text, source)
+              save has-sent, true
+              save sent-text, source
+
+        case not(result.ok)
+          flex placed, make list
+
+          walk result.diagnostics
+            take diag
+
+            fork
+              case is-equal(diag.file, file)
+                placed.push(place-one(input, diag))
+              miss
+                placed.push(diag)
+
+          firm reply, make-object()
+
+          set-field(reply, 'id', from-number(to-decimal(id)))
+          set-field(reply, 'file', from-text(file))
+          set-field(reply, 'ok', from-boolean(false))
+          set-field reply
+            'error'
+            from-text('{relative-path(root, file)}: {first-said(result)}')
+          set-field(reply, 'problems', encode-diagnostics(placed))
+
+          case has-sent
+            set-field(reply, 'text', from-text(sent-text))
+
+          send-to-starter(stringify-json(reply))
+          back void
+
+        flex css, false
+        flex output, ''
+        flex style, like maybe, like text
+          make none
+        flex style-dark, like maybe, like text
+          make none
+
+        sift result.css
+          case some
+            take sheet
+            save css, true
+            save output, sheet
+            save style, result.style
+            save style-dark, result.style-dark
+
+          case none
+            save output, emit-typescript(result)
+
+        flex own, make list
+        flex warnings, make list
+
+        walk result.warnings
+          take warning
+
+          case is-equal(warning.file, file)
+            firm moved, place-one(input, warning)
+
+            own.push(moved)
+            warnings.push(render-diagnostic(moved, source))
+
+        firm reply, make-object()
+
+        set-field(reply, 'id', from-number(to-decimal(id)))
+        set-field(reply, 'file', from-text(file))
+        set-field(reply, 'ok', from-boolean(true))
+        set-field(reply, 'isCss', from-boolean(css))
+        set-field(reply, 'output', from-text(output))
+
+        sift style
+          case some
+            take s
+            set-field(reply, 'style', from-text(s))
+          case none
+            firm idle, 0
+
+        sift style-dark
+          case some
+            take sd
+            set-field(reply, 'styleDark', from-text(sd))
+          case none
+            firm idle, 0
+
+        case is-above(result.open-claims.length, 0)
+          set-field(reply, 'openClaims', encode-text-list(result.open-claims))
+
+        set-field(reply, 'warnings', encode-text-list(warnings))
+        set-field(reply, 'problems', encode-diagnostics(own))
+
+        case has-sent
+          set-field(reply, 'text', from-text(sent-text))
+
+        firm owed-json, encode-owed-dynamic(result.obligations)
+
+        case is-object(owed-json)
+          set-field(reply, 'obligations', owed-json)
+
+        send-to-starter(stringify-json(reply))
+
+  halt take
+    take error
+    send-fault(id, file, '{relative-path(root, file)}: {error-message(error)}')
+
+# worker entry point registered in the program's worker dispatch
+# table
+task file-worker-entry, mark worker
+  like void
+
+  firm held
+    make file-worker-held
+      bind key, ''
+      bind version, make-null()
+      bind ready, make none
+  flex going, true
+
+  walk case, going
+    firm got, receive-from-starter()
+
+    sift got
+      case some
+        take raw
+        handle-file-message(held, raw)
+      case none
+        save going, false

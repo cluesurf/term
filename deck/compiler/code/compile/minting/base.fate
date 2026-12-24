@@ -1,0 +1,1388 @@
+# The mint bridge, the driver (decision 033 section 2, part 3):
+# a parsed `.tree` file read by the code role's own grammar and
+# lowered to the compiler's program. `mill` expands the file's
+# grammar scopes, then `mill-by-grammar` mines it, mints every
+# top-level capture in written order, lowers the finds in what
+# it minted, lowers each value as a top-level statement, and
+# frees and applies the file's import aliases.
+#
+# Ported from compile/mint-bridge.ts (`topLevelOf`,
+# `topLevelInOrder`, `bakedGrammar`, `millByGrammar`) and
+# compile/mill.ts (self-hosting, item 0274), which stay as the
+# faces until part 8. The decisions:
+#
+# - the baked grammar is compile/mill-grammar.tree's, generated Term
+# (task/term/mill-bundle.ts), loaded as its own unit, and read
+# once per process into a shared cell by
+# compile/mill-grammar-text.tree's grammar-of-json, the
+#     same tables on every backend
+# - the original's `MillResult` union is `mill-result`, its `ok` saying which half
+# holds the answer
+#
+# - the mint state's `flow` is set before anything lowers, to a closure over the
+# state (decision 033 section 4)
+#
+# - the top-level captures are ordered by their `at` (decision 042), ties in the
+# order the match holds them
+#
+# - a top-level `hook` is part 6's `hook-of`: the dock statement and the route's
+# handlers
+load @fate/base/list
+  find list
+  find get
+  find sort-by
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+
+load @fate/compiler/parser/tree
+  find node
+  find root-node
+  find render-head
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find position
+  find zero-span
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+
+load @fate/compiler/package/paths
+  find base-refusal
+
+load @fate/compiler/compile/node
+  find statement
+  find type
+  find twin
+  find declared-param
+  find declared-signature
+  find mask-task
+  find mask-parent
+  find generic-param
+  find trait-bound
+  find form-field
+
+load @fate/compiler/compile/templates
+  find span-of-whole
+
+load @fate/compiler/compile/scope
+  find expand-scopes
+
+load @fate/compiler/compile/find-lower
+  find lower-finds
+
+load @fate/compiler/compile/host-configuration
+  find lower-host-call-sugar
+
+load @fate/compiler/compile/mill/running
+  find minted
+  find mill-capture
+  find mine-run
+  find run-mine
+  find run-mint
+
+load ./reads
+  find mint-state
+  find mint-grammar
+  find new-mint-state
+  find is-form
+  find at
+  find first-at
+  find forms-at
+  find word-at
+  find span-of
+  find outline-of
+  find mask-self
+  find free-alias-targets
+  find apply-aliases
+
+load ./values
+  find refuse
+  find unhandled
+  find type-of
+  find body-steps
+  find minted-form
+  find marked
+  find flow-def-of
+
+load ./flow
+  find flow-of
+  find statement-of
+  find function-of
+  find function-built
+  find hold-of
+  find generic-from-head
+  find priority-of
+  find twin-info-of
+  find has-site-mark
+
+load ./forms
+  find form-of
+  find mold-of
+  find field-of
+  find native-of
+  find native-bind-of
+  find bind-of
+  find twin-of
+
+load ./rules
+  find rule-of
+  find law-rule-of
+  find rule-name-of
+
+load ./routes
+  find hook-of
+
+load ./views
+  find view-of
+
+load ./laces
+  find lace-of
+
+load ./namespaces
+  find lower-firm-namespaces
+
+load ./loads
+  find lower-unified-loads
+
+load ../mill/generated/grammar
+  find baked-read-text
+
+load @fate/compiler/compile/mill/grammar-text
+  find grammar-of-json
+
+# what milling a file answers: the program and the twins beside
+# it when `ok`, else the diagnostics that stopped it
+form mill-result
+  link ok, like boolean
+  link program, like list, like statement
+  link twins, like list, like twin
+  link diagnostics, like list, like diagnostic
+
+# ---- the baked grammar ----
+# the code role's grammar, read once per process
+form grammar-cell, mark shared
+  link grammar, like maybe, like mint-grammar
+    need false
+
+firm baked-cell, make grammar-cell
+
+task baked-grammar
+  like mint-grammar
+
+  sift baked-cell.grammar
+    case some
+      take known
+      back known
+    case none
+      firm nothing, 0
+
+  # the grammar as read at bake time: parsing its sources here
+  # cost 115 ms of every process that mills (item 0757)
+  firm read, grammar-of-json(baked-read-text())
+
+  firm grammar
+    make mint-grammar
+      bind mine, read.mine
+      bind mint, read.mint
+      bind lean, read.lean
+
+  save baked-cell.grammar, make some, grammar
+  back grammar
+
+# ---- the driver ----
+# The mill: grammar scopes first, so the code grammar only ever
+# sees code
+task mill
+  take tree, like root-node
+  take file, like text
+  take role, like maybe, like text
+  take lean, like boolean
+  take recover, like boolean
+    fall false
+  like mill-result
+
+  firm expanded, expand-scopes(tree, file)
+
+  case and(not(recover), is-above(expanded.diagnostics.length, 0))
+    back failed(expanded.diagnostics)
+
+  firm answer, mill-by-grammar(expanded.tree, file, role, baked-grammar(), lean, recover)
+
+  case is-equal(expanded.diagnostics.length, 0)
+    back answer
+
+  flex merged-diagnostics, make list
+
+  walk expanded.diagnostics
+    take item
+    merged-diagnostics.push(item)
+
+  walk answer.diagnostics
+    take item
+    merged-diagnostics.push(item)
+
+  back
+    make mill-result
+      bind ok, is-equal(merged-diagnostics.length, 0)
+      bind program, answer.program
+      bind twins, answer.twins
+      bind diagnostics, merged-diagnostics
+
+task failed, mark private
+  take diagnostics, like list, like diagnostic
+  like mill-result
+
+  flex no-program, make list
+  flex no-twins, make list
+
+  back
+    make mill-result
+      bind ok, false
+      bind program, no-program
+      bind twins, no-twins
+      bind diagnostics, diagnostics
+
+task cst-head-word, mark private
+  take item, like node
+  like text
+
+  sift item
+    case group
+      take nodes
+
+      case is-above(nodes.length, 0)
+        back render-head(nodes.get(0))
+
+      back ''
+
+    miss back render-head(item)
+
+task is-misplaced-bind-outer, mark private
+  take word, like text
+  like boolean
+
+  sift word
+    case 'back'
+      back true
+    case 'send'
+      back true
+    case 'firm'
+      back true
+    case 'flex'
+      back true
+    case 'save'
+      back true
+    case 'bind'
+      back true
+    case 'halt'
+      back true
+    miss back false
+
+task check-misplaced-bind-node, mark private
+  take state, like mint-state
+  take item, like node
+  like void
+
+  sift item
+    case group
+      take nodes
+
+      case is-minimum(nodes.length, 3)
+        firm head, render-head(nodes.get(0))
+
+        case is-misplaced-bind-outer(head)
+          firm head-line, span-of-whole(nodes.get(0)).start.line
+          flex inline-make-form, ''
+          flex outer-label, head
+
+          flex first-bind-span, like maybe, like span
+            make none
+
+          flex index, 1
+
+          walk case, is-below(index, nodes.length)
+            firm child, nodes.get(index)
+            firm child-head, cst-head-word(child)
+            firm child-span, span-of-whole(child)
+
+            case
+              and
+                is-equal(head, 'send')
+                is-equal(index, 1)
+                is-equal(child-head, 'back')
+
+              save outer-label, 'send back'
+
+            case
+              and
+                is-equal(child-head, 'make')
+                is-equal(child-span.start.line, head-line)
+
+              sift child
+                case group
+                  take nodes, name make-nodes
+
+                  fork
+                    case is-above(make-nodes.length, 1)
+                      save inline-make-form, render-head(make-nodes.get(1))
+                    miss
+                      save inline-make-form, 'form'
+
+                miss void
+
+            case is-equal(child-head, 'bind')
+              sift first-bind-span
+                case none
+                  save first-bind-span, make some, child-span
+                case some
+                  void
+
+            save index, add(index, 1)
+
+          case is-present(inline-make-form)
+            sift first-bind-span
+              case some
+                take bind-span
+
+                firm message
+                  '`bind` is nested under `{outer-label}`, not under `make {inline-make-form}`'
+
+                firm hint
+                  'move `make {inline-make-form}` onto its own indented line under `{outer-label}` and indent `bind` under `make {inline-make-form}`, or keep a single `bind` inline (`{outer-label} make {inline-make-form}, bind ...`)'
+
+                firm input
+                  make diagnostic-input
+                    bind file, state.file
+                    bind span, bind-span
+                    bind message, make some, message
+                    bind hint, make some, hint
+
+                firm kind, make unexpected-node
+
+                state.diagnostics.push(diagnose(kind, input))
+
+              case none
+                void
+
+      walk nodes
+        take child
+
+        check-misplaced-bind-node(state, child)
+
+    miss void
+
+task check-misplaced-bind-children, mark private
+  take state, like mint-state
+  take tree, like root-node
+  like void
+
+  sift tree
+    case root
+      take nodes
+
+      walk nodes
+        take top
+
+        check-misplaced-bind-node(state, top)
+
+task mint-mined-captures, mark private
+  take state, like mint-state
+  take grammar, like mint-grammar
+  take file, like text
+  take matched
+    like hash
+      like text
+      like list, like mill-capture
+  take program, like list, like statement
+  like void
+
+  walk top-level-in-order(matched)
+    take capture
+
+    sift capture
+      case match
+        take rule, name rule-name
+        take match, name rule-match
+        take span, name rule-span
+        take node, name rule-node
+
+        firm from
+          make some
+            bind value, rule-node
+
+        # every `find` in it is lowered here, to the forms the
+        # bridge builds (compile/find-lower.tree, decision 005)
+        firm lowered
+          lower-finds
+            run-mint(grammar.mint, rule-name, rule-match, from, no-number())
+
+        walk lowered.problems
+          take problem
+
+          flex where, zero-span()
+
+          sift problem.span
+            case some
+              take known
+              save where, known
+            case none
+              firm nothing, 0
+
+          firm input
+            make diagnostic-input
+              bind file, file
+              bind span, where
+              bind message
+                make some
+                  bind value, problem.message
+
+          firm name, make not-implemented
+
+          state.diagnostics.push(diagnose(name, input))
+
+        firm lowered-values, lower-host-call-sugar(lowered.values)
+
+        walk lowered-values
+          take value
+
+          # EACH TOP-LEVEL STATEMENT GETS A FRESH SCOPE
+          save state.declared, make hash
+          save state.bound, make hash
+
+          walk top-level-of(state, value)
+            take built
+
+            program.push(built)
+
+      miss firm nothing, 0
+
+task mill-by-grammar
+  take tree, like root-node
+  take file, like text
+  take role, like maybe, like text
+  take grammar, like mint-grammar
+  take lean, like boolean
+  take recover, like boolean
+    fall false
+  like mill-result
+
+  firm state, new-mint-state(file, role, lean, tree, grammar, recover)
+
+  check-misplaced-bind-children(state, tree)
+
+  case and(not(recover), is-above(state.diagnostics.length, 0))
+    back failed(state.diagnostics)
+
+  # Lower `firm <name>` namespace trees into zero-allocation
+  # flattened symbols, then lower unified static/dynamic `load`
+  # constructs before mining the standard code grammar.
+  firm namespaced-tree, lower-firm-namespaces(state, tree)
+  firm load-lowered, lower-unified-loads(state, namespaced-tree)
+  firm prepared-tree, load-lowered.tree
+
+  case and(not(recover), is-above(state.diagnostics.length, 0))
+    back failed(state.diagnostics)
+
+  save state.flow
+    task
+      take values, like list, like minted
+      like list, like statement
+
+      back flow-of(state, values)
+
+  firm mined
+    run-mine
+      bind grammar, grammar.mine
+      bind start, 'code'
+      bind tree, prepared-tree
+  flex program, make list
+
+  walk load-lowered.static-statements
+    take static-statement
+    program.push(static-statement)
+
+  fork
+    case not(mined.ok)
+      flex where, zero-span()
+      firm outline, outline-of(mined.at)
+
+      sift mined.at
+        case some
+          take known
+          save where, span-of-whole(known)
+        case none
+          firm nothing, 0
+
+      firm input
+        make diagnostic-input
+          bind file, file
+          bind span, where
+          bind message
+            make some
+              bind value, 'the code grammar does not match this file, at `{outline}`'
+
+      firm name, make unexpected-node
+
+      state.diagnostics.push(diagnose(name, input))
+
+      case not(recover)
+        back failed(state.diagnostics)
+
+      sift prepared-tree
+        case root
+          take nodes
+
+          walk nodes
+            take top-node
+
+            flex single-nodes, make list
+            single-nodes.push(top-node)
+
+            firm single-root
+              make root
+                bind nodes, single-nodes
+            firm single-mined, run-mine(grammar.mine, 'code', single-root)
+
+            case single-mined.ok
+              mint-mined-captures(state, grammar, file, single-mined.match, program)
+    miss
+      mint-mined-captures(state, grammar, file, mined.match, program)
+
+  case and(not(recover), is-above(state.diagnostics.length, 0))
+    back failed(state.diagnostics)
+
+  firm freed, free-alias-targets(state, program)
+  firm aliased, apply-aliases(state.aliases, freed)
+
+  back
+    make mill-result
+      bind ok, is-equal(state.diagnostics.length, 0)
+      bind program, aliased
+      bind twins, state.twins
+      bind diagnostics, state.diagnostics
+
+task no-number, mark private
+  like maybe, like number
+
+  back make none
+
+# The match's captures in source order: every capture carries
+# `at`, its node's index among the tree's nodes (decision 042),
+# ties and captures with none in the order the match holds them
+form placed-capture
+  link place, like number
+  link capture, like mill-capture
+
+task top-level-in-order
+  take match
+    like hash
+      like text
+      like list, like mill-capture
+  like list, like mill-capture
+
+  flex placed, make list
+  flex index, 0
+
+  walk match.values()
+    take captures
+
+    walk captures
+      take capture
+
+      firm entry
+        make placed-capture
+          bind place, capture-place(capture, index)
+          bind capture, capture
+
+      placed.push(entry)
+
+      save index, add(index, 1)
+
+  flex out, make list
+  walk sort-by(placed, capture-place-of)
+    take entry
+
+    out.push(entry.capture)
+
+  back out
+
+task capture-place-of, mark private
+  take entry, like placed-capture
+  like number
+
+  back entry.place
+
+task capture-place, mark private
+  take capture, like mill-capture
+  take fallback, like number
+  like number
+
+  sift capture
+    case word
+      take value, name word-value
+      take span, name word-span
+      take node, name word-node
+      take at, name word-at
+      back number-else(word-at, fallback)
+
+    case text
+      take value, name text-value
+      take span, name text-span
+      take node, name text-node
+      take at, name text-at
+      back number-else(text-at, fallback)
+
+    case number
+      take value, name number-value
+      take decimal, name number-decimal
+      take span, name number-span
+      take node, name number-node
+      take at, name number-at
+      back number-else(number-at, fallback)
+
+    case match
+      take rule, name match-rule
+      take match, name match-match
+      take span, name match-span
+      take node, name match-node
+      take at, name match-at
+      back number-else(match-at, fallback)
+
+task number-else, mark private
+  take value, like maybe, like number
+  take fallback, like number
+  like number
+
+  sift value
+    case some
+      take known
+      back known
+    case none
+      back fallback
+
+# ---- one top-level statement ----
+# A top-level statement can lower to several compiler statements
+# (a form and its methods), or to none at all (a `load` is an
+# import, which the loader resolves)
+task top-level-of
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  sift minted-form(value)
+    case none
+      back statement-of(state, value)
+    case some
+      take form
+      back top-level-form(state, value, form)
+
+task top-level-form, mark private
+  take state, like mint-state
+  take value, like minted
+  take form, like text
+  like list, like statement
+
+  firm held, make some, value
+
+  case is-equal(form, 'load')
+    load-of(state, value)
+    back no-statements()
+
+  # a package manifest read by the code role, `bear`, a
+  # top-level `note`, and an unexpanded `host-configuration`
+  # block (lowered by `expand-scopes` in normal compilation):
+  # none emits a direct statement here
+  case
+    or
+      is-equal(form, 'deck-def')
+      is-equal(form, 'bear')
+      is-equal(form, 'note')
+      is-equal(form, 'host-configuration')
+      is-equal(form, 'work-flow')
+
+    back no-statements()
+
+  # another implementation of a named task: returned beside the
+  # program
+  case is-equal(form, 'twin')
+    sift twin-of(state, value)
+      case some
+        take built
+        state.twins.push(built)
+      case none
+        firm nothing, 0
+
+    back no-statements()
+
+  case is-equal(form, 'form')
+    back form-of(state, value)
+  case is-equal(form, 'mold')
+    back mold-of(state, value)
+  case is-equal(form, 'dock-bind')
+    back native-of(state, value)
+  case is-equal(form, 'bind-native')
+    back native-bind-of(state, value)
+
+  # Canonical `dock <path-or-command>` route and CLI declaration
+  case is-equal(form, 'dock-def')
+    back hook-of(state, value)
+
+  case is-equal(form, 'mask')
+    back mask-of(state, value)
+  case is-equal(form, 'suit')
+    back suit-of(state, value)
+
+  case is-equal(form, 'wear')
+    sift word-at(held, 'name')
+      case some
+        take mask
+
+        sift state.owner
+          case some
+            take target
+
+            firm instance
+              make instance
+                bind mask, mask
+                bind target, target
+                bind methods, task-names(state, value)
+                bind span, span-of(held)
+
+            back one-statement(instance)
+
+          case none
+            back no-statements()
+
+      case none
+        back no-statements()
+
+  case is-equal(form, 'bind-def')
+    back bind-of(state, value)
+  case is-equal(form, 'hook')
+    back hook-of(state, value)
+  case is-equal(form, 'rule-def')
+    back rule-of(state, value)
+  case is-equal(form, 'view-def')
+    back view-of(state, value)
+  case is-equal(form, 'flow-def')
+    back flow-def-of(state, value)
+  case is-equal(form, 'lace')
+    back lace-of(state, value)
+
+  case is-equal(form, 'mark-rule-set')
+    sift word-at(held, 'name')
+      case some
+        take set-name
+
+        firm declared-set
+          make statement.roll
+            bind name, set-name
+            bind like, 'rule-set'
+            bind span, span-of(held)
+
+        back one-statement(declared-set)
+
+      case none
+        back no-statements()
+
+  case is-equal(form, 'tell')
+    back tell-of(state, value)
+
+  # a proof `hold` written at the top level rather than inside a
+  # task body
+  case is-equal(form, 'hold-claim')
+    back hold-of(state, value)
+
+  back statement-of(state, value)
+
+task no-statements, mark private
+  like list, like statement
+
+  back make list
+
+task one-statement, mark private
+  take one, like statement
+  like list, like statement
+
+  flex out, make list
+  out.push(one)
+
+  back out
+
+# The loader resolves the path: what is kept here is
+# `find X, name Y` (Y a local synonym for X), and what is SAID
+# here is a `base <dir>` that disagrees with the path and a
+# `find get as list-get`, which binds nothing
+task load-of, mark private
+  take state, like mint-state
+  take value, like minted
+
+  firm held, make some, value
+
+  walk forms-at(held, 'find')
+    take found
+
+    firm finding, make some, found
+
+    sift word-at(finding, 'text')
+      case some
+        take imported
+
+        flex local, word-at(first-at(finding, 'name'), 'name')
+
+        sift local
+          case none
+            save local, word-at(finding, 'name')
+          case some
+            firm nothing, 0
+
+        sift local
+          case some
+            take known
+
+            case
+              and
+                is-present(known)
+                is-present(imported)
+                is-unequal(known, imported)
+
+              save state.aliases.{known}, imported
+
+          case none
+            firm nothing, 0
+
+      case none
+        firm nothing, 0
+
+  # `base <dir>` forces the package root, and must name the
+  # path's first segment
+  firm based, first-at(held, 'base')
+
+  sift word-at(based, 'value')
+    case some
+      take base
+
+      sift word-at(held, 'path')
+        case some
+          take path
+
+          firm refused, base-refusal(path, base)
+
+          case is-present(refused)
+            flex at-value, value
+
+            sift based
+              case some
+                take known
+                save at-value, known
+              case none
+                firm nothing, 0
+
+            refuse(state, at-value, refused)
+
+        case none
+          firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  walk forms-at(held, 'find')
+    take found
+
+    sift
+      word-at
+        make some, found
+        'stray'
+
+      case some
+        take stray
+
+        firm words, split(stray, ' ')
+        firm first, get(words, 0)
+        firm last, get(words, subtract(words.length, 1))
+
+        refuse state
+          found
+          '"find {stray}" binds nothing: an import alias is written "find {first}, name {last}"'
+
+      case none
+        firm nothing, 0
+
+# the names of the named tasks under a value
+task task-names, mark private
+  take state, like mint-state
+  take value, like minted
+  like list, like text
+
+  flex out, make list
+
+  walk
+    forms-at
+      make some, value
+      'task'
+    take task-form
+
+    sift
+      word-at
+        make some, task-form
+        'name'
+
+      case some
+        take name
+
+        case is-present(name)
+          out.push(name)
+
+      case none
+        firm nothing, 0
+
+  back out
+
+# A `mask`: its declared tasks, each one's signature as written,
+# and a task with a body is a DEFAULT, one generic task over
+# every form wearing the mask, `<mask>_<task>`, its `self` that
+# form
+task mask-of, mark private
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  firm held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      unhandled(state, value, 'a mask with no name')
+      back no-statements()
+    case some
+      firm nothing, 0
+
+  firm name, text-or(word-at(held, 'name'))
+  flex heads, make list
+  walk forms-at(held, 'head')
+    take head-form
+
+    heads.push(generic-from-head(state, head-form, make none))
+
+  flex parents, make list
+
+  walk forms-at(held, 'parent')
+    take parent-form
+
+    sift
+      type-of state, make some, parent-form
+
+      case some
+        take parent-type
+
+        sift parent-type
+          case named
+            take name, name p-name
+            take args, name p-args
+
+            firm parent-entry
+              make mask-parent
+                bind mask, p-name
+                bind args, p-args
+
+            parents.push(parent-entry)
+
+          miss firm parent-type, parent-type
+
+      case none
+        firm nothing, 0
+
+  flex fields, make list
+  walk forms-at(held, 'link')
+    take link-form
+
+    fields.push(field-of(state, link-form, false))
+
+  firm is-hold, marked(value, 'hold')
+  flex declared, make list
+
+  walk forms-at(held, 'task')
+    take task-form
+
+    sift
+      word-at
+        make some, task-form
+        'name'
+      case some
+        declared.push(task-form)
+      case none
+        firm nothing, 0
+
+  flex defaults, make hash
+  firm outer, state.owner
+  firm outer-self, state.self-type
+  firm outer-params, state.owner-params
+
+  save state.owner, make some, name
+  flex self-args, make list
+
+  firm self-type
+    make named
+      bind name, mask-self()
+      bind args, self-args
+
+  save state.self-type, make some, self-type
+  flex self-params, make list
+
+  self-params.push(mask-self())
+
+  save state.owner-params, make some, self-params
+  flex out, make list
+
+  walk declared
+    take task-form
+
+    case is-equal(body-steps(state, task-form).length, 0)
+      turn next
+
+    firm built
+      function-built state, task-form, make some, name
+
+    case is-above(built.length, 0)
+      firm task-some, make some, task-form
+      save defaults.{text-or(word-at(task-some, 'name'))}, true
+
+      walk built
+        take one
+
+        out.push(one)
+
+  flex laws, make list
+
+  walk forms-at(held, 'rule')
+    take rule-form
+
+    laws.push(rule-name-of(rule-form))
+
+    walk law-rule-of(state, rule-form, name, name, heads, true)
+      take one
+
+      out.push(one)
+
+  save state.owner, outer
+  save state.self-type, outer-self
+  save state.owner-params, outer-params
+  flex methods, make list
+  flex tasks, make list
+
+  walk declared
+    take task-form
+
+    firm task-held, make some, task-form
+    firm task-name, text-or(word-at(task-held, 'name'))
+
+    methods.push(task-name)
+
+    firm result, type-of(state, first-at(task-held, 'like'))
+    flex params, make list
+
+    walk forms-at(task-held, 'take')
+      take take-form
+
+      firm take-held, make some, take-form
+      firm param-type, type-of(state, first-at(take-held, 'like'))
+      firm param, make declared-param, bind type, param-type
+
+      params.push(param)
+
+      walk at(take-held, 'extra')
+        take extra-item
+
+        firm extra-param, make declared-param, bind type, param-type
+
+        params.push(extra-param)
+
+    firm signature
+      make declared-signature
+        bind params, params
+        bind result, result
+
+    firm entry
+      make mask-task
+        bind name, task-name
+        bind signature, signature
+        bind default, defaults.has(task-name)
+
+    tasks.push(entry)
+
+  firm mask-twin, twin-info-of(value, 'mark')
+
+  firm masked
+    make mask
+      bind name, name
+      bind methods, methods
+      bind tasks, tasks
+      bind span, span-of(held)
+      bind heads, heads
+      bind parents, parents
+      bind fields, fields
+      bind laws, laws
+      bind hold, is-hold
+      bind derive-ext, has-site-mark(value, 'mark', 'ext')
+      bind simp, has-site-mark(value, 'mark', 'simp')
+      bind twin-name, mask-twin.name
+      bind twin-sort, mask-twin.sort
+
+  flex all, make list
+  all.push(masked)
+
+  walk out
+    take one
+
+    all.push(one)
+
+  back all
+
+# `suit <target>` declares nothing itself: its `wear` blocks are
+# trait implementations for the target, and their bodies and law
+# proofs are lifted as functions over the target, carrying any
+# conditional `head` bounds and `priority`
+task suit-of, mark private
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  firm held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      back no-statements()
+    case some
+      firm nothing, 0
+
+  firm target, text-or(word-at(held, 'name'))
+
+  flex suit-generics, make list
+  flex suit-param-names, make list
+
+  walk forms-at(held, 'head')
+    take head-form
+
+    firm gp, generic-from-head(state, head-form, make none)
+
+    suit-generics.push(gp)
+    suit-param-names.push(gp.name)
+
+  flex target-args, make list
+
+  walk forms-at(held, 'target-arg')
+    take arg-form
+
+    sift
+      type-of state, make some, arg-form
+      case some
+        take arg-type
+        target-args.push(arg-type)
+      case none
+        firm nothing, 0
+
+  case
+    and
+      is-equal(target-args.length, 0)
+      is-above(suit-generics.length, 0)
+
+    walk suit-generics
+      take gp
+
+      flex empty-args, make list
+
+      firm arg-t
+        make named
+          bind name, gp.name
+          bind args, empty-args
+
+      target-args.push(arg-t)
+
+  firm suit-priority, priority-of(value)
+  firm outer, state.owner
+  firm outer-self, state.self-type
+  firm outer-params, state.owner-params
+  save state.owner, make some, target
+
+  firm self-type
+    make named
+      bind name, target
+      bind args, target-args
+
+  save state.self-type, make some, self-type
+  save state.owner-params, make some, suit-param-names
+  flex out, make list
+
+  walk forms-at(held, 'wear')
+    take worn
+
+    firm worn-held, make some, worn
+
+    sift word-at(worn-held, 'name')
+      case some
+        take mask
+
+        flex mask-args, make list
+
+        walk forms-at(worn-held, 'like')
+          take arg-form
+
+          sift
+            type-of state, make some, arg-form
+            case some
+              take arg-type
+              mask-args.push(arg-type)
+            case none
+              firm nothing, 0
+
+        flex laws, make list
+        walk forms-at(worn-held, 'rule')
+          take rule-form
+
+          laws.push(rule-name-of(rule-form))
+
+        flex inst-priority, priority-of(worn)
+
+        case is-equal(inst-priority, 0)
+          save inst-priority, suit-priority
+
+        flex inst-twin, twin-info-of(worn, 'mark')
+
+        case is-absent(inst-twin.name)
+          save inst-twin, twin-info-of(value, 'mark')
+
+        firm instance
+          make instance
+            bind mask, mask
+            bind target, target
+            bind methods, task-names(state, worn)
+            bind span, span-of(worn-held)
+            bind generics, suit-generics
+            bind target-args, target-args
+            bind mask-args, mask-args
+            bind laws, laws
+            bind priority, inst-priority
+            bind twin-name, inst-twin.name
+            bind twin-sort, inst-twin.sort
+
+        out.push(instance)
+
+        walk forms-at(worn-held, 'task')
+          take task-form
+
+          walk function-of(state, task-form)
+            take one
+
+            # carry conditional `suit` bounds onto the lifted
+            # method's matching generics
+            sift one
+              case function
+                case is-above(suit-generics.length, 0)
+                  flex patched, make list
+
+                  walk generics
+                    take g
+
+                    flex replaced, g
+
+                    walk suit-generics
+                      take sg
+
+                      case is-equal(sg.name, g.name)
+                        save replaced, sg
+
+                    patched.push(replaced)
+
+                  save one.generics, patched
+
+              miss firm one, one
+
+            out.push(one)
+
+        walk forms-at(worn-held, 'rule')
+          take rule-form
+
+          walk law-rule-of(state, rule-form, target, mask, suit-generics, false)
+            take one
+
+            out.push(one)
+
+      case none
+        firm nothing, 0
+
+  save state.owner, outer
+  save state.self-type, outer-self
+  save state.owner-params, outer-params
+
+  back out
+
+# `tell @deck/form`: what a customer sees when this exception
+# reaches them
+task tell-of, mark private
+  take state, like mint-state
+  take value, like minted
+  like list, like statement
+
+  firm held, make some, value
+
+  sift word-at(held, 'name')
+    case none
+      refuse state
+        value
+        'tell needs the full name of an exception (@deck/form)'
+
+      back no-statements()
+
+    case some
+      take named
+
+      flex links, make list
+
+      walk forms-at(held, 'link')
+        take link-form
+
+        sift
+          word-at
+            make some, link-form
+            'name'
+
+          case some
+            take known
+
+            case is-above(char-length(known), 0)
+              links.push(known)
+
+          case none
+            firm nothing, 0
+
+      firm told
+        make tell
+          bind name, named
+          bind note, word-at(first-at(held, 'note'), 'value')
+          bind hint, text-or(word-at(first-at(held, 'hint'), 'value'))
+          bind links, links
+          bind alias, word-at(first-at(held, 'alias'), 'value')
+          bind span, span-of(held)
+
+      back one-statement(told)
+
+task char-length, mark private
+  take value, like text
+  like number
+
+  back value.length
+
+task text-or, mark private
+  take value, like maybe, like text
+  like text
+
+  sift value
+    case some
+      take known
+      back known
+    case none
+      back ''

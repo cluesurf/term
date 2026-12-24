@@ -279,7 +279,7 @@ async function main() {
       mkdirSync(verifyDir, { recursive: true })
       writeFileSync(
         path.join(verifyDir, 'deck.term'),
-        "deck agent-bench-verify\n  mark '0.0.1'\n  link @term/code, mark '3.8.x'\n",
+        "deck agent-bench-verify\n  mark '0.0.1'\n  link @fate/code, mark '3.8.x'\n",
       )
       const copiedSpecPath = path.join(verifyDir, 'spec.term')
       writeFileSync(copiedSpecPath, specSource)
@@ -311,7 +311,7 @@ async function main() {
         mkdirSync(tamperDir, { recursive: true })
         writeFileSync(
           path.join(tamperDir, 'deck.term'),
-          "deck agent-bench-tamper\n  mark '0.0.1'\n  link @term/code, mark '3.8.x'\n",
+          "deck agent-bench-tamper\n  mark '0.0.1'\n  link @fate/code, mark '3.8.x'\n",
         )
         writeFileSync(path.join(tamperDir, 'spec.term'), `${specSource}\n# tampered\n`)
         writeFileSync(path.join(tamperDir, 'reference.term'), refTermSource)

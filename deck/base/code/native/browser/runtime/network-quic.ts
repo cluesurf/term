@@ -1,7 +1,7 @@
 // Browser QUIC and HTTP/3 transport runtime. Wraps the browser `WebTransport`
 // API and `fetch` (reporting the real negotiated protocol via Resource Timing
 // when available, never hardcoding `h3`). Reached only through
-// `@term/base/network/quic`.
+// `@fate/base/network/quic`.
 type BrowserWebTransportConstructor = new (url: string) => {
   ready: Promise<void>
   close: (info?: { closeCode?: number; reason?: string }) => void

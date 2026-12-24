@@ -1,9 +1,9 @@
 // Cloudflare Workers extended cryptographic primitives shim.
-// Reached only through `@term/base/native/cloudflare/cryptography/primitives`.
+// Reached only through `@fate/base/native/cloudflare/cryptography/primitives`.
 // Wraps standard `node:crypto` via `process.getBuiltinModule('node:crypto')`
 // under Cloudflare Workers `nodejs_compat`. Never hand-rolls cryptography;
 // bare isolates without `nodejs_compat` use the async Web Crypto API
-// (`globalThis.crypto.subtle`) exposed by `@term/base/cryptography/*`.
+// (`globalThis.crypto.subtle`) exposed by `@fate/base/cryptography/*`.
 const cloudflareCryptography = (() => {
   type NodeCryptoModule = typeof import('node:crypto')
 

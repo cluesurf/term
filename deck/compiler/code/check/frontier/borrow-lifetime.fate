@@ -1,0 +1,3314 @@
+# First-class borrow and lifetime types (`&'a T`, `&'a mut T`),
+# non-lexical lifetime (NLL) aliasing conflict detection, dangling
+# return-reference checking, and outlives transitive closure solver.
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find split
+  find starts-with
+
+load @fate/compiler/parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find diagnostic-name
+  find marker
+  find span
+
+load @fate/compiler/compile/node
+  find statement
+  find statement-span
+  find expression
+  find expression-type
+  find expression-span
+  find type
+  find function-param
+  find closure-param
+
+form lifetime-id
+  link name, like text
+  link scope-depth, like number
+
+form borrow-mutability
+  case shared
+  case mutable
+
+form reference-type
+  link lifetime, like lifetime-id
+  link mutability, like borrow-mutability
+  link referent-type-name, like text
+
+# Represents `'longer: 'shorter` (`longer` outlives `shorter`).
+form outlives-constraint
+  link longer, like lifetime-id
+  link shorter, like lifetime-id
+
+form active-borrow
+  link place-path, like text
+  link lifetime, like lifetime-id
+  link mutability, like borrow-mutability
+  link start-point, like number
+  link end-point, like number
+
+form borrow-environment, mark shared
+  link active-borrows, like list, like active-borrow
+  link constraints, like list, like outlives-constraint
+
+form borrow-check-verdict
+  case borrow-allowed
+  case borrow-conflict
+    link conflict-place, like text
+    link reason, like text
+  case borrow-dangling
+    link source-lifetime-name, like text
+    link target-lifetime-name, like text
+    link reason, like text
+
+task make-static-lifetime
+  like lifetime-id
+
+  back
+    make lifetime-id
+      bind name, 'static'
+      bind scope-depth, 0
+
+task make-lifetime-id
+  take name, like text
+  take scope-depth, like number
+  like lifetime-id
+
+  back
+    make lifetime-id
+      bind name, name
+      bind scope-depth, scope-depth
+
+task make-reference-type
+  take lifetime, like lifetime-id
+  take mutability, like borrow-mutability
+  take referent-type-name, like text
+  like reference-type
+
+  back
+    make reference-type
+      bind lifetime, lifetime
+      bind mutability, mutability
+      bind referent-type-name, referent-type-name
+
+task format-reference-type
+  take reference, like reference-type
+  like text
+
+  sift reference.mutability
+    case shared
+      back '&\'{reference.lifetime.name} {reference.referent-type-name}'
+    case mutable
+      back '&\'{reference.lifetime.name} mut {reference.referent-type-name}'
+
+task make-outlives-constraint
+  take longer, like lifetime-id
+  take shorter, like lifetime-id
+  like outlives-constraint
+
+  back
+    make outlives-constraint
+      bind longer, longer
+      bind shorter, shorter
+
+task make-active-borrow
+  take place-path, like text
+  take lifetime, like lifetime-id
+  take mutability, like borrow-mutability
+  take start-point, like number
+  take end-point, like number
+  like active-borrow
+
+  back
+    make active-borrow
+      bind place-path, place-path
+      bind lifetime, lifetime
+      bind mutability, mutability
+      bind start-point, start-point
+      bind end-point, end-point
+
+task make-borrow-environment
+  like borrow-environment
+
+  flex empty-borrows, make list
+  flex empty-constraints, make list
+  back
+    make borrow-environment
+      bind active-borrows, empty-borrows
+      bind constraints, empty-constraints
+
+task add-outlives-constraint
+  take environment, like borrow-environment
+  take constraint, like outlives-constraint
+  like boolean
+
+  environment.constraints.push(constraint)
+  back true
+
+task record-active-borrow
+  take environment, like borrow-environment
+  take borrow, like active-borrow
+  like boolean
+
+  environment.active-borrows.push(borrow)
+  back true
+
+task is-mutable-borrow
+  mark private
+  take mutability, like borrow-mutability
+  like boolean
+
+  sift mutability
+    case mutable
+      back true
+    case shared
+      back false
+
+# Two place paths overlap when identical or one is a field projection
+# of the other (disjoint sibling fields like `user.name` and
+# `user.age` do not overlap).
+task paths-overlap
+  take left-path, like text
+  take right-path, like text
+  like boolean
+
+  case is-equal(left-path, right-path)
+    back true
+
+  firm left-prefix, '{left-path}.'
+
+  case starts-with(right-path, left-prefix)
+    back true
+
+  firm right-prefix, '{right-path}.'
+  back starts-with(left-path, right-prefix)
+
+# Non-lexical lifetime interval overlap on inclusive CFG points.
+task nll-points-overlap
+  take left-start, like number
+  take left-end, like number
+  take right-start, like number
+  take right-end, like number
+  like boolean
+
+  back
+    and
+      is-maximum(left-start, right-end)
+      is-maximum(right-start, left-end)
+
+# NLL-style borrow conflict detector: rejects any `&'a mut T` that
+# aliases an overlapping `&'b T` or `&'b mut T` on overlapping paths
+# and overlapping live points.
+task check-borrow-conflict
+  take environment, like borrow-environment
+  take candidate, like active-borrow
+  like borrow-check-verdict
+
+  walk environment.active-borrows
+    take existing
+    firm path-hit, paths-overlap(existing.place-path, candidate.place-path)
+    firm region-hit
+      nll-points-overlap
+        bind left-start, existing.start-point
+        bind left-end, existing.end-point
+        bind right-start, candidate.start-point
+        bind right-end, candidate.end-point
+
+    case
+      and
+        path-hit
+        region-hit
+        or
+          is-mutable-borrow(existing.mutability)
+          is-mutable-borrow(candidate.mutability)
+
+      back
+        make borrow-check-verdict.borrow-conflict
+          bind conflict-place, candidate.place-path
+          bind reason, 'mutable borrow conflict on "{candidate.place-path}" overlapping active borrow of "{existing.place-path}"'
+
+  back make borrow-check-verdict.borrow-allowed
+
+# Attempts to check and record a candidate borrow into `environment`.
+task borrow-place
+  take environment, like borrow-environment
+  take candidate, like active-borrow
+  like borrow-check-verdict
+
+  firm verdict, check-borrow-conflict(environment, candidate)
+
+  sift verdict
+    case borrow-allowed
+      environment.active-borrows.push(candidate)
+      back verdict
+    miss
+      back verdict
+
+task text-list-contains
+  mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+# Computes the transitive closure of outlives constraints (`'a: 'b`,
+# `'b: 'c` => `'a: 'c`) as a map from each lifetime name to all
+# lifetime names it provably outlives.
+task solve-outlives-closure
+  mark roam
+  take constraints, like list, like outlives-constraint
+  like hash
+    like text
+    like list, like text
+
+  flex adjacency, make hash
+
+  walk constraints
+    take edge
+    firm source-name, edge.longer.name
+    firm target-name, edge.shorter.name
+
+    fork
+      case adjacency.has(source-name)
+        firm existing-neighbors, adjacency.get(source-name)
+
+        case not(text-list-contains(existing-neighbors, target-name))
+          existing-neighbors.push(target-name)
+      miss
+        flex neighbors, make list
+        neighbors.push(target-name)
+        adjacency.set(source-name, neighbors)
+
+  flex closure, make hash
+
+  walk keys(adjacency)
+    take start-name
+    flex visited, make list
+    flex worklist, make list
+    worklist.push(start-name)
+    flex cursor, 0
+
+    walk case, is-below(cursor, worklist.length)
+      firm current-name, get(worklist, cursor)
+      save cursor, add(cursor, 1)
+
+      case adjacency.has(current-name)
+        firm current-neighbors, adjacency.get(current-name)
+
+        walk current-neighbors
+          take next-name
+          case not(text-list-contains(visited, next-name))
+            visited.push(next-name)
+            worklist.push(next-name)
+
+    closure.set(start-name, visited)
+
+  back closure
+
+# Returns true when `longer` provably outlives `shorter` under
+# reflexive, `'static`, strict lexical containment, or explicit
+# transitive outlives constraints.
+task lifetime-outlives
+  mark roam
+  take environment, like borrow-environment
+  take longer, like lifetime-id
+  take shorter, like lifetime-id
+  like boolean
+
+  case is-equal(longer.name, shorter.name)
+    back true
+
+  case is-equal(longer.name, 'static')
+    back true
+
+  case is-below(longer.scope-depth, shorter.scope-depth)
+    back true
+
+  firm closure, solve-outlives-closure(environment.constraints)
+
+  case closure.has(longer.name)
+    back text-list-contains(closure.get(longer.name), shorter.name)
+
+  back false
+
+# Rejects returning a reference whose lifetime does not outlive the
+# declared return lifetime (preventing dangling stack references).
+task check-return-reference
+  mark roam
+  take environment, like borrow-environment
+  take returned-reference, like reference-type
+  take required-lifetime, like lifetime-id
+  like borrow-check-verdict
+
+  case lifetime-outlives(environment, returned-reference.lifetime, required-lifetime)
+    back make borrow-check-verdict.borrow-allowed
+
+  back
+    make borrow-check-verdict.borrow-dangling
+      bind source-lifetime-name, returned-reference.lifetime.name
+      bind target-lifetime-name, required-lifetime.name
+      bind reason, 'dangling return reference: lifetime "\'{returned-reference.lifetime.name}" does not outlive "\'{required-lifetime.name}"'
+
+# ---- Program-level NLL borrow-lifetime pass (default pipeline) ----
+
+form borrow-binding
+  link owner-depth, like number
+  link decl-point, like number
+  link borrow-start, like number
+  link is-loan, like boolean
+  link place-path, like text
+  link mutability, like borrow-mutability
+  link lifetime, like lifetime-id
+  link referent-type-name, like text
+  link closure-borrows, like list, like active-borrow
+
+form borrow-clock, mark shared
+  link current, like number
+
+form closure-capture-entry
+  link closure-key, like text
+  link captured-keys, like list, like text
+
+form capture-collector, mark shared
+  link threshold-point, like number
+  link keys, like list, like text
+  link seen
+    like hash
+      like text
+      like boolean
+
+form closure-access-collector, mark shared
+  link accesses, like list, like active-borrow
+
+form borrow-expression-summary
+  link is-loan, like boolean
+  link is-fresh-creation, like boolean
+  link place-path, like text
+  link mutability, like borrow-mutability
+  link lifetime, like lifetime-id
+  link referent-type-name, like text
+
+form borrow-analysis-collector, mark shared
+  link diagnostics, like list, like diagnostic
+  link seen-keys
+    like hash
+      like text
+      like boolean
+
+form use-point-table, mark shared
+  link points
+    like hash
+      like text
+      like number
+  link decl-points
+    like hash
+      like text
+      like number
+  link closure-captures, like list, like closure-capture-entry
+
+task make-borrow-clock
+  mark private
+  like borrow-clock
+
+  back
+    make borrow-clock
+      bind current, 0
+
+task advance-borrow-clock
+  mark private
+  take clock, like borrow-clock
+  like number
+
+  firm point, clock.current
+  save clock.current, add(point, 1)
+  back point
+
+task make-closure-access-collector
+  mark private
+  like closure-access-collector
+
+  flex empty-accesses, make list
+  back
+    make closure-access-collector
+      bind accesses, empty-accesses
+
+task place-root-name
+  mark private
+  take place-path, like text
+  like text
+
+  firm parts, split(place-path, '.')
+
+  case is-above(parts.length, 0)
+    back parts.get(0)
+
+  back place-path
+
+task check-borrow-conflict-excluding
+  mark private
+  take environment, like borrow-environment
+  take candidate, like active-borrow
+  take excluded-start-point, like number
+  like borrow-check-verdict
+
+  walk environment.active-borrows
+    take existing
+
+    case
+      and
+        is-minimum(excluded-start-point, 0)
+        is-same(existing.start-point, excluded-start-point)
+
+      turn next
+
+    firm path-hit, paths-overlap(existing.place-path, candidate.place-path)
+    firm region-hit
+      nll-points-overlap
+        bind left-start, existing.start-point
+        bind left-end, existing.end-point
+        bind right-start, candidate.start-point
+        bind right-end, candidate.end-point
+
+    case
+      and
+        path-hit
+        region-hit
+        or
+          is-mutable-borrow(existing.mutability)
+          is-mutable-borrow(candidate.mutability)
+
+      back
+        make borrow-check-verdict.borrow-conflict
+          bind conflict-place, candidate.place-path
+          bind reason, 'mutable borrow conflict on "{candidate.place-path}" overlapping active borrow of "{existing.place-path}"'
+
+  back make borrow-check-verdict.borrow-allowed
+
+task borrow-noop, mark private
+  like void
+
+  back
+
+task span-with-file, mark private
+  take source-span, like span
+  take file-name, like text
+  like span
+
+  sift source-span.file
+    case some
+      back source-span
+    case none
+      back
+        make span
+          bind start, source-span.start
+          bind end, source-span.end
+          bind file, make some, file-name
+
+task record-borrow-diagnostic, mark private
+  take collector, like borrow-analysis-collector
+  take file-name, like text
+  take source-span, like span
+  take category, like text
+  take message, like text
+  take hint, like text
+  like void
+
+  firm located, span-with-file(source-span, file-name)
+  firm key, '{file-name}:{located.start.line}:{located.start.column}:{category}'
+
+  case collector.seen-keys.has(key)
+    back
+
+  collector.seen-keys.set(key, true)
+
+  flex markers, make list
+  firm focus
+    make marker
+      bind span, located
+
+  markers.push(focus)
+
+  firm input
+    make diagnostic-input
+      bind file, file-name
+      bind span, located
+      bind message, make some, message
+      bind markers, make some, markers
+      bind hint, make some, hint
+
+  firm kind, make sole-reused
+  collector.diagnostics.push(diagnose(kind, input))
+
+task is-loan-type-raw, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case named
+      take name
+      take args
+
+      case is-equal(args.length, 0)
+        back false
+
+      back
+        or
+          is-equal(name, 'loan')
+          is-equal(name, 'loan-mutable')
+
+    miss
+      back false
+
+task is-mutable-loan-type-raw, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case named
+      take name
+      take args
+      back
+        and
+          is-equal(name, 'loan-mutable')
+          is-above(args.length, 0)
+    miss
+      back false
+
+task is-loan-type-maybe, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take held
+      back is-loan-type-raw(held)
+    case none
+      back false
+
+task is-mutable-loan-type-maybe, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take held
+      back is-mutable-loan-type-raw(held)
+    case none
+      back false
+
+task referent-name-from-type
+  mark private
+  mark roam
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take held
+
+      sift held
+        case named
+          take name
+          take args
+
+          case and(or(is-equal(name, 'loan'), is-equal(name, 'loan-mutable')), is-above(args.length, 0))
+            firm inner, get(args, 0)
+            back referent-name-from-type(make some, inner)
+
+          back name
+        miss
+          back 'value'
+    case none
+      back 'value'
+
+task callee-variable-name, mark private
+  take callee, like expression
+  like text
+
+  sift callee
+    case variable
+      take name
+      back name
+    miss
+      back ''
+
+task is-loan-constructor-call, mark private
+  take called-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(called-name, 'loan')
+      is-equal(called-name, 'borrow')
+      is-equal(called-name, 'loan-mutable')
+      is-equal(called-name, 'borrow-mut')
+
+task is-mutable-loan-name, mark private
+  take called-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(called-name, 'loan-mutable')
+      is-equal(called-name, 'borrow-mut')
+
+# Fast-path pre-scan so functions without any loan types or loan
+# expressions skip borrow-lifetime allocation and analysis entirely.
+task expression-mentions-loan
+  mark private
+  mark roam
+  take node, like expression
+  like boolean
+
+  case is-loan-type-maybe(expression-type(node))
+    back true
+
+  sift node
+    case call
+      take callee
+      take args
+      firm called, callee-variable-name(callee)
+
+      case and(is-equal(args.length, 1), is-loan-constructor-call(called))
+        back true
+
+      case expression-mentions-loan(callee)
+        back true
+
+      walk args
+        take argument
+
+        case expression-mentions-loan(argument)
+          back true
+
+      back false
+
+    case record
+      take name
+      take fields
+      take positional
+
+      case or(is-equal(name, 'loan'), is-equal(name, 'loan-mutable'))
+        back true
+
+      walk fields
+        take field
+
+        case expression-mentions-loan(field.value)
+          back true
+
+      walk positional
+        take item
+
+        case expression-mentions-loan(item)
+          back true
+
+      back false
+
+    case member
+      take target
+      take index
+
+      case expression-mentions-loan(target)
+        back true
+
+      sift index
+        case some
+          take key
+          back expression-mentions-loan(key)
+        case none
+          back false
+
+    case binary
+      take left
+      take right
+
+      case expression-mentions-loan(left)
+        back true
+
+      back expression-mentions-loan(right)
+
+    case unary
+      take operand
+      back expression-mentions-loan(operand)
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        case expression-mentions-loan(item)
+          back true
+
+      back false
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        case expression-mentions-loan(entry.key)
+          back true
+
+        case expression-mentions-loan(entry.value)
+          back true
+
+      back false
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+
+            case expression-mentions-loan(inner)
+              back true
+          case chunk
+            turn next
+
+      back false
+
+    case await
+      take expr, name inner
+      back expression-mentions-loan(inner)
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case expression-mentions-loan(branch.cond)
+          back true
+
+        case expression-mentions-loan(branch.value)
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back expression-mentions-loan(fallback)
+        case none
+          back false
+
+    case closure
+      take body, name closure-body
+      back block-mentions-loan(closure-body)
+
+    miss
+      back false
+
+task statement-mentions-loan
+  mark private
+  mark roam
+  take node, like statement
+  like boolean
+
+  sift node
+    case let
+      take init
+      take type, name declared
+
+      case is-loan-type-maybe(declared)
+        back true
+
+      back expression-mentions-loan(init)
+
+    case assign
+      take target
+      take value
+
+      case expression-mentions-loan(target)
+        back true
+
+      back expression-mentions-loan(value)
+
+    case expression
+      take expr
+      back expression-mentions-loan(expr)
+
+    case return
+      take value
+
+      sift value
+        case some
+          take inner
+          back expression-mentions-loan(inner)
+        case none
+          back false
+
+    case throw
+      take value
+      back expression-mentions-loan(value)
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        case expression-mentions-loan(branch.cond)
+          back true
+
+        case block-mentions-loan(branch.body)
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back block-mentions-loan(fallback)
+        case none
+          back false
+
+    case match
+      take subject
+      take cases
+      take otherwise
+
+      case expression-mentions-loan(subject)
+        back true
+
+      walk cases
+        take arm
+
+        sift arm.guard
+          case some
+            take guard-expression
+
+            case expression-mentions-loan(guard-expression)
+              back true
+          case none
+            borrow-noop()
+
+        case block-mentions-loan(arm.body)
+          back true
+
+      sift otherwise
+        case some
+          take fallback
+          back block-mentions-loan(fallback)
+        case none
+          back false
+
+    case while
+      take cond
+      take body
+
+      case expression-mentions-loan(cond)
+        back true
+
+      back block-mentions-loan(body)
+
+    case for-each
+      take iterable
+      take body
+
+      case expression-mentions-loan(iterable)
+        back true
+
+      back block-mentions-loan(body)
+
+    case guard
+      take body
+      take catches
+      take finally
+
+      case block-mentions-loan(body)
+        back true
+
+      walk catches
+        take clause
+
+        case block-mentions-loan(clause.body)
+          back true
+
+      sift finally
+        case some
+          take finally-body
+          back block-mentions-loan(finally-body)
+        case none
+          back false
+
+    miss
+      back false
+
+task block-mentions-loan
+  mark private
+  mark roam
+  take statements, like list, like statement
+  like boolean
+
+  walk statements
+    take item
+
+    case statement-mentions-loan(item)
+      back true
+
+  back false
+
+task function-mentions-loan
+  mark private
+  mark roam
+  take parameters, like list, like function-param
+  take result-type, like maybe, like type
+  take body, like list, like statement
+  like boolean
+
+  case is-loan-type-maybe(result-type)
+    back true
+
+  walk parameters
+    take parameter
+
+    case is-loan-type-maybe(parameter.type)
+      back true
+
+  back block-mentions-loan(body)
+
+task clone-number-hash
+  mark private
+  take source
+    like hash
+      like text
+      like number
+  like hash
+    like text
+    like number
+
+  flex copied, make hash
+
+  walk keys(source)
+    take name
+    copied.set(name, source.get(name))
+
+  back copied
+
+task record-variable-use
+  mark private
+  take name, like text
+  take point, like number
+  take scope-decls
+    like hash
+      like text
+      like number
+  take last-uses, like use-point-table
+  take capture-sink, like maybe, like capture-collector
+
+  flex decl-point, -1
+
+  case scope-decls.has(name)
+    save decl-point, scope-decls.get(name)
+
+  firm var-key, '{name}@{decl-point}'
+  last-uses.decl-points.set(var-key, decl-point)
+
+  fork
+    case last-uses.points.has(var-key)
+      case is-above(point, last-uses.points.get(var-key))
+        last-uses.points.set(var-key, point)
+    miss
+      last-uses.points.set(var-key, point)
+
+  sift capture-sink
+    case some
+      take sink
+
+      case is-below(decl-point, sink.threshold-point)
+        case not(sink.seen.has(var-key))
+          sink.seen.set(var-key, true)
+          sink.keys.push(var-key)
+    case none
+      borrow-noop()
+
+task extend-loop-last-uses
+  mark private
+  take last-uses, like use-point-table
+  take loop-start, like number
+  take loop-end, like number
+
+  walk keys(last-uses.points)
+    take var-key
+    firm used-at, last-uses.points.get(var-key)
+    flex declared-at, -1
+
+    case last-uses.decl-points.has(var-key)
+      save declared-at, last-uses.decl-points.get(var-key)
+
+    case
+      and
+        is-below(declared-at, loop-start)
+        is-minimum(used-at, loop-start)
+        is-above(loop-end, used-at)
+
+      last-uses.points.set(var-key, loop-end)
+
+task propagate-closure-captures
+  mark private
+  take last-uses, like use-point-table
+
+  flex pass-index, 0
+  flex pass-limit, add(last-uses.closure-captures.length, 1)
+  flex changed, true
+
+  walk case, and(changed, is-below(pass-index, pass-limit))
+    save changed, false
+
+    walk last-uses.closure-captures
+      take entry
+
+      case last-uses.points.has(entry.closure-key)
+        firm closure-end, last-uses.points.get(entry.closure-key)
+
+        walk entry.captured-keys
+          take captured-key
+
+          fork
+            case last-uses.points.has(captured-key)
+              case is-above(closure-end, last-uses.points.get(captured-key))
+                last-uses.points.set(captured-key, closure-end)
+                save changed, true
+            miss
+              last-uses.points.set(captured-key, closure-end)
+              save changed, true
+
+    save pass-index, add(pass-index, 1)
+
+# Linear-time variable-reference collector for NLL last-use points
+# using one shared monotonic CFG clock across all nested blocks.
+task record-expression-uses
+  mark private
+  mark roam
+  take node, like expression
+  take point, like number
+  take scope-decls
+    like hash
+      like text
+      like number
+  take clock, like borrow-clock
+  take last-uses, like use-point-table
+  take capture-sink, like maybe, like capture-collector
+
+  sift node
+    case variable
+      take name
+      record-variable-use
+        bind name, name
+        bind point, point
+        bind scope-decls, scope-decls
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    case member
+      take target
+      take index
+      record-expression-uses
+        bind node, target
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+      sift index
+        case some
+          take key
+          record-expression-uses
+            bind node, key
+            bind point, point
+            bind scope-decls, scope-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+        case none
+          back
+
+    case call
+      take callee
+      take args
+      record-expression-uses
+        bind node, callee
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+      walk args
+        take argument
+        record-expression-uses
+          bind node, argument
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+    case binary
+      take left
+      take right
+      record-expression-uses
+        bind node, left
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+      record-expression-uses
+        bind node, right
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    case unary
+      take operand
+      record-expression-uses
+        bind node, operand
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    case array
+      take items
+
+      walk items
+        take item
+        record-expression-uses
+          bind node, item
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        record-expression-uses
+          bind node, entry.key
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+        record-expression-uses
+          bind node, entry.value
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+        record-expression-uses
+          bind node, field.value
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+      walk positional
+        take item
+        record-expression-uses
+          bind node, item
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            record-expression-uses
+              bind node, inner
+              bind point, point
+              bind scope-decls, scope-decls
+              bind clock, clock
+              bind last-uses, last-uses
+              bind capture-sink, capture-sink
+          case chunk
+            turn next
+
+    case await
+      take expr, name inner
+      record-expression-uses
+        bind node, inner
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        record-expression-uses
+          bind node, branch.cond
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+        record-expression-uses
+          bind node, branch.value
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+      sift otherwise
+        case some
+          take fallback
+          record-expression-uses
+            bind node, fallback
+            bind point, point
+            bind scope-decls, scope-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+        case none
+          back
+
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+      firm closure-decls, clone-number-hash(scope-decls)
+
+      walk closure-params
+        take parameter
+        closure-decls.set(parameter.name, point)
+        last-uses.decl-points.set('{parameter.name}@{point}', point)
+
+      record-block-uses
+        bind statements, closure-body
+        bind scope-decls, closure-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    miss
+      back
+
+task record-statement-uses
+  mark private
+  mark roam
+  take node, like statement
+  take point, like number
+  take scope-decls
+    like hash
+      like text
+      like number
+  take clock, like borrow-clock
+  take last-uses, like use-point-table
+  take capture-sink, like maybe, like capture-collector
+
+  sift node
+    case let
+      take name
+      take init
+
+      sift init
+        case closure
+          firm inner-sink
+            make capture-collector
+              bind threshold-point, point
+              bind keys, make list
+              bind seen, make hash
+          record-expression-uses
+            bind node, init
+            bind point, point
+            bind scope-decls, scope-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, make some, inner-sink
+
+          firm closure-key, '{name}@{point}'
+          last-uses.closure-captures.push
+            make closure-capture-entry
+              bind closure-key, closure-key
+              bind captured-keys, inner-sink.keys
+
+          sift capture-sink
+            case some
+              take outer-sink
+
+              walk inner-sink.keys
+                take captured-key
+                flex captured-decl, -1
+
+                case last-uses.decl-points.has(captured-key)
+                  save captured-decl, last-uses.decl-points.get(captured-key)
+
+                case is-below(captured-decl, outer-sink.threshold-point)
+                  case not(outer-sink.seen.has(captured-key))
+                    outer-sink.seen.set(captured-key, true)
+                    outer-sink.keys.push(captured-key)
+            case none
+              borrow-noop()
+        # miss-safe: every non-closure initializer delegates directly to exhaustive record-expression-uses
+        miss
+          record-expression-uses
+            bind node, init
+            bind point, point
+            bind scope-decls, scope-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+
+      scope-decls.set(name, point)
+      last-uses.decl-points.set('{name}@{point}', point)
+
+    case assign
+      take target
+      take value
+      record-expression-uses
+        bind node, target
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+      record-expression-uses
+        bind node, value
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    case expression
+      take expr
+      record-expression-uses
+        bind node, expr
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    case return
+      take value
+
+      sift value
+        case some
+          take inner
+          record-expression-uses
+            bind node, inner
+            bind point, point
+            bind scope-decls, scope-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+        case none
+          back
+
+    case throw
+      take value
+      record-expression-uses
+        bind node, value
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+    case if
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        record-expression-uses
+          bind node, branch.cond
+          bind point, point
+          bind scope-decls, scope-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+        firm branch-decls, clone-number-hash(scope-decls)
+        record-block-uses
+          bind statements, branch.body
+          bind scope-decls, branch-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+      sift otherwise
+        case some
+          take fallback
+          firm fallback-decls, clone-number-hash(scope-decls)
+          record-block-uses
+            bind statements, fallback
+            bind scope-decls, fallback-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+        case none
+          back
+
+    case match
+      take subject
+      take cases
+      take otherwise
+      record-expression-uses
+        bind node, subject
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+      walk cases
+        take arm
+        firm arm-decls, clone-number-hash(scope-decls)
+
+        walk arm.binds
+          take bound-name
+          arm-decls.set(bound-name, point)
+          last-uses.decl-points.set('{bound-name}@{point}', point)
+
+        sift arm.guard
+          case some
+            take guard-expression
+            record-expression-uses
+              bind node, guard-expression
+              bind point, point
+              bind scope-decls, arm-decls
+              bind clock, clock
+              bind last-uses, last-uses
+              bind capture-sink, capture-sink
+          case none
+            borrow-noop()
+
+        record-block-uses
+          bind statements, arm.body
+          bind scope-decls, arm-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+      sift otherwise
+        case some
+          take fallback
+          firm fallback-decls, clone-number-hash(scope-decls)
+          record-block-uses
+            bind statements, fallback
+            bind scope-decls, fallback-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+        case none
+          back
+
+    case while
+      take cond
+      take body
+      record-expression-uses
+        bind node, cond
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+      firm loop-decls, clone-number-hash(scope-decls)
+      record-block-uses
+        bind statements, body
+        bind scope-decls, loop-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+      extend-loop-last-uses
+        bind last-uses, last-uses
+        bind loop-start, point
+        bind loop-end, subtract(clock.current, 1)
+
+    case for-each
+      take item
+      take index
+      take iterable
+      take body
+      record-expression-uses
+        bind node, iterable
+        bind point, point
+        bind scope-decls, scope-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+      firm loop-decls, clone-number-hash(scope-decls)
+      loop-decls.set(item, point)
+      last-uses.decl-points.set('{item}@{point}', point)
+
+      case is-present(index)
+        loop-decls.set(index, point)
+        last-uses.decl-points.set('{index}@{point}', point)
+
+      record-block-uses
+        bind statements, body
+        bind scope-decls, loop-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+      extend-loop-last-uses
+        bind last-uses, last-uses
+        bind loop-start, point
+        bind loop-end, subtract(clock.current, 1)
+
+    case guard
+      take body
+      take catches
+      take finally
+      firm guard-decls, clone-number-hash(scope-decls)
+      record-block-uses
+        bind statements, body
+        bind scope-decls, guard-decls
+        bind clock, clock
+        bind last-uses, last-uses
+        bind capture-sink, capture-sink
+
+      walk catches
+        take clause
+        firm catch-decls, clone-number-hash(scope-decls)
+
+        case is-present(clause.name)
+          catch-decls.set(clause.name, point)
+          last-uses.decl-points.set('{clause.name}@{point}', point)
+
+        record-block-uses
+          bind statements, clause.body
+          bind scope-decls, catch-decls
+          bind clock, clock
+          bind last-uses, last-uses
+          bind capture-sink, capture-sink
+
+      sift finally
+        case some
+          take finally-body
+          firm finally-decls, clone-number-hash(scope-decls)
+          record-block-uses
+            bind statements, finally-body
+            bind scope-decls, finally-decls
+            bind clock, clock
+            bind last-uses, last-uses
+            bind capture-sink, capture-sink
+        case none
+          back
+
+    miss
+      back
+
+task record-block-uses
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take scope-decls
+    like hash
+      like text
+      like number
+  take clock, like borrow-clock
+  take last-uses, like use-point-table
+  take capture-sink, like maybe, like capture-collector
+
+  walk statements
+    take item
+    firm point, advance-borrow-clock(clock)
+    record-statement-uses
+      bind node, item
+      bind point, point
+      bind scope-decls, scope-decls
+      bind clock, clock
+      bind last-uses, last-uses
+      bind capture-sink, capture-sink
+
+task collect-function-last-uses
+  mark private
+  mark roam
+  take parameters, like list, like function-param
+  take statements, like list, like statement
+  like use-point-table
+
+  firm last-uses
+    make use-point-table
+      bind points, make hash
+      bind decl-points, make hash
+      bind closure-captures, make list
+  flex initial-decls, make hash
+
+  walk parameters
+    take parameter
+    initial-decls.set(parameter.name, -1)
+    last-uses.decl-points.set('{parameter.name}@-1', -1)
+
+  firm prepass-clock, make-borrow-clock()
+  record-block-uses
+    bind statements, statements
+    bind scope-decls, initial-decls
+    bind clock, prepass-clock
+    bind last-uses, last-uses
+    bind capture-sink, make none
+  propagate-closure-captures(last-uses)
+  back last-uses
+
+task clone-borrow-environment, mark private
+  take source, like borrow-environment
+  like borrow-environment
+
+  flex copied-borrows, make list
+
+  walk source.active-borrows
+    take entry
+    copied-borrows.push(entry)
+
+  flex copied-constraints, make list
+
+  walk source.constraints
+    take edge
+    copied-constraints.push(edge)
+
+  back
+    make borrow-environment
+      bind active-borrows, copied-borrows
+      bind constraints, copied-constraints
+
+task clone-borrow-bindings, mark private
+  take source
+    like hash
+      like text
+      like borrow-binding
+  like hash
+    like text
+    like borrow-binding
+
+  flex copied, make hash
+
+  walk keys(source)
+    take name
+    copied.set(name, source.get(name))
+
+  back copied
+
+task root-variable-of
+  mark private
+  mark roam
+  take node, like expression
+  like text
+
+  sift node
+    case variable
+      take name
+      back name
+    case member
+      take target
+      back root-variable-of(target)
+    miss
+      back ''
+
+task resolve-place-path
+  mark private
+  mark roam
+  take node, like expression
+  take bindings
+    like hash
+      like text
+      like borrow-binding
+  like text
+
+  sift node
+    case variable
+      take name
+
+      case bindings.has(name)
+        firm bound, bindings.get(name)
+
+        case and(bound.is-loan, is-present(bound.place-path))
+          back bound.place-path
+
+      back name
+
+    case member
+      take target
+      take name
+      take index
+
+      sift index
+        case some
+          back resolve-place-path(target, bindings)
+        case none
+          sift target
+            case variable
+              take name, name target-name
+
+              case and(is-equal(name, 'value'), bindings.has(target-name))
+                firm bound, bindings.get(target-name)
+
+                case and(bound.is-loan, is-present(bound.place-path))
+                  back bound.place-path
+            miss
+              borrow-noop()
+
+          firm base-path, resolve-place-path(target, bindings)
+
+          case is-absent(base-path)
+            back ''
+
+          back '{base-path}.{name}'
+
+    miss
+      back ''
+
+task resolve-owner-lifetime
+  mark private
+  mark roam
+  take node, like expression
+  take bindings
+    like hash
+      like text
+      like borrow-binding
+  take current-depth, like number
+  like lifetime-id
+
+  firm root-name, root-variable-of(node)
+
+  case is-absent(root-name)
+    back make-lifetime-id('temporary-{current-depth}', add(current-depth, 1))
+
+  case bindings.has(root-name)
+    firm bound, bindings.get(root-name)
+    back bound.lifetime
+
+  back make-static-lifetime()
+
+task empty-loan-summary, mark private
+  like borrow-expression-summary
+
+  back
+    make borrow-expression-summary
+      bind is-loan, false
+      bind is-fresh-creation, false
+      bind place-path, ''
+      bind mutability, make borrow-mutability.shared
+      bind lifetime, make-static-lifetime()
+      bind referent-type-name, ''
+
+task inspect-loan-expression
+  mark private
+  mark roam
+  take node, like expression
+  take bindings
+    like hash
+      like text
+      like borrow-binding
+  take current-depth, like number
+  like borrow-expression-summary
+
+  sift node
+    case record
+      take name
+      take fields
+      take positional
+
+      case and(or(is-equal(name, 'loan'), is-equal(name, 'loan-mutable')), or(is-equal(fields.length, 1), is-equal(positional.length, 1)))
+        flex target-expression
+          make expression.unit
+            bind span, expression-span(node)
+
+        fork
+          case is-equal(fields.length, 1)
+            save target-expression, get(fields, 0).value
+          miss
+            save target-expression, get(positional, 0)
+
+        flex mutability, make borrow-mutability.shared
+
+        case is-equal(name, 'loan-mutable')
+          save mutability, make borrow-mutability.mutable
+
+        flex place, resolve-place-path(target-expression, bindings)
+
+        case is-absent(place)
+          save place, '<temporary>'
+
+        firm owner-life, resolve-owner-lifetime(target-expression, bindings, current-depth)
+        firm referent, referent-name-from-type(expression-type(target-expression))
+
+        back
+          make borrow-expression-summary
+            bind is-loan, true
+            bind is-fresh-creation, true
+            bind place-path, place
+            bind mutability, mutability
+            bind lifetime, owner-life
+            bind referent-type-name, referent
+
+      back empty-loan-summary()
+
+    case call
+      take callee
+      take args
+      firm called, callee-variable-name(callee)
+
+      case and(is-equal(args.length, 1), is-loan-constructor-call(called))
+        firm target-expression, get(args, 0)
+        flex mutability, make borrow-mutability.shared
+
+        case is-mutable-loan-name(called)
+          save mutability, make borrow-mutability.mutable
+
+        flex place, resolve-place-path(target-expression, bindings)
+
+        case is-absent(place)
+          save place, '<temporary>'
+
+        firm owner-life, resolve-owner-lifetime(target-expression, bindings, current-depth)
+        firm referent, referent-name-from-type(expression-type(target-expression))
+
+        back
+          make borrow-expression-summary
+            bind is-loan, true
+            bind is-fresh-creation, true
+            bind place-path, place
+            bind mutability, mutability
+            bind lifetime, owner-life
+            bind referent-type-name, referent
+
+      case is-loan-type-maybe(expression-type(node))
+        flex chosen-life, make-lifetime-id('param', 0)
+        flex chosen-place, ''
+        flex found-argument-loan, false
+
+        walk args
+          take argument
+          firm argument-summary, inspect-loan-expression(argument, bindings, current-depth)
+
+          case argument-summary.is-loan
+            case or(not(found-argument-loan), is-above(argument-summary.lifetime.scope-depth, chosen-life.scope-depth))
+              save chosen-life, argument-summary.lifetime
+              save chosen-place, argument-summary.place-path
+              save found-argument-loan, true
+
+        flex mutability, make borrow-mutability.shared
+
+        case is-mutable-loan-type-maybe(expression-type(node))
+          save mutability, make borrow-mutability.mutable
+
+        back
+          make borrow-expression-summary
+            bind is-loan, true
+            bind is-fresh-creation, false
+            bind place-path, chosen-place
+            bind mutability, mutability
+            bind lifetime, chosen-life
+            bind referent-type-name, referent-name-from-type(expression-type(node))
+
+      back empty-loan-summary()
+
+    case variable
+      take name
+
+      case bindings.has(name)
+        firm bound, bindings.get(name)
+
+        case bound.is-loan
+          back
+            make borrow-expression-summary
+              bind is-loan, true
+              bind is-fresh-creation, false
+              bind place-path, bound.place-path
+              bind mutability, bound.mutability
+              bind lifetime, bound.lifetime
+              bind referent-type-name, bound.referent-type-name
+
+      back empty-loan-summary()
+
+    miss
+      back empty-loan-summary()
+
+task check-target-mutation-conflict
+  mark private
+  take target, like expression
+  take point, like number
+  take assign-span, like span
+  take environment, like borrow-environment
+  take bindings
+    like hash
+      like text
+      like borrow-binding
+  take current-depth, like number
+  take access-collector, like closure-access-collector
+  take file-name, like text
+  take collector, like borrow-analysis-collector
+
+  sift target
+    case variable
+      take name, name target-name
+
+      # Rebinding a loan variable changes which reference it holds
+      # rather than mutating the borrowed referent.
+      case bindings.has(target-name)
+        firm bound, bindings.get(target-name)
+
+        case bound.is-loan
+          back
+
+      firm write-access
+        make-active-borrow
+          bind place-path, target-name
+          bind lifetime, make-lifetime-id('write-{point}', current-depth)
+          bind mutability, make borrow-mutability.mutable
+          bind start-point, point
+          bind end-point, point
+
+      access-collector.accesses.push(write-access)
+
+      firm verdict, check-borrow-conflict(environment, write-access)
+
+      sift verdict
+        case borrow-conflict
+          take reason
+          record-borrow-diagnostic
+            bind collector, collector
+            bind file-name, file-name
+            bind source-span, assign-span
+            bind category, 'borrow-conflict'
+            bind message, 'cannot mutate "{target-name}" while borrowed: {reason}'
+            bind hint, 'end all active borrows of "{target-name}" before mutating it'
+        miss
+          borrow-noop()
+
+    case member
+      firm root-name, root-variable-of(target)
+      flex excluded-start, -1
+
+      case and(is-present(root-name), bindings.has(root-name))
+        firm bound, bindings.get(root-name)
+
+        case bound.is-loan
+          fork
+            case is-mutable-borrow(bound.mutability)
+              save excluded-start, bound.borrow-start
+            miss
+              record-borrow-diagnostic
+                bind collector, collector
+                bind file-name, file-name
+                bind source-span, assign-span
+                bind category, 'borrow-conflict'
+                bind message, 'cannot mutate through shared loan "{root-name}"'
+                bind hint, 'take a mutable loan ("loan-mutable") to mutate the borrowed value'
+              back
+
+      firm target-place, resolve-place-path(target, bindings)
+
+      case is-absent(target-place)
+        back
+
+      firm write-access
+        make-active-borrow
+          bind place-path, target-place
+          bind lifetime, make-lifetime-id('write-{point}', current-depth)
+          bind mutability, make borrow-mutability.mutable
+          bind start-point, point
+          bind end-point, point
+
+      access-collector.accesses.push(write-access)
+
+      firm verdict
+        check-borrow-conflict-excluding
+          bind environment, environment
+          bind candidate, write-access
+          bind excluded-start-point, excluded-start
+
+      sift verdict
+        case borrow-conflict
+          take reason
+          record-borrow-diagnostic
+            bind collector, collector
+            bind file-name, file-name
+            bind source-span, assign-span
+            bind category, 'borrow-conflict'
+            bind message, 'cannot mutate "{target-place}" while borrowed: {reason}'
+            bind hint, 'end all active borrows of "{target-place}" before mutating it'
+        miss
+          borrow-noop()
+
+    # miss-safe: only variable and member expressions are assignable lvalue places; sub-expressions are scanned by check-inline-borrows-in-expression
+    miss
+      borrow-noop()
+
+task check-closure-expression
+  mark private
+  # roam-reason: mutually recursive with check-borrow-block and check-inline-borrows-in-expression over finite AST subtrees
+  mark roam
+  take params, like list, like closure-param
+  take closure-body, like list, like statement
+  take point, like number
+  take environment, like borrow-environment
+  take bindings
+    like hash
+      like text
+      like borrow-binding
+  take current-depth, like number
+  take last-uses, like use-point-table
+  take clock, like borrow-clock
+  take outer-collector, like closure-access-collector
+  take file-name, like text
+  take collector, like borrow-analysis-collector
+  like list, like active-borrow
+
+  firm closure-environment, clone-borrow-environment(environment)
+  firm closure-bindings, clone-borrow-bindings(bindings)
+  firm closure-return-lifetime
+    make-lifetime-id('closure-return-{current-depth}', add(current-depth, 1))
+  firm body-depth, add(current-depth, 2)
+  flex param-names, make hash
+
+  walk params
+    take parameter
+    param-names.set(parameter.name, true)
+
+    fork
+      case is-loan-type-maybe(parameter.type)
+        flex mutability, make borrow-mutability.shared
+
+        case is-mutable-loan-type-maybe(parameter.type)
+          save mutability, make borrow-mutability.mutable
+
+        closure-bindings.set
+          parameter.name
+          make borrow-binding
+            bind owner-depth, current-depth
+            bind decl-point, point
+            bind borrow-start, -1
+            bind is-loan, true
+            bind place-path, parameter.name
+            bind mutability, mutability
+            bind lifetime, make-lifetime-id('closure-param-{current-depth}', current-depth)
+            bind referent-type-name, referent-name-from-type(parameter.type)
+            bind closure-borrows, make list
+      miss
+        closure-bindings.set
+          parameter.name
+          make borrow-binding
+            bind owner-depth, body-depth
+            bind decl-point, point
+            bind borrow-start, -1
+            bind is-loan, false
+            bind place-path, parameter.name
+            bind mutability, make borrow-mutability.shared
+            bind lifetime, make-lifetime-id('scope-{body-depth}', body-depth)
+            bind referent-type-name, referent-name-from-type(parameter.type)
+            bind closure-borrows, make list
+
+  firm inner-accesses, make-closure-access-collector()
+  check-borrow-block
+    bind statements, closure-body
+    bind environment, closure-environment
+    bind bindings, closure-bindings
+    bind current-depth, body-depth
+    bind return-lifetime, closure-return-lifetime
+    bind last-uses, last-uses
+    bind clock, clock
+    bind access-collector, inner-accesses
+    bind file-name, file-name
+    bind collector, collector
+
+  flex captured-outer, make list
+
+  walk inner-accesses.accesses
+    take access
+    firm root, place-root-name(access.place-path)
+
+    case
+      and
+        is-present(root)
+        not(param-names.has(root))
+        bindings.has(root)
+
+      captured-outer.push(access)
+      outer-collector.accesses.push(access)
+
+  back captured-outer
+
+task check-inline-borrows-in-expression
+  mark private
+  mark roam
+  take node, like expression
+  take point, like number
+  take environment, like borrow-environment
+  take bindings
+    like hash
+      like text
+      like borrow-binding
+  take current-depth, like number
+  take last-uses, like use-point-table
+  take clock, like borrow-clock
+  take access-collector, like closure-access-collector
+  take file-name, like text
+  take collector, like borrow-analysis-collector
+
+  sift node
+    case call
+      take callee
+      take args
+      check-inline-borrows-in-expression
+        bind node, callee
+        bind point, point
+        bind environment, environment
+        bind bindings, bindings
+        bind current-depth, current-depth
+        bind last-uses, last-uses
+        bind clock, clock
+        bind access-collector, access-collector
+        bind file-name, file-name
+        bind collector, collector
+
+      walk args
+        take argument
+        check-inline-borrows-in-expression
+          bind node, argument
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+      firm called, callee-variable-name(callee)
+
+      case and(is-same(args.length, 1), is-loan-constructor-call(called))
+        back
+
+      case and(is-present(called), bindings.has(called))
+        firm called-binding, bindings.get(called)
+
+        walk called-binding.closure-borrows
+          take captured-access
+          firm invocation-access
+            make-active-borrow
+              bind place-path, captured-access.place-path
+              bind lifetime, captured-access.lifetime
+              bind mutability, captured-access.mutability
+              bind start-point, point
+              bind end-point, point
+
+          access-collector.accesses.push(invocation-access)
+
+          firm closure-verdict, check-borrow-conflict(environment, invocation-access)
+
+          sift closure-verdict
+            case borrow-conflict
+              take reason
+              record-borrow-diagnostic
+                bind collector, collector
+                bind file-name, file-name
+                bind source-span, expression-span(node)
+                bind category, 'borrow-conflict'
+                bind message, 'calling closure "{called}" conflicts with active borrow: {reason}'
+                bind hint, 'end conflicting borrows before invoking "{called}"'
+            miss
+              borrow-noop()
+
+      firm sibling-environment, make-borrow-environment()
+
+      walk args
+        take argument
+        firm summary
+          inspect-loan-expression
+            bind node, argument
+            bind bindings, bindings
+            bind current-depth, current-depth
+
+        case
+          and
+            summary.is-loan
+            is-present(summary.place-path)
+            is-different(summary.place-path, '<temporary>')
+
+          firm candidate
+            make-active-borrow
+              bind place-path, summary.place-path
+              bind lifetime, summary.lifetime
+              bind mutability, summary.mutability
+              bind start-point, point
+              bind end-point, point
+
+          case summary.is-fresh-creation
+            access-collector.accesses.push(candidate)
+            firm outer-verdict, check-borrow-conflict(environment, candidate)
+
+            sift outer-verdict
+              case borrow-conflict
+                take reason
+                record-borrow-diagnostic
+                  bind collector, collector
+                  bind file-name, file-name
+                  bind source-span, expression-span(argument)
+                  bind category, 'borrow-conflict'
+                  bind message, reason
+                  bind hint, 'end the conflicting borrow before creating an overlapping mutable loan'
+              miss
+                borrow-noop()
+
+          firm sibling-verdict, borrow-place(sibling-environment, candidate)
+
+          sift sibling-verdict
+            case borrow-conflict
+              take reason
+              record-borrow-diagnostic
+                bind collector, collector
+                bind file-name, file-name
+                bind source-span, expression-span(argument)
+                bind category, 'borrow-conflict'
+                bind message, reason
+                bind hint, 'do not pass conflicting overlapping mutable loans of the same place in one call'
+            miss
+              borrow-noop()
+
+    case member
+      take target
+      take index
+      check-inline-borrows-in-expression
+        bind node, target
+        bind point, point
+        bind environment, environment
+        bind bindings, bindings
+        bind current-depth, current-depth
+        bind last-uses, last-uses
+        bind clock, clock
+        bind access-collector, access-collector
+        bind file-name, file-name
+        bind collector, collector
+
+      sift index
+        case some
+          take key
+          check-inline-borrows-in-expression
+            bind node, key
+            bind point, point
+            bind environment, environment
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind last-uses, last-uses
+            bind clock, clock
+            bind access-collector, access-collector
+            bind file-name, file-name
+            bind collector, collector
+        case none
+          back
+
+    case binary
+      take left
+      take right
+      check-inline-borrows-in-expression
+        bind node, left
+        bind point, point
+        bind environment, environment
+        bind bindings, bindings
+        bind current-depth, current-depth
+        bind last-uses, last-uses
+        bind clock, clock
+        bind access-collector, access-collector
+        bind file-name, file-name
+        bind collector, collector
+      check-inline-borrows-in-expression
+        bind node, right
+        bind point, point
+        bind environment, environment
+        bind bindings, bindings
+        bind current-depth, current-depth
+        bind last-uses, last-uses
+        bind clock, clock
+        bind access-collector, access-collector
+        bind file-name, file-name
+        bind collector, collector
+
+    case unary
+      take operand
+      check-inline-borrows-in-expression
+        bind node, operand
+        bind point, point
+        bind environment, environment
+        bind bindings, bindings
+        bind current-depth, current-depth
+        bind last-uses, last-uses
+        bind clock, clock
+        bind access-collector, access-collector
+        bind file-name, file-name
+        bind collector, collector
+
+    case array
+      take items
+
+      walk items
+        take item
+        check-inline-borrows-in-expression
+          bind node, item
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+        check-inline-borrows-in-expression
+          bind node, entry.key
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+        check-inline-borrows-in-expression
+          bind node, entry.value
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+        check-inline-borrows-in-expression
+          bind node, field.value
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+      walk positional
+        take item
+        check-inline-borrows-in-expression
+          bind node, item
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take inner
+            check-inline-borrows-in-expression
+              bind node, inner
+              bind point, point
+              bind environment, environment
+              bind bindings, bindings
+              bind current-depth, current-depth
+              bind last-uses, last-uses
+              bind clock, clock
+              bind access-collector, access-collector
+              bind file-name, file-name
+              bind collector, collector
+          case chunk
+            turn next
+
+    case await
+      take expr, name inner
+      check-inline-borrows-in-expression
+        bind node, inner
+        bind point, point
+        bind environment, environment
+        bind bindings, bindings
+        bind current-depth, current-depth
+        bind last-uses, last-uses
+        bind clock, clock
+        bind access-collector, access-collector
+        bind file-name, file-name
+        bind collector, collector
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+        check-inline-borrows-in-expression
+          bind node, branch.cond
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+        check-inline-borrows-in-expression
+          bind node, branch.value
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+      sift otherwise
+        case some
+          take fallback
+          check-inline-borrows-in-expression
+            bind node, fallback
+            bind point, point
+            bind environment, environment
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind last-uses, last-uses
+            bind clock, clock
+            bind access-collector, access-collector
+            bind file-name, file-name
+            bind collector, collector
+        case none
+          back
+
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+      check-closure-expression
+        bind params, closure-params
+        bind closure-body, closure-body
+        bind point, point
+        bind environment, environment
+        bind bindings, bindings
+        bind current-depth, current-depth
+        bind last-uses, last-uses
+        bind clock, clock
+        bind outer-collector, access-collector
+        bind file-name, file-name
+        bind collector, collector
+
+    miss
+      back
+
+task check-borrow-block
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take environment, like borrow-environment
+  take bindings
+    like hash
+      like text
+      like borrow-binding
+  take current-depth, like number
+  take return-lifetime, like lifetime-id
+  take last-uses, like use-point-table
+  take clock, like borrow-clock
+  take access-collector, like closure-access-collector
+  take file-name, like text
+  take collector, like borrow-analysis-collector
+
+  walk statements
+    take item
+    firm point, advance-borrow-clock(clock)
+
+    sift item
+      case let
+        take name
+        take init
+
+        sift init
+          case closure
+            take params, name closure-params
+            take body, name closure-body
+            firm captured-borrows
+              check-closure-expression
+                bind params, closure-params
+                bind closure-body, closure-body
+                bind point, point
+                bind environment, environment
+                bind bindings, bindings
+                bind current-depth, current-depth
+                bind last-uses, last-uses
+                bind clock, clock
+                bind outer-collector, access-collector
+                bind file-name, file-name
+                bind collector, collector
+
+            bindings.set
+              name
+              make borrow-binding
+                bind owner-depth, current-depth
+                bind decl-point, point
+                bind borrow-start, -1
+                bind is-loan, false
+                bind place-path, name
+                bind mutability, make borrow-mutability.shared
+                bind lifetime, make-lifetime-id('scope-{current-depth}', current-depth)
+                bind referent-type-name, referent-name-from-type(expression-type(init))
+                bind closure-borrows, captured-borrows
+          # miss-safe: every non-closure initializer delegates directly to check-inline-borrows-in-expression and inspect-loan-expression
+          miss
+            check-inline-borrows-in-expression
+              bind node, init
+              bind point, point
+              bind environment, environment
+              bind bindings, bindings
+              bind current-depth, current-depth
+              bind last-uses, last-uses
+              bind clock, clock
+              bind access-collector, access-collector
+              bind file-name, file-name
+              bind collector, collector
+
+            firm summary
+              inspect-loan-expression
+                bind node, init
+                bind bindings, bindings
+                bind current-depth, current-depth
+
+            fork
+              case summary.is-loan
+                flex end-point, point
+                firm var-key, '{name}@{point}'
+
+                case last-uses.points.has(var-key)
+                  firm used-at, last-uses.points.get(var-key)
+
+                  case is-above(used-at, end-point)
+                    save end-point, used-at
+
+                flex recorded-start, -1
+
+                case
+                  and
+                    summary.is-fresh-creation
+                    is-present(summary.place-path)
+                    is-different(summary.place-path, '<temporary>')
+
+                  firm candidate
+                    make-active-borrow
+                      bind place-path, summary.place-path
+                      bind lifetime, summary.lifetime
+                      bind mutability, summary.mutability
+                      bind start-point, point
+                      bind end-point, end-point
+
+                  access-collector.accesses.push(candidate)
+                  firm verdict, borrow-place(environment, candidate)
+
+                  sift verdict
+                    case borrow-allowed
+                      save recorded-start, point
+                    case borrow-conflict
+                      take reason
+                      record-borrow-diagnostic
+                        bind collector, collector
+                        bind file-name, file-name
+                        bind source-span, expression-span(init)
+                        bind category, 'borrow-conflict'
+                        bind message, reason
+                        bind hint, 'end the conflicting borrow before creating an overlapping mutable loan'
+                    miss
+                      borrow-noop()
+
+                bindings.set
+                  name
+                  make borrow-binding
+                    bind owner-depth, current-depth
+                    bind decl-point, point
+                    bind borrow-start, recorded-start
+                    bind is-loan, true
+                    bind place-path, summary.place-path
+                    bind mutability, summary.mutability
+                    bind lifetime, summary.lifetime
+                    bind referent-type-name, summary.referent-type-name
+                    bind closure-borrows, make list
+              miss
+                bindings.set
+                  name
+                  make borrow-binding
+                    bind owner-depth, current-depth
+                    bind decl-point, point
+                    bind borrow-start, -1
+                    bind is-loan, false
+                    bind place-path, name
+                    bind mutability, make borrow-mutability.shared
+                    bind lifetime, make-lifetime-id('scope-{current-depth}', current-depth)
+                    bind referent-type-name, referent-name-from-type(expression-type(init))
+                    bind closure-borrows, make list
+
+      case assign
+        take target
+        take value
+        take span, name assign-span
+        check-inline-borrows-in-expression
+          bind node, target
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+        check-inline-borrows-in-expression
+          bind node, value
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+        check-target-mutation-conflict
+          bind target, target
+          bind point, point
+          bind assign-span, assign-span
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+        firm summary
+          inspect-loan-expression
+            bind node, value
+            bind bindings, bindings
+            bind current-depth, current-depth
+
+        case summary.is-loan
+          sift target
+            case variable
+              take name, name target-name
+
+              case bindings.has(target-name)
+                firm target-binding, bindings.get(target-name)
+                firm target-life
+                  make-lifetime-id('scope-{target-binding.owner-depth}', target-binding.owner-depth)
+                firm value-reference
+                  make-reference-type
+                    bind lifetime, summary.lifetime
+                    bind mutability, summary.mutability
+                    bind referent-type-name, summary.referent-type-name
+                firm escape-verdict
+                  check-return-reference
+                    bind environment, environment
+                    bind returned-reference, value-reference
+                    bind required-lifetime, target-life
+
+                sift escape-verdict
+                  case borrow-dangling
+                    record-borrow-diagnostic
+                      bind collector, collector
+                      bind file-name, file-name
+                      bind source-span, assign-span
+                      bind category, 'borrow-escape-scope'
+                      bind message, 'dangling borrow escape: loan of "{summary.place-path}" at lifetime "\'{summary.lifetime.name}" does not live long enough for outer binding "{target-name}"'
+                      bind hint, 'store an owned value in "{target-name}" or bind the borrowed value in the same or outer scope'
+                  miss
+                    flex assign-start, -1
+
+                    case
+                      and
+                        summary.is-fresh-creation
+                        is-present(summary.place-path)
+                        is-different(summary.place-path, '<temporary>')
+
+                      flex end-point, point
+                      firm target-key, '{target-name}@{target-binding.decl-point}'
+
+                      case last-uses.points.has(target-key)
+                        firm used-at, last-uses.points.get(target-key)
+
+                        case is-above(used-at, end-point)
+                          save end-point, used-at
+
+                      firm candidate
+                        make-active-borrow
+                          bind place-path, summary.place-path
+                          bind lifetime, summary.lifetime
+                          bind mutability, summary.mutability
+                          bind start-point, point
+                          bind end-point, end-point
+
+                      access-collector.accesses.push(candidate)
+                      firm assign-verdict
+                        check-borrow-conflict-excluding
+                          bind environment, environment
+                          bind candidate, candidate
+                          bind excluded-start-point, target-binding.borrow-start
+
+                      sift assign-verdict
+                        case borrow-allowed
+                          environment.active-borrows.push(candidate)
+                          save assign-start, point
+                        case borrow-conflict
+                          take reason
+                          record-borrow-diagnostic
+                            bind collector, collector
+                            bind file-name, file-name
+                            bind source-span, assign-span
+                            bind category, 'borrow-conflict'
+                            bind message, reason
+                            bind hint, 'end the conflicting borrow before creating an overlapping mutable loan'
+                        miss
+                          borrow-noop()
+
+                    bindings.set
+                      target-name
+                      make borrow-binding
+                        bind owner-depth, target-binding.owner-depth
+                        bind decl-point, target-binding.decl-point
+                        bind borrow-start, assign-start
+                        bind is-loan, true
+                        bind place-path, summary.place-path
+                        bind mutability, summary.mutability
+                        bind lifetime, summary.lifetime
+                        bind referent-type-name, summary.referent-type-name
+                        bind closure-borrows, make list
+            miss
+              borrow-noop()
+
+      case return
+        take value
+
+        sift value
+          case some
+            take return-expression
+            check-inline-borrows-in-expression
+              bind node, return-expression
+              bind point, point
+              bind environment, environment
+              bind bindings, bindings
+              bind current-depth, current-depth
+              bind last-uses, last-uses
+              bind clock, clock
+              bind access-collector, access-collector
+              bind file-name, file-name
+              bind collector, collector
+
+            firm summary
+              inspect-loan-expression
+                bind node, return-expression
+                bind bindings, bindings
+                bind current-depth, current-depth
+
+            case summary.is-loan
+              firm return-reference
+                make-reference-type
+                  bind lifetime, summary.lifetime
+                  bind mutability, summary.mutability
+                  bind referent-type-name, summary.referent-type-name
+              firm return-verdict
+                check-return-reference
+                  bind environment, environment
+                  bind returned-reference, return-reference
+                  bind required-lifetime, return-lifetime
+
+              sift return-verdict
+                case borrow-dangling
+                  take reason
+                  record-borrow-diagnostic
+                    bind collector, collector
+                    bind file-name, file-name
+                    bind source-span, expression-span(return-expression)
+                    bind category, 'borrow-dangling-return'
+                    bind message, reason
+                    bind hint, 'return an owned value or a loan derived from a longer-lived parameter'
+                miss
+                  borrow-noop()
+          case none
+            borrow-noop()
+
+      case expression
+        take expr
+        check-inline-borrows-in-expression
+          bind node, expr
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+      case throw
+        take value
+        check-inline-borrows-in-expression
+          bind node, value
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+          check-inline-borrows-in-expression
+            bind node, branch.cond
+            bind point, point
+            bind environment, environment
+            bind bindings, bindings
+            bind current-depth, current-depth
+            bind last-uses, last-uses
+            bind clock, clock
+            bind access-collector, access-collector
+            bind file-name, file-name
+            bind collector, collector
+          firm branch-environment, clone-borrow-environment(environment)
+          firm branch-bindings, clone-borrow-bindings(bindings)
+          check-borrow-block
+            bind statements, branch.body
+            bind environment, branch-environment
+            bind bindings, branch-bindings
+            bind current-depth, add(current-depth, 1)
+            bind return-lifetime, return-lifetime
+            bind last-uses, last-uses
+            bind clock, clock
+            bind access-collector, access-collector
+            bind file-name, file-name
+            bind collector, collector
+
+        sift otherwise
+          case some
+            take fallback
+            firm fallback-environment, clone-borrow-environment(environment)
+            firm fallback-bindings, clone-borrow-bindings(bindings)
+            check-borrow-block
+              bind statements, fallback
+              bind environment, fallback-environment
+              bind bindings, fallback-bindings
+              bind current-depth, add(current-depth, 1)
+              bind return-lifetime, return-lifetime
+              bind last-uses, last-uses
+              bind clock, clock
+              bind access-collector, access-collector
+              bind file-name, file-name
+              bind collector, collector
+          case none
+            borrow-noop()
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        check-inline-borrows-in-expression
+          bind node, subject
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+        walk cases
+          take arm
+          firm arm-environment, clone-borrow-environment(environment)
+          firm arm-bindings, clone-borrow-bindings(bindings)
+          firm arm-depth, add(current-depth, 1)
+
+          walk arm.binds
+            take bound-name
+            arm-bindings.set
+              bound-name
+              make borrow-binding
+                bind owner-depth, arm-depth
+                bind decl-point, point
+                bind borrow-start, -1
+                bind is-loan, false
+                bind place-path, bound-name
+                bind mutability, make borrow-mutability.shared
+                bind lifetime, make-lifetime-id('scope-{arm-depth}', arm-depth)
+                bind referent-type-name, 'value'
+                bind closure-borrows, make list
+
+          sift arm.guard
+            case some
+              take guard-expression
+              check-inline-borrows-in-expression
+                bind node, guard-expression
+                bind point, point
+                bind environment, arm-environment
+                bind bindings, arm-bindings
+                bind current-depth, arm-depth
+                bind last-uses, last-uses
+                bind clock, clock
+                bind access-collector, access-collector
+                bind file-name, file-name
+                bind collector, collector
+            case none
+              borrow-noop()
+
+          check-borrow-block
+            bind statements, arm.body
+            bind environment, arm-environment
+            bind bindings, arm-bindings
+            bind current-depth, arm-depth
+            bind return-lifetime, return-lifetime
+            bind last-uses, last-uses
+            bind clock, clock
+            bind access-collector, access-collector
+            bind file-name, file-name
+            bind collector, collector
+
+        sift otherwise
+          case some
+            take fallback
+            firm fallback-environment, clone-borrow-environment(environment)
+            firm fallback-bindings, clone-borrow-bindings(bindings)
+            check-borrow-block
+              bind statements, fallback
+              bind environment, fallback-environment
+              bind bindings, fallback-bindings
+              bind current-depth, add(current-depth, 1)
+              bind return-lifetime, return-lifetime
+              bind last-uses, last-uses
+              bind clock, clock
+              bind access-collector, access-collector
+              bind file-name, file-name
+              bind collector, collector
+          case none
+            borrow-noop()
+
+      case while
+        take cond
+        take body
+        check-inline-borrows-in-expression
+          bind node, cond
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+        firm loop-environment, clone-borrow-environment(environment)
+        firm loop-bindings, clone-borrow-bindings(bindings)
+        check-borrow-block
+          bind statements, body
+          bind environment, loop-environment
+          bind bindings, loop-bindings
+          bind current-depth, add(current-depth, 1)
+          bind return-lifetime, return-lifetime
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body
+        check-inline-borrows-in-expression
+          bind node, iterable
+          bind point, point
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, current-depth
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+        firm loop-environment, clone-borrow-environment(environment)
+        firm loop-bindings, clone-borrow-bindings(bindings)
+        firm loop-depth, add(current-depth, 1)
+        loop-bindings.set
+          item
+          make borrow-binding
+            bind owner-depth, loop-depth
+            bind decl-point, point
+            bind borrow-start, -1
+            bind is-loan, false
+            bind place-path, item
+            bind mutability, make borrow-mutability.shared
+            bind lifetime, make-lifetime-id('scope-{loop-depth}', loop-depth)
+            bind referent-type-name, 'value'
+            bind closure-borrows, make list
+
+        case is-present(index)
+          loop-bindings.set
+            index
+            make borrow-binding
+              bind owner-depth, loop-depth
+              bind decl-point, point
+              bind borrow-start, -1
+              bind is-loan, false
+              bind place-path, index
+              bind mutability, make borrow-mutability.shared
+              bind lifetime, make-lifetime-id('scope-{loop-depth}', loop-depth)
+              bind referent-type-name, 'number'
+              bind closure-borrows, make list
+
+        check-borrow-block
+          bind statements, body
+          bind environment, loop-environment
+          bind bindings, loop-bindings
+          bind current-depth, loop-depth
+          bind return-lifetime, return-lifetime
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+      case guard
+        take body
+        take catches
+        take finally
+        firm guard-environment, clone-borrow-environment(environment)
+        firm guard-bindings, clone-borrow-bindings(bindings)
+        check-borrow-block
+          bind statements, body
+          bind environment, guard-environment
+          bind bindings, guard-bindings
+          bind current-depth, add(current-depth, 1)
+          bind return-lifetime, return-lifetime
+          bind last-uses, last-uses
+          bind clock, clock
+          bind access-collector, access-collector
+          bind file-name, file-name
+          bind collector, collector
+
+        walk catches
+          take clause
+          firm catch-environment, clone-borrow-environment(environment)
+          firm catch-bindings, clone-borrow-bindings(bindings)
+          firm catch-depth, add(current-depth, 1)
+
+          case is-present(clause.name)
+            catch-bindings.set
+              clause.name
+              make borrow-binding
+                bind owner-depth, catch-depth
+                bind decl-point, point
+                bind borrow-start, -1
+                bind is-loan, false
+                bind place-path, clause.name
+                bind mutability, make borrow-mutability.shared
+                bind lifetime, make-lifetime-id('scope-{catch-depth}', catch-depth)
+                bind referent-type-name, 'value'
+                bind closure-borrows, make list
+
+          check-borrow-block
+            bind statements, clause.body
+            bind environment, catch-environment
+            bind bindings, catch-bindings
+            bind current-depth, catch-depth
+            bind return-lifetime, return-lifetime
+            bind last-uses, last-uses
+            bind clock, clock
+            bind access-collector, access-collector
+            bind file-name, file-name
+            bind collector, collector
+
+        sift finally
+          case some
+            take finally-body
+            firm finally-environment, clone-borrow-environment(environment)
+            firm finally-bindings, clone-borrow-bindings(bindings)
+            check-borrow-block
+              bind statements, finally-body
+              bind environment, finally-environment
+              bind bindings, finally-bindings
+              bind current-depth, add(current-depth, 1)
+              bind return-lifetime, return-lifetime
+              bind last-uses, last-uses
+              bind clock, clock
+              bind access-collector, access-collector
+              bind file-name, file-name
+              bind collector, collector
+          case none
+            borrow-noop()
+
+      miss
+        borrow-noop()
+
+# Default-pipeline NLL borrow-lifetime check over a typed program.
+# Functions without `loan` / `loan-mutable` types or borrow expressions
+# return immediately with zero diagnostics.
+task check-borrow-lifetimes, mark roam
+  take program, like list, like statement
+  take file-name, like text
+  like list, like diagnostic
+
+  firm collector
+    make borrow-analysis-collector
+      bind diagnostics, make list
+      bind seen-keys, make hash
+
+  walk program
+    take top-statement
+
+    sift top-statement
+      case function
+        take params
+        take body
+        take result
+        take stub
+
+        case stub
+          turn next
+
+        case not(function-mentions-loan(params, result, body))
+          turn next
+
+        firm environment, make-borrow-environment()
+        firm parameter-lifetime, make-lifetime-id('param', 0)
+        firm return-lifetime, make-lifetime-id('return', 1)
+        add-outlives-constraint environment
+          make-outlives-constraint(parameter-lifetime, return-lifetime)
+
+        flex bindings, make hash
+
+        walk params
+          take parameter
+
+          fork
+            case is-loan-type-maybe(parameter.type)
+              flex mutability, make borrow-mutability.shared
+
+              case is-mutable-loan-type-maybe(parameter.type)
+                save mutability, make borrow-mutability.mutable
+
+              bindings.set
+                parameter.name
+                make borrow-binding
+                  bind owner-depth, 0
+                  bind decl-point, -1
+                  bind borrow-start, -1
+                  bind is-loan, true
+                  bind place-path, parameter.name
+                  bind mutability, mutability
+                  bind lifetime, parameter-lifetime
+                  bind referent-type-name, referent-name-from-type(parameter.type)
+                  bind closure-borrows, make list
+            miss
+              bindings.set
+                parameter.name
+                make borrow-binding
+                  bind owner-depth, 2
+                  bind decl-point, -1
+                  bind borrow-start, -1
+                  bind is-loan, false
+                  bind place-path, parameter.name
+                  bind mutability, make borrow-mutability.shared
+                  bind lifetime, make-lifetime-id('scope-2', 2)
+                  bind referent-type-name, referent-name-from-type(parameter.type)
+                  bind closure-borrows, make list
+
+        firm last-uses, collect-function-last-uses(params, body)
+        firm check-clock, make-borrow-clock()
+        firm top-accesses, make-closure-access-collector()
+        check-borrow-block
+          bind statements, body
+          bind environment, environment
+          bind bindings, bindings
+          bind current-depth, 2
+          bind return-lifetime, return-lifetime
+          bind last-uses, last-uses
+          bind clock, check-clock
+          bind access-collector, top-accesses
+          bind file-name, file-name
+          bind collector, collector
+
+      miss
+        turn next
+
+  back collector.diagnostics

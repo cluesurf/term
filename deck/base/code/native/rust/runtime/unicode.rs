@@ -1,4 +1,4 @@
-// Thin Rust Unicode normalization shim for `@term/base/text/unicode`.
+// Thin Rust Unicode normalization shim for `@fate/base/text/unicode`.
 // Rune counting, byte counting, and scalar codecs run in pure Term.
 mod unicode {
     use unicode_normalization::UnicodeNormalization;

@@ -1,0 +1,784 @@
+# Executable self-verification suite for concurrency, session
+# types, resource pools, and LSP pump request-response liveness:
+#
+# 1. Rank-ordered lock hierarchy (`@fate/base/task/lock` +
+#    `@fate/proof/self-verify/concurrency`): ascending
+#    acquisitions, rank-violation rejection, already-held
+#    rejection, release recomputation, fault-safe `with-lock`, and
+#    cross-worker rank-order DAG acyclicity checks.
+# 2. Session-typed bounded channels (`@fate/base/task/channel`):
+#    exact involution `dual(dual(S)) == S`, send/receive and
+#    select/offer duality, FIFO conservation, backpressure, and
+#    close drain to zero orphans.
+# 3. Bounded resource pools (`@fate/base/task/pool`):
+#    `checked-out + available == capacity`, exhaustion, double-
+#    release rejection, stale-lease rejection, close semantics,
+#    and fault-unwind zero-leak `with-resource`.
+# 4. LSP pump request-response liveness
+#    (`@fate/proof/self-verify/concurrency`): bounded queue
+#    capacity, arrival-priority cancellation, handler fault
+#    InternalError isolation, zero dropped IDs, zero duplicate
+#    replies, and bounded-step drain completion.
+
+load @fate/base/exception
+  find failure
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/base/task/lock
+  find lock-error
+  find lock-guard
+  find lock-tracker
+  find make-lock-tracker
+  find make-ranked-lock
+  find ranked-lock
+  find verified-lock-depth-acquire
+  find verified-lock-depth-release
+  find verified-rank-advance
+
+load @fate/base/task/channel
+  find bounded-channel
+  find channel-error
+  find dual-branch-role
+  find dual-role-code
+  find dual-session
+  find dual-transfer-role
+  find make-session-end
+  find make-session-offer
+  find make-session-receive
+  find make-session-select
+  find make-session-send
+  find open-bounded-channel
+  find session-equals
+  find session-step-count
+  find session-type
+  find sessions-are-dual
+  find verified-buffered-count
+  find verified-remaining-capacity
+
+load @fate/base/task/pool
+  find open-resource-pool
+  find pool-error
+  find resource-lease
+  find resource-pool
+  find verified-available-after-acquire
+  find verified-available-after-release
+  find verified-checked-out-after-acquire
+  find verified-checked-out-after-release
+
+load @fate/proof/self-verify/concurrency
+  find drain-lsp-pump-bounded
+  find dual-branch-step
+  find dual-transfer-step
+  find lsp-drain-report
+  find lsp-pump-error
+  find lsp-pump-state
+  find lsp-request-outcome
+  find make-lsp-pump-state
+  find rank-acquisition-edge
+  find rank-dag-verdict
+  find verified-buffered-conservation
+  find verified-lsp-cancel-drain-remaining
+  find verified-lsp-dispatch-pending
+  find verified-lsp-enqueue-pending
+  find verified-pool-batch-available
+  find verified-rank-gap
+  find verified-session-step-progress
+  find verified-strict-rank-step
+  find verified-wait-chain-hops
+  find verify-rank-dag-edges
+
+# ---- 1. Lock-Order DAG Acyclicity & Hierarchical Locking ----
+
+test 'lock hierarchy: allows strictly ascending acquisition and recomputes rank on release'
+  firm tracker, make-lock-tracker()
+  firm lock-alpha, make-ranked-lock(1, 10, 'alpha')
+  firm lock-beta, make-ranked-lock(2, 20, 'beta')
+  firm lock-gamma, make-ranked-lock(3, 35, 'gamma')
+
+  want, is-equal(tracker.depth(), 0)
+  want, is-equal(tracker.highest-rank(), subtract(0, 1))
+  want, tracker.can-acquire(lock-alpha)
+
+  sift tracker.acquire(lock-alpha)
+    case error
+      want, false
+    case okay
+      take value, name guard-alpha
+      want, is-equal(tracker.depth(), 1)
+      want, is-equal(tracker.highest-rank(), 10)
+      want, tracker.is-holding(1)
+      want, tracker.can-acquire(lock-beta)
+      want, not(tracker.can-acquire(lock-alpha))
+
+      sift tracker.acquire(lock-beta)
+        case error
+          want, false
+        case okay
+          take value, name guard-beta
+          want, is-equal(tracker.depth(), 2)
+          want, is-equal(tracker.highest-rank(), 20)
+
+          sift tracker.acquire(lock-gamma)
+            case error
+              want, false
+            case okay
+              take value, name guard-gamma
+              want, is-equal(tracker.depth(), 3)
+              want, is-equal(tracker.highest-rank(), 35)
+
+              # Releasing highest-rank lock restores previous ceiling 20.
+              want, tracker.release(guard-gamma).is-okay()
+              want, is-equal(tracker.depth(), 2)
+              want, is-equal(tracker.highest-rank(), 20)
+
+              # Releasing alpha leaves beta (rank 20) as active ceiling.
+              want, tracker.release(guard-alpha).is-okay()
+              want, is-equal(tracker.depth(), 1)
+              want, is-equal(tracker.highest-rank(), 20)
+
+              want, tracker.release(guard-beta).is-okay()
+              want, is-equal(tracker.depth(), 0)
+              want, is-equal(tracker.highest-rank(), subtract(0, 1))
+
+  want, is-equal(verified-rank-advance(10, 20), 20)
+  want, is-equal(verified-rank-gap(10, 35), 25)
+  want, is-equal(verified-strict-rank-step(10, 20), 20)
+  want, is-equal(verified-wait-chain-hops(2), 3)
+  want, is-equal(verified-lock-depth-acquire(0), 1)
+  want, is-equal(verified-lock-depth-release(1), 0)
+
+test 'lock hierarchy: rejects descending, equal-rank, duplicate, and unheld lock operations'
+  firm tracker, make-lock-tracker()
+  firm lock-high, make-ranked-lock(10, 50, 'high')
+  firm lock-low, make-ranked-lock(11, 25, 'low')
+  firm lock-equal, make-ranked-lock(12, 50, 'equal')
+
+  sift tracker.acquire(lock-high)
+    case error
+      want, false
+    case okay
+      take value, name guard-high
+
+      # Descending rank acquisition rejected with exact rank witness.
+      want, not(tracker.can-acquire(lock-low))
+
+      sift tracker.acquire(lock-low)
+        case okay
+          want, false
+        case error
+          take value, name failure-low
+
+          sift failure-low
+            case rank-violation
+              take held-rank
+              take requested-rank
+              want, is-equal(held-rank, 50)
+              want, is-equal(requested-rank, 25)
+            miss want, false
+
+      # Equal rank acquisition rejected to rule out same-rank cycles.
+      want, not(tracker.can-acquire(lock-equal))
+
+      sift tracker.acquire(lock-equal)
+        case okay
+          want, false
+        case error
+          take value, name failure-equal
+
+          sift failure-equal
+            case rank-violation
+              take held-rank
+              take requested-rank
+              want, is-equal(held-rank, 50)
+              want, is-equal(requested-rank, 50)
+            miss want, false
+
+      # Re-acquiring already held lock rejected cleanly.
+      sift tracker.acquire(lock-high)
+        case okay
+          want, false
+        case error
+          take value, name failure-duplicate
+
+          sift failure-duplicate
+            case already-held
+              take lock-identifier
+              want, is-equal(lock-identifier, 10)
+            miss want, false
+
+      want, tracker.release(guard-high).is-okay()
+
+      # Releasing the same guard a second time fails with `not-held`.
+      sift tracker.release(guard-high)
+        case okay
+          want, false
+        case error
+          take value, name failure-release
+
+          sift failure-release
+            case not-held
+              take lock-identifier
+              want, is-equal(lock-identifier, 10)
+            miss want, false
+
+test 'lock hierarchy: with-lock releases guard on normal return and fault unwind'
+  firm tracker, make-lock-tracker()
+  firm lock-one, make-ranked-lock(1, 5, 'one')
+
+  firm normal-outcome
+    tracker.with-lock
+      lock-one
+      task
+        like number
+        back 42
+
+  sift normal-outcome
+    case error
+      want, false
+    case okay
+      take value, name computed
+      want, is-equal(computed, 42)
+
+  want, is-equal(tracker.depth(), 0)
+  want, is-equal(tracker.highest-rank(), subtract(0, 1))
+
+  flex caught-fault, false
+
+  fork
+    mark unsafe
+    tracker.with-lock
+      lock-one
+      task
+        like number
+        halt failure, bind thing, 'simulated lock action fault'
+
+  halt take
+    take problem
+    save caught-fault, true
+
+  want, caught-fault
+  want, is-equal(tracker.depth(), 0)
+  want, is-equal(tracker.highest-rank(), subtract(0, 1))
+  want, not(tracker.is-holding(1))
+
+test 'lock hierarchy: rank DAG verifier certifies ascending interleavings and refutes AB/BA inversion'
+  flex acyclic-edges, like list, like rank-acquisition-edge
+    make list
+
+  acyclic-edges.push
+    make rank-acquisition-edge
+      bind worker-name, 'worker-1'
+      bind held-rank, 10
+      bind next-rank, 20
+  acyclic-edges.push
+    make rank-acquisition-edge
+      bind worker-name, 'worker-2'
+      bind held-rank, 20
+      bind next-rank, 30
+  acyclic-edges.push
+    make rank-acquisition-edge
+      bind worker-name, 'worker-3'
+      bind held-rank, 10
+      bind next-rank, 30
+
+  firm acyclic-report, verify-rank-dag-edges(acyclic-edges)
+
+  want, acyclic-report.acyclic
+  want, is-absent(acyclic-report.violating-worker)
+
+  flex cyclic-edges, like list, like rank-acquisition-edge
+    make list
+
+  cyclic-edges.push
+    make rank-acquisition-edge
+      bind worker-name, 'worker-a'
+      bind held-rank, 10
+      bind next-rank, 20
+  cyclic-edges.push
+    make rank-acquisition-edge
+      bind worker-name, 'worker-b'
+      bind held-rank, 20
+      bind next-rank, 10
+
+  firm cyclic-report, verify-rank-dag-edges(cyclic-edges)
+
+  want, not(cyclic-report.acyclic)
+  want, is-equal(cyclic-report.violating-worker, 'worker-b')
+  want, is-equal(cyclic-report.held-rank, 20)
+  want, is-equal(cyclic-report.next-rank, 10)
+
+# ---- 2. Session-Type Channel Duality & Message Conservation ----
+
+test 'session duality: dual(dual(S)) == S, step preservation, and mismatch rejection'
+  firm done-state, make-session-end()
+  firm step-offer, make-session-offer('commit', done-state)
+  firm step-receive, make-session-receive('ack', step-offer)
+  firm client-session, make-session-send('request', step-receive)
+
+  firm server-session, dual-session(client-session)
+  firm double-dual, dual-session(server-session)
+
+  want, session-equals(double-dual, client-session)
+  want, sessions-are-dual(client-session, server-session)
+  want, sessions-are-dual(server-session, client-session)
+  want, is-equal(session-step-count(client-session), 3)
+  want, is-equal(session-step-count(server-session), 3)
+  want, not(sessions-are-dual(client-session, client-session))
+
+  # Payload tag mismatch violates duality.
+  firm bad-server, make-session-receive('wrong-payload', dual-session(step-receive))
+
+  want, not(sessions-are-dual(client-session, bad-server))
+
+  # Role-code dual involution across all 5 session polarities.
+  want, is-equal(dual-role-code(0), 0)
+  want, is-equal(dual-role-code(1), 2)
+  want, is-equal(dual-role-code(2), 1)
+  want, is-equal(dual-role-code(3), 4)
+  want, is-equal(dual-role-code(4), 3)
+  want, is-equal(dual-transfer-role(dual-transfer-role(1)), 1)
+  want, is-equal(dual-transfer-role(dual-transfer-role(2)), 2)
+  want, is-equal(dual-branch-role(dual-branch-role(3)), 3)
+  want, is-equal(dual-branch-role(dual-branch-role(4)), 4)
+  want, is-equal(dual-transfer-step(1), 2)
+  want, is-equal(dual-branch-step(3), 4)
+  want, is-equal(verified-session-step-progress(3), 2)
+
+  # Select/offer dual branch involution and mismatch rejection.
+  firm select-branch, make-session-select('approve', make-session-end())
+  firm offer-branch, make-session-offer('approve', make-session-end())
+  firm wrong-branch, make-session-offer('reject', make-session-end())
+
+  want, sessions-are-dual(select-branch, offer-branch)
+  want, session-equals(dual-session(dual-session(select-branch)), select-branch)
+  want, not(sessions-are-dual(select-branch, wrong-branch))
+
+test 'bounded channel: FIFO order, capacity bound, conservation, and zero-orphan close'
+  sift open-bounded-channel(0)
+    case okay
+      want, false
+    case error
+      take value, name bad-capacity
+
+      sift bad-capacity
+        case invalid-capacity
+          take capacity
+          want, is-equal(capacity, 0)
+        miss want, false
+
+  sift open-bounded-channel(2)
+    case error
+      want, false
+    case okay
+      take value, name channel
+      want, channel.conservation-holds()
+      want, channel.is-empty()
+      want, is-equal(channel.remaining-capacity(), 2)
+      want, is-equal(channel.orphan-count(), 0)
+
+      want, channel.send('first').is-okay()
+      want, channel.conservation-holds()
+      want, is-equal(channel.buffered-count(), 1)
+      want, is-equal(verified-buffered-count(1, 0), 1)
+      want, is-equal(verified-remaining-capacity(2, 1), 1)
+      want, is-equal(verified-buffered-conservation(1, 0), 1)
+
+      want, channel.send('second').is-okay()
+      want, channel.is-full()
+      want, channel.conservation-holds()
+
+      # Third send exceeds capacity and returns `channel-full`.
+      sift channel.send('third')
+        case okay
+          want, false
+        case error
+          take value, name full-error
+
+          sift full-error
+            case channel-full
+              take capacity
+              want, is-equal(capacity, 2)
+            miss want, false
+
+      # Close stops new sends while draining buffered messages cleanly.
+      want, channel.close()
+      want, channel.is-closed()
+
+      sift channel.send('after-close')
+        case okay
+          want, false
+        case error
+          take value, name closed-error
+
+          sift closed-error
+            case channel-closed
+              want, true
+            miss want, false
+
+      sift channel.receive()
+        case error
+          want, false
+        case okay
+          take value, name first-item
+          want, is-equal(first-item, 'first')
+
+      want, channel.conservation-holds()
+      want, is-equal(channel.orphan-count(), 1)
+
+      sift channel.receive()
+        case error
+          want, false
+        case okay
+          take value, name second-item
+          want, is-equal(second-item, 'second')
+
+      want, channel.conservation-holds()
+      want, channel.is-empty()
+      want, is-equal(channel.orphan-count(), 0)
+
+      # Receiving from a closed, drained channel returns `channel-closed`.
+      sift channel.receive()
+        case okay
+          want, false
+        case error
+          take value, name drained-error
+
+          sift drained-error
+            case channel-closed
+              want, true
+            miss want, false
+
+# ---- 3. Pool Resource Conservation & Release-on-Fault ----
+
+test 'resource pool: conservation, exhaustion, double-release rejection, and fault cleanup'
+  flex empty-items, like list, like text
+    make list
+
+  sift open-resource-pool(empty-items)
+    case okay
+      want, false
+    case error
+      take value, name empty-error
+
+      sift empty-error
+        case invalid-capacity
+          take capacity
+          want, is-equal(capacity, 0)
+        miss want, false
+
+  flex initial-workers, like list, like text
+    make list
+
+  initial-workers.push('connection-1')
+  initial-workers.push('connection-2')
+
+  sift open-resource-pool(initial-workers)
+    case error
+      want, false
+    case okay
+      take value, name pool
+      want, pool.conservation-holds()
+      want, is-equal(pool.total-capacity(), 2)
+      want, is-equal(pool.checked-out(), 0)
+      want, is-equal(pool.available(), 2)
+
+      sift pool.acquire()
+        case error
+          want, false
+        case okay
+          take value, name lease-one
+          want, pool.conservation-holds()
+          want, is-equal(pool.checked-out(), 1)
+          want, is-equal(pool.available(), 1)
+
+          sift pool.acquire()
+            case error
+              want, false
+            case okay
+              take value, name lease-two
+              want, pool.conservation-holds()
+              want, is-equal(pool.checked-out(), 2)
+              want, is-equal(pool.available(), 0)
+
+              # Pool exhaustion rejected cleanly without violating conservation.
+              sift pool.acquire()
+                case okay
+                  want, false
+                case error
+                  take value, name exhausted-error
+
+                  sift exhausted-error
+                    case pool-exhausted
+                      take capacity
+                      take checked-out
+                      want, is-equal(capacity, 2)
+                      want, is-equal(checked-out, 2)
+                    miss want, false
+
+              want, pool.conservation-holds()
+              want, pool.release(lease-one).is-okay()
+              want, pool.conservation-holds()
+              want, is-equal(pool.checked-out(), 1)
+              want, is-equal(pool.available(), 1)
+
+              # Double release rejected cleanly without drifting counters.
+              sift pool.release(lease-one)
+                case okay
+                  want, false
+                case error
+                  take value, name double-error
+
+                  sift double-error
+                    case double-release
+                      take lease-identifier
+                      want, is-equal(lease-identifier, lease-one.lease-identifier)
+                    miss want, false
+
+              want, pool.conservation-holds()
+              want, pool.release(lease-two).is-okay()
+              want, pool.conservation-holds()
+              want, is-equal(pool.checked-out(), 0)
+              want, is-equal(pool.available(), 2)
+
+      # `with-resource` normal execution releases slot automatically.
+      firm normal-result
+        pool.with-resource
+          task
+            take connection, like text
+            like text
+            back '{connection}:ok'
+
+      sift normal-result
+        case error
+          want, false
+        case okay
+          take value, name message
+          want, is-equal(message, 'connection-1:ok')
+
+      want, pool.conservation-holds()
+      want, is-equal(pool.checked-out(), 0)
+      want, is-equal(pool.available(), 2)
+
+      # `with-resource` fault unwind STILL releases slot with zero leak.
+      flex caught-pool-fault, false
+
+      fork
+        mark unsafe
+        pool.with-resource
+          task
+            take connection, like text
+            like text
+            halt failure, bind thing, 'simulated handler crash on {connection}'
+
+      halt take
+        take problem
+        save caught-pool-fault, true
+
+      want, caught-pool-fault
+      want, pool.conservation-holds()
+      want, is-equal(pool.checked-out(), 0)
+      want, is-equal(pool.available(), 2)
+
+      # Close prevents future acquires while keeping conservation intact.
+      want, pool.close()
+      want, pool.is-closed()
+
+      sift pool.acquire()
+        case okay
+          want, false
+        case error
+          take value, name closed-error
+
+          sift closed-error
+            case pool-closed
+              want, true
+            miss want, false
+
+  want, is-equal(verified-available-after-acquire(4, 1, 3), 2)
+  want, is-equal(verified-checked-out-after-acquire(4, 1, 3), 2)
+  want, is-equal(verified-available-after-release(4, 2, 2), 3)
+  want, is-equal(verified-checked-out-after-release(4, 2, 2), 1)
+  want, is-equal(verified-pool-batch-available(4, 1, 3, 2), 1)
+
+# ---- 4. LSP Pump Request-Response Liveness & Tracking ----
+
+test 'lsp pump: bounded queue, cancel priority, fault isolation, zero drops, zero duplicates'
+  sift make-lsp-pump-state(0)
+    case okay
+      want, false
+    case error
+      take value, name capacity-error
+
+      sift capacity-error
+        case invalid-queue-capacity
+          take capacity
+          want, is-equal(capacity, 0)
+        miss want, false
+
+  sift make-lsp-pump-state(4)
+    case error
+      want, false
+    case okay
+      take value, name pump
+      want, pump.conservation-holds()
+      want, is-equal(pump.pending-count(), 0)
+
+      # Reject malformed (non-positive) request ID.
+      sift pump.enqueue-request(0)
+        case okay
+          want, false
+        case error
+          take value, name identifier-error
+
+          sift identifier-error
+            case invalid-request-identifier
+              take request-identifier
+              want, is-equal(request-identifier, 0)
+            miss want, false
+
+      want, pump.enqueue-request(101).is-okay()
+      want, pump.enqueue-request(102).is-okay()
+      want, pump.enqueue-request(103).is-okay()
+      want, pump.enqueue-request(104).is-okay()
+      want, pump.conservation-holds()
+      want, is-equal(pump.pending-count(), 4)
+
+      # Queue full rejects 5th request cleanly.
+      sift pump.enqueue-request(105)
+        case okay
+          want, false
+        case error
+          take value, name full-error
+
+          sift full-error
+            case queue-full
+              take capacity
+              want, is-equal(capacity, 4)
+            miss want, false
+
+      # Arrival-priority cancel for request 102 before dispatch.
+      want, pump.record-cancel(102)
+
+      # Step 1: request 101 answered normally (code 0).
+      sift pump.dispatch-next(false)
+        case error
+          want, false
+        case okay
+          take value, name first-outcome
+
+          sift first-outcome
+            case outcome-answered
+              take response-code
+              want, is-equal(response-code, 0)
+            miss want, false
+
+      want, pump.conservation-holds()
+      want, is-equal(pump.pending-count(), 3)
+
+      # Step 2: request 102 cancelled cleanly (never computed).
+      sift pump.dispatch-next(false)
+        case error
+          want, false
+        case okay
+          take value, name second-outcome
+
+          sift second-outcome
+            case outcome-cancelled
+              want, true
+            miss want, false
+
+      want, pump.conservation-holds()
+      want, is-equal(pump.pending-count(), 2)
+
+      # Step 3: request 103 hits handler fault -> InternalError (-32603), never dropped!
+      sift pump.dispatch-next(true)
+        case error
+          want, false
+        case okay
+          take value, name third-outcome
+
+          sift third-outcome
+            case outcome-answered
+              take response-code
+              want, is-equal(response-code, subtract(0, 32603))
+            miss want, false
+
+      want, pump.conservation-holds()
+      want, is-equal(pump.pending-count(), 1)
+
+      # Step 4: request 104 answered normally -> queue drained in 4 <= capacity steps.
+      sift pump.dispatch-next(false)
+        case error
+          want, false
+        case okay
+          take value, name fourth-outcome
+
+          sift fourth-outcome
+            case outcome-answered
+              take response-code
+              want, is-equal(response-code, 0)
+            miss want, false
+
+      want, pump.conservation-holds()
+      want, is-equal(pump.pending-count(), 0)
+      want, is-equal(pump.answered-count, 3)
+      want, is-equal(pump.cancelled-count, 1)
+      want, is-equal(add(pump.answered-count, pump.cancelled-count), pump.accepted-count)
+
+      # Every single accepted request ID received EXACTLY 1 reply (no drops, no duplicates).
+      want, is-equal(pump.count-replies-for(101), 1)
+      want, is-equal(pump.count-replies-for(102), 1)
+      want, is-equal(pump.count-replies-for(103), 1)
+      want, is-equal(pump.count-replies-for(104), 1)
+
+      # Re-submitting an already processed ID is rejected as duplicate.
+      sift pump.enqueue-request(101)
+        case okay
+          want, false
+        case error
+          take value, name duplicate-error
+
+          sift duplicate-error
+            case duplicate-request-identifier
+              take request-identifier
+              want, is-equal(request-identifier, 101)
+            miss want, false
+
+  want, is-equal(verified-lsp-enqueue-pending(2, 4), 3)
+  want, is-equal(verified-lsp-dispatch-pending(3), 2)
+  want, is-equal(verified-lsp-cancel-drain-remaining(5, 2), 2)
+
+test 'lsp pump: bounded drain verifies liveness within capacity steps under mixed cancels and faults'
+  sift make-lsp-pump-state(5)
+    case error
+      want, false
+    case okay
+      take value, name pump
+      want, pump.enqueue-request(201).is-okay()
+      want, pump.enqueue-request(202).is-okay()
+      want, pump.enqueue-request(203).is-okay()
+      want, pump.enqueue-request(204).is-okay()
+      want, pump.enqueue-request(205).is-okay()
+      want, pump.record-cancel(202)
+      want, pump.record-cancel(205)
+
+      firm report, drain-lsp-pump-bounded(pump, 203)
+
+      want, is-equal(report.steps-taken, 5)
+      want, report.within-bound
+      want, report.all-resolved
+      want, report.zero-drops
+      want, report.zero-duplicates
+      want, pump.conservation-holds()
+      want, is-equal(pump.answered-count, 3)
+      want, is-equal(pump.cancelled-count, 2)
+      want, is-equal(pump.count-replies-for(201), 1)
+      want, is-equal(pump.count-replies-for(202), 1)
+      want, is-equal(pump.count-replies-for(203), 1)
+      want, is-equal(pump.count-replies-for(204), 1)
+      want, is-equal(pump.count-replies-for(205), 1)

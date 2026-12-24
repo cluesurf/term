@@ -1,0 +1,548 @@
+# The common subset of the four host engines (JavaScript with
+# the u flag, Rust's regex crate, Java's java.util.regex, ICU
+# through Swift), and the writer of a code point as text every
+# one of them reads alike.
+#
+# What reads from it now: `regex-literal` and
+# `regex-class-literal`, the writers the pattern engine uses for
+# every native text it hands an engine (pattern/analyze.term) and
+# `regex.term` for `escape-pattern`; and `regex-mismatch`, the
+# exception `regex.term` raises for a text that is not a pattern.
+# `canonical-pattern` still checks and rewrites a pattern into the
+# subset, with the same refusals as before, for a caller that
+# wants a pattern every host engine reads unaided; `regex.term` no
+# longer goes through it. Until 2026-10-04 it did, and every
+# pattern outside the subset was refused there. The pattern engine
+# now defines every feature once, on every backend.
+#
+# The subset `canonical-pattern` accepts:
+#
+# literals, any code point; escaped punctuation (\. \* \/ ...)
+# \t \n \r \f \v . any code point but a line feed (written
+# [^\n]: the engines disagreed on \r, U+2028 and U+2029) [abc]
+# [^a-z] ranges; \d \w \s inside a class \d \w \s \D \W \S,
+# ASCII only ^ $ the start and the end of the text (Java and ICU
+# let $ match before a final line break, so they get \z)
+#   ( )  a capturing group    (?: )  a group that does not capture    a|b  either
+#   * + ? {n} {n,} {n,m}  greedy, and lazy with a ? after
+#
+# and refuses, because the engines disagree or one lacks it:
+# lookaround, backreferences, named groups, \b and \B (four
+# meanings of "word" across the four engines), \x \u \p escapes,
+# and inline flags.
+mark stable
+
+load @fate/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @fate/base/list
+  find length
+  find get
+
+load @fate/base/exception
+  find mismatch
+
+form regex-mismatch
+  like mismatch
+    bind note, 'Not in the regex dialect'
+    link at, like number
+    link reason, like text
+
+task refuse-regex
+  take at, like number
+  take reason, like text
+  like text
+
+  halt regex-mismatch
+    bind thing, 'regex'
+    bind at, at
+    bind reason, reason
+
+task regex-rune-at
+  take runes, like list, like number
+  take at, like number
+  like number
+
+  case and(is-minimum(at, 0), is-below(at, length(runes)))
+    back get(runes, at)
+
+  back subtract(0, 1)
+
+task regex-is-digit
+  take c, like number
+  like boolean
+
+  back and(is-minimum(c, 48), is-maximum(c, 57))
+
+# the position just past the run of ASCII digits that starts at
+# `at`
+task regex-digits-end
+  take runes, like list, like number
+  take at, like number
+  like number
+
+  flex i, at
+
+  # past the end there is no digit, which the test states where
+  # the prover sees it
+  walk case, and(is-below(i, runes.length), regex-is-digit(regex-rune-at(runes, i)))
+    fall call subtract, read(runes.length), read i
+    save i, add(i, 1)
+
+  back i
+
+# the count the digits from `from` to `to` spell; above 1000 is
+# refused, the largest count every engine accepts alike
+task regex-number
+  take runes, like list, like number
+  take from, like number
+  take to, like number
+  like number
+
+  flex value, 0
+  flex i, from
+
+  walk case, is-below(i, to)
+    fall call subtract, read(to), read i
+    save value, add(multiply(value, 10), subtract(regex-rune-at(runes, i), 48))
+    case is-above(value, 1000)
+      refuse-regex from, 'a count above 1000 is not in the dialect', halt kink
+    save i, add(i, 1)
+
+  back value
+
+# a literal code point as the canonical form writes it outside a
+# class: the syntax characters escaped, the controls that have a
+# letter escape written so, everything else as itself
+task regex-literal
+  take c, like number
+  like text
+
+  firm backslash, rune-to-text(92)
+
+  case is-equal(c, 9)
+    back '{backslash}t'
+  case is-equal(c, 10)
+    back '{backslash}n'
+  case is-equal(c, 13)
+    back '{backslash}r'
+  case is-equal(c, 12)
+    back '{backslash}f'
+  case is-equal(c, 11)
+    back '{backslash}x0B'
+
+  firm char, rune-to-text(c)
+
+  # \ ^ $ . | ? * + ( ) [ ] { } (JavaScript's u flag refuses an
+  # escape of anything else outside a class)
+  case
+    or
+      is-equal(c, 92)
+      is-equal(c, 94)
+      is-equal(c, 36)
+      is-equal(c, 46)
+      is-equal(c, 124)
+      is-equal(c, 63)
+      is-equal(c, 42)
+      is-equal(c, 43)
+      is-equal(c, 40)
+      is-equal(c, 41)
+      is-equal(c, 91)
+      is-equal(c, 93)
+      is-equal(c, 123)
+      is-equal(c, 125)
+
+    back '{backslash}{char}'
+
+  back char
+
+# a literal code point as written inside a class: \ ] [ ^ - $
+# escaped, and & ~ written by number, because Rust, Java and ICU
+# read && and ~~ inside a class as set operations and
+# JavaScript's u flag refuses \& and \~
+task regex-class-literal
+  take c, like number
+  like text
+
+  firm backslash, rune-to-text(92)
+
+  case is-equal(c, 38)
+    back '{backslash}x26'
+  case is-equal(c, 126)
+    back '{backslash}x7E'
+
+  case
+    or
+      is-equal(c, 92)
+      is-equal(c, 93)
+      is-equal(c, 91)
+      is-equal(c, 94)
+      is-equal(c, 45)
+      is-equal(c, 36)
+
+    firm char, rune-to-text(c)
+    back '{backslash}{char}'
+
+  back regex-literal(c)
+
+# the class body (without brackets) an escape letter stands for,
+# ASCII; empty for a letter that is not one
+task regex-class-body
+  take letter, like number
+  like text
+
+  firm backslash, rune-to-text(92)
+
+  case or(is-equal(letter, 100), is-equal(letter, 68))
+    back '0-9'
+  case or(is-equal(letter, 119), is-equal(letter, 87))
+    back 'A-Za-z0-9_'
+  case or(is-equal(letter, 115), is-equal(letter, 83))
+    back '{backslash}t{backslash}n{backslash}x0B{backslash}f{backslash}r '
+
+  back ''
+
+# the code point an escape letter names when it is a plain
+# character escape (\t \n \r \f \v or punctuation), else -1
+task regex-escaped
+  take letter, like number
+  like number
+
+  case is-equal(letter, 116)
+    back 9
+  case is-equal(letter, 110)
+    back 10
+  case is-equal(letter, 114)
+    back 13
+  case is-equal(letter, 102)
+    back 12
+  case is-equal(letter, 118)
+    back 11
+
+  # punctuation escapes as itself; a letter or digit escape that
+  # is not one of the above is not in the dialect
+  case
+    or
+      and is-minimum(letter, 48), is-maximum(letter, 57)
+      and is-minimum(letter, 65), is-maximum(letter, 90)
+      and is-minimum(letter, 97), is-maximum(letter, 122)
+      is-below(letter, 33)
+
+    back subtract(0, 1)
+
+  back letter
+
+form regex-canonical
+  link text, like text
+  link groups, like number
+
+# the pattern in the canonical form, and its count of capturing
+# groups `end` is how the engine writes the very end of the
+# text: $ for JavaScript and Rust, \z for Java and ICU, whose $
+# also matches before a final line break
+task canonical-pattern
+  take pattern, like text
+  take end, like text
+  like regex-canonical
+
+  firm r, to-runes(pattern)
+  firm n, length(r)
+
+  flex out, ''
+  flex groups, 0
+  flex depth, 0
+
+  # whether the last thing written can take a quantifier
+  flex repeatable, false
+
+  # per open group, the count of capturing groups once it
+  # opened, and whether the group that just closed held one
+  flex opened, make list
+  flex held, false
+  flex i, 0
+
+  walk case, is-below(i, n)
+    fall call subtract, read(n), read i
+    firm c, regex-rune-at(r, i)
+    firm at, i
+    save i, add(i, 1)
+    firm prior-held, held
+    save held, false
+    fork
+      # a group opens
+      case is-equal(c, 40)
+        fork
+          case is-equal(regex-rune-at(r, i), 63)
+            fork
+              case is-equal(regex-rune-at(r, add(i, 1)), 58)
+                save out, '{out}(?:'
+                save i, add(i, 2)
+              miss
+                refuse-regex at
+                  'lookaround, named groups and inline flags are not in the dialect'
+                  halt kink
+          miss
+            save out, '{out}('
+            save groups, add(groups, 1)
+
+        opened.push(groups)
+
+        save depth, add(depth, 1)
+        save repeatable, false
+      # a group closes
+      case is-equal(c, 41)
+        # `depth` counts the open groups, one entry in
+        # `opened` each; the read is on the path that shows
+        # both
+        fork
+          case or(is-maximum(depth, 0), is-below(opened.length, depth))
+            refuse-regex at, 'a closing parenthesis has no group to close', halt kink
+          miss
+            save depth, subtract(depth, 1)
+            firm top, get(opened, depth)
+
+            opened.pop()
+
+            save held, is-above(groups, top)
+
+        save out, '{out})'
+        save repeatable, true
+      # alternation and the anchors
+      case is-equal(c, 124)
+        save out, '{out}|'
+        save repeatable, false
+      case or(is-equal(c, 94), is-equal(c, 36))
+        fork
+          case is-equal(c, 94)
+            save out, '{out}^'
+          miss
+            save out, '{out}{end}'
+
+        save repeatable, false
+      # any code point but a line feed
+      case is-equal(c, 46)
+        firm backslash, rune-to-text(92)
+        save out, '{out}[^{backslash}n]'
+        save repeatable, true
+      # a quantifier
+      case
+        or
+          is-equal(c, 42)
+          is-equal(c, 43)
+          is-equal(c, 63)
+          is-equal(c, 123)
+
+        case not(repeatable)
+          refuse-regex at, 'a quantifier has nothing to repeat', halt kink
+
+        # JavaScript forgets what a group caught on an earlier
+        # turn of a repetition and the others keep it
+        case and(prior-held, is-unequal(c, 63))
+          refuse-regex at
+            'a repeated group may not hold a capturing group, because the engines disagree on what it keeps: write the inner group as (?:...)'
+            halt kink
+
+        fork
+          case is-equal(c, 123)
+            # {n}, {n,} or {n,m}
+            firm low-end, regex-digits-end(r, i)
+
+            case is-equal(low-end, i)
+              refuse-regex at
+                'a brace must open a count such as \{2\} or \{1,3\}, and a literal brace is escaped'
+                halt kink
+
+            firm low, regex-number(r, i, low-end, halt kink)
+            flex shape, '{low}'
+            save i, low-end
+
+            case is-equal(regex-rune-at(r, i), 44)
+              firm high-end, regex-digits-end(r, add(i, 1))
+
+              fork
+                case is-above(high-end, add(i, 1))
+                  firm high, regex-number(r, add(i, 1), high-end, halt kink)
+
+                  case is-below(high, low)
+                    refuse-regex at, 'a count runs backward', halt kink
+
+                  save shape, '{low},{high}'
+                miss
+                  save shape, '{low},'
+
+              save i, high-end
+
+            case is-unequal(regex-rune-at(r, i), 125)
+              refuse-regex at, 'a count is not closed', halt kink
+
+            save i, add(i, 1)
+            save out, '{out}\{{shape}\}'
+          miss
+            firm quantifier, rune-to-text(c)
+            save out, '{out}{quantifier}'
+
+        # a ? after a quantifier makes it lazy
+        case is-equal(regex-rune-at(r, i), 63)
+          save out, '{out}?'
+          save i, add(i, 1)
+
+        save repeatable, false
+      # a class
+      case is-equal(c, 91)
+        flex body, ''
+        flex negated, false
+
+        case is-equal(regex-rune-at(r, i), 94)
+          save negated, true
+          save i, add(i, 1)
+
+        flex closed, false
+        flex first, true
+
+        walk case, and(is-equal(closed, false), is-below(i, n))
+          fall call subtract, read(n), read i
+          firm d, regex-rune-at(r, i)
+          fork
+            case and(is-equal(d, 93), is-equal(first, false))
+              save closed, true
+              save i, add(i, 1)
+            miss
+              save first, false
+
+              # one member: an escape, or a code point,
+              # either of which may open a range
+              flex member, 0
+
+              fork
+                case is-equal(d, 92)
+                  firm letter, regex-rune-at(r, add(i, 1))
+                  firm expanded, regex-class-body(letter)
+                  save i, add(i, 2)
+
+                  fork
+                    case is-present(expanded)
+                      case
+                        or
+                          is-equal(letter, 68)
+                          is-equal(letter, 87)
+                          is-equal(letter, 83)
+
+                        refuse-regex at
+                          'a negated escape such as \D cannot sit inside a class'
+                          halt kink
+
+                      save body, '{body}{expanded}'
+                      save member, subtract(0, 2)
+                    miss
+                      save member, regex-escaped(letter)
+
+                      case is-below(member, 0)
+                        refuse-regex at
+                          'this escape is not in the dialect'
+                          halt kink
+                miss
+                  save member, d
+                  save i, add(i, 1)
+
+              # a range: member - member
+              case is-minimum(member, 0)
+                firm written, regex-class-literal(member)
+
+                fork
+                  case
+                    and
+                      is-equal(regex-rune-at(r, i), 45)
+                      is-unequal(regex-rune-at(r, add(i, 1)), 93)
+                      is-below(add(i, 1), n)
+
+                    flex upper, regex-rune-at(r, add(i, 1))
+
+                    case is-equal(upper, 92)
+                      save upper, regex-escaped(regex-rune-at(r, add(i, 2)))
+                      save i, add(i, 1)
+
+                    case or(is-below(upper, 0), is-below(upper, member))
+                      refuse-regex at
+                        'a range runs backward or ends in an escape that is not a character'
+                        halt kink
+
+                    firm top, regex-class-literal(upper)
+                    save body, '{body}{written}-{top}'
+                    save i, add(i, 2)
+                  miss
+                    save body, '{body}{written}'
+
+        case not(closed)
+          refuse-regex at, 'a class is not closed', halt kink
+
+        fork
+          case negated
+            save out, '{out}[^{body}]'
+          miss
+            save out, '{out}[{body}]'
+
+        save repeatable, true
+      # an escape outside a class
+      case is-equal(c, 92)
+        firm letter, regex-rune-at(r, i)
+        save i, add(i, 1)
+
+        case is-below(letter, 0)
+          refuse-regex at, 'a pattern cannot end in a backslash', halt kink
+
+        firm expanded, regex-class-body(letter)
+
+        fork
+          case is-present(expanded)
+            fork
+              case
+                or
+                  is-equal(letter, 68)
+                  is-equal(letter, 87)
+                  is-equal(letter, 83)
+
+                save out, '{out}[^{expanded}]'
+              miss
+                save out, '{out}[{expanded}]'
+          miss
+            case or(is-equal(letter, 98), is-equal(letter, 66))
+              refuse-regex at
+                'word boundaries are not in the dialect: each engine reads a word differently'
+                halt kink
+
+            firm named, regex-escaped(letter)
+
+            case is-below(named, 0)
+              refuse-regex at, 'this escape is not in the dialect', halt kink
+
+            firm written, regex-literal(named)
+            save out, '{out}{written}'
+
+        save repeatable, true
+      # any other code point is itself
+      miss
+        firm written, regex-literal(c)
+        save out, '{out}{written}'
+        save repeatable, true
+    # every branch moved `i` past `at` and no further than the
+    # end; stated, so the walk is seen to rise each turn
+    flex step, i
+    case is-maximum(read(step), at)
+      save step, add(at, 1)
+    case is-above(read(step), n)
+      save step, n
+    save i, read step
+
+  case is-above(depth, 0)
+    refuse-regex n, 'a group is not closed', halt kink
+
+  # ICU refuses an empty pattern, and an empty group means the
+  # same to every engine
+  case is-absent(out)
+    save out, '(?:)'
+
+  back
+    make regex-canonical
+      bind text, out
+      bind groups, groups

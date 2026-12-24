@@ -1,0 +1,1288 @@
+# Relational Octagon Abstract Domain (`+-x +- y <= c`) over
+# exact integers, backed by a `2n x 2n` Difference Bound Matrix
+# (DBM).
+#
+# Implements Miné's integer strong closure (Floyd-Warshall
+# shortest paths, negative-cycle emptiness check, integer
+# diagonal tightening, and coherence strengthening), exact
+# invertible and relational affine assignments, comparison
+# guards, lattice join/meet, non-closing widening, narrowing,
+# and interval/difference extraction.
+
+load @fate/base/list
+  find list
+  find get
+  find set
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/math
+  find minimum
+  find maximum
+
+load ./interval
+  find floor-divide-positive
+  find interval-bound
+  find interval-value
+  find make-negative-infinity
+  find make-positive-infinity
+  find make-finite-bound
+  find interval-bottom
+  find interval-from-bounds
+  find bound-less-equal
+  find bound-less
+  find bound-minimum
+  find bound-maximum
+  find bound-add
+  find bound-equal
+
+# ---- DBM entry helpers (upper bound: finite integer or +inf) ----
+
+task dbm-infinity
+  like interval-bound
+
+  back make-positive-infinity()
+
+task dbm-finite
+  take amount, like number
+  like interval-bound
+
+  back make-finite-bound(amount)
+
+task dbm-add
+  take left, like interval-bound
+  take right, like interval-bound
+  like interval-bound
+
+  sift left
+    case positive-infinity
+      back dbm-infinity()
+    case negative-infinity
+      back dbm-infinity()
+
+    case finite
+      take value, name left-value
+
+      sift right
+        case positive-infinity
+          back dbm-infinity()
+        case negative-infinity
+          back dbm-infinity()
+        case finite
+          take value, name right-value
+          back dbm-finite(add(left-value, right-value))
+
+task dbm-min
+  take left, like interval-bound
+  take right, like interval-bound
+  like interval-bound
+
+  back bound-minimum(left, right)
+
+task dbm-max
+  take left, like interval-bound
+  take right, like interval-bound
+  like interval-bound
+
+  back bound-maximum(left, right)
+
+task dbm-is-negative
+  take entry, like interval-bound
+  like boolean
+
+  sift entry
+    case finite
+      take value, name entry-value
+      back is-below(entry-value, 0)
+    case positive-infinity
+      back false
+    case negative-infinity
+      back true
+
+task dbm-complement
+  take literal-index, like number
+  like number
+
+  case is-equal(modulo(literal-index, 2), 0)
+    back add(literal-index, 1)
+
+  back subtract(literal-index, 1)
+
+# ---- Octagon state ----
+
+form octagon-state
+  link variables, like list, like text
+  link variable-indices
+    like hash
+      like text
+      like number
+  # Flattened `2n x 2n` matrix: entry `(row, column)` at
+  # `row * 2n + column`. Entry `M[row, col] = c` encodes
+  # `lit(col) - lit(row) <= c`.
+  link matrix, like list, like interval-bound
+  link bottom, like boolean
+  link closed, like boolean
+
+task octagon-dimension
+  take state, like octagon-state
+  like number
+
+  back multiply(state.variables.length, 2)
+
+task octagon-cell-index
+  take dimension, like number
+  take row, like number
+  take column, like number
+  like number
+
+  back add(multiply(row, dimension), column)
+
+task octagon-get-cell
+  take state, like octagon-state
+  take row, like number
+  take column, like number
+  like interval-bound
+
+  firm dimension, octagon-dimension(state)
+  back get(state.matrix, octagon-cell-index(dimension, row, column))
+
+task octagon-copy
+  take state, like octagon-state
+  like octagon-state
+
+  flex variables-copy, like list, like text
+    make list
+
+  walk state.variables
+    take variable-name
+    variables-copy.push(variable-name)
+
+  flex index-copy
+    like hash
+      like text
+      like number
+    make hash
+
+  walk state.variable-indices.keys()
+    take variable-name
+    index-copy.set(variable-name, state.variable-indices.get-or(variable-name, 0))
+
+  flex matrix-copy, like list, like interval-bound
+    make list
+
+  walk state.matrix
+    take entry
+    matrix-copy.push(entry)
+
+  back
+    make octagon-state
+      bind variables, variables-copy
+      bind variable-indices, index-copy
+      bind matrix, matrix-copy
+      bind bottom, state.bottom
+      bind closed, state.closed
+
+task octagon-top
+  take variable-names, like list, like text
+  like octagon-state
+
+  flex variables, like list, like text
+    make list
+  flex variable-indices
+    like hash
+      like text
+      like number
+    make hash
+
+  walk variable-names
+    take variable-name
+
+    case not(variable-indices.has(variable-name))
+      variable-indices.set(variable-name, variables.length)
+      variables.push(variable-name)
+
+  firm dimension, multiply(variables.length, 2)
+
+  flex matrix, like list, like interval-bound
+    make list
+  flex row, 0
+
+  walk case, is-below(row, dimension)
+    flex column, 0
+
+    walk case, is-below(column, dimension)
+      fork
+        case is-equal(row, column)
+          matrix.push(dbm-finite(0))
+        miss
+          matrix.push(dbm-infinity())
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back
+    make octagon-state
+      bind variables, variables
+      bind variable-indices, variable-indices
+      bind matrix, matrix
+      bind bottom, false
+      bind closed, true
+
+task octagon-bottom
+  take variable-names, like list, like text
+  like octagon-state
+
+  firm base, octagon-top(variable-names)
+
+  back
+    make octagon-state
+      bind variables, base.variables
+      bind variable-indices, base.variable-indices
+      bind matrix, base.matrix
+      bind bottom, true
+      bind closed, true
+
+task octagon-is-bottom
+  take state, like octagon-state
+  like boolean
+
+  back state.bottom
+
+task octagon-ensure-variable
+  take state, like octagon-state
+  take variable-name, like text
+  like octagon-state
+
+  case state.variable-indices.has(variable-name)
+    back octagon-copy(state)
+
+  flex next-variables, like list, like text
+    make list
+
+  walk state.variables
+    take existing
+    next-variables.push(existing)
+
+  next-variables.push(variable-name)
+
+  case state.bottom
+    back octagon-bottom(next-variables)
+
+  firm old-dimension, octagon-dimension(state)
+  firm fresh, octagon-top(next-variables)
+  flex fresh-matrix, fresh.matrix
+  firm new-dimension, octagon-dimension(fresh)
+  flex row, 0
+
+  walk case, is-below(row, old-dimension)
+    flex column, 0
+
+    walk case, is-below(column, old-dimension)
+      firm value, get(state.matrix, octagon-cell-index(old-dimension, row, column))
+      save fresh-matrix
+        set(fresh-matrix, octagon-cell-index(new-dimension, row, column), value)
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back
+    make octagon-state
+      bind variables, fresh.variables
+      bind variable-indices, fresh.variable-indices
+      bind matrix, fresh-matrix
+      bind bottom, false
+      bind closed, state.closed
+
+# ---- Integer strong closure (Miné 2006) ----
+
+task octagon-close
+  take state, like octagon-state
+  like octagon-state
+
+  case state.bottom
+    back octagon-copy(state)
+  case state.closed
+    back octagon-copy(state)
+
+  firm copied, octagon-copy(state)
+  flex matrix, copied.matrix
+  firm dimension, octagon-dimension(copied)
+
+  # Step 1: Floyd-Warshall shortest paths over the 2n x 2n DBM.
+  flex pivot, 0
+
+  walk case, is-below(pivot, dimension)
+    flex row, 0
+
+    walk case, is-below(row, dimension)
+      firm row-pivot, get(matrix, octagon-cell-index(dimension, row, pivot))
+
+      sift row-pivot
+        case finite
+          flex column, 0
+
+          walk case, is-below(column, dimension)
+            firm pivot-column
+              get(matrix, octagon-cell-index(dimension, pivot, column))
+            firm via-pivot, dbm-add(row-pivot, pivot-column)
+            firm cell-offset, octagon-cell-index(dimension, row, column)
+            firm current, get(matrix, cell-offset)
+            firm updated, dbm-min(current, via-pivot)
+            save matrix, set(matrix, cell-offset, updated)
+            save column, add(column, 1)
+
+        case positive-infinity
+          save matrix, matrix
+        case negative-infinity
+          save matrix, matrix
+
+      save row, add(row, 1)
+
+    save pivot, add(pivot, 1)
+
+  # Step 2: Check negative diagonal cycles -> bottom.
+  flex diag, 0
+
+  walk case, is-below(diag, dimension)
+    firm entry, get(matrix, octagon-cell-index(dimension, diag, diag))
+
+    case dbm-is-negative(entry)
+      back octagon-bottom(copied.variables)
+
+    save diag, add(diag, 1)
+
+  # Step 3: Integer tightening on unary bounds
+  # `M[bar(k), k] = 2 * floor(c / 2)`.
+  flex literal, 0
+
+  walk case, is-below(literal, dimension)
+    firm bar-literal, dbm-complement(literal)
+    firm offset, octagon-cell-index(dimension, bar-literal, literal)
+    firm entry, get(matrix, offset)
+
+    sift entry
+      case finite
+        take value, name raw-value
+        firm tightened, multiply(2, floor-divide-positive(raw-value, 2))
+        save matrix, set(matrix, offset, dbm-finite(tightened))
+      case positive-infinity
+        save matrix, matrix
+      case negative-infinity
+        save matrix, matrix
+
+    save literal, add(literal, 1)
+
+  # Step 4: Check unary consistency
+  # `M[k, bar(k)] + M[bar(k), k] < 0` -> bottom.
+  flex check-index, 0
+
+  walk case, is-below(check-index, dimension)
+    firm bar-index, dbm-complement(check-index)
+    firm forward, get(matrix, octagon-cell-index(dimension, check-index, bar-index))
+    firm backward, get(matrix, octagon-cell-index(dimension, bar-index, check-index))
+    firm cycle-sum, dbm-add(forward, backward)
+
+    case dbm-is-negative(cycle-sum)
+      back octagon-bottom(copied.variables)
+
+    save check-index, add(check-index, 1)
+
+  # Step 5: Coherence strengthening
+  # `M[r, c] = min(M[r, c], floor((M[r, bar(r)] + M[bar(c), c]) / 2))`.
+  flex row-index, 0
+
+  walk case, is-below(row-index, dimension)
+    firm bar-row, dbm-complement(row-index)
+    firm row-unary, get(matrix, octagon-cell-index(dimension, row-index, bar-row))
+    flex col-index, 0
+
+    walk case, is-below(col-index, dimension)
+      firm bar-col, dbm-complement(col-index)
+      firm col-unary, get(matrix, octagon-cell-index(dimension, bar-col, col-index))
+      firm pair-sum, dbm-add(row-unary, col-unary)
+
+      sift pair-sum
+        case finite
+          take value, name sum-value
+          firm halved, dbm-finite(floor-divide-positive(sum-value, 2))
+          firm cell-offset, octagon-cell-index(dimension, row-index, col-index)
+          firm current, get(matrix, cell-offset)
+          firm strengthened, dbm-min(current, halved)
+          save matrix, set(matrix, cell-offset, strengthened)
+
+        case positive-infinity
+          save matrix, matrix
+        case negative-infinity
+          save matrix, matrix
+
+      save col-index, add(col-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  # Final negative-cycle check after strengthening.
+  flex final-diag, 0
+
+  walk case, is-below(final-diag, dimension)
+    firm entry, get(matrix, octagon-cell-index(dimension, final-diag, final-diag))
+
+    case dbm-is-negative(entry)
+      back octagon-bottom(copied.variables)
+
+    save final-diag, add(final-diag, 1)
+
+  back
+    make octagon-state
+      bind variables, copied.variables
+      bind variable-indices, copied.variable-indices
+      bind matrix, matrix
+      bind bottom, false
+      bind closed, true
+
+# ---- Symmetric constraint insertion ----
+
+task octagon-constrain-cells
+  take state, like octagon-state
+  take row, like number
+  take column, like number
+  take bound, like number
+  like octagon-state
+
+  case state.bottom
+    back octagon-copy(state)
+
+  firm copied, octagon-copy(state)
+  flex matrix, copied.matrix
+  firm dimension, octagon-dimension(copied)
+  firm finite-bound, dbm-finite(bound)
+  firm offset-a, octagon-cell-index(dimension, row, column)
+  firm updated-a, dbm-min(get(matrix, offset-a), finite-bound)
+  save matrix, set(matrix, offset-a, updated-a)
+  firm mirror-row, dbm-complement(column)
+  firm mirror-column, dbm-complement(row)
+  firm offset-b, octagon-cell-index(dimension, mirror-row, mirror-column)
+  firm updated-b, dbm-min(get(matrix, offset-b), finite-bound)
+  save matrix, set(matrix, offset-b, updated-b)
+
+  back
+    make octagon-state
+      bind variables, copied.variables
+      bind variable-indices, copied.variable-indices
+      bind matrix, matrix
+      bind bottom, false
+      bind closed, false
+
+# `variable <= bound`
+task octagon-add-upper-bound
+  take state, like octagon-state
+  take variable-name, like text
+  take bound, like number
+  like octagon-state
+
+  firm prepared, octagon-ensure-variable(state, variable-name)
+
+  case prepared.bottom
+    back prepared
+
+  firm index, prepared.variable-indices.get-or(variable-name, 0)
+  firm pos, multiply(index, 2)
+  firm neg, add(pos, 1)
+
+  back octagon-close(octagon-constrain-cells(prepared, neg, pos, multiply(bound, 2)))
+
+# `variable >= bound`
+task octagon-add-lower-bound
+  take state, like octagon-state
+  take variable-name, like text
+  take bound, like number
+  like octagon-state
+
+  firm prepared, octagon-ensure-variable(state, variable-name)
+
+  case prepared.bottom
+    back prepared
+
+  firm index, prepared.variable-indices.get-or(variable-name, 0)
+  firm pos, multiply(index, 2)
+  firm neg, add(pos, 1)
+
+  back
+    octagon-close
+      octagon-constrain-cells(prepared, pos, neg, multiply(subtract(0, bound), 2))
+
+# `variable == bound`
+task octagon-add-constant-equal
+  take state, like octagon-state
+  take variable-name, like text
+  take bound, like number
+  like octagon-state
+
+  firm with-upper, octagon-add-upper-bound(state, variable-name, bound)
+  back octagon-add-lower-bound(with-upper, variable-name, bound)
+
+# `left - right <= bound`
+task octagon-add-difference-upper
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  take bound, like number
+  like octagon-state
+
+  firm step-one, octagon-ensure-variable(state, left-variable)
+  firm prepared, octagon-ensure-variable(step-one, right-variable)
+
+  case prepared.bottom
+    back prepared
+
+  firm left-pos, multiply(prepared.variable-indices.get-or(left-variable, 0), 2)
+  firm right-pos, multiply(prepared.variable-indices.get-or(right-variable, 0), 2)
+
+  back octagon-close(octagon-constrain-cells(prepared, right-pos, left-pos, bound))
+
+# `left + right <= bound`
+task octagon-add-sum-upper
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  take bound, like number
+  like octagon-state
+
+  firm step-one, octagon-ensure-variable(state, left-variable)
+  firm prepared, octagon-ensure-variable(step-one, right-variable)
+
+  case prepared.bottom
+    back prepared
+
+  firm left-pos, multiply(prepared.variable-indices.get-or(left-variable, 0), 2)
+  firm right-neg
+    add(multiply(prepared.variable-indices.get-or(right-variable, 0), 2), 1)
+
+  back octagon-close(octagon-constrain-cells(prepared, right-neg, left-pos, bound))
+
+# `left + right >= bound` (i.e. `-left - right <= -bound`)
+task octagon-add-sum-lower
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  take bound, like number
+  like octagon-state
+
+  firm step-one, octagon-ensure-variable(state, left-variable)
+  firm prepared, octagon-ensure-variable(step-one, right-variable)
+
+  case prepared.bottom
+    back prepared
+
+  firm left-neg, add(multiply(prepared.variable-indices.get-or(left-variable, 0), 2), 1)
+  firm right-pos, multiply(prepared.variable-indices.get-or(right-variable, 0), 2)
+
+  back
+    octagon-close
+      octagon-constrain-cells(prepared, right-pos, left-neg, subtract(0, bound))
+
+# `left <= right`
+task octagon-add-less-equal
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  like octagon-state
+
+  back octagon-add-difference-upper(state, left-variable, right-variable, 0)
+
+# `left < right` (integers: `left - right <= -1`)
+task octagon-add-less
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  like octagon-state
+
+  back octagon-add-difference-upper(state, left-variable, right-variable, -1)
+
+# `left == right`
+task octagon-add-equal
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  like octagon-state
+
+  firm first, octagon-add-difference-upper(state, left-variable, right-variable, 0)
+  back octagon-add-difference-upper(first, right-variable, left-variable, 0)
+
+# ---- Projection (forget) and affine assignments ----
+
+task octagon-forget
+  take state, like octagon-state
+  take variable-name, like text
+  like octagon-state
+
+  firm prepared, octagon-ensure-variable(state, variable-name)
+
+  case prepared.bottom
+    back prepared
+
+  # Close before projecting so transitive relations between
+  # other variables survive.
+  firm closed-state, octagon-close(prepared)
+
+  case closed-state.bottom
+    back closed-state
+
+  firm index, closed-state.variable-indices.get-or(variable-name, 0)
+  firm pos, multiply(index, 2)
+  firm neg, add(pos, 1)
+  firm dimension, octagon-dimension(closed-state)
+
+  flex matrix, closed-state.matrix
+  flex cursor, 0
+
+  walk case, is-below(cursor, dimension)
+    case is-unequal(cursor, pos)
+      save matrix
+        set(matrix, octagon-cell-index(dimension, pos, cursor), dbm-infinity())
+      save matrix
+        set(matrix, octagon-cell-index(dimension, cursor, pos), dbm-infinity())
+
+    case is-unequal(cursor, neg)
+      save matrix
+        set(matrix, octagon-cell-index(dimension, neg, cursor), dbm-infinity())
+      save matrix
+        set(matrix, octagon-cell-index(dimension, cursor, neg), dbm-infinity())
+
+    save cursor, add(cursor, 1)
+
+  save matrix, set(matrix, octagon-cell-index(dimension, pos, pos), dbm-finite(0))
+  save matrix, set(matrix, octagon-cell-index(dimension, neg, neg), dbm-finite(0))
+
+  back
+    make octagon-state
+      bind variables, closed-state.variables
+      bind variable-indices, closed-state.variable-indices
+      bind matrix, matrix
+      bind bottom, false
+      bind closed, true
+
+# Exact invertible shift: `variable := variable + delta`
+task octagon-assign-increment
+  take state, like octagon-state
+  take variable-name, like text
+  take delta, like number
+  like octagon-state
+
+  firm prepared, octagon-ensure-variable(state, variable-name)
+
+  case prepared.bottom
+    back prepared
+
+  firm closed-state, octagon-close(prepared)
+
+  case closed-state.bottom
+    back closed-state
+
+  firm index, closed-state.variable-indices.get-or(variable-name, 0)
+  firm pos, multiply(index, 2)
+  firm neg, add(pos, 1)
+  firm dimension, octagon-dimension(closed-state)
+
+  flex matrix, closed-state.matrix
+  flex cursor, 0
+
+  walk case, is-below(cursor, dimension)
+    case
+      and
+        is-unequal(cursor, pos)
+        is-unequal(cursor, neg)
+
+      firm col-pos, octagon-cell-index(dimension, cursor, pos)
+      firm row-pos, octagon-cell-index(dimension, pos, cursor)
+      firm col-neg, octagon-cell-index(dimension, cursor, neg)
+      firm row-neg, octagon-cell-index(dimension, neg, cursor)
+      save matrix
+        set(matrix, col-pos, dbm-add(get(matrix, col-pos), dbm-finite(delta)))
+      save matrix
+        set matrix
+          row-pos
+          dbm-add(get(matrix, row-pos), dbm-finite(subtract(0, delta)))
+      save matrix
+        set matrix
+          col-neg
+          dbm-add(get(matrix, col-neg), dbm-finite(subtract(0, delta)))
+      save matrix
+        set(matrix, row-neg, dbm-add(get(matrix, row-neg), dbm-finite(delta)))
+
+    save cursor, add(cursor, 1)
+
+  firm upper-offset, octagon-cell-index(dimension, neg, pos)
+  firm lower-offset, octagon-cell-index(dimension, pos, neg)
+
+  save matrix
+    set matrix
+      upper-offset
+      dbm-add(get(matrix, upper-offset), dbm-finite(multiply(delta, 2)))
+  save matrix
+    set matrix
+      lower-offset
+      dbm-add(get(matrix, lower-offset), dbm-finite(multiply(subtract(0, delta), 2)))
+
+  back
+    make octagon-state
+      bind variables, closed-state.variables
+      bind variable-indices, closed-state.variable-indices
+      bind matrix, matrix
+      bind bottom, false
+      bind closed, true
+
+# `target := constant`
+task octagon-assign-constant
+  take state, like octagon-state
+  take target-variable, like text
+  take amount, like number
+  like octagon-state
+
+  firm forgotten, octagon-forget(state, target-variable)
+  back octagon-add-constant-equal(forgotten, target-variable, amount)
+
+# `target := source + delta`
+task octagon-assign-offset
+  take state, like octagon-state
+  take target-variable, like text
+  take source-variable, like text
+  take delta, like number
+  like octagon-state
+
+  case is-equal(target-variable, source-variable)
+    back octagon-assign-increment(state, target-variable, delta)
+
+  firm with-source, octagon-ensure-variable(state, source-variable)
+  firm forgotten, octagon-forget(with-source, target-variable)
+  firm step-one
+    octagon-add-difference-upper(forgotten, target-variable, source-variable, delta)
+
+  back
+    octagon-add-difference-upper step-one
+      source-variable
+      target-variable
+      subtract(0, delta)
+
+# `target := -source + delta`
+task octagon-assign-negated-offset
+  take state, like octagon-state
+  take target-variable, like text
+  take source-variable, like text
+  take delta, like number
+  like octagon-state
+
+  case is-equal(target-variable, source-variable)
+    firm prepared, octagon-close(octagon-ensure-variable(state, target-variable))
+
+    case prepared.bottom
+      back prepared
+
+    firm index, prepared.variable-indices.get-or(target-variable, 0)
+    firm pos, multiply(index, 2)
+    firm neg, add(pos, 1)
+    firm dimension, octagon-dimension(prepared)
+    flex matrix, prepared.matrix
+    flex cursor, 0
+
+    walk case, is-below(cursor, dimension)
+      case
+        and
+          is-unequal(cursor, pos)
+          is-unequal(cursor, neg)
+
+        firm a, get(matrix, octagon-cell-index(dimension, cursor, pos))
+        firm b, get(matrix, octagon-cell-index(dimension, cursor, neg))
+        save matrix, set(matrix, octagon-cell-index(dimension, cursor, pos), b)
+        save matrix, set(matrix, octagon-cell-index(dimension, cursor, neg), a)
+        firm c, get(matrix, octagon-cell-index(dimension, pos, cursor))
+        firm d, get(matrix, octagon-cell-index(dimension, neg, cursor))
+        save matrix, set(matrix, octagon-cell-index(dimension, pos, cursor), d)
+        save matrix, set(matrix, octagon-cell-index(dimension, neg, cursor), c)
+
+      save cursor, add(cursor, 1)
+
+    firm up-cell, octagon-cell-index(dimension, neg, pos)
+    firm lo-cell, octagon-cell-index(dimension, pos, neg)
+    firm old-up, get(matrix, up-cell)
+    firm old-lo, get(matrix, lo-cell)
+    save matrix, set(matrix, up-cell, old-lo)
+    save matrix, set(matrix, lo-cell, old-up)
+    firm flipped
+      make octagon-state
+        bind variables, prepared.variables
+        bind variable-indices, prepared.variable-indices
+        bind matrix, matrix
+        bind bottom, false
+        bind closed, true
+
+    back octagon-assign-increment(flipped, target-variable, delta)
+
+  firm with-source, octagon-ensure-variable(state, source-variable)
+  firm forgotten, octagon-forget(with-source, target-variable)
+  firm step-one
+    octagon-add-sum-upper(forgotten, target-variable, source-variable, delta)
+
+  back octagon-add-sum-lower(step-one, target-variable, source-variable, delta)
+
+# ---- Lattice operations (aligning variable sets automatically) ----
+
+task octagon-align-pair
+  take left, like octagon-state
+  take right, like octagon-state
+  like octagon-state
+
+  flex aligned, octagon-copy(left)
+
+  walk right.variables
+    take variable-name
+    save aligned, octagon-ensure-variable(aligned, variable-name)
+
+  back aligned
+
+task octagon-less-equal
+  take left, like octagon-state
+  take right, like octagon-state
+  like boolean
+
+  case left.bottom
+    back true
+  case right.bottom
+    back false
+
+  firm closed-left, octagon-close(octagon-align-pair(left, right))
+  firm closed-right, octagon-close(octagon-align-pair(right, left))
+
+  case closed-left.bottom
+    back true
+  case closed-right.bottom
+    back false
+
+  firm dimension, octagon-dimension(closed-right)
+  flex row, 0
+
+  walk case, is-below(row, dimension)
+    flex column, 0
+
+    walk case, is-below(column, dimension)
+      firm row-var, get(closed-right.variables, divide(row, 2))
+      firm col-var, get(closed-right.variables, divide(column, 2))
+      firm left-row
+        add multiply(closed-left.variable-indices.get-or(row-var, 0), 2)
+          modulo(row, 2)
+      firm left-col
+        add multiply(closed-left.variable-indices.get-or(col-var, 0), 2)
+          modulo(column, 2)
+      firm left-entry, octagon-get-cell(closed-left, left-row, left-col)
+      firm right-entry, octagon-get-cell(closed-right, row, column)
+
+      case not(bound-less-equal(left-entry, right-entry))
+        back false
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back true
+
+task octagon-join
+  take left, like octagon-state
+  take right, like octagon-state
+  like octagon-state
+
+  case left.bottom
+    back octagon-copy(right)
+  case right.bottom
+    back octagon-copy(left)
+
+  firm closed-left, octagon-close(octagon-align-pair(left, right))
+  firm closed-right, octagon-close(octagon-align-pair(right, left))
+
+  case closed-left.bottom
+    back closed-right
+  case closed-right.bottom
+    back closed-left
+
+  firm dimension, octagon-dimension(closed-left)
+
+  flex merged, like list, like interval-bound
+    make list
+  flex row, 0
+
+  walk case, is-below(row, dimension)
+    firm row-var, get(closed-left.variables, divide(row, 2))
+    firm right-row
+      add multiply(closed-right.variable-indices.get-or(row-var, 0), 2)
+        modulo(row, 2)
+    flex column, 0
+
+    walk case, is-below(column, dimension)
+      firm col-var, get(closed-left.variables, divide(column, 2))
+      firm right-col
+        add multiply(closed-right.variable-indices.get-or(col-var, 0), 2)
+          modulo(column, 2)
+      firm a, octagon-get-cell(closed-left, row, column)
+      firm b, octagon-get-cell(closed-right, right-row, right-col)
+
+      merged.push(dbm-max(a, b))
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back
+    make octagon-state
+      bind variables, closed-left.variables
+      bind variable-indices, closed-left.variable-indices
+      bind matrix, merged
+      bind bottom, false
+      bind closed, false
+
+task octagon-meet
+  take left, like octagon-state
+  take right, like octagon-state
+  like octagon-state
+
+  case or(left.bottom, right.bottom)
+    back octagon-bottom(left.variables)
+
+  firm aligned-left, octagon-align-pair(left, right)
+  firm aligned-right, octagon-align-pair(right, left)
+  firm dimension, octagon-dimension(aligned-left)
+
+  flex merged, like list, like interval-bound
+    make list
+  flex row, 0
+
+  walk case, is-below(row, dimension)
+    firm row-var, get(aligned-left.variables, divide(row, 2))
+    firm right-row
+      add multiply(aligned-right.variable-indices.get-or(row-var, 0), 2)
+        modulo(row, 2)
+    flex column, 0
+
+    walk case, is-below(column, dimension)
+      firm col-var, get(aligned-left.variables, divide(column, 2))
+      firm right-col
+        add multiply(aligned-right.variable-indices.get-or(col-var, 0), 2)
+          modulo(column, 2)
+      firm a, octagon-get-cell(aligned-left, row, column)
+      firm b, octagon-get-cell(aligned-right, right-row, right-col)
+
+      merged.push(dbm-min(a, b))
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  firm raw
+    make octagon-state
+      bind variables, aligned-left.variables
+      bind variable-indices, aligned-left.variable-indices
+      bind matrix, merged
+      bind bottom, false
+      bind closed, false
+
+  back octagon-close(raw)
+
+# Miné widening: MUST NOT close the left operand before widening
+# so finite convergence is guaranteed in at most `4n^2` steps.
+task octagon-widen
+  take previous, like octagon-state
+  take next, like octagon-state
+  like octagon-state
+
+  case previous.bottom
+    back octagon-copy(next)
+  case next.bottom
+    back octagon-copy(previous)
+
+  firm aligned-prev, octagon-align-pair(previous, next)
+  firm closed-next, octagon-close(octagon-align-pair(next, previous))
+
+  case closed-next.bottom
+    back aligned-prev
+
+  firm dimension, octagon-dimension(aligned-prev)
+
+  flex widened, like list, like interval-bound
+    make list
+  flex row, 0
+
+  walk case, is-below(row, dimension)
+    firm row-var, get(aligned-prev.variables, divide(row, 2))
+    firm next-row
+      add multiply(closed-next.variable-indices.get-or(row-var, 0), 2), modulo(row, 2)
+    flex column, 0
+
+    walk case, is-below(column, dimension)
+      firm col-var, get(aligned-prev.variables, divide(column, 2))
+      firm next-col
+        add multiply(closed-next.variable-indices.get-or(col-var, 0), 2)
+          modulo(column, 2)
+      firm prev-entry, octagon-get-cell(aligned-prev, row, column)
+      firm next-entry, octagon-get-cell(closed-next, next-row, next-col)
+
+      fork
+        case bound-less-equal(next-entry, prev-entry)
+          widened.push(prev-entry)
+        miss
+          widened.push(dbm-infinity())
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back
+    make octagon-state
+      bind variables, aligned-prev.variables
+      bind variable-indices, aligned-prev.variable-indices
+      bind matrix, widened
+      bind bottom, false
+      bind closed, false
+
+task octagon-narrow
+  take previous, like octagon-state
+  take next, like octagon-state
+  like octagon-state
+
+  case or(previous.bottom, next.bottom)
+    back octagon-bottom(previous.variables)
+
+  firm aligned-prev, octagon-close(octagon-align-pair(previous, next))
+  firm aligned-next, octagon-close(octagon-align-pair(next, previous))
+
+  case or(aligned-prev.bottom, aligned-next.bottom)
+    back octagon-bottom(aligned-prev.variables)
+
+  firm dimension, octagon-dimension(aligned-prev)
+
+  flex narrowed, like list, like interval-bound
+    make list
+  flex row, 0
+
+  walk case, is-below(row, dimension)
+    firm row-var, get(aligned-prev.variables, divide(row, 2))
+    firm next-row
+      add multiply(aligned-next.variable-indices.get-or(row-var, 0), 2)
+        modulo(row, 2)
+    flex column, 0
+
+    walk case, is-below(column, dimension)
+      firm col-var, get(aligned-prev.variables, divide(column, 2))
+      firm next-col
+        add multiply(aligned-next.variable-indices.get-or(col-var, 0), 2)
+          modulo(column, 2)
+      firm prev-entry, octagon-get-cell(aligned-prev, row, column)
+      firm next-entry, octagon-get-cell(aligned-next, next-row, next-col)
+
+      sift prev-entry
+        case positive-infinity
+          narrowed.push(next-entry)
+        case finite
+          narrowed.push(prev-entry)
+        case negative-infinity
+          narrowed.push(prev-entry)
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  firm raw
+    make octagon-state
+      bind variables, aligned-prev.variables
+      bind variable-indices, aligned-prev.variable-indices
+      bind matrix, narrowed
+      bind bottom, false
+      bind closed, false
+
+  back octagon-close(raw)
+
+# ---- Queries and human-readable invariant extraction ----
+
+task octagon-query-interval
+  take state, like octagon-state
+  take variable-name, like text
+  like interval-value
+
+  case state.bottom
+    back interval-bottom()
+
+  firm closed-state, octagon-close(state)
+
+  case closed-state.bottom
+    back interval-bottom()
+  case not(closed-state.variable-indices.has(variable-name))
+    back interval-from-bounds(make-negative-infinity(), make-positive-infinity())
+
+  firm index, closed-state.variable-indices.get-or(variable-name, 0)
+  firm pos, multiply(index, 2)
+  firm neg, add(pos, 1)
+  firm upper-raw, octagon-get-cell(closed-state, neg, pos)
+  firm lower-raw, octagon-get-cell(closed-state, pos, neg)
+  flex lower-bound, make-negative-infinity()
+
+  sift lower-raw
+    case finite
+      take value, name raw-lower
+      save lower-bound
+        make-finite-bound(subtract(0, floor-divide-positive(raw-lower, 2)))
+    case positive-infinity
+      save lower-bound, make-negative-infinity()
+    case negative-infinity
+      save lower-bound, make-negative-infinity()
+
+  flex upper-bound, make-positive-infinity()
+
+  sift upper-raw
+    case finite
+      take value, name raw-upper
+      save upper-bound, make-finite-bound(floor-divide-positive(raw-upper, 2))
+    case positive-infinity
+      save upper-bound, make-positive-infinity()
+    case negative-infinity
+      save upper-bound, make-positive-infinity()
+
+  back interval-from-bounds(lower-bound, upper-bound)
+
+# Upper bound on `left - right`
+task octagon-query-difference-upper
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  like interval-bound
+
+  case state.bottom
+    back make-negative-infinity()
+
+  firm closed-state, octagon-close(state)
+
+  case closed-state.bottom
+    back make-negative-infinity()
+  case
+    or
+      not(closed-state.variable-indices.has(left-variable))
+      not(closed-state.variable-indices.has(right-variable))
+
+    back make-positive-infinity()
+
+  firm left-pos, multiply(closed-state.variable-indices.get-or(left-variable, 0), 2)
+  firm right-pos, multiply(closed-state.variable-indices.get-or(right-variable, 0), 2)
+
+  back octagon-get-cell(closed-state, right-pos, left-pos)
+
+task octagon-entails-less-equal
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  like boolean
+
+  case state.bottom
+    back true
+
+  firm diff-upper, octagon-query-difference-upper(state, left-variable, right-variable)
+  back bound-less-equal(diff-upper, dbm-finite(0))
+
+task octagon-entails-less
+  take state, like octagon-state
+  take left-variable, like text
+  take right-variable, like text
+  like boolean
+
+  case state.bottom
+    back true
+
+  firm diff-upper, octagon-query-difference-upper(state, left-variable, right-variable)
+  back bound-less-equal(diff-upper, dbm-finite(-1))
+
+task octagon-describe-constraints
+  take state, like octagon-state
+  like list, like text
+
+  flex lines, like list, like text
+    make list
+
+  case state.bottom
+    lines.push('bottom')
+    back lines
+
+  firm closed-state, octagon-close(state)
+
+  case closed-state.bottom
+    lines.push('bottom')
+    back lines
+
+  firm count, closed-state.variables.length
+  flex first-index, 0
+
+  walk case, is-below(first-index, count)
+    firm name-a, get(closed-state.variables, first-index)
+    firm pos-a, multiply(first-index, 2)
+    firm neg-a, add(pos-a, 1)
+    firm low-entry, octagon-get-cell(closed-state, pos-a, neg-a)
+    firm high-entry, octagon-get-cell(closed-state, neg-a, pos-a)
+
+    sift low-entry
+      case finite
+        take value, name low-raw
+        firm low-val, subtract(0, floor-divide-positive(low-raw, 2))
+
+        lines.push('{name-a} >= {low-val}')
+      case positive-infinity
+        save lines, lines
+      case negative-infinity
+        save lines, lines
+
+    sift high-entry
+      case finite
+        take value, name high-raw
+        firm high-val, floor-divide-positive(high-raw, 2)
+
+        lines.push('{name-a} <= {high-val}')
+      case positive-infinity
+        save lines, lines
+      case negative-infinity
+        save lines, lines
+
+    flex second-index, add(first-index, 1)
+
+    walk case, is-below(second-index, count)
+      firm name-b, get(closed-state.variables, second-index)
+      firm pos-b, multiply(second-index, 2)
+      firm neg-b, add(pos-b, 1)
+      firm ab-diff, octagon-get-cell(closed-state, pos-b, pos-a)
+      firm ba-diff, octagon-get-cell(closed-state, pos-a, pos-b)
+      firm ab-sum, octagon-get-cell(closed-state, neg-b, pos-a)
+
+      sift ab-diff
+        case finite
+          take value, name diff-val
+          lines.push('{name-a} - {name-b} <= {diff-val}')
+        case positive-infinity
+          save lines, lines
+        case negative-infinity
+          save lines, lines
+
+      sift ba-diff
+        case finite
+          take value, name diff-val
+          lines.push('{name-b} - {name-a} <= {diff-val}')
+        case positive-infinity
+          save lines, lines
+        case negative-infinity
+          save lines, lines
+
+      sift ab-sum
+        case finite
+          take value, name sum-val
+          lines.push('{name-a} + {name-b} <= {sum-val}')
+        case positive-infinity
+          save lines, lines
+        case negative-infinity
+          save lines, lines
+
+      save second-index, add(second-index, 1)
+
+    save first-index, add(first-index, 1)
+
+  back lines

@@ -1,0 +1,503 @@
+# End-to-end verification suite for the Term 4.0 `hook` CLI DSL:
+# - Nested `take <choice>` for allowed option and slot choices
+# - `fall <default>` for text, number, and boolean defaults
+# - Isolation between sibling `take <option>` and nested `take <choice>`
+# - Refusal of non-literal `fall` defaults and `fall` on `maybe` takes
+# - Full milling, console-route verification, and dispatch on `deck/command/code/line/base.term`
+
+load @fate/base/environment
+  find current-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-text
+
+load @fate/base/json
+  find as-boolean
+  find as-number
+  find as-text
+  find get-field
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains
+
+load @fate/base/text/unicode
+  find from-runes
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/compile/node
+  find dock-literal
+  find dock-route
+  find dock-take
+
+load @fate/compiler/check/console-check
+  find check-console-routes
+
+load @fate/command/work/hook/parsing
+  find command-routes
+  find dispatch
+
+# ---- Shared Helpers ----
+
+task newline-text, mark private
+  like text
+
+  back from-runes(make list, 10)
+
+task mill-source, mark private
+  take source-text, like text
+  take file-path, like text
+  like dynamic
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  firm call-role, like maybe, like text
+    make some, 'call'
+
+  back mint-mill(parsed.tree, file-path, call-role, false)
+
+task find-take, mark private
+  take takes, like list, like dock-take
+  take wanted-name, like text
+  like maybe, like dock-take
+
+  walk takes
+    take item
+
+    case is-equal(item.name, wanted-name)
+      back make some, item
+
+  back make none
+
+task fallback-label, mark private
+  take option-take, like dock-take
+  like text
+
+  sift option-take.fallback
+    case some
+      sift value
+        case text
+          back 'text:{value}'
+        case number
+          back 'number:{value}'
+        case flag
+          back 'flag:{value}'
+    case none
+      back 'none'
+
+task has-diagnostic-containing, mark private
+  take diagnostics, like dynamic
+  take needle, like text
+  like boolean
+
+  walk diagnostics
+    take item, like dynamic
+
+    fork test, contains('{item.message}', needle)
+      hold back true
+
+  back false
+
+task sample-cli-source, mark private
+  like text
+
+  back
+    text
+      hook tool
+        # Response format
+        take format
+          like text
+          code 'F'
+          take human
+          take json
+          take link
+          take line
+          fall 'line'
+
+        # Quiet output
+        take quiet
+          like boolean
+          code q
+          fall false
+
+        hook check
+          # Target mode
+          slot mode
+            like text
+            take fast
+            take full
+            fall 'fast'
+
+          # Response format
+          take format
+            like text
+            code 'F'
+            take human
+            take json
+            take link
+            take line
+            fall 'line'
+
+          # Retry count
+          take retries
+            like number
+            fall 3
+
+          # Enable caching
+          take cache
+            like boolean
+            fall true
+
+          # Quoted kind choices
+          take kind
+            like text
+            take 'decision'
+            take 'note'
+            fall 'note'
+
+          task run-check
+
+      task run-check
+        take mode, like text
+        take format, like text
+        take retries, like number
+        take cache, like boolean
+        take kind, like text
+        like number
+
+        back 0
+
+# ---- Test 1: Nested take choices and fall defaults parse, isolate siblings, and dispatch ----
+
+test 'nested take choices and fall defaults parse and dispatch cleanly'
+  firm milled, mill-source(sample-cli-source(), '/gate/code/line/base.term')
+
+  want, is-equal(milled.diagnostics.length, 0)
+
+  firm routes, command-routes(milled.program)
+
+  want, is-equal(routes.length, 1)
+
+  firm program-route, routes.get(0)
+
+  # Sibling takes at the hook level stay separate from nested choice takes.
+  want, is-equal(program-route.takes.length, 2)
+
+  firm global-format-opt, find-take(program-route.takes, 'format')
+
+  flex global-choices, ''
+  flex global-fallback, ''
+
+  sift global-format-opt
+    case some
+      save global-choices, join(value.choices, ',')
+      save global-fallback, fallback-label(value)
+    case none
+      save global-choices, ''
+
+  want, is-equal(global-choices, 'human,json,link,line')
+  want, is-equal(global-fallback, 'text:line')
+
+  # Child command route preserves sibling takes and nested choices.
+  want, is-equal(program-route.children.length, 1)
+
+  firm check-route, program-route.children.get(0)
+
+  want, is-equal(check-route.takes.length, 5)
+
+  firm mode-opt, find-take(check-route.takes, 'mode')
+
+  flex mode-choices, ''
+  flex mode-fallback, ''
+
+  sift mode-opt
+    case some
+      save mode-choices, join(value.choices, ',')
+      save mode-fallback, fallback-label(value)
+    case none
+      save mode-choices, ''
+
+  want, is-equal(mode-choices, 'fast,full')
+  want, is-equal(mode-fallback, 'text:fast')
+
+  firm kind-opt, find-take(check-route.takes, 'kind')
+
+  flex kind-choices, ''
+  flex kind-fallback, ''
+
+  sift kind-opt
+    case some
+      save kind-choices, join(value.choices, ',')
+      save kind-fallback, fallback-label(value)
+    case none
+      save kind-choices, ''
+
+  want, is-equal(kind-choices, 'decision,note')
+  want, is-equal(kind-fallback, 'text:note')
+
+  # Console arity and type check passes with zero diagnostics.
+  flex check-routes, like list, like dock-route
+    make list
+
+  check-routes.push(check-route)
+
+  firm route-diagnostics
+    check-console-routes(check-routes, milled.program, '/gate/code/line/base.term', make(list), true)
+
+  want, is-equal(route-diagnostics.length, 0)
+
+  # Dispatch supplies all fall defaults when flags are omitted.
+  flex argv-defaults, like list, like text
+    make list
+
+  argv-defaults.push('check')
+
+  firm dispatched-defaults, dispatch(routes, argv-defaults)
+
+  want, dispatched-defaults.ok
+  want, is-equal(as-text(get-field(dispatched-defaults.args, 'mode')), 'fast')
+  want, is-equal(as-text(get-field(dispatched-defaults.args, 'format')), 'line')
+  want, is-equal(as-number(get-field(dispatched-defaults.args, 'retries')), 3)
+  want, as-boolean(get-field(dispatched-defaults.args, 'cache'))
+  want, is-equal(as-text(get-field(dispatched-defaults.args, 'kind')), 'note')
+
+  # Dispatch accepts valid nested take choices.
+  flex argv-valid, like list, like text
+    make list
+
+  argv-valid.push('check')
+  argv-valid.push('full')
+  argv-valid.push('--format')
+  argv-valid.push('json')
+  argv-valid.push('--kind')
+  argv-valid.push('decision')
+
+  firm dispatched-valid, dispatch(routes, argv-valid)
+
+  want, dispatched-valid.ok
+  want, is-equal(as-text(get-field(dispatched-valid.args, 'mode')), 'full')
+  want, is-equal(as-text(get-field(dispatched-valid.args, 'format')), 'json')
+  want, is-equal(as-text(get-field(dispatched-valid.args, 'kind')), 'decision')
+
+  # Dispatch rejects values outside nested take choices.
+  flex argv-bad-flag, like list, like text
+    make list
+
+  argv-bad-flag.push('check')
+  argv-bad-flag.push('--format')
+  argv-bad-flag.push('xml')
+
+  firm dispatched-bad-flag, dispatch(routes, argv-bad-flag)
+
+  want, not(dispatched-bad-flag.ok)
+
+  flex argv-bad-slot, like list, like text
+    make list
+
+  argv-bad-slot.push('check')
+  argv-bad-slot.push('turbo')
+
+  firm dispatched-bad-slot, dispatch(routes, argv-bad-slot)
+
+  want, not(dispatched-bad-slot.ok)
+
+# ---- Test 2: Invalid fall defaults are refused ----
+
+test 'fall on a maybe take and bare non-literal fall words are refused'
+  firm maybe-source
+    text
+      hook tool
+        hook run
+          take runs
+            like maybe, like number
+            fall 3
+          task run-job
+  firm milled-maybe, mill-source(maybe-source, '/gate/code/line/maybe.term')
+
+  want, is-above(milled-maybe.diagnostics.length, 0)
+  want, has-diagnostic-containing(milled-maybe.diagnostics, '`runs` is a maybe')
+
+  firm bare-source
+    text
+      hook tool
+        hook run
+          take format
+            like text
+            fall human
+          task run-job
+  firm milled-bare, mill-source(bare-source, '/gate/code/line/bare.term')
+
+  want, is-above(milled-bare.diagnostics.length, 0)
+  want, has-diagnostic-containing(milled-bare.diagnostics, 'default is a literal')
+
+# ---- Test 3: Real deck/command/code/line/base.term compiles and dispatches with nested take and fall ----
+
+test 'deck/command/code/line/base.term parses nested take choices and fall defaults cleanly'
+  firm console-path, path-join(current-directory(), 'deck/command/code/line/base.term')
+
+  want, path-exists(console-path)
+
+  firm console-source, read-text(console-path)
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, console-path
+        bind text, console-source
+
+  want, parsed.ok
+
+  firm no-role, like maybe, like text
+    make none
+
+  firm milled, mint-mill(parsed.tree, console-path, no-role, false)
+
+  want, is-equal(milled.diagnostics.length, 0)
+
+  firm routes, command-routes(milled.program)
+
+  want, is-equal(routes.length, 1)
+
+  firm term-route, routes.get(0)
+  firm format-opt, find-take(term-route.takes, 'format')
+
+  flex format-choices, ''
+  flex format-fallback, ''
+
+  sift format-opt
+    case some
+      save format-choices, join(value.choices, ',')
+      save format-fallback, fallback-label(value)
+    case none
+      save format-choices, ''
+
+  want, is-equal(format-choices, 'human,json,sarif,link,line')
+  want, is-equal(format-fallback, 'text:line')
+
+  firm progress-opt, find-take(term-route.takes, 'progress')
+
+  flex progress-fallback, ''
+
+  sift progress-opt
+    case some
+      save progress-fallback, fallback-label(value)
+    case none
+      save progress-fallback, ''
+
+  want, is-equal(progress-fallback, 'flag:true')
+
+  # Verify hook prove console-check passes cleanly.
+  flex prove-routes, like list, like dock-route
+    make list
+
+  walk term-route.children
+    take child-route
+
+    case is-equal(child-route.path, 'prove')
+      prove-routes.push(child-route)
+
+  want, is-equal(prove-routes.length, 1)
+
+  firm prove-diagnostics
+    check-console-routes(prove-routes, milled.program, console-path, make(list), true)
+
+  want, is-equal(prove-diagnostics.length, 0)
+
+  # Dispatch `term prove` with defaults from `fall`.
+  flex argv-default, like list, like text
+    make list
+
+  argv-default.push('prove')
+
+  firm dispatched-default, dispatch(routes, argv-default)
+
+  want, dispatched-default.ok
+  want, is-equal(as-text(get-field(dispatched-default.args, 'format')), 'line')
+  want, as-boolean(get-field(dispatched-default.args, 'cache'))
+  want, not(as-boolean(get-field(dispatched-default.args, 'cross')))
+
+  # Dispatch `term prove --format bogus` rejects unknown choice.
+  flex argv-invalid, like list, like text
+    make list
+
+  argv-invalid.push('prove')
+  argv-invalid.push('--format')
+  argv-invalid.push('bogus')
+
+  firm dispatched-invalid, dispatch(routes, argv-invalid)
+
+  want, not(dispatched-invalid.ok)
+
+# ---- Test 4: Legacy pick and bind defaults remain compatible for external decks ----
+
+test 'legacy pick choices and bind defaults stay compatible alongside canonical take and fall'
+  firm legacy-source
+    text
+      hook legacy
+        hook run
+          take mode
+            like text
+            pick fast
+            pick slow
+            bind 'fast'
+          take dry-run
+            like boolean
+            bind false
+          task run-legacy
+
+      task run-legacy
+        take mode, like text
+        take dry-run, like boolean
+        like number
+
+        back 0
+  firm milled, mill-source(legacy-source, '/gate/code/line/legacy.term')
+
+  want, is-equal(milled.diagnostics.length, 0)
+
+  firm routes, command-routes(milled.program)
+
+  want, is-equal(routes.length, 1)
+
+  flex argv-default, like list, like text
+    make list
+
+  argv-default.push('run')
+
+  firm dispatched-default, dispatch(routes, argv-default)
+
+  want, dispatched-default.ok
+  want, is-equal(as-text(get-field(dispatched-default.args, 'mode')), 'fast')
+  want, not(as-boolean(get-field(dispatched-default.args, 'dry-run')))
+
+  flex argv-bad, like list, like text
+    make list
+
+  argv-bad.push('run')
+  argv-bad.push('--mode')
+  argv-bad.push('invalid')
+
+  firm dispatched-bad, dispatch(routes, argv-bad)
+
+  want, not(dispatched-bad.ok)

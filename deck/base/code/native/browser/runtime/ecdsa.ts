@@ -1,7 +1,7 @@
 // Thin Web Crypto (`globalThis.crypto.subtle`) DER wrapper for browser ECDSA.
 // PEM/DER armor encoding, decoding, and curve mapping live in pure Term
-// (`@term/base/encoding/pem` and `native/browser/cryptography/ecdsa.term`).
-// Reached only through `@term/base/cryptography/ecdsa`.
+// (`@fate/base/encoding/pem` and `native/browser/cryptography/ecdsa.term`).
+// Reached only through `@fate/base/cryptography/ecdsa`.
 const ecdsa = (() => {
   type BrowserEcdsaBridge = {
     generatePrivatePem?: (curve: string) => string

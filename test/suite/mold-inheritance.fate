@@ -1,0 +1,619 @@
+# Regression suite for `mold` inheritance and pinning semantics:
+#
+# - Child `mold` pinning a parent `form` field that carries a `fall` default
+#   compiles cleanly on `make child` (no spurious "cannot be given here")
+#   and uses the pinned value rather than the parent fallback
+# - Explicit caller overrides of a pinned field on `make child` still emit
+#   the pinned-field diagnostic
+# - Lazy pins overriding a parent `fall` default emit only the lazy getter
+# - Nominal `mold` subtyping accepts direct and transitive (`grandchild ->
+#   child -> parent`) molds wherever an ancestor `form` is expected, plus
+#   covariant `maybe` and inherited parent methods, with well-typed upcast
+#   lowering across TypeScript, Rust, Swift, and Kotlin
+# - Negative checks reject unrelated forms, parent-to-child downcasts, and
+#   invariant mutable `list` covariance
+# - `deck/platform/code/browser/dom/abort-signal.term` (`mark static`) parses,
+#   mills, and extends with zero diagnostics under the worktree compiler
+
+load @fate/base/environment
+  find directory, name working-directory
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains
+
+load @fate/compiler/parser/diagnostic
+  find severity
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse, name parse-tree
+
+load @fate/compiler/compile/node
+  find statement
+
+load @fate/compiler/compile/minting
+  find mill, name mint-mill
+
+load @fate/compiler/check/checker-switches
+  find switches-from-env
+
+load @fate/compiler/check/resolving
+  find resolve-program
+
+load @fate/compiler/check/extend
+  find extend-forms
+  find extend-result
+  find deck-name
+
+load @fate/compiler/check/inferring/main
+  find infer-program
+
+load @fate/compiler/compile/typescript/program
+  find emit-type-script
+  find new-raise-memo
+
+load @fate/compiler/compile/rust/program
+  find emit-rust
+
+load @fate/compiler/compile/swift/program
+  find emit-swift
+
+load @fate/compiler/compile/kotlin/program
+  find emit-kotlin
+
+# ---- helpers ----
+
+form checked-pipeline
+  link ok, like boolean
+  link extend-errors, like list, like text
+  link infer-errors, like list, like text
+  link program, like list, like statement
+
+task mill-fixture, mark private
+  take file-path, like text
+  take source-text, like text
+  like list, like statement
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, file-path
+        bind text, source-text
+
+  case not(parsed.ok)
+    halt 'parse failed for {file-path}'
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, file-path, no-role, true)
+
+  case not(built.ok)
+    case is-above(built.diagnostics.length, 0)
+      halt 'mill failed for {file-path}: {get(built.diagnostics, 0).message}'
+    halt 'mill failed for {file-path}'
+
+  back built.program
+
+task run-pipeline, mark private
+  take file-path, like text
+  take source-text, like text
+  like checked-pipeline
+
+  firm program, mill-fixture(file-path, source-text)
+  firm deck-list, like list, like deck-name
+    make list
+  firm extended, extend-forms(program, file-path, deck-list)
+
+  flex extend-errors, like list, like text
+    make list
+
+  walk extended.diagnostics
+    take item
+    extend-errors.push(item.message)
+
+  flex infer-errors, like list, like text
+    make list
+
+  flex resolve-groups, make hash
+  firm no-scope, make none
+  firm no-only, like maybe, like text
+    make none
+  firm resolved, resolve-program(extended.program, file-path, resolve-groups, no-scope, no-only)
+
+  walk resolved
+    take item
+
+    case is-unequal(item.severity, make severity.warning)
+      infer-errors.push(item.message)
+
+  firm no-profile, make none
+  flex no-groups, make hash
+
+  firm inferred
+    infer-program extended.program
+      file-path
+      false
+      no-only
+      switches-from-env()
+      no-profile
+      no-groups
+
+  walk inferred.diagnostics
+    take item
+
+    case is-unequal(item.severity, make severity.warning)
+      infer-errors.push(item.message)
+
+  back
+    make checked-pipeline
+      bind ok, and(is-equal(extend-errors.length, 0), is-equal(infer-errors.length, 0))
+      bind extend-errors, extend-errors
+      bind infer-errors, infer-errors
+      bind program, inferred.program
+
+task never-fail, mark private
+  take reason, like text
+  like boolean
+
+  back false
+
+task emit-ts-of, mark private
+  take program, like list, like statement
+  like text
+
+  firm no-context, like maybe, like list, like statement
+    make none
+
+  back
+    emit-type-script program
+      no-context
+      make list
+      false
+      make list
+      true
+      'node'
+      false
+      true
+      make list
+      make list
+      new-raise-memo()
+      never-fail
+
+task emit-rust-of, mark private
+  take program, like list, like statement
+  like text
+
+  back emit-rust(program, make list, false, never-fail)
+
+task emit-swift-of, mark private
+  take program, like list, like statement
+  like text
+
+  back emit-swift(program, make list, false)
+
+task emit-kotlin-of, mark private
+  take program, like list, like statement
+  like text
+
+  back emit-kotlin(program, make list, false, never-fail)
+
+# ---- 1. Pinning a parent `fall` field on a child `mold` ----
+
+task pinned-fallback-source, mark private
+  like text
+
+  back
+    text
+      form api-request
+        link method, like text
+        link auth-kind, like text
+          fall 'bearer'
+        link timeout, like number
+          fall 30
+
+      mold github-request, like api-request
+        bind auth-kind, 'header'
+
+      task build-github-request
+        like github-request
+        back
+          make github-request
+            bind method, 'GET'
+
+test '01 child mold pinning a parent fall field compiles cleanly and uses pinned value across all 4 backends'
+  firm result, run-pipeline('mold-pin-fall.term', pinned-fallback-source())
+
+  want, is-equal(result.extend-errors.length, 0)
+  want, is-equal(result.infer-errors.length, 0)
+  want, result.ok
+
+  firm ts-code, emit-ts-of(result.program)
+  firm rust-code, emit-rust-of(result.program)
+  firm swift-code, emit-swift-of(result.program)
+  firm kotlin-code, emit-kotlin-of(result.program)
+
+  want, contains(ts-code, 'authKind: "header"')
+  want, contains(ts-code, 'timeout: 30')
+  want, not(contains(ts-code, '"bearer"'))
+
+  want, contains(rust-code, 'auth_kind: "header"')
+  want, contains(rust-code, 'timeout: 30')
+  want, not(contains(rust-code, '"bearer"'))
+
+  want, contains(swift-code, 'authKind: "header"')
+  want, contains(swift-code, 'timeout: 30')
+  want, not(contains(swift-code, '"bearer"'))
+
+  want, contains(kotlin-code, 'authKind = "header"')
+  want, contains(kotlin-code, 'timeout = 30')
+  want, not(contains(kotlin-code, '"bearer"'))
+
+# ---- 2. Explicit caller override of a pinned field is still refused ----
+
+test '02 explicit caller override of a pinned field on make child triggers pinned-field diagnostic'
+  firm override-source
+    text
+      form api-request
+        link method, like text
+        link auth-kind, like text
+          fall 'bearer'
+
+      mold github-request, like api-request
+        bind auth-kind, 'header'
+
+      task bad-override
+        like github-request
+        back
+          make github-request
+            bind method, 'GET'
+            bind auth-kind, 'query'
+
+  firm result, run-pipeline('mold-pin-override.term', override-source)
+
+  want, is-above(result.extend-errors.length, 0)
+  want, contains(result.extend-errors.get(0), '"auth-kind" is pinned by "github-request" and cannot be given here')
+
+# ---- 3. Lazy pin overriding a parent `fall` field ----
+
+test '03 lazy mold pin overriding a parent fall field emits lazy getter without duplicate fallback'
+  firm lazy-override-source
+    text
+      form base-report
+        link note, like text
+          fall 'default'
+
+      mold query-report, like base-report
+        link query, like text
+        bind note, 'query:\{query\}'
+
+      task build-report
+        like query-report
+        back
+          make query-report
+            bind query, 'SELECT 1'
+
+  firm result, run-pipeline('mold-lazy-pin-fall.term', lazy-override-source)
+
+  want, is-equal(result.extend-errors.length, 0)
+  want, is-equal(result.infer-errors.length, 0)
+
+  firm ts-code, emit-ts-of(result.program)
+  firm rust-code, emit-rust-of(result.program)
+
+  want, contains(ts-code, 'get note()')
+  want, not(contains(ts-code, '"default"'))
+  want, contains(rust-code, 'pub fn note(&self) -> String')
+
+# ---- 4. Direct & transitive `mold` subtyping across all coercion sites & 4 backends ----
+
+task subtype-hierarchy-source, mark private
+  like text
+
+  back
+    text
+      form maybe
+        head value
+        case some
+          link value, like value
+        case none
+
+      form api-request
+        link method, like text
+        link auth-kind, like text
+          fall 'bearer'
+
+      mold github-request, like api-request
+        link repository, like text
+        bind auth-kind, 'header'
+
+      mold github-issue-request, like github-request
+        link issue-number, like number
+
+      form request-envelope
+        link request, like api-request
+
+      task send-request
+        take request, like api-request
+        like text
+        back request.auth-kind
+
+      task send-optional-request
+        take request, like maybe, like api-request
+        like text
+        sift request
+          case some
+            take value
+            back value.auth-kind
+          case none
+            back 'none'
+
+      task return-as-parent
+        like api-request
+        back
+          make github-request
+            bind method, 'POST'
+            bind repository, 'cluesurf/fate'
+
+      task exercise-hierarchy
+        like text
+
+        firm child-request
+          make github-request
+            bind method, 'GET'
+            bind repository, 'cluesurf/fate'
+
+        firm grandchild-request
+          make github-issue-request
+            bind method, 'PATCH'
+            bind repository, 'cluesurf/fate'
+            bind issue-number, 42
+
+        firm child-auth, send-request(child-request)
+        firm grandchild-auth, send-request(grandchild-request)
+
+        flex current, like api-request
+          child-request
+        save current, grandchild-request
+
+        firm wrapped
+          make request-envelope
+            bind request, child-request
+
+        firm optional-child, like maybe, like github-request
+          make some, child-request
+        firm optional-auth, send-optional-request(optional-child)
+        firm returned, return-as-parent()
+
+        back '\{child-auth\}:\{grandchild-auth\}:\{current.method\}:\{wrapped.request.method\}:\{optional-auth\}:\{returned.auth-kind\}'
+
+test '04 passing child and grandchild molds where ancestor form is expected typechecks and lowers across all 4 backends'
+  firm result, run-pipeline('mold-subtype-hierarchy.term', subtype-hierarchy-source())
+
+  case is-above(result.extend-errors.length, 0)
+    halt 'extend error: {get(result.extend-errors, 0)}'
+  case is-above(result.infer-errors.length, 0)
+    halt 'infer error: {get(result.infer-errors, 0)}'
+
+  want, is-equal(result.extend-errors.length, 0)
+  want, is-equal(result.infer-errors.length, 0)
+  want, result.ok
+
+  firm ts-code, emit-ts-of(result.program)
+  firm rust-code, emit-rust-of(result.program)
+  firm swift-code, emit-swift-of(result.program)
+  firm kotlin-code, emit-kotlin-of(result.program)
+
+  want, contains(ts-code, 'moldUpcastGithubRequestToApiRequest')
+  want, contains(ts-code, 'moldUpcastGithubIssueRequestToApiRequest')
+
+  want, contains(rust-code, 'fn mold_upcast_github_request_to_api_request(value: GithubRequest) -> ApiRequest')
+  want, contains(rust-code, 'fn mold_upcast_github_issue_request_to_api_request(value: GithubIssueRequest) -> ApiRequest')
+
+  want, contains(swift-code, 'func moldUpcastGithubRequestToApiRequest(')
+  want, contains(swift-code, '-> ApiRequest')
+
+  want, contains(kotlin-code, 'fun moldUpcastGithubRequestToApiRequest(')
+  want, contains(kotlin-code, ': ApiRequest')
+
+# ---- 5. Child `mold` inherits methods defined on parent `form` ----
+
+test '05 child mold inherits methods defined on its ancestor form'
+  firm inherited-method-source
+    text
+      form api-request
+        link method, like text
+        link auth-kind, like text
+          fall 'bearer'
+
+        task describe
+          take self, like api-request
+          like text
+          back '\{self.method\}:\{self.auth-kind\}'
+
+      mold github-request, like api-request
+        link repository, like text
+        bind auth-kind, 'header'
+
+      task run-describe
+        like text
+        firm request
+          make github-request
+            bind method, 'GET'
+            bind repository, 'cluesurf/fate'
+        back request.describe()
+
+  firm result, run-pipeline('mold-inherited-method.term', inherited-method-source)
+
+  want, is-equal(result.extend-errors.length, 0)
+  want, is-equal(result.infer-errors.length, 0)
+  want, result.ok
+
+  firm rust-code, emit-rust-of(result.program)
+  case not(contains(rust-code, 'mold_upcast_github_request_to_api_request'))
+    halt 'rust-code was: {rust-code}'
+  want, contains(rust-code, 'mold_upcast_github_request_to_api_request')
+
+# ---- 6. Negative subtype soundness checks ----
+
+test '06 negative subtype checks reject unrelated form, parent-to-child downcast, and invariant list covariance'
+  firm unrelated-source
+    text
+      form api-request
+        link method, like text
+
+      form other-request
+        link method, like text
+
+      task send-request
+        take request, like api-request
+        like text
+        back request.method
+
+      task bad-call
+        like text
+        firm other
+          make other-request
+            bind method, 'GET'
+        back send-request(other)
+
+  firm unrelated-result, run-pipeline('mold-unrelated.term', unrelated-source)
+  want, is-above(unrelated-result.infer-errors.length, 0)
+  want, contains(unrelated-result.infer-errors.get(0), 'expected api-request, found other-request')
+
+  firm downcast-source
+    text
+      form api-request
+        link method, like text
+
+      mold github-request, like api-request
+        link repository, like text
+
+      task send-github
+        take request, like github-request
+        like text
+        back request.repository
+
+      task bad-downcast
+        like text
+        firm base
+          make api-request
+            bind method, 'GET'
+        back send-github(base)
+
+  firm downcast-result, run-pipeline('mold-downcast.term', downcast-source)
+  want, is-above(downcast-result.infer-errors.length, 0)
+  want, contains(downcast-result.infer-errors.get(0), 'expected github-request, found api-request')
+
+  firm invariant-list-source
+    text
+      form api-request
+        link method, like text
+
+      mold github-request, like api-request
+        link repository, like text
+
+      task accept-list
+        take items, like list, like api-request
+        like number
+        back items.length
+
+      task bad-list
+        like number
+        flex items, like list, like github-request
+          make list
+        back accept-list(items)
+
+  firm list-result, run-pipeline('mold-invariant-list.term', invariant-list-source)
+  want, is-above(list-result.infer-errors.length, 0)
+  want, contains(list-result.infer-errors.get(0), 'api-request')
+  want, contains(list-result.infer-errors.get(0), 'github-request')
+
+# ---- 7. `deck/platform/code/browser/dom/abort-signal.term` (`mark static`) checks with zero errors ----
+
+test '07 abort-signal.term with mark static parses, mills, and extends with zero diagnostics'
+  firm abort-signal-path
+    path-join(working-directory(), 'deck/platform/code/browser/dom/abort-signal.term')
+  firm abort-signal-source, read-file(abort-signal-path)
+
+  want, contains(abort-signal-source, 'task abort, mark static')
+  want, contains(abort-signal-source, 'task any, mark static')
+  want, contains(abort-signal-source, 'task timeout, mark static')
+
+  firm parsed
+    parse-tree
+      make token-source
+        bind file, abort-signal-path
+        bind text, abort-signal-source
+
+  want, parsed.ok
+
+  firm no-role, like maybe, like text
+    make none
+  firm built, mint-mill(parsed.tree, abort-signal-path, no-role, true)
+
+  want, built.ok
+  want, is-equal(built.diagnostics.length, 0)
+
+  firm deck-list, like list, like deck-name
+    make list
+  firm extended, extend-forms(built.program, abort-signal-path, deck-list)
+
+  want, is-equal(extended.diagnostics.length, 0)
+
+# ---- 8. Lazy-pin `mold` upcast to ancestor `form` across all 4 backends ----
+
+test '08 passing a mold with a lazy pin to a parent form parameter invokes the lazy getter across backends'
+  firm lazy-upcast-source
+    text
+      form base-report
+        link note, like text
+          fall 'default'
+
+      mold query-report, like base-report
+        link query, like text
+        bind note, 'query:\{query\}'
+
+      task read-note
+        take report, like base-report
+        like text
+        back report.note
+
+      task run-lazy-upcast
+        like text
+        firm report
+          make query-report
+            bind query, 'SELECT 42'
+        back read-note(report)
+
+  firm result, run-pipeline('mold-lazy-upcast.term', lazy-upcast-source)
+
+  want, is-equal(result.extend-errors.length, 0)
+  want, is-equal(result.infer-errors.length, 0)
+  want, result.ok
+
+  firm ts-code, emit-ts-of(result.program)
+  firm rust-code, emit-rust-of(result.program)
+  firm swift-code, emit-swift-of(result.program)
+  firm kotlin-code, emit-kotlin-of(result.program)
+
+  want, contains(ts-code, 'moldUpcastQueryReportToBaseReport')
+  want, contains(ts-code, 'note: value.note')
+  want, contains(rust-code, 'fn mold_upcast_query_report_to_base_report(value: QueryReport) -> BaseReport')
+  want, contains(rust-code, 'note: value.note()')
+  want, contains(swift-code, 'func moldUpcastQueryReportToBaseReport(')
+  want, contains(kotlin-code, 'fun moldUpcastQueryReportToBaseReport(')

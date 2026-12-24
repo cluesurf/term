@@ -1,0 +1,475 @@
+# RFC 7578 `multipart/form-data` binary-safe streaming builder
+# and parser, including Content-Type boundary extraction, quoted
+# header parameters, filenames, and custom per-part headers.
+mark stable
+
+load @fate/base/byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+form multipart-part
+  link name, like text
+  link file-name
+    like maybe
+      like text
+    fall make none
+  link content-type
+    like maybe
+      like text
+    fall make none
+  link headers
+    like hash
+      like text
+      like text
+  link body, like bytes
+
+form multipart-form
+  link boundary, like text
+  link parts, like list, like multipart-part
+
+# Construct a plain UTF-8 text form field part.
+task make-text-part
+  take name, like text
+  take value, like text
+  like multipart-part
+
+  firm empty-file
+    like maybe
+      like text
+    make none
+  firm empty-content-type
+    like maybe
+      like text
+    make none
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make multipart-part
+      bind name, name
+      bind file-name, empty-file
+      bind content-type, empty-content-type
+      bind headers, headers
+      bind body, from-text(value)
+
+# Construct a binary-safe file upload form part with filename
+# and Content-Type.
+task make-file-part
+  take name, like text
+  take file-name, like text
+  take content-type, like text
+  take body, like bytes
+  like multipart-part
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make multipart-part
+      bind name, name
+      bind file-name, make some, bind value, file-name
+      bind content-type, make some, bind value, content-type
+      bind headers, headers
+      bind body, body
+
+# Format the HTTP `Content-Type` header value for `boundary`.
+task multipart-content-type-header
+  take boundary, like text
+  like text
+
+  back 'multipart/form-data; boundary={boundary}'
+
+task escape-disposition-value, mark private
+  take value, like text
+  like text
+
+  firm escaped-backslash, replace-all(value, '\\', '\\\\')
+  firm escaped-quote, replace-all(escaped-backslash, '"', '\\"')
+  firm escaped-cr, replace-all(escaped-quote, '\r', '%0D')
+
+  back replace-all(escaped-cr, '\n', '%0A')
+
+task unescape-quoted-value, mark private
+  take value, like text
+  like text
+
+  flex inner, trim(value)
+
+  case
+    and
+      is-minimum(inner.length, 2)
+      starts-with(inner, '"')
+      ends-with(inner, '"')
+
+    save inner, substring(inner, 1, subtract(inner.length, 1))
+    save inner, replace-all(inner, '\\"', '"')
+    save inner, replace-all(inner, '\\\\', '\\')
+
+  back inner
+
+# Build a binary-safe RFC 7578 `multipart/form-data` payload
+# from `form`.
+task build-multipart-body
+  take form, like multipart-form
+  like result
+    like bytes
+    like text
+
+  firm boundary, form.boundary
+
+  case
+    or
+      is-absent(boundary)
+      is-above(boundary.length, 70)
+      contains(boundary, '\r')
+      contains(boundary, '\n')
+
+    back make error, bind value, 'invalid multipart boundary'
+
+  firm builder, make-byte-builder()
+
+  walk form.parts
+    take part, like multipart-part
+    builder.append-text('--{boundary}\r\n')
+    builder.append-text 'Content-Disposition: form-data; name="{escape-disposition-value(part.name)}"'
+
+    sift part.file-name
+      case some
+        take value, name fname
+        builder.append-text('; filename="{escape-disposition-value(fname)}"')
+      case none
+        firm skip-fname, 0
+
+    builder.append-text('\r\n')
+
+    sift part.content-type
+      case some
+        take value, name ctype
+        builder.append-text('Content-Type: {ctype}\r\n')
+      case none
+        firm skip-ctype, 0
+
+    firm header-keys, keys(part.headers)
+
+    walk header-keys
+      take header-name, like text
+      firm lower-name, to-lower-case(header-name)
+      case
+        and
+          is-unequal(lower-name, 'content-disposition')
+          is-unequal(lower-name, 'content-type')
+
+        firm header-value, part.headers.get(header-name)
+
+        builder.append-text('{header-name}: {header-value}\r\n')
+
+    builder.append-text('\r\n')
+    builder.append(part.body)
+    builder.append-text('\r\n')
+
+  builder.append-text('--{boundary}--\r\n')
+  back make okay, bind value, builder.finish()
+
+# Extract the `boundary` parameter from an HTTP `Content-Type`
+# header value (handling quoted and unquoted values
+# case-insensitively).
+task extract-multipart-boundary
+  take content-type, like text
+  like maybe, like text
+
+  firm lower-full, to-lower-case(trim(content-type))
+
+  case not(starts-with(lower-full, 'multipart/'))
+    back make none
+
+  firm segments, split(content-type, ';')
+  flex index, 1
+
+  walk case, is-below(index, segments.length)
+    firm segment, trim(segments.get(index))
+    firm eq-index, index-of(segment, '=')
+
+    case is-above(eq-index, 0)
+      firm param-name, to-lower-case(trim(substring(segment, 0, eq-index)))
+
+      case is-equal(param-name, 'boundary')
+        firm raw-value, substring(segment, add(eq-index, 1), segment.length)
+        firm boundary, unescape-quoted-value(raw-value)
+
+        fork
+          case
+            and
+              is-present(boundary)
+              is-maximum(boundary.length, 70)
+
+            back make some, bind value, boundary
+          miss
+            back make none
+
+    save index, add(index, 1)
+
+  back make none
+
+task bytes-match-at, mark private
+  take haystack, like bytes
+  take needle, like bytes
+  take offset, like number
+  like boolean
+
+  firm needle-len, bytes-length(needle)
+  firm hay-len, bytes-length(haystack)
+
+  case
+    or
+      is-below(offset, 0)
+      is-above(add(offset, needle-len), hay-len)
+
+    back false
+
+  flex idx, 0
+
+  walk case, is-below(idx, needle-len)
+    case
+      is-unequal byte-at-or(haystack, add(offset, idx), -1)
+        byte-at-or(needle, idx, -2)
+
+      back false
+
+    save idx, add(idx, 1)
+
+  back true
+
+task find-bytes-index, mark private
+  take haystack, like bytes
+  take needle, like bytes
+  take start-offset, like number
+  like number
+
+  firm hay-len, bytes-length(haystack)
+  firm needle-len, bytes-length(needle)
+
+  case
+    or
+      is-equal(needle-len, 0)
+      is-above(add(start-offset, needle-len), hay-len)
+
+    back -1
+
+  firm limit, subtract(hay-len, needle-len)
+  flex cursor, start-offset
+
+  walk case, is-maximum(cursor, limit)
+    case bytes-match-at(haystack, needle, cursor)
+      back cursor
+
+    save cursor, add(cursor, 1)
+
+  back -1
+
+task extract-disposition-param, mark private
+  take header-value, like text
+  take target-param, like text
+  like maybe, like text
+
+  firm segments, split(header-value, ';')
+  flex index, 1
+
+  walk case, is-below(index, segments.length)
+    firm segment, trim(segments.get(index))
+    firm eq-index, index-of(segment, '=')
+
+    case is-above(eq-index, 0)
+      firm param-name, to-lower-case(trim(substring(segment, 0, eq-index)))
+
+      case is-equal(param-name, target-param)
+        firm raw-val, substring(segment, add(eq-index, 1), segment.length)
+        back make some, bind value, unescape-quoted-value(raw-val)
+
+    save index, add(index, 1)
+
+  back make none
+
+# Parse a binary-safe RFC 7578 `multipart/form-data` payload
+# using `boundary`.
+task parse-multipart-body
+  take body, like bytes
+  take boundary, like text
+  like result
+    like multipart-form
+    like text
+
+  case
+    or
+      is-absent(boundary)
+      is-above(boundary.length, 70)
+
+    back make error, bind value, 'invalid multipart boundary'
+
+  firm delimiter, from-text('--{boundary}')
+  firm delim-len, bytes-length(delimiter)
+  firm crlfcrlf, from-text('\r\n\r\n')
+  firm lflf, from-text('\n\n')
+  firm total, bytes-length(body)
+  firm first-pos, find-bytes-index(body, delimiter, 0)
+
+  case is-below(first-pos, 0)
+    back make error, bind value, 'multipart boundary not found in body'
+
+  flex cursor, add(first-pos, delim-len)
+  flex parts, like list, like multipart-part
+    make list
+
+  walk case, is-below(cursor, total)
+    # Check for closing '--' immediately following the
+    # boundary.
+    case
+      and
+        is-equal(byte-at-or(body, cursor, -1), 45)
+        is-equal(byte-at-or(body, add(cursor, 1), -1), 45)
+
+      back
+        make okay
+          bind value
+            make multipart-form
+              bind boundary, boundary
+              bind parts, parts
+
+    # Consume CRLF or LF after the opening boundary.
+    fork
+      case
+        and
+          is-equal(byte-at-or(body, cursor, -1), 13)
+          is-equal(byte-at-or(body, add(cursor, 1), -1), 10)
+
+        save cursor, add(cursor, 2)
+      case is-equal(byte-at-or(body, cursor, -1), 10)
+        save cursor, add(cursor, 1)
+      miss
+        back make error, bind value, 'malformed multipart line ending after boundary'
+
+    # Find header / body separator.
+    flex header-end, find-bytes-index(body, crlfcrlf, cursor)
+    flex body-start, add(header-end, 4)
+
+    case is-below(header-end, 0)
+      save header-end, find-bytes-index(body, lflf, cursor)
+      save body-start, add(header-end, 2)
+
+    case is-below(header-end, 0)
+      back make error, bind value, 'missing multipart header terminator'
+
+    firm next-boundary, find-bytes-index(body, delimiter, body-start)
+
+    case is-below(next-boundary, 0)
+      back make error, bind value, 'unterminated multipart part body'
+
+    # Strip the single CRLF (or LF) preceding the next
+    # boundary.
+    flex body-end, next-boundary
+
+    fork
+      case
+        and
+          is-minimum(body-end, add(body-start, 2))
+          is-equal(byte-at-or(body, subtract(body-end, 2), -1), 13)
+          is-equal(byte-at-or(body, subtract(body-end, 1), -1), 10)
+
+        save body-end, subtract(body-end, 2)
+      case
+        and
+          is-minimum(body-end, add(body-start, 1))
+          is-equal(byte-at-or(body, subtract(body-end, 1), -1), 10)
+
+        save body-end, subtract(body-end, 1)
+
+    firm header-text, to-text(bytes-slice(body, cursor, header-end))
+    firm normalized-headers, replace-all(header-text, '\r\n', '\n')
+    firm header-lines, split(normalized-headers, '\n')
+    flex part-name, ''
+    flex part-file-name
+      like maybe
+        like text
+      make none
+    flex part-content-type
+      like maybe
+        like text
+      make none
+    flex part-headers
+      like hash
+        like text
+        like text
+      make hash
+
+    walk header-lines
+      take line, like text
+      firm colon-index, index-of(line, ':')
+      case is-above(colon-index, 0)
+        firm raw-key, trim(substring(line, 0, colon-index))
+        firm lower-key, to-lower-case(raw-key)
+        firm raw-val, trim(substring(line, add(colon-index, 1), line.length))
+
+        part-headers.set(lower-key, raw-val)
+
+        fork
+          case is-equal(lower-key, 'content-disposition')
+            sift extract-disposition-param(raw-val, 'name')
+              case some
+                take value, name extracted-name
+                save part-name, extracted-name
+              case none
+                firm skip-name, 0
+
+            save part-file-name, extract-disposition-param(raw-val, 'filename')
+          case is-equal(lower-key, 'content-type')
+            save part-content-type, make some, bind value, raw-val
+
+    firm raw-part-body, bytes-slice(body, body-start, body-end)
+
+    parts.push
+      make multipart-part
+        bind name, part-name
+        bind file-name, part-file-name
+        bind content-type, part-content-type
+        bind headers, part-headers
+        bind body, raw-part-body
+
+    save cursor, add(next-boundary, delim-len)
+
+  back make error, bind value, 'missing closing multipart boundary'

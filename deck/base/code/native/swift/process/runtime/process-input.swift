@@ -1,7 +1,7 @@
 // Swift standard input as bytes read on a detached thread while held on the
 // program loop (`termLoop.hold` / `termLoop.release`). Retries on `EINTR` and
 // returns empty `Data` on EOF or error. Reached only through
-// `@term/base/process/input`.
+// `@fate/base/process/input`.
 import Foundation
 #if canImport(Glibc)
 import Glibc

@@ -1,0 +1,392 @@
+# One file checked end to end, the heart of `term hold`, with
+# the module resolver handed in (so the verifier never depends
+# on @fate/command, which owns `projectResolver`): the file compiled
+# and every checker diagnostic turned into a gap report, then,
+# when asked, the cross-backend differential (every backend must
+# agree the program is well formed). Pure: the caller renders
+# the report and decides the exit code.
+#
+# Ported from deck/test/code/prove-file.ts: proveFile and
+# renderReport. The ask is the record `hold-proof-ask`, which
+# incremental-hold.term, the one caller, makes for each file. The
+# report keeps the original's fields, and `backends` is each
+# backend's verdict in emit order, obligation-store.term's
+# `backend-verdict` list, which the cache keeps as it is (the
+# original's object keyed by backend name).
+#
+# The compile is compile/program-entry.term's `compile-text`,
+# accepting either a `caller-hands` record or a legacy resolver
+# function so existing callers keep working with no edits. Its
+# answer's `ok`, `warnings` and `diagnostics` are read directly
+# from `compile-result`. The differential's `emits` is a JSON
+# object, read through @fate/base/json.
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/truth
+  find is-truthy
+
+load @fate/base/text
+  find split
+
+load ./obligation/store
+  find backend-verdict
+
+# the differential's `emits` and legacy resolver answers are
+# read through
+# @fate/base/json
+load @fate/base/json
+  find get-field
+  find field-boolean
+  find object-keys
+  find make-object, name json-make-object
+  find set-field, name json-set-field
+  find from-text, name json-from-text
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
+
+load ./diagnostic-gap
+  find gaps-from-diagnostics
+
+load ./checker-report
+  find checker-gap
+  find show-gap
+
+load ./cross-emission
+  find cross-emit
+
+load @fate/compiler/compile/program/entry
+  find caller-hands
+  find compile-result
+  find compile-text
+  find text-request
+
+load @fate/compiler/compile/loading
+  find source, name module-source
+  find load-how, name module-load-how
+  find walked-module
+
+load @fate/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @fate/compiler/parser/token
+  find token-source
+
+load @fate/compiler/parser/tree
+  find parse-result
+
+load @fate/compiler/compile/node
+  find twin
+
+# what prove-file checks: the file, the resolver its loads go
+# through (a `caller-hands` record or a legacy resolver
+# function, handed on to cross-emit as it is), whether to run
+# the differential, and the text the build compiles
+form hold-proof-ask
+  link file, like text
+  link resolve, like dynamic
+  link cross, like boolean
+  link text, like text
+
+form file-report
+  link file, like text
+  link compiles, like boolean
+  link gaps, like list, like checker-gap
+  # in emit order, none when the differential did not run
+  link backends, like list, like backend-verdict
+  link ok, like boolean
+
+task proof-resolver-of, mark private
+  take value, like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like dynamic
+    like dynamic
+
+  back value
+
+task proof-how-of, mark private
+  take how, like maybe, like module-load-how
+  like dynamic
+
+  sift how
+    case some
+      take asked
+      firm base, asked.base
+
+      case is-absent(base)
+        back json-make-object()
+
+      back json-set-field(json-make-object(), 'base', json-from-text(base))
+
+    case none
+      back void
+
+task proof-decoded-source, mark private
+  take found, like dynamic
+  like maybe, like module-source
+
+  case or(not(is-truthy(found)), not(json-is-object(found)))
+    back make none
+
+  firm file-val, get-field(found, 'file')
+  firm text-val, get-field(found, 'text')
+
+  case and(json-is-text(file-val), json-is-text(text-val))
+    fork
+      mark unsafe
+      firm shadowed-val, get-field(found, 'shadowed')
+      case json-is-text(shadowed-val)
+        firm with-shadow
+          make module-source
+            bind file, json-as-text(file-val)
+            bind text, json-as-text(text-val)
+            bind shadowed, json-as-text(shadowed-val)
+
+        back make some, with-shadow
+      firm plain
+        make module-source
+          bind file, json-as-text(file-val)
+          bind text, json-as-text(text-val)
+      back make some, plain
+
+    halt take
+      take problem
+      back make none
+
+  back make none
+
+# build caller-hands around a legacy resolver function (or
+# absent resolver), as compile.ts's requestOf made them: a parse
+# memo of 2048, a fresh walk memo it does not keep, no twin
+# rewrite, every file clean, and no census hook
+task proof-build-hands, mark private
+  take has-resolve, like boolean
+  take given, like dynamic
+  like caller-hands
+
+  firm memo, fresh-parse-memo(2048)
+  firm resolve
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+
+      case has-resolve
+        firm call-resolve, proof-resolver-of(given)
+        back proof-decoded-source(call-resolve(path, from, proof-how-of(how)))
+
+      back make none
+  firm parse
+    task
+      take unit, like token-source
+      like parse-result
+
+      back
+        parse-remembered memo
+          make module-source
+            bind file, unit.file
+            bind text, unit.text
+  firm adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+
+      back twins
+  firm clean
+    task
+      take file, like text
+      like boolean
+
+      back true
+  firm on-load
+    task
+      take file, like text
+      take graph, like dynamic
+      like boolean
+
+      back true
+  flex walked
+    like hash
+      like text
+      like walked-module
+    make hash
+
+  back
+    make caller-hands
+      bind has-resolve, has-resolve
+      bind resolve, resolve
+      bind parse, parse
+      bind walked, walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust
+      bind clean, clean
+      bind on-load, on-load
+
+task proof-hands-of, mark private
+  take given, like dynamic
+  like caller-hands
+
+  sift given
+    case caller-hands
+      back given
+    miss
+      case and(is-truthy(given), not(json-is-object(given)))
+        back proof-build-hands(true, given)
+
+      back proof-build-hands(false, given)
+
+# each backend's verdict, from cross-emit's `emits` (backend
+# name to its cross-emit, a JSON object)
+task backends-of, mark private
+  take emits, like dynamic
+  like list, like backend-verdict
+
+  firm found, make list
+
+  walk object-keys(emits)
+    take name
+    found.push
+      make backend-verdict
+        bind name, name
+        bind ok, field-boolean(get-field(emits, name), 'ok')
+
+  back found
+
+task backends-ok, mark private
+  take backends, like list, like backend-verdict
+  like boolean
+
+  flex all-ok, true
+
+  walk backends
+    take backend
+
+    case not(backend.ok)
+      save all-ok, false
+
+  back all-ok
+
+task backend-summary, mark private
+  take backends, like list, like backend-verdict
+  like text
+
+  firm shown, make list
+
+  walk backends
+    take backend
+
+    fork
+      case backend.ok
+        shown.push(backend.name)
+      miss
+        shown.push('{backend.name}:DIVERGED')
+
+  back join(shown, ' ')
+
+# Compile one file, collect its gaps, and run the cross-backend
+# differential when asked.
+#
+# Diverges: original, an ask without `text` read the file; new,
+# the ask always holds the text. Reason: the one caller,
+# incremental-hold.term, always hands the text it keyed the file
+# by
+task prove-file
+  take ask, like hold-proof-ask
+  like file-report
+
+  firm file, ask.file
+  firm resolve, ask.resolve
+  firm source, ask.text
+  firm hands, proof-hands-of(resolve)
+  firm request, text-request(file, source)
+  save request.hands, make some, hands
+  firm compiled, compile-text(request)
+  firm compiles, compiled.ok
+
+  # diagnostics live on the failure branch, warnings on success:
+  # both surface as gaps
+  flex diagnostics, compiled.diagnostics
+
+  case compiles
+    save diagnostics, compiled.warnings
+
+  firm gaps, gaps-from-diagnostics(source, diagnostics)
+  firm backends, make list
+
+  case and(ask.cross, compiles)
+    firm result, cross-emit(source, resolve)
+
+    walk backends-of(result.emits)
+      take backend
+      backends.push(backend)
+
+  # a warning is reported and does not fail the file
+  flex only-warnings, true
+
+  walk gaps
+    take gap
+
+    case not(is-equal(gap.severity, 'warning'))
+      save only-warnings, false
+
+  firm ok
+    and
+      compiles
+      only-warnings
+      backends-ok(backends)
+
+  back
+    make file-report
+      bind file, file
+      bind compiles, compiles
+      bind gaps, gaps
+      bind backends, backends
+      bind ok, ok
+
+# a report as the terminal prints it
+task render-report
+  take report, like file-report
+  like text
+
+  firm lines, make list
+
+  lines.push('=== term hold: {report.file} ===')
+
+  fork
+    case and(is-equal(report.gaps.length, 0), report.compiles)
+      lines.push('  PROVED - compiles with no open obligations')
+    miss
+      walk report.gaps
+        take gap
+        firm shown, make list
+        walk split(show-gap(gap), '\n')
+          take line
+          shown.push('  {line}')
+
+        lines.push(join(shown, '\n'))
+
+      case and(not(report.compiles), is-equal(report.gaps.length, 0))
+        lines.push('  OPEN - did not compile')
+
+  case is-above(report.backends.length, 0)
+    lines.push('  backends: [{backend-summary(report.backends)}]')
+
+  fork
+    case report.ok
+      lines.push('  => OK')
+    miss
+      lines.push('  => FAILED')
+
+  back join(lines, '\n')

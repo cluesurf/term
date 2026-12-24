@@ -1,0 +1,1010 @@
+# Regression tests for hole candidate indexing and zero-leak
+# trials (`T004`, `T005`), settled `zonk` DAG memoization with
+# shadowed generics and rollback (`T006`), zero-split UTF-16
+# measurement and incremental `hash-fields` parity (`T016`),
+# Wave F3 WGSL/GLSL structured emission hygiene, and scrubbed
+# baked grammar sources.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find rune-count
+  find split
+
+load @fate/compiler/parser/diagnostic
+  find fix
+  find position
+  find span
+
+load @fate/compiler/compile/node
+  find binary-op
+  find expression
+  find form-field
+  find function-param
+  find statement
+  find type
+  find number-type
+  find float-type
+  find string-type
+  find boolean-type
+  find unit-type
+
+load @fate/compiler/compile/type-text
+  find show-type
+  find type-equal
+
+load @fate/compiler/check/substitution
+  find new-substitution
+  find fresh-type
+  find unify-types
+  find unify-types-at
+  find snapshot-substitution
+  find rollback-substitution
+
+load @fate/compiler/check/alias
+  find type-alias
+
+load @fate/compiler/check/scheme
+  find scheme
+
+load @fate/compiler/check/checker-switches
+  find checker-switches
+
+load @fate/compiler/check/inferring/state
+  find hole
+  find infer-state
+  find task-signature
+  find make-infer-state
+
+load @fate/compiler/check/inferring/holes
+  find build-task-hole-index
+  find candidate-tasks-for-type
+  find fits-trial
+  find fits-trial-scheme
+  find fits-trial-signature
+  find report-holes
+
+load @fate/compiler/check/zonk
+  find zonk
+  find zonk-generic
+  find make-zonk-memo
+  find zonk-with-memo
+  find zonk-generic-with-memo
+
+load @fate/compiler/term/hash
+  find hash-key
+
+load @fate/compiler/compile/cache/store
+  find utf16-units
+  find hash-fields
+
+load @fate/compiler/compile/emission/file
+  find check-file-hygiene
+
+load @fate/compiler/compile/wgsl
+  find emit-wgsl
+  find emit-wgsl-shader
+  find emit-wgsl-shader-guarded
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/compiler/compile/glsl
+  find emit-glsl
+
+load @fate/compiler/compile/mill/files-disk
+  find load-role-grammar
+
+load @fate/compiler/package/paths-disk
+  find make-code-roots
+  find code-root-on-disk
+
+load ../../task/lib/root
+  find term-root
+
+# ---- shared test helpers ----
+task make-span-in
+  take file-name, like text
+  take line-number, like number
+  like span
+
+  firm point
+    make position
+      bind line, line-number
+      bind column, 0
+
+  back
+    make span
+      bind start, point
+      bind end, point
+      bind file, make some, file-name
+
+task named-type-of
+  take form-name, like text
+  take type-arguments, like list, like type
+  like type
+
+  back
+    make type.named
+      bind name, form-name
+      bind args, type-arguments
+      bind value-args, make list
+      bind alias, make none
+
+task make-signature
+  take generic-identifiers, like list, like number
+  take parameter-types, like list, like type
+  take result-type, like type
+  like task-signature
+
+  flex parameter-names, like list, like text
+    make list
+  flex fallbacks, like list, like maybe, like expression
+    make list
+  flex positional-flags, like list, like boolean
+    make list
+  flex optional-flags, like list, like boolean
+    make list
+
+  walk parameter-types
+    take _parameter
+    take index
+    parameter-names.push('parameter-{index}')
+    fallbacks.push(make none)
+    positional-flags.push(false)
+    optional-flags.push(false)
+
+  back
+    make task-signature
+      bind generics, generic-identifiers
+      bind generic-names, make hash
+      bind bounds, make list
+      bind params, parameter-types
+      bind result, result-type
+      bind min-args, parameter-types.length
+      bind names, parameter-names
+      bind fallbacks, fallbacks
+      bind positional, positional-flags
+      bind optional, optional-flags
+      bind holes, make list
+
+task make-empty-function-statement
+  take task-name, like text
+  take file-name, like text
+  like statement
+
+  back
+    make statement.function
+      bind name, task-name
+      bind params, make list
+      bind body, make list
+      bind generics, make list
+      bind span, make-span-in(file-name, 1)
+
+task make-default-switches
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, true
+      bind strict-termination, false
+      bind strict-unknown, false
+
+task maximum-line-length
+  take content, like text
+  like number
+
+  flex widest, 0
+
+  walk split(content, '\n')
+    take line
+    firm width, rune-count(line)
+    case is-above(width, widest)
+      save widest, width
+
+  back widest
+
+task unwrap-maybe-text
+  take optional-text, like maybe, like text
+  like text
+
+  sift optional-text
+    case some
+      take value
+      back value
+    case none
+      back ''
+
+task unwrap-fixes
+  take optional-fixes, like maybe, like list, like fix
+  like list, like fix
+
+  sift optional-fixes
+    case some
+      take value
+      back value
+    case none
+      back make list
+
+# ---- T004 & T005: hole candidate indexing, ordering, and zero fresh-ID leak ----
+test 'T004 indexes hole candidates by constructor and arity while unioning conversions, aliases, and wildcards'
+  flex program, make list
+
+  program.push(make-empty-function-statement('far-number', 'other.term'))
+  program.push(make-empty-function-statement('near-number', 'main.term'))
+  program.push(make-empty-function-statement('near-float', 'main.term'))
+  program.push(make-empty-function-statement('text-maker', 'main.term'))
+  program.push(make-empty-function-statement('flag-maker', 'main.term'))
+  program.push(make-empty-function-statement('box-one', 'main.term'))
+  program.push(make-empty-function-statement('box-two', 'main.term'))
+  program.push(make-empty-function-statement('alias-score', 'main.term'))
+  program.push(make-empty-function-statement('poly-list', 'main.term'))
+  program.push(make-empty-function-statement('identity-task', 'main.term'))
+
+  flex state
+    make-infer-state program
+      'main.term'
+      true
+      make none
+      make-default-switches()
+      make none
+      make hash
+
+  # Register a transparent alias `score = number`
+  flex score-alias
+    make type-alias
+      bind params, make list
+      bind type, number-type()
+
+  state.transparent-alias.set('score', score-alias)
+
+  flex empty-generics, like list, like number
+    make list
+  flex empty-parameters, like list, like type
+    make list
+
+  state.functions.set 'far-number'
+    make-signature(empty-generics, empty-parameters, number-type())
+  state.functions.set 'near-number'
+    make-signature(empty-generics, empty-parameters, number-type())
+  state.functions.set 'near-float'
+    make-signature(empty-generics, empty-parameters, float-type())
+  state.functions.set 'text-maker'
+    make-signature(empty-generics, empty-parameters, string-type())
+  state.functions.set 'flag-maker'
+    make-signature(empty-generics, empty-parameters, boolean-type())
+
+  flex one-box-arguments, make list
+  one-box-arguments.push(number-type())
+
+  flex two-box-arguments, make list
+
+  two-box-arguments.push(number-type())
+  two-box-arguments.push(string-type())
+  state.functions.set 'box-one'
+    make-signature(empty-generics, empty-parameters, named-type-of('box', one-box-arguments))
+  state.functions.set 'box-two'
+    make-signature(empty-generics, empty-parameters, named-type-of('box', two-box-arguments))
+  state.functions.set 'alias-score'
+    make-signature(empty-generics, empty-parameters, named-type-of('score', make list))
+
+  # Polymorphic list producer: `head t -> list, like t`
+  flex list-generic, fresh-type(state.sub)
+  flex list-generic-ids, like list, like number
+    make list
+
+  sift list-generic
+    case variable
+      list-generic-ids.push(id)
+    miss flex nothing, 0
+
+  state.functions.set 'poly-list'
+    make-signature(list-generic-ids, empty-parameters, make type.array, bind element, list-generic)
+
+  # Bare generic identity: `head t / take x, like t / like t`
+  # (always loose)
+  flex id-generic, fresh-type(state.sub)
+  flex id-generic-ids, like list, like number
+    make list
+
+  sift id-generic
+    case variable
+      id-generic-ids.push(id)
+    miss flex nothing, 0
+
+  flex id-parameters, make list
+
+  id-parameters.push(id-generic)
+  state.functions.set 'identity-task'
+    make-signature(id-generic-ids, id-parameters, id-generic)
+
+  flex task-index, build-task-hole-index(state)
+
+  # Querying for `number` must include exact, float conversion,
+  # alias, and wildcard buckets, while excluding unrelated
+  # `text-maker`, `flag-maker`, `box-one`, `box-two`, and
+  # `poly-list`.
+  flex number-candidates, candidate-tasks-for-type(state, task-index, number-type())
+
+  want number-candidates.contains('near-number')
+  want number-candidates.contains('far-number')
+  want number-candidates.contains('near-float')
+  want number-candidates.contains('alias-score')
+  want not(number-candidates.contains('text-maker'))
+  want not(number-candidates.contains('flag-maker'))
+  want not(number-candidates.contains('box-one'))
+  want not(number-candidates.contains('box-two'))
+  want not(number-candidates.contains('poly-list'))
+
+  # Querying for `list, like string` must include `poly-list`
+  # and exclude `box-one` / `text-maker`.
+  flex string-list-type, make type.array, bind element, string-type()
+  flex list-candidates, candidate-tasks-for-type(state, task-index, string-list-type)
+
+  want list-candidates.contains('poly-list')
+  want not(list-candidates.contains('text-maker'))
+  want not(list-candidates.contains('box-one'))
+
+  # Querying for `box` of arity 1 must exclude `box-two` (arity
+  # 2).
+  flex box-candidates
+    candidate-tasks-for-type(state, task-index, named-type-of('box', one-box-arguments))
+
+  want box-candidates.contains('box-one')
+  want not(box-candidates.contains('box-two'))
+  want not(box-candidates.contains('text-maker'))
+
+test 'T004 and T005 preserve exact suggestion ordering, origins, and zero fresh-ID leak across trials'
+  flex program, make list
+
+  program.push(make-empty-function-statement('zeta-far', 'other.term'))
+  program.push(make-empty-function-statement('beta-near', 'main.term'))
+  program.push(make-empty-function-statement('alpha-near', 'main.term'))
+  program.push(make-empty-function-statement('poly-box', 'main.term'))
+  program.push(make-empty-function-statement('unrelated-text', 'main.term'))
+
+  flex state
+    make-infer-state program
+      'main.term'
+      true
+      make none
+      make-default-switches()
+      make none
+      make hash
+
+  # Record an existing solved variable + origin so we verify
+  # rollback never disturbs origins.
+  flex tracked-variable, fresh-type(state.sub)
+  flex origin-span, make-span-in('main.term', 7)
+
+  want unify-types-at(state.sub, tracked-variable, number-type(), origin-span)
+
+  flex empty-generics, like list, like number
+    make list
+  flex empty-parameters, like list, like type
+    make list
+
+  state.functions.set 'zeta-far'
+    make-signature(empty-generics, empty-parameters, number-type())
+  state.functions.set 'beta-near'
+    make-signature(empty-generics, empty-parameters, number-type())
+  state.functions.set 'alpha-near'
+    make-signature(empty-generics, empty-parameters, number-type())
+  state.functions.set 'unrelated-text'
+    make-signature(empty-generics, empty-parameters, string-type())
+
+  # Polymorphic nested generic task: `head t -> box<t>`
+  flex box-generic, fresh-type(state.sub)
+  flex box-generic-ids, like list, like number
+    make list
+
+  sift box-generic
+    case variable
+      box-generic-ids.push(id)
+    miss flex nothing, 0
+
+  flex box-generic-arguments, make list
+  box-generic-arguments.push(box-generic)
+
+  flex poly-box-signature
+    make-signature box-generic-ids
+      empty-parameters
+      named-type-of('box', box-generic-arguments)
+
+  state.functions.set('poly-box', poly-box-signature)
+
+  # Build environment in outer -> parameter -> inner local order
+  # so reverse walk must offer `inner-local` first, then
+  # `middle-param`, then `outer-module`.
+  flex environment
+    like hash
+      like text
+      like scheme
+    make hash
+  flex empty-vars, like list, like number
+    make list
+
+  environment.set 'outer-module'
+    make scheme
+      bind vars, empty-vars
+      bind type, number-type()
+  environment.set 'middle-param'
+    make scheme
+      bind vars, empty-vars
+      bind type, number-type()
+  environment.set 'wrong-string'
+    make scheme
+      bind vars, empty-vars
+      bind type, string-type()
+  environment.set 'inner-local'
+    make scheme
+      bind vars, empty-vars
+      bind type, number-type()
+
+  # Polymorphic scheme in environment: `forall a. box<a>`
+  flex scheme-generic, fresh-type(state.sub)
+  flex scheme-generic-ids, like list, like number
+    make list
+
+  sift scheme-generic
+    case variable
+      scheme-generic-ids.push(id)
+    miss flex nothing, 0
+
+  flex scheme-box-arguments, make list
+
+  scheme-box-arguments.push(scheme-generic)
+
+  flex poly-box-scheme
+    make scheme
+      bind vars, scheme-generic-ids
+      bind type, named-type-of('box', scheme-box-arguments)
+
+  environment.set('generic-box-value', poly-box-scheme)
+
+  flex number-hole
+    make hole
+      bind span, make-span-in('main.term', 12)
+      bind type, number-type()
+      bind env, environment
+      bind file, 'main.term'
+      bind names, make hash
+  flex box-wanted-arguments, make list
+
+  box-wanted-arguments.push(string-type())
+
+  flex box-hole
+    make hole
+      bind span, make-span-in('main.term', 18)
+      bind type, named-type-of('box', box-wanted-arguments)
+      bind env, environment
+      bind file, 'main.term'
+      bind names, make hash
+
+  state.holes.push(number-hole)
+  state.holes.push(box-hole)
+
+  flex next-before, state.sub.next
+  flex levels-before, state.sub.levels.length
+  flex bindings-before, state.sub.bindings.length
+  flex origins-before, state.sub.origin.length
+
+  # Repeated speculative trials (both matching and failing) must
+  # leak zero fresh IDs.
+  want
+    fits-trial-scheme state, poly-box-scheme, named-type-of('box', box-wanted-arguments)
+  want not(fits-trial-scheme(state, poly-box-scheme, number-type()))
+  want
+    fits-trial-signature state
+      poly-box-signature
+      named-type-of('box', box-wanted-arguments)
+  want not(fits-trial-signature(state, poly-box-signature, string-type()))
+
+  report-holes(state)
+
+  want is-equal(state.sub.next, next-before)
+  want is-equal(state.sub.levels.length, levels-before)
+  want is-equal(state.sub.bindings.length, bindings-before)
+  want is-equal(state.sub.origin.length, origins-before)
+  want is-equal(state.diagnostics.length, 2)
+
+  # First hole: innermost-first values and near-before-far
+  # locale-sorted tasks.
+  flex first-diagnostic, state.diagnostics.get(0)
+
+  want
+    contains first-diagnostic.hint
+      'in scope of that type: inner-local, middle-param, outer-module. Tasks that return it: alpha-near, beta-near, zeta-far'
+
+  flex first-fixes, unwrap-fixes(first-diagnostic.fixes)
+
+  want is-equal(first-fixes.length, 3)
+
+  flex fix-zero, first-fixes.get(0)
+  flex fix-one, first-fixes.get(1)
+  flex fix-two, first-fixes.get(2)
+
+  want contains(fix-zero.title, '"inner-local"')
+  want contains(fix-one.title, '"middle-param"')
+  want contains(fix-two.title, '"outer-module"')
+
+  # Second hole: nested generic value and nested generic task
+  # both fit cleanly.
+  flex second-diagnostic, state.diagnostics.get(1)
+
+  want
+    contains(second-diagnostic.hint, 'in scope of that type: generic-box-value')
+  want contains(second-diagnostic.hint, 'Tasks that return it: poly-box')
+
+# ---- T006: zonk DAG memoization, shadowed generics, and rollback safety ----
+test 'T006 memoizes deep diamond type DAGs in linear visits instead of exponential walks'
+  flex substitution-state, new-substitution()
+  flex chain, like list, like type
+    make list
+  flex depth, 22
+  flex index, 0
+
+  walk test
+    hook test, is-maximum(index, depth)
+    hook hold
+      chain.push(fresh-type(substitution-state))
+
+      save index, add(index, 1)
+
+  # Build a 22-level diamond DAG:
+  # `v_i = fn(v_{i+1}, v_{i+1}) -> v_{i+1}` (3^22 raw paths)
+  flex level, 0
+  flex all-unified, true
+
+  walk test
+    hook test, is-below(level, depth)
+    hook hold
+      flex next-node, chain.get(add(level, 1))
+      flex parameters, make list
+
+      parameters.push(next-node)
+      parameters.push(next-node)
+
+      flex function-node
+        make type.function
+          bind params, parameters
+          bind result, next-node
+
+      case not(unify-types(substitution-state, chain.get(level), function-node))
+        save all-unified, false
+
+      save level, add(level, 1)
+
+  want all-unified
+  want unify-types(substitution-state, chain.get(depth), number-type())
+
+  flex memo, make-zonk-memo(substitution-state)
+  flex top-node, chain.get(0)
+  flex resolved-first, zonk-with-memo(top-node, substitution-state, memo)
+  flex visits-after-first, memo.visits
+  flex hits-after-first, memo.hits
+
+  want is-equal(resolved-first.kind, 'function')
+  want is-below(visits-after-first, 60)
+  want is-minimum(hits-after-first, 40)
+
+  # Second settled zonk of the same node reuses the cached
+  # result with zero extra visits.
+  flex resolved-second, zonk-with-memo(top-node, substitution-state, memo)
+
+  want is-equal(resolved-second.kind, 'function')
+  want is-equal(memo.visits, visits-after-first)
+  want is-equal(memo.hits, add(hits-after-first, 1))
+
+test 'T006 isolates shadowed generic names and never poisons settled memo on speculative rollback'
+  flex substitution-state, new-substitution()
+  flex generic-variable, fresh-type(substitution-state)
+  flex generic-identifier, 0
+
+  sift generic-variable
+    case variable
+      save generic-identifier, id
+    miss flex nothing, 0
+
+  flex wrapped-variable, make type.array, bind element, generic-variable
+  flex memo, make-zonk-memo(substitution-state)
+  flex scope-alpha
+    like hash
+      like number
+      like text
+    make hash
+  save scope-alpha.{generic-identifier}, 'alpha'
+  flex scope-beta
+    like hash
+      like number
+      like text
+    make hash
+  save scope-beta.{generic-identifier}, 'beta'
+  flex scope-empty
+    like hash
+      like number
+      like text
+    make hash
+  flex alpha-result
+    zonk-generic-with-memo(wrapped-variable, scope-alpha, substitution-state, memo)
+  flex beta-result
+    zonk-generic-with-memo(wrapped-variable, scope-beta, substitution-state, memo)
+  flex empty-result
+    zonk-generic-with-memo(wrapped-variable, scope-empty, substitution-state, memo)
+
+  want is-equal(show-type(alpha-result), 'list, like alpha')
+  want is-equal(show-type(beta-result), 'list, like beta')
+  want is-equal(show-type(empty-result), 'list')
+
+  # Speculative snapshot binding must resolve cleanly during
+  # speculation and NEVER leak after rollback.
+  flex speculative-variable, fresh-type(substitution-state)
+  flex checkpoint, snapshot-substitution(substitution-state)
+
+  want unify-types(substitution-state, speculative-variable, number-type())
+
+  flex during-speculation
+    zonk-with-memo(speculative-variable, substitution-state, memo)
+
+  want type-equal(during-speculation, number-type())
+
+  rollback-substitution(substitution-state, checkpoint)
+
+  flex after-rollback, zonk-with-memo(speculative-variable, substitution-state, memo)
+
+  want is-equal(after-rollback.kind, 'variable')
+
+  # Settled binding after rollback invalidates memo cleanly and
+  # resolves to `string`.
+  want unify-types(substitution-state, speculative-variable, string-type())
+
+  flex after-commit, zonk-with-memo(speculative-variable, substitution-state, memo)
+
+  want type-equal(after-commit, string-type())
+
+# ---- T016: zero-split UTF-16 counting & incremental hash-fields exact parity ----
+test 'T016 utf16-units and incremental hash-fields match reference SHA-256 across astral, BMP, colons, and empty fields'
+  want is-equal(utf16-units(''), 0)
+  want is-equal(utf16-units('abc'), 3)
+  want is-equal(utf16-units('a:b:c'), 5)
+  want is-equal(utf16-units('café'), 4)
+  want is-equal(utf16-units('漢字'), 2)
+  want is-equal(utf16-units('😀'), 2)
+  want is-equal(utf16-units('a😀b🚀漢字:!'), 10)
+
+  # Empty list and empty string fields
+  flex empty-list, like list, like text
+    make list
+
+  want is-equal(hash-fields(empty-list), hash-key(''))
+
+  flex single-empty, make list
+  single-empty.push('')
+
+  want is-equal(hash-fields(single-empty), hash-key('0:'))
+
+  flex three-empty, make list
+
+  three-empty.push('')
+  three-empty.push('')
+  three-empty.push('')
+
+  want is-equal(hash-fields(three-empty), hash-key('0:0:0:'))
+
+  # Boundary ambiguity and colon separation
+  flex split-left, make list
+
+  split-left.push('a')
+  split-left.push('bc')
+
+  flex split-right, make list
+
+  split-right.push('ab')
+  split-right.push('c')
+
+  want is-unequal(hash-fields(split-left), hash-fields(split-right))
+  want is-equal(hash-fields(split-left), hash-key('1:a2:bc'))
+  want is-equal(hash-fields(split-right), hash-key('2:ab1:c'))
+
+  flex colon-fields, make list
+
+  colon-fields.push('1:a')
+  colon-fields.push(':b:')
+  colon-fields.push('')
+
+  want is-equal(hash-fields(colon-fields), hash-key('3:1:a3::b:0:'))
+
+  # Exact parity on mixed BMP and astral surrogate pairs
+  flex unicode-fields, make list
+
+  unicode-fields.push('café')
+  unicode-fields.push('漢字')
+  unicode-fields.push('😀')
+  unicode-fields.push('a😀:b')
+
+  want is-equal(hash-fields(unicode-fields), hash-key('4:café2:漢字2:😀5:a😀:b'))
+
+# ---- Wave F3: WGSL and GLSL emission-plan + emission-file hygiene ----
+task make-integer-expression
+  take number-value, like number
+  take span-value, like span
+  like expression
+
+  back
+    make expression.integer
+      bind value, number-value
+      bind digits, ''
+      bind span, span-value
+      bind type, make none
+
+task make-variable-expression
+  take identifier-name, like text
+  take span-value, like span
+  like expression
+
+  back
+    make expression.variable
+      bind name, identifier-name
+      bind span, span-value
+      bind type, make none
+      bind binding, make none
+      bind alias, ''
+
+task build-minimal-compute-program
+  like list, like statement
+
+  flex program, make list
+  firm zero-span, make-span-in('shader.term', 1)
+  flex storage-read-arguments, make list
+
+  storage-read-arguments.push(make-integer-expression(0, zero-span))
+  storage-read-arguments.push(make-integer-expression(0, zero-span))
+
+  firm float-array-type, make type.array, bind element, float-type()
+  firm input-binding
+    make statement.let
+      bind name, 'input-buffer'
+      bind init
+        make expression.call
+          bind callee, make-variable-expression('shader-storage-read', zero-span)
+          bind args, storage-read-arguments
+          bind span, zero-span
+          bind type, make none
+      bind mutable, false
+      bind span, zero-span
+      bind type, make some, float-array-type
+
+  program.push(input-binding)
+
+  flex storage-write-arguments, make list
+
+  storage-write-arguments.push(make-integer-expression(0, zero-span))
+  storage-write-arguments.push(make-integer-expression(1, zero-span))
+
+  firm output-binding
+    make statement.let
+      bind name, 'output-buffer'
+      bind init
+        make expression.call
+          bind callee, make-variable-expression('shader-storage-write', zero-span)
+          bind args, storage-write-arguments
+          bind span, zero-span
+          bind type, make none
+      bind mutable, false
+      bind span, zero-span
+      bind type, make some, float-array-type
+
+  program.push(output-binding)
+
+  firm uvec3-type, named-type-of('uvec3', make list)
+  flex compute-parameters, make list
+
+  push compute-parameters
+    make function-param
+      bind name, 'global-invocation-id'
+      bind type, make some, uvec3-type
+      bind refine, make none
+      bind fallback, make none
+      bind span, make some, zero-span
+
+  flex compute-body, make list
+  flex workgroup-arguments, make list
+
+  workgroup-arguments.push(make-integer-expression(32, zero-span))
+  workgroup-arguments.push(make-integer-expression(1, zero-span))
+  workgroup-arguments.push(make-integer-expression(1, zero-span))
+  push compute-body
+    make statement.expression
+      bind expr
+        make expression.call
+          bind callee, make-variable-expression('workgroup-size', zero-span)
+          bind args, workgroup-arguments
+          bind span, zero-span
+          bind type, make none
+      bind span, zero-span
+  push compute-body
+    make statement.let
+      bind name, 'lane-index'
+      bind init
+        make expression.member
+          bind target, make-variable-expression('global-invocation-id', zero-span)
+          bind name, 'x'
+          bind index, make none
+          bind nick, ''
+          bind tag, ''
+          bind span, zero-span
+          bind type, make none
+      bind mutable, false
+      bind span, zero-span
+      bind type, make none
+
+  flex get-arguments, make list
+
+  get-arguments.push(make-variable-expression('input-buffer', zero-span))
+  get-arguments.push(make-variable-expression('lane-index', zero-span))
+  push compute-body
+    make statement.let
+      bind name, 'sample'
+      bind init
+        make expression.call
+          bind callee, make-variable-expression('get', zero-span)
+          bind args, get-arguments
+          bind span, zero-span
+          bind type, make none
+      bind mutable, false
+      bind span, zero-span
+      bind type, make none
+
+  flex set-arguments, make list
+
+  set-arguments.push(make-variable-expression('output-buffer', zero-span))
+  set-arguments.push(make-variable-expression('lane-index', zero-span))
+  set-arguments.push(make-variable-expression('sample', zero-span))
+  push compute-body
+    make statement.expression
+      bind expr
+        make expression.call
+          bind callee, make-variable-expression('set', zero-span)
+          bind args, set-arguments
+          bind span, zero-span
+          bind type, make none
+      bind span, zero-span
+  push program
+    make statement.function
+      bind name, 'compute-main'
+      bind params, compute-parameters
+      bind body, compute-body
+      bind result, make some, unit-type()
+      bind generics, make list
+      bind span, zero-span
+
+  back program
+
+task build-minimal-fragment-program
+  like list, like statement
+
+  flex program, make list
+  firm zero-span, make-span-in('shader.term', 1)
+  firm vec4-type, named-type-of('vec4', make list)
+  flex fragment-parameters, make list
+
+  push fragment-parameters
+    make function-param
+      bind name, 'frag-coord'
+      bind type, make some, vec4-type
+      bind refine, make none
+      bind fallback, make none
+      bind span, make some, zero-span
+
+  firm frag-coord-expression, make-variable-expression('frag-coord', zero-span)
+  flex fragment-body, make list
+
+  push fragment-body
+    make statement.return
+      bind value, make some, frag-coord-expression
+      bind span, zero-span
+  push program
+    make statement.function
+      bind name, 'fragment-main'
+      bind params, fragment-parameters
+      bind body, fragment-body
+      bind result, make some, vec4-type
+      bind generics, make list
+      bind span, zero-span
+
+  back program
+
+test 'Wave F3 WGSL and GLSL emitters route through emission-plan and emission-file with clean hygiene'
+  flex compute-program, build-minimal-compute-program()
+  flex wgsl-result, emit-wgsl-shader(compute-program)
+
+  want wgsl-result.ok
+  want contains(wgsl-result.code, '@compute @workgroup_size(32, 1, 1)')
+  want is-maximum(maximum-line-length(wgsl-result.code), 96)
+
+  flex wgsl-hygiene, check-file-hygiene(wgsl-result.code)
+
+  want wgsl-hygiene.is-clean
+
+  flex guarded-wgsl, emit-wgsl-shader-guarded(compute-program)
+
+  want guarded-wgsl.ok
+  want contains(guarded-wgsl.code, 'term_error_code')
+
+  flex guarded-wgsl-hygiene, check-file-hygiene(guarded-wgsl.code)
+
+  want guarded-wgsl-hygiene.is-clean
+
+  flex glsl-450, emit-glsl(compute-program, '450')
+
+  want glsl-450.ok
+
+  flex compute-glsl, unwrap-maybe-text(glsl-450.compute)
+
+  want starts-with(compute-glsl, '#version 450\n')
+  want
+    contains compute-glsl
+      'layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;'
+  want is-maximum(maximum-line-length(compute-glsl), 96)
+
+  flex compute-glsl-hygiene, check-file-hygiene(compute-glsl)
+
+  want compute-glsl-hygiene.is-clean
+
+  flex fragment-program, build-minimal-fragment-program()
+  flex glsl-es300, emit-glsl(fragment-program, 'es300')
+
+  want glsl-es300.ok
+
+  flex fragment-glsl, unwrap-maybe-text(glsl-es300.fragment)
+
+  want
+    starts-with fragment-glsl
+      '#version 300 es\nprecision highp float;\nprecision highp int;\n'
+  want contains(fragment-glsl, 'void main() \{')
+
+  flex fragment-glsl-hygiene, check-file-hygiene(fragment-glsl)
+
+  want fragment-glsl-hygiene.is-clean
+
+  # Legacy AST WGSL emitter also passes single-LF hygiene
+  # cleanly.
+  flex legacy-wgsl, emit-wgsl(fragment-program)
+
+  want starts-with(legacy-wgsl, '// EXPERIMENTAL backend: WGSL.')
+
+  flex legacy-wgsl-hygiene, check-file-hygiene(legacy-wgsl)
+
+  want legacy-wgsl-hygiene.is-clean
+
+# ---- Code-role mill grammar hygiene ----
+test 'code-role mill grammar contains zero private note/project path references'
+  firm repository-root, term-root()
+  firm mill-directory, path-join(repository-root, 'deck/grammar/code/fate')
+  firm code-roots, make-code-roots()
+  firm resolve-root
+    task
+      take folder, like text
+      like text
+
+      back code-root-on-disk(code-roots, folder)
+  firm grammar, load-role-grammar(mill-directory, 'code', resolve-root)
+
+  want is-above(rune-count(grammar.mine-text), 1000)
+  want is-above(rune-count(grammar.mint-text), 1000)
+  want not(contains(grammar.mine-text, 'note/project/'))
+  want not(contains(grammar.mint-text, 'note/project/'))

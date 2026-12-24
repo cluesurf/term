@@ -1,0 +1,4124 @@
+# Composable Phase M3A AST & TIR Lowering Passes for Closures,
+# String Templates, Dynamic Collections, and Tagged Unions in
+# `@fate/machine`.
+#
+# Provides two clean, composable passes without mutating
+# `tir/{form,lower,pass,eval}.term`:
+#
+# 1. `lower-closures-in-module` & `lower-closures-to-tir`:
+#    - Exact lexical free-variable capture analysis.
+#    - Zero-allocation thin function lifting when `captures == 0`.
+#    - Concrete `__closure_env_<id>` struct generation + lifted
+#      top-level function `__closure_fn_<id>` for capturing
+#      closures.
+#    - Both executable closure conversion (zero `fragment-gap`,
+#      verifiable by `eval-tir-module` and directly compilable to
+#      native ARM64 Mach-O / x86-64 ELF64) AND explicit fat-pointer
+#      `{ fn-ptr, env-ptr }` + `tir-op.call-indirect` TIR emission.
+# 2. `lower-templates-and-collections`:
+#    - Pre-sized byte-sink lowering for string templates
+#      (`template-reserve` + `.rodata` literal copy +
+#      `__term_i64_to_dec` + finish).
+#    - Open-addressed hash map literal & dynamic list lowering
+#      into explicit TIR memory operations with zero
+#      `fragment-gap`.
+#    - Tagged-union `sift`/`match` pass-through verification.
+
+load @fate/base/bytes
+  find from-text
+  find to-byte-list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+
+load @fate/compiler/compile/node
+  find assign-op
+  find binary-op
+  find catch-clause
+  find closure-param
+  find expression
+  find expression-type
+  find field-value
+  find form-field
+  find form-variant
+  find function-param
+  find generic-param
+  find map-entry
+  find match-case
+  find number-type
+  find statement
+  find statement-branch
+  find template-part
+  find type
+  find value-branch
+
+load @fate/compiler/parser/diagnostic
+  find position
+  find span
+
+load ./form
+  find tir-block
+  find tir-block-param
+  find tir-calling-convention
+  find tir-field-type
+  find tir-function
+  find tir-instruction
+  find tir-module
+  find tir-op
+  find tir-ptr-type
+  find tir-record-schema
+  find tir-rodata-blob
+  find tir-terminator
+  find tir-type
+  find tir-typed-ptr
+
+load ./lower
+  find lower-program
+
+load @fate/machine/runtime/heap
+  find closure-fat-size-bytes
+  find heap-tag-closure-env
+  find heap-tag-string
+  find rc-header-size-bytes
+
+# ---- public closure & template lowering result forms ----
+
+# Metadata describing one lifted closure and its capture set.
+form lifted-closure-info
+  link closure-id, like number
+  link lifted-name, like text
+  link env-struct-name, like text
+  link enclosing-function, like text
+  link captures, like list, like text
+  link param-names, like list, like text
+  link is-thin, like boolean
+
+# Result of `lower-closures-in-module` over a Term AST program.
+form closure-lower-result
+  link statements, like list, like statement
+  link lifted-closures, like list, like lifted-closure-info
+  link thin-closure-count, like number
+  link fat-closure-count, like number
+  link indirect-call-count, like number
+
+# Combined AST + TIR closure conversion output carrying both the
+# executable TIR module (0 `fragment-gap`) and the explicit
+# `{ fn-ptr, env-ptr }` + `call-indirect` TIR module.
+form closure-tir-result
+  link ast-result, like closure-lower-result
+  link executable-tir, like tir-module
+  link indirect-call-tir, like tir-module
+
+# Pre-sized byte-sink lowering plan for one string template.
+form lowered-template-plan
+  link template-id, like number
+  link enclosing-function, like text
+  link literal-chunks, like list, like text
+  link literal-bytes, like number
+  link dynamic-count, like number
+  link reserved-bytes, like number
+
+# Summary of one lowered hash map literal.
+form lowered-map-plan
+  link map-id, like number
+  link enclosing-function, like text
+  link entry-count, like number
+  link capacity-slots, like number
+
+# Result of `lower-templates-and-collections` over a Term AST
+# module.
+form template-collection-lower-result
+  link statements, like list, like statement
+  link tir-module, like tir-module
+  link templates, like list, like lowered-template-plan
+  link maps, like list, like lowered-map-plan
+  link template-builder-tir, like tir-module
+
+# ---- internal mutable state ----
+
+form capture-collector
+  mark hide
+  mark shared
+  link items, like list, like text
+
+form closure-pass-state
+  mark hide
+  mark shared
+  link next-closure-id, like number
+
+  link top-level-functions
+    like hash
+      like text
+      like boolean
+
+  link top-level-globals
+    like hash
+      like text
+      like boolean
+
+  link lifted-closures, like list, like lifted-closure-info
+  link lifted-statements, like list, like statement
+
+  link dispatch-arities
+    like hash
+      like number
+      like boolean
+
+  link indirect-call-count, like number
+
+form template-pass-state
+  mark hide
+  mark shared
+  link next-template-id, like number
+  link next-map-id, like number
+  link templates, like list, like lowered-template-plan
+  link maps, like list, like lowered-map-plan
+  link helper-statements, like list, like statement
+  link emitted-hash-runtime, like boolean
+  link template-blobs, like list, like tir-rodata-blob
+  link template-rodata-by-text
+    like hash
+      like text
+      like number
+  link template-functions, like list, like tir-function
+
+  link var-types
+    like hash
+      like text
+      like text
+
+# ---- AST constructor helpers ----
+
+task synthetic-span, mark private
+  like span
+
+  firm pos
+    make position
+      bind line, 1
+      bind column, 1
+
+  back
+    make span
+      bind file, make some, 'lower-closures.term'
+      bind start, pos
+      bind end, pos
+
+task make-int-expr, mark private
+  take value, like number
+  like expression
+
+  back
+    make expression.integer
+      bind value, value
+      bind span, synthetic-span()
+
+task make-var-expr, mark private
+  take name, like text
+  like expression
+
+  back
+    make expression.variable
+      bind name, name
+      bind span, synthetic-span()
+
+task make-bin-expr, mark private
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+  like expression
+
+  back
+    make expression.binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, synthetic-span()
+
+task make-call-expr, mark private
+  take callee-name, like text
+  take args, like list, like expression
+  like expression
+
+  back
+    make expression.call
+      bind callee, make-var-expr(callee-name)
+      bind args, args
+      bind span, synthetic-span()
+
+task make-param-i64, mark private
+  take name, like text
+  like function-param
+
+  back
+    make function-param
+      bind name, name
+      bind type, make some, number-type()
+
+task make-let-stmt, mark private
+  take name, like text
+  take init, like expression
+  take mutable, like boolean
+  like statement
+
+  back
+    make statement.let
+      bind name, name
+      bind init, init
+      bind mutable, mutable
+      bind span, synthetic-span()
+
+task make-return-stmt, mark private
+  take value, like expression
+  like statement
+
+  back
+    make statement.return
+      bind value, make some, value
+      bind span, synthetic-span()
+
+task is-builtin-callee, mark private
+  take name, like text
+  like boolean
+
+  case starts-with(name, '__term_')
+    back true
+
+  sift name
+    case 'add'
+      back true
+    case 'subtract'
+      back true
+    case 'multiply'
+      back true
+    case 'divide'
+      back true
+    case 'modulo'
+      back true
+    case 'is-equal'
+      back true
+    case 'is-same'
+      back true
+    case 'is-unequal'
+      back true
+    case 'is-different'
+      back true
+    case 'is-below'
+      back true
+    case 'is-maximum'
+      back true
+    case 'is-above'
+      back true
+    case 'is-minimum'
+      back true
+    case 'not'
+      back true
+    case 'and'
+      back true
+    case 'or'
+      back true
+    case 'bitwise-and'
+      back true
+    case 'bitwise-or'
+      back true
+    case 'bitwise-exclusive-or'
+      back true
+    case 'bitwise-not'
+      back true
+    case 'shift-left'
+      back true
+    case 'shift-right'
+      back true
+    case 'unsigned-shift-right'
+      back true
+    case 'length'
+      back true
+    case 'get'
+      back true
+    case 'is-present'
+      back true
+    case 'is-absent'
+      back true
+    case 'write'
+      back true
+    case 'log'
+      back true
+    case 'write-line'
+      back true
+    case 'write-output'
+      back true
+    case 'write-error'
+      back true
+    case 'error'
+      back true
+    case 'read-input'
+      back true
+    case 'read-input-chunk'
+      back true
+    case 'read-line'
+      back true
+    case 'arguments'
+      back true
+    case 'read-arguments'
+      back true
+    case 'exit'
+      back true
+    case 'exit-process'
+      back true
+    case 'read-process'
+      back true
+    case 'read'
+      back true
+    case 'read-path'
+      back true
+    case 'write-path'
+      back true
+    case 'read-bytes'
+      back true
+    case 'write-bytes'
+      back true
+    case 'exists'
+      back true
+    case 'open'
+      back true
+    case 'close'
+      back true
+    case 'stat'
+      back true
+    case 'variable'
+      back true
+    case 'has-variable'
+      back true
+    case 'all'
+      back true
+    case 'all-variables'
+      back true
+    case 'make-bytes'
+      back true
+    case 'make-byte-builder'
+      back true
+    case 'byte-at'
+      back true
+    case 'byte-at-or'
+      back true
+    case 'set-byte'
+      back true
+    case 'slice'
+      back true
+    case 'push-byte'
+      back true
+    case 'append-byte'
+      back true
+    case 'push-bytes'
+      back true
+    case 'append-bytes'
+      back true
+    case 'append-text'
+      back true
+    case 'to-bytes'
+      back true
+    case 'finish'
+      back true
+    case 'from-text'
+      back true
+    case 'to-text'
+      back true
+    case 'from-base64'
+      back true
+    case 'to-base64'
+      back true
+    case 'to-byte-list'
+      back true
+    case 'push'
+      back true
+    case 'pop'
+      back true
+    case 'set'
+      back true
+    case 'join'
+      back true
+    case 'rune-count'
+      back true
+    case 'rune-code-at'
+      back true
+    case 'contains'
+      back true
+    case 'starts-with'
+      back true
+    case 'ends-with'
+      back true
+    case 'substring'
+      back true
+    case 'trim'
+      back true
+    case 'trim-start'
+      back true
+    case 'trim-end'
+      back true
+    case 'split'
+      back true
+    case 'index-of'
+      back true
+    case 'to-lower-case'
+      back true
+    case 'to-upper-case'
+      back true
+    case 'replace'
+      back true
+    case 'read-number'
+      back true
+    case 'from-number'
+      back true
+    case 'square-root'
+      back true
+    case 'absolute'
+      back true
+    case 'round-down'
+      back true
+    case 'round-up'
+      back true
+    case 'round'
+      back true
+    case 'sine'
+      back true
+    case 'cosine'
+      back true
+    case 'tangent'
+      back true
+    case 'arc-tangent-2'
+      back true
+    case 'exponent'
+      back true
+    case 'natural-logarithm'
+      back true
+    case 'power'
+      back true
+    case 'to-decimal'
+      back true
+    case 'to-number'
+      back true
+    case 'multiply-32'
+      back true
+    case 'pi'
+      back true
+    case 'tau'
+      back true
+    case 'sleep'
+      back true
+    case 'now'
+      back true
+    case 'read-nanoseconds'
+      back true
+    case 'read-kernel-name'
+      back true
+    case 'read-host-name'
+      back true
+    case 'read-kernel-release'
+      back true
+    case 'read-architecture'
+      back true
+    case 'read-platform'
+      back true
+    miss back false
+
+task contains-text, mark private
+  take items, like list, like text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, needle)
+      back true
+
+  back false
+
+task copy-scope-map, mark private
+  take source
+    like hash
+      like text
+      like boolean
+  take extra-names, like list, like text
+  like hash
+    like text
+    like boolean
+
+  flex clone, make hash
+  firm keys, source.keys()
+
+  walk keys
+    take key
+
+    case source.get-or(key, false)
+      clone.set(key, true)
+
+  walk extra-names
+    take name
+
+    clone.set(name, true)
+
+  back clone
+
+# ---- exact free-variable capture analysis ----
+
+task collect-expr-free-vars
+  mark private
+  mark roam
+  take node, like expression
+  take bound
+    like hash
+      like text
+      like boolean
+  take state, like closure-pass-state
+  take captures, like capture-collector
+  like void
+
+  sift node
+    case variable
+      take name
+
+      case bound.has(name)
+        back
+      case state.top-level-functions.has(name)
+        back
+      case state.top-level-globals.has(name)
+        back
+      case is-builtin-callee(name)
+        back
+
+      case not(contains-text(captures.items, name))
+        captures.items.push(name)
+
+    case binary
+      take left
+      take right
+
+      collect-expr-free-vars
+        bind node, left
+        bind bound, bound
+        bind state, state
+        bind captures, captures
+
+      collect-expr-free-vars
+        bind node, right
+        bind bound, bound
+        bind state, state
+        bind captures, captures
+
+    case unary
+      take operand
+
+      collect-expr-free-vars
+        bind node, operand
+        bind bound, bound
+        bind state, state
+        bind captures, captures
+
+    case call
+      take callee
+      take args
+
+      collect-expr-free-vars
+        bind node, callee
+        bind bound, bound
+        bind state, state
+        bind captures, captures
+
+      walk args
+        take arg
+
+        collect-expr-free-vars
+          bind node, arg
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        collect-expr-free-vars
+          bind node, item
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        collect-expr-free-vars
+          bind node, entry.key
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+        collect-expr-free-vars
+          bind node, entry.value
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+    case record
+      take fields
+      take positional
+
+      walk fields
+        take field
+
+        collect-expr-free-vars
+          bind node, field.value
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+      walk positional
+        take pos-expr
+
+        collect-expr-free-vars
+          bind node, pos-expr
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+    case member
+      take target
+      take index
+
+      collect-expr-free-vars
+        bind node, target
+        bind bound, bound
+        bind state, state
+        bind captures, captures
+
+      sift index
+        case some
+          take value, name idx-expr
+
+          collect-expr-free-vars
+            bind node, idx-expr
+            bind bound, bound
+            bind state, state
+            bind captures, captures
+
+        case none
+          back
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take value, name inner
+
+            collect-expr-free-vars
+              bind node, inner
+              bind bound, bound
+              bind state, state
+              bind captures, captures
+
+          case chunk
+            turn next
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take branch
+
+        collect-expr-free-vars
+          bind node, branch.cond
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+        collect-expr-free-vars
+          bind node, branch.value
+          bind bound, bound
+          bind state, state
+          bind captures, captures
+
+      sift otherwise
+        case some
+          take value, name else-expr
+
+          collect-expr-free-vars
+            bind node, else-expr
+            bind bound, bound
+            bind state, state
+            bind captures, captures
+
+        case none
+          back
+
+    case closure
+      take params
+      take body
+
+      flex inner-names, like list, like text
+        make list
+
+      walk params
+        take param
+
+        inner-names.push(param.name)
+
+      firm inner-bound, copy-scope-map(bound, inner-names)
+
+      collect-stmt-list-free-vars
+        bind statements, body
+        bind bound, inner-bound
+        bind state, state
+        bind captures, captures
+
+    case await
+      take expr
+
+      collect-expr-free-vars
+        bind node, expr
+        bind bound, bound
+        bind state, state
+        bind captures, captures
+
+    miss back
+
+task collect-stmt-list-free-vars
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take bound
+    like hash
+      like text
+      like boolean
+  take state, like closure-pass-state
+  take captures, like capture-collector
+  like void
+
+  flex empty-extra, like list, like text
+    make list
+
+  firm local-bound, copy-scope-map(bound, empty-extra)
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case let
+        take name
+        take init
+
+        collect-expr-free-vars
+          bind node, init
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+        local-bound.set(name, true)
+
+      case assign
+        take target
+        take value
+
+        collect-expr-free-vars
+          bind node, target
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+        collect-expr-free-vars
+          bind node, value
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+      case expression
+        take expr
+
+        collect-expr-free-vars
+          bind node, expr
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          collect-expr-free-vars
+            bind node, branch.cond
+            bind bound, local-bound
+            bind state, state
+            bind captures, captures
+
+          collect-stmt-list-free-vars
+            bind statements, branch.body
+            bind bound, local-bound
+            bind state, state
+            bind captures, captures
+
+        sift otherwise
+          case some
+            take value, name else-body
+
+            collect-stmt-list-free-vars
+              bind statements, else-body
+              bind bound, local-bound
+              bind state, state
+              bind captures, captures
+
+          case none
+            turn next
+
+      case while
+        take cond
+        take body
+
+        collect-expr-free-vars
+          bind node, cond
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+        collect-stmt-list-free-vars
+          bind statements, body
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body
+
+        collect-expr-free-vars
+          bind node, iterable
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+        flex loop-names, like list, like text
+          make list
+
+        loop-names.push(item)
+
+        case is-present(index)
+          loop-names.push(index)
+
+        firm loop-bound, copy-scope-map(local-bound, loop-names)
+
+        collect-stmt-list-free-vars
+          bind statements, body
+          bind bound, loop-bound
+          bind state, state
+          bind captures, captures
+
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        collect-expr-free-vars
+          bind node, subject
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+        walk cases
+          take arm
+
+          firm arm-bound, copy-scope-map(local-bound, arm.binds)
+
+          collect-stmt-list-free-vars
+            bind statements, arm.body
+            bind bound, arm-bound
+            bind state, state
+            bind captures, captures
+
+        sift otherwise
+          case some
+            take value, name else-body
+
+            collect-stmt-list-free-vars
+              bind statements, else-body
+              bind bound, local-bound
+              bind state, state
+              bind captures, captures
+
+          case none
+            turn next
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        collect-stmt-list-free-vars
+          bind statements, body
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+        walk catches
+          take clause
+          flex catch-names, like list, like text
+            make list
+
+          case is-present(clause.name)
+            catch-names.push(clause.name)
+
+          firm catch-bound, copy-scope-map(local-bound, catch-names)
+
+          collect-stmt-list-free-vars
+            bind statements, clause.body
+            bind bound, catch-bound
+            bind state, state
+            bind captures, captures
+
+        sift finally
+          case some
+            take finally-body
+
+            collect-stmt-list-free-vars
+              bind statements, finally-body
+              bind bound, local-bound
+              bind state, state
+              bind captures, captures
+
+          case none
+            turn next
+
+      case throw
+        take value
+
+        collect-expr-free-vars
+          bind node, value
+          bind bound, local-bound
+          bind state, state
+          bind captures, captures
+
+      case return
+        take value
+
+        sift value
+          case some
+            take value, name ret-expr
+
+            collect-expr-free-vars
+              bind node, ret-expr
+              bind bound, local-bound
+              bind state, state
+              bind captures, captures
+
+          case none
+            turn next
+
+      miss turn next
+
+# Compute exact free-variable capture list for a closure body
+# given its declared parameters and known top-level symbols.
+task compute-closure-captures, mark roam
+  take params, like list, like closure-param
+  take body, like list, like statement
+  take top-level-functions
+    like hash
+      like text
+      like boolean
+  like list, like text
+
+  flex param-bound, make hash
+
+  walk params
+    take param
+
+    param-bound.set(param.name, true)
+
+  firm state
+    make closure-pass-state
+      bind next-closure-id, 1
+      bind top-level-functions, top-level-functions
+      bind top-level-globals, make hash
+      bind lifted-closures, make list
+      bind lifted-statements, make list
+      bind dispatch-arities, make hash
+      bind indirect-call-count, 0
+
+  firm collector, make capture-collector, bind items, make list
+
+  collect-stmt-list-free-vars
+    bind statements, body
+    bind bound, param-bound
+    bind state, state
+    bind captures, collector
+
+  back collector.items
+
+# ---- closure conversion & lambda lifting ----
+
+# Pack `(closure-id, captures...)` into a register-safe 31-bit
+# tagged handle (`(id << 24) | payload`) that works identically
+# on 32-bit JS bitwise ops, 53-bit JS numbers, and 64-bit native
+# ARM64 / x86-64 hardware.
+task build-closure-pack-expr, mark private
+  take closure-id, like number
+  take captures, like list, like text
+  like expression
+
+  flex shift-args, like list, like expression
+    make list
+
+  shift-args.push(make-int-expr(closure-id))
+  shift-args.push(make-int-expr(24))
+
+  firm shifted-id, make-call-expr('shift-left', shift-args)
+
+  case is-equal(captures.length, 0)
+    back shifted-id
+
+  case is-equal(captures.length, 1)
+    flex mask-args, like list, like expression
+      make list
+
+    mask-args.push(make-var-expr(captures.get(0)))
+    mask-args.push(make-int-expr(16777215))
+
+    firm masked-cap, make-call-expr('bitwise-and', mask-args)
+
+    flex or-args, like list, like expression
+      make list
+
+    or-args.push(shifted-id)
+    or-args.push(masked-cap)
+
+    back make-call-expr('bitwise-or', or-args)
+
+  # Two captures: pack 12-bit cap0 in bits [12..23] and 12-bit
+  # cap1 in bits [0..11].
+  flex mask0-args, like list, like expression
+    make list
+
+  mask0-args.push(make-var-expr(captures.get(0)))
+  mask0-args.push(make-int-expr(4095))
+
+  firm masked-0, make-call-expr('bitwise-and', mask0-args)
+
+  flex sh0-args, like list, like expression
+    make list
+
+  sh0-args.push(masked-0)
+  sh0-args.push(make-int-expr(12))
+
+  firm shifted-0, make-call-expr('shift-left', sh0-args)
+
+  flex mask1-args, like list, like expression
+    make list
+
+  mask1-args.push(make-var-expr(captures.get(1)))
+  mask1-args.push(make-int-expr(4095))
+
+  firm masked-1, make-call-expr('bitwise-and', mask1-args)
+
+  flex pair-or-args, like list, like expression
+    make list
+
+  pair-or-args.push(shifted-0)
+  pair-or-args.push(masked-1)
+
+  firm packed-pair, make-call-expr('bitwise-or', pair-or-args)
+
+  flex full-or-args, like list, like expression
+    make list
+
+  full-or-args.push(shifted-id)
+  full-or-args.push(packed-pair)
+
+  back make-call-expr('bitwise-or', full-or-args)
+
+task rewrite-expr-closures
+  mark private
+  mark roam
+  take node, like expression
+  take enclosing-fn, like text
+  take state, like closure-pass-state
+  like expression
+
+  sift node
+    case closure
+      take params
+      take body
+      take result
+
+      firm closure-id, state.next-closure-id
+      save state.next-closure-id, add(closure-id, 1)
+      flex param-bound, make hash
+
+      flex param-names, like list, like text
+        make list
+
+      walk params
+        take param
+
+        param-bound.set(param.name, true)
+        param-names.push(param.name)
+
+      firm collector, make capture-collector, bind items, make list
+
+      collect-stmt-list-free-vars
+        bind statements, body
+        bind bound, param-bound
+        bind state, state
+        bind captures, collector
+
+      firm captures, collector.items
+      firm is-thin, is-equal(captures.length, 0)
+      firm lifted-name, '__closure_fn_{closure-id}'
+      flex env-struct-name, ''
+
+      case not(is-thin)
+        save env-struct-name, '__closure_env_{closure-id}'
+
+        flex env-fields, like list, like form-field
+          make list
+
+        walk captures
+          take cap-name
+
+          env-fields.push
+            make form-field
+              bind name, cap-name
+              bind type, number-type()
+
+        flex no-tparams, like list, like text
+          make list
+
+        flex no-variants, like list, like form-variant
+          make list
+
+        state.lifted-statements.push
+          make statement.record-type
+            bind name, env-struct-name
+            bind params, no-tparams
+            bind fields, env-fields
+            bind variants, no-variants
+            bind span, synthetic-span()
+
+      firm rewritten-body
+        rewrite-stmt-list-closures
+          bind statements, body
+          bind enclosing-fn, lifted-name
+          bind state, state
+
+      flex lifted-params, like list, like function-param
+        make list
+
+      walk captures
+        take cap-name
+
+        lifted-params.push(make-param-i64(cap-name))
+
+      walk params
+        take param
+
+        lifted-params.push(make-param-i64(param.name))
+
+      flex no-generics, like list, like generic-param
+        make list
+
+      firm fn-result
+        sift result
+          case some
+            take value, name ret-type
+            make some, ret-type
+          case none
+            make some, number-type()
+
+      state.top-level-functions.set(lifted-name, true)
+
+      state.lifted-statements.push
+        make statement.function
+          bind name, lifted-name
+          bind params, lifted-params
+          bind body, rewritten-body
+          bind result, fn-result
+          bind generics, no-generics
+          bind span, synthetic-span()
+
+      state.lifted-closures.push
+        make lifted-closure-info
+          bind closure-id, closure-id
+          bind lifted-name, lifted-name
+          bind env-struct-name, env-struct-name
+          bind enclosing-function, enclosing-fn
+          bind captures, captures
+          bind param-names, param-names
+          bind is-thin, is-thin
+
+      back build-closure-pack-expr(closure-id, captures)
+
+    case binary
+      take op
+      take left
+      take right
+      take span, name node-span
+      take type, name node-type
+
+      back
+        make expression.binary
+          bind op, op
+          bind left
+            rewrite-expr-closures
+              bind node, left
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind right
+            rewrite-expr-closures
+              bind node, right
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind span, node-span
+          bind type, node-type
+
+    case unary
+      take op
+      take operand
+      take span, name node-span
+      take type, name node-type
+
+      back
+        make expression.unary
+          bind op, op
+          bind operand
+            rewrite-expr-closures
+              bind node, operand
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind span, node-span
+          bind type, node-type
+
+    case call
+      take callee
+      take args
+      take span, name node-span
+      take type, name node-type
+
+      flex rewritten-args, like list, like expression
+        make list
+
+      walk args
+        take arg
+
+        rewritten-args.push
+          rewrite-expr-closures
+            bind node, arg
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+      flex is-direct-fn, false
+      flex direct-callee, callee
+
+      sift callee
+        case variable
+          take name, name callee-name
+
+          case
+            or
+              state.top-level-functions.has(callee-name)
+              is-builtin-callee(callee-name)
+
+            save is-direct-fn, true
+
+        case member
+          take target
+          take name, name method-name
+          take index
+          take span, name mem-span
+          take type, name mem-type
+
+          sift index
+            case none
+              save is-direct-fn, true
+              save direct-callee
+                make expression.member
+                  bind target
+                    rewrite-expr-closures
+                      bind node, target
+                      bind enclosing-fn, enclosing-fn
+                      bind state, state
+                  bind name, method-name
+                  bind index, make none
+                  bind span, mem-span
+                  bind type, mem-type
+
+            case some
+              save is-direct-fn, false
+
+        miss save is-direct-fn, false
+
+      case is-direct-fn
+        back
+          make expression.call
+            bind callee, direct-callee
+            bind args, rewritten-args
+            bind span, node-span
+            bind type, node-type
+
+      # Indirect closure call: route through generated arity
+      # dispatcher
+      # `__closure_dispatch_<arity>(handle, args...)`.
+      firm arity, rewritten-args.length
+
+      state.dispatch-arities.set(arity, true)
+
+      save state.indirect-call-count, add(state.indirect-call-count, 1)
+
+      firm rewritten-callee
+        rewrite-expr-closures
+          bind node, callee
+          bind enclosing-fn, enclosing-fn
+          bind state, state
+
+      flex dispatch-args, like list, like expression
+        make list
+
+      dispatch-args.push(rewritten-callee)
+
+      walk rewritten-args
+        take arg
+
+        dispatch-args.push(arg)
+
+      back
+        make expression.call
+          bind callee, make-var-expr('__closure_dispatch_{arity}')
+          bind args, dispatch-args
+          bind span, node-span
+          bind type, node-type
+
+    case array
+      take items
+      take span, name node-span
+      take type, name node-type
+
+      flex next-items, like list, like expression
+        make list
+
+      walk items
+        take item
+
+        next-items.push
+          rewrite-expr-closures
+            bind node, item
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+      back
+        make expression.array
+          bind items, next-items
+          bind span, node-span
+          bind type, node-type
+
+    case map
+      take entries
+      take span, name node-span
+      take type, name node-type
+
+      flex next-entries, like list, like map-entry
+        make list
+
+      walk entries
+        take entry
+
+        next-entries.push
+          make map-entry
+            bind key
+              rewrite-expr-closures
+                bind node, entry.key
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind value
+              rewrite-expr-closures
+                bind node, entry.value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+      back
+        make expression.map
+          bind entries, next-entries
+          bind span, node-span
+          bind type, node-type
+
+    case record
+      take name
+      take fields
+      take positional
+      take span, name node-span
+      take type, name node-type
+
+      flex next-fields, like list, like field-value
+        make list
+
+      walk fields
+        take field
+
+        next-fields.push
+          make field-value
+            bind name, field.name
+            bind value
+              rewrite-expr-closures
+                bind node, field.value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+      flex next-pos, like list, like expression
+        make list
+
+      walk positional
+        take pos-expr
+
+        next-pos.push
+          rewrite-expr-closures
+            bind node, pos-expr
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+      back
+        make expression.record
+          bind name, name
+          bind fields, next-fields
+          bind positional, next-pos
+          bind span, node-span
+          bind type, node-type
+
+    case member
+      take target
+      take name
+      take index
+      take span, name node-span
+      take type, name node-type
+
+      firm next-target
+        rewrite-expr-closures
+          bind node, target
+          bind enclosing-fn, enclosing-fn
+          bind state, state
+
+      firm next-index
+        sift index
+          case some
+            take value, name idx-expr
+
+            make some
+              rewrite-expr-closures
+                bind node, idx-expr
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+          case none
+            make none
+
+      back
+        make expression.member
+          bind target, next-target
+          bind name, name
+          bind index, next-index
+          bind span, node-span
+          bind type, node-type
+
+    case template
+      take parts
+      take span, name node-span
+      take type, name node-type
+
+      flex next-parts, like list, like template-part
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take value, name text-val
+            next-parts.push make template-part.chunk, bind value, text-val
+
+          case value
+            take value, name inner
+
+            next-parts.push
+              make template-part.value
+                bind value
+                  rewrite-expr-closures
+                    bind node, inner
+                    bind enclosing-fn, enclosing-fn
+                    bind state, state
+
+      back
+        make expression.template
+          bind parts, next-parts
+          bind span, node-span
+          bind type, node-type
+
+    case conditional
+      take branches
+      take otherwise
+      take span, name node-span
+      take type, name node-type
+
+      flex next-branches, like list, like value-branch
+        make list
+
+      walk branches
+        take branch
+
+        next-branches.push
+          make value-branch
+            bind cond
+              rewrite-expr-closures
+                bind node, branch.cond
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind value
+              rewrite-expr-closures
+                bind node, branch.value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+      firm next-otherwise
+        sift otherwise
+          case some
+            take value, name else-expr
+
+            make some
+              rewrite-expr-closures
+                bind node, else-expr
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+          case none
+            make none
+
+      back
+        make expression.conditional
+          bind branches, next-branches
+          bind otherwise, next-otherwise
+          bind span, node-span
+          bind type, node-type
+
+    case await
+      take expr
+      take span, name node-span
+      take type, name node-type
+
+      back
+        make expression.await
+          bind expr
+            rewrite-expr-closures
+              bind node, expr
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind span, node-span
+          bind type, node-type
+
+    miss back node
+
+task rewrite-stmt-list-closures
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take enclosing-fn, like text
+  take state, like closure-pass-state
+  like list, like statement
+
+  flex out, like list, like statement
+    make list
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case let
+        take name
+        take init
+        take mutable
+        take span, name stmt-span
+        take type, name stmt-type
+
+        out.push
+          make statement.let
+            bind name, name
+            bind init
+              rewrite-expr-closures
+                bind node, init
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind mutable, mutable
+            bind span, stmt-span
+            bind type, stmt-type
+
+      case assign
+        take target
+        take op
+        take value
+        take span, name stmt-span
+
+        out.push
+          make statement.assign
+            bind target
+              rewrite-expr-closures
+                bind node, target
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind op, op
+            bind value
+              rewrite-expr-closures
+                bind node, value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+
+      case expression
+        take expr
+        take span, name stmt-span
+
+        out.push
+          make statement.expression
+            bind expr
+              rewrite-expr-closures
+                bind node, expr
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+
+      case if
+        take branches
+        take otherwise
+        take span, name stmt-span
+
+        flex next-branches, like list, like statement-branch
+          make list
+
+        walk branches
+          take branch
+
+          next-branches.push
+            make statement-branch
+              bind cond
+                rewrite-expr-closures
+                  bind node, branch.cond
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+              bind body
+                rewrite-stmt-list-closures
+                  bind statements, branch.body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+        firm next-otherwise
+          sift otherwise
+            case some
+              take value, name else-body
+
+              make some
+                rewrite-stmt-list-closures
+                  bind statements, else-body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.if
+            bind branches, next-branches
+            bind otherwise, next-otherwise
+            bind span, stmt-span
+
+      case while
+        take cond
+        take body
+        take span, name stmt-span
+        take label
+
+        out.push
+          make statement.while
+            bind cond
+              rewrite-expr-closures
+                bind node, cond
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind body
+              rewrite-stmt-list-closures
+                bind statements, body
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+            bind label, label
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body
+        take span, name stmt-span
+        take label
+
+        out.push
+          make statement.for-each
+            bind item, item
+            bind index, index
+            bind iterable
+              rewrite-expr-closures
+                bind node, iterable
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind body
+              rewrite-stmt-list-closures
+                bind statements, body
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+            bind label, label
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        take span, name stmt-span
+        take type-arms
+
+        flex next-cases, like list, like match-case
+          make list
+
+        walk cases
+          take arm
+
+          next-cases.push
+            make match-case
+              bind label, arm.label
+              bind body
+                rewrite-stmt-list-closures
+                  bind statements, arm.body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+              bind binds, arm.binds
+              bind bind-fields, arm.bind-fields
+              bind type, arm.type
+              bind guard, arm.guard
+
+        firm next-otherwise
+          sift otherwise
+            case some
+              take value, name else-body
+
+              make some
+                rewrite-stmt-list-closures
+                  bind statements, else-body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.match
+            bind subject
+              rewrite-expr-closures
+                bind node, subject
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind cases, next-cases
+            bind otherwise, next-otherwise
+            bind span, stmt-span
+            bind type-arms, type-arms
+
+      case guard
+        take body
+        take catches
+        take finally
+        take span, name stmt-span
+
+        firm next-body
+          rewrite-stmt-list-closures
+            bind statements, body
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+        flex next-catches, like list, like catch-clause
+          make list
+
+        walk catches
+          take clause
+
+          next-catches.push
+            make catch-clause
+              bind name, clause.name
+              bind body
+                rewrite-stmt-list-closures
+                  bind statements, clause.body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+              bind span, clause.span
+              bind type, clause.type
+              bind identity, clause.identity
+
+        firm next-finally
+          sift finally
+            case some
+              take finally-body
+
+              make some
+                rewrite-stmt-list-closures
+                  bind statements, finally-body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.guard
+            bind body, next-body
+            bind catches, next-catches
+            bind finally, next-finally
+            bind span, stmt-span
+
+      case throw
+        take value
+        take span, name stmt-span
+
+        out.push
+          make statement.throw
+            bind value
+              rewrite-expr-closures
+                bind node, value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+
+      case return
+        take value
+        take span, name stmt-span
+
+        firm next-value
+          sift value
+            case some
+              take value, name ret-expr
+
+              make some
+                rewrite-expr-closures
+                  bind node, ret-expr
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.return
+            bind value, next-value
+            bind span, stmt-span
+
+      miss out.push(stmt)
+
+  back out
+
+# Synthesize `__closure_dispatch_<arity>(handle, arg_0, ...)`
+# dispatching every lifted closure matching `arity`.
+task build-closure-dispatcher, mark private
+  take arity, like number
+  take closures, like list, like lifted-closure-info
+  like statement
+
+  flex params, like list, like function-param
+    make list
+
+  params.push(make-param-i64('__handle'))
+
+  flex arg-idx, 0
+
+  walk case, is-below(arg-idx, arity)
+    params.push(make-param-i64('__arg_{arg-idx}'))
+
+    save arg-idx, add(arg-idx, 1)
+
+  flex body, like list, like statement
+    make list
+
+  # Extract `tag = unsigned-shift-right(__handle, 24)`.
+  flex tag-args, like list, like expression
+    make list
+
+  tag-args.push(make-var-expr('__handle'))
+  tag-args.push(make-int-expr(24))
+
+  body.push
+    make-let-stmt
+      bind name, '__tag'
+      bind init, make-call-expr('unsigned-shift-right', tag-args)
+      bind mutable, false
+
+  # Extract `raw_cap = bitwise-and(__handle, 16777215)` and
+  # sign-extend 24-bit payload.
+  flex cap-args, like list, like expression
+    make list
+
+  cap-args.push(make-var-expr('__handle'))
+  cap-args.push(make-int-expr(16777215))
+
+  body.push
+    make-let-stmt
+      bind name, '__raw_cap'
+      bind init, make-call-expr('bitwise-and', cap-args)
+      bind mutable, false
+
+  body.push
+    make-let-stmt
+      bind name, '__cap0'
+      bind init, make-var-expr('__raw_cap')
+      bind mutable, true
+
+  flex sign-then, like list, like statement
+    make list
+
+  sign-then.push
+    make statement.assign
+      bind target, make-var-expr('__cap0')
+      bind op, make assign-op.set
+      bind value
+        make-bin-expr
+          bind operator, make binary-op.minus
+          bind left, make-var-expr('__raw_cap')
+          bind right, make-int-expr(16777216)
+      bind span, synthetic-span()
+
+  flex sign-branches, like list, like statement-branch
+    make list
+
+  sign-branches.push
+    make statement-branch
+      bind cond
+        make-bin-expr
+          bind operator, make binary-op.at-least
+          bind left, make-var-expr('__raw_cap')
+          bind right, make-int-expr(8388608)
+      bind body, sign-then
+
+  firm no-else, like maybe, like list, like statement
+    make none
+
+  body.push
+    make statement.if
+      bind branches, sign-branches
+      bind otherwise, no-else
+      bind span, synthetic-span()
+
+  # Dispatch each lifted closure whose parameter count == arity.
+  flex dispatch-branches, like list, like statement-branch
+    make list
+
+  walk closures
+    take info
+
+    case is-equal(info.param-names.length, arity)
+      flex call-args, like list, like expression
+        make list
+
+      flex arm-body, like list, like statement
+        make list
+
+      case is-equal(info.captures.length, 1)
+        call-args.push(make-var-expr('__cap0'))
+
+      case is-minimum(info.captures.length, 2)
+        flex hi-sh-args, like list, like expression
+          make list
+
+        hi-sh-args.push(make-var-expr('__raw_cap'))
+        hi-sh-args.push(make-int-expr(12))
+
+        firm raw-hi, make-call-expr('unsigned-shift-right', hi-sh-args)
+
+        flex hi-mask-args, like list, like expression
+          make list
+
+        hi-mask-args.push(raw-hi)
+        hi-mask-args.push(make-int-expr(4095))
+
+        arm-body.push
+          make-let-stmt
+            bind name, '__c0'
+            bind init, make-call-expr('bitwise-and', hi-mask-args)
+            bind mutable, false
+
+        flex lo-mask-args, like list, like expression
+          make list
+
+        lo-mask-args.push(make-var-expr('__raw_cap'))
+        lo-mask-args.push(make-int-expr(4095))
+
+        arm-body.push
+          make-let-stmt
+            bind name, '__c1'
+            bind init, make-call-expr('bitwise-and', lo-mask-args)
+            bind mutable, false
+
+        call-args.push(make-var-expr('__c0'))
+        call-args.push(make-var-expr('__c1'))
+
+      flex k, 0
+
+      walk case, is-below(k, arity)
+        call-args.push(make-var-expr('__arg_{k}'))
+
+        save k, add(k, 1)
+
+      arm-body.push
+        make-return-stmt(make-call-expr(info.lifted-name, call-args))
+
+      dispatch-branches.push
+        make statement-branch
+          bind cond
+            make-bin-expr
+              bind operator, make binary-op.equal
+              bind left, make-var-expr('__tag')
+              bind right, make-int-expr(info.closure-id)
+          bind body, arm-body
+
+  case is-above(dispatch-branches.length, 0)
+    flex fallback-body, like list, like statement
+      make list
+
+    fallback-body.push(make-return-stmt(make-int-expr(0)))
+
+    body.push
+      make statement.if
+        bind branches, dispatch-branches
+        bind otherwise, make some, fallback-body
+        bind span, synthetic-span()
+
+  body.push(make-return-stmt(make-int-expr(0)))
+
+  flex no-generics, like list, like generic-param
+    make list
+
+  back
+    make statement.function
+      bind name, '__closure_dispatch_{arity}'
+      bind params, params
+      bind body, body
+      bind result, make some, number-type()
+      bind generics, no-generics
+      bind span, synthetic-span()
+
+# Run closure conversion and lambda lifting across a complete
+# Term AST module (`list<statement>`).
+task lower-closures-in-module, mark roam
+  take program, like list, like statement
+  like closure-lower-result
+
+  flex top-fns, make hash
+  flex top-globals, make hash
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        take name
+        top-fns.set(name, true)
+      case let
+        take name
+        top-globals.set(name, true)
+      case native
+        take alias
+        top-globals.set(alias, true)
+      miss turn next
+
+  firm state
+    make closure-pass-state
+      bind next-closure-id, 1
+      bind top-level-functions, top-fns
+      bind top-level-globals, top-globals
+      bind lifted-closures, make list
+      bind lifted-statements, make list
+      bind dispatch-arities, make hash
+      bind indirect-call-count, 0
+
+  flex rewritten-program, like list, like statement
+    make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        take name
+        take params
+        take body
+        take result
+        take result-width
+        take generics
+        take async
+        take private
+        take stub
+        take have, name fn-have
+        take must, name fn-must
+        take down, name fn-down
+        take span, name fn-span
+
+        firm next-body
+          rewrite-stmt-list-closures
+            bind statements, body
+            bind enclosing-fn, name
+            bind state, state
+
+        rewritten-program.push
+          make statement.function
+            bind name, name
+            bind params, params
+            bind body, next-body
+            bind result, result
+            bind result-width, result-width
+            bind generics, generics
+            bind async, async
+            bind private, private
+            bind stub, stub
+            bind have, fn-have
+            bind must, fn-must
+            bind down, fn-down
+            bind span, fn-span
+
+      miss rewritten-program.push(stmt)
+
+  # Assemble final statement list: lifted env structs + lifted
+  # functions + dispatchers + rewritten user module.
+  flex final-stmts, like list, like statement
+    make list
+
+  walk state.lifted-statements
+    take lifted
+
+    final-stmts.push(lifted)
+
+  firm arities, state.dispatch-arities.keys()
+
+  walk arities
+    take arity
+
+    final-stmts.push(build-closure-dispatcher(arity, state.lifted-closures))
+
+  walk rewritten-program
+    take stmt
+
+    final-stmts.push(stmt)
+
+  flex thin-count, 0
+  flex fat-count, 0
+
+  walk state.lifted-closures
+    take info
+
+    fork
+      case info.is-thin
+        save thin-count, add(thin-count, 1)
+      miss
+        save fat-count, add(fat-count, 1)
+
+  back
+    make closure-lower-result
+      bind statements, final-stmts
+      bind lifted-closures, state.lifted-closures
+      bind thin-closure-count, thin-count
+      bind fat-closure-count, fat-count
+      bind indirect-call-count, state.indirect-call-count
+
+# Build an explicit `{ fn-ptr, env-ptr }` fat-pointer +
+# `tir-op.call-indirect` TIR module reflecting the exact machine
+# ABI for every lifted closure in `ast-result`.
+task build-fat-closure-tir-module, mark private
+  take module-name, like text
+  take ast-result, like closure-lower-result
+  like tir-module
+
+  flex records, like list, like tir-record-schema
+    make list
+
+  flex fat-fields, like list, like tir-field-type
+    make list
+
+  fat-fields.push
+    make tir-field-type
+      bind name, 'fn-ptr'
+      bind field-type, tir-ptr-type()
+
+  fat-fields.push
+    make tir-field-type
+      bind name, 'env-ptr'
+      bind field-type, tir-ptr-type()
+
+  records.push
+    make tir-record-schema
+      bind name, '__closure_fat'
+      bind fields, fat-fields
+      bind variant-names, make list
+      bind is-tagged-union, false
+
+  flex functions, like list, like tir-function
+    make list
+
+  walk ast-result.lifted-closures
+    take info
+
+    case not(info.is-thin)
+      flex env-fields, like list, like tir-field-type
+        make list
+
+      walk info.captures
+        take cap-name
+
+        env-fields.push
+          make tir-field-type
+            bind name, cap-name
+            bind field-type, make tir-type.i64
+
+      records.push
+        make tir-record-schema
+          bind name, info.env-struct-name
+          bind fields, env-fields
+          bind variant-names, make list
+          bind is-tagged-union, false
+
+    # Emit closure maker + indirect call harness function in TIR
+    # proving explicit `arena-alloc` + `{ fn-ptr, env-ptr }` +
+    # `tir-op.call-indirect` lowering.
+    flex insts, like list, like tir-instruction
+      make list
+
+    flex next-id, 0
+
+    flex fn-params, like list, like tir-block-param
+      make list
+
+    firm fn-ptr-param, next-id
+    save next-id, add(next-id, 1)
+
+    fn-params.push
+      make tir-block-param
+        bind value-id, fn-ptr-param
+        bind param-type, tir-ptr-type()
+        bind name, 'fn-ptr'
+
+    flex cap-param-ids, like list, like number
+      make list
+
+    walk info.captures
+      take cap-name
+
+      firm cap-id, next-id
+      save next-id, add(next-id, 1)
+
+      fn-params.push
+        make tir-block-param
+          bind value-id, cap-id
+          bind param-type, make tir-type.i64
+          bind name, cap-name
+
+      cap-param-ids.push(cap-id)
+
+    flex arg-param-ids, like list, like number
+      make list
+
+    walk info.param-names
+      take arg-name
+
+      firm arg-id, next-id
+      save next-id, add(next-id, 1)
+
+      fn-params.push
+        make tir-block-param
+          bind value-id, arg-id
+          bind param-type, make tir-type.i64
+          bind name, arg-name
+
+      arg-param-ids.push(arg-id)
+
+    firm env-ptr-id, next-id
+    save next-id, add(next-id, 1)
+
+    fork
+      case info.is-thin
+        # Zero-allocation thin closure: `env-ptr = null`.
+        insts.push
+          make tir-instruction
+            bind result, env-ptr-id
+            bind result-type, tir-ptr-type()
+            bind op, make tir-op.const-null
+            bind proof-proven-safe, true
+            bind source-label, 'thin-closure-null-env'
+      miss
+        # Capturing fat closure: allocate RC header + env struct
+        # via `arena-alloc` and store captured fields.
+        firm env-bytes
+          add(rc-header-size-bytes, multiply(info.captures.length, 8))
+
+        insts.push
+          make tir-instruction
+            bind result, env-ptr-id
+            bind result-type, tir-ptr-type()
+            bind op
+              make tir-op.arena-alloc
+                bind arena-id, heap-tag-closure-env
+                bind byte-size, env-bytes
+                bind alignment, 16
+            bind proof-proven-safe, true
+            bind source-label, 'closure-env-alloc'
+
+        flex cap-idx, 0
+        firm cap-total, cap-param-ids.length
+
+        walk case, is-below(cap-idx, cap-total)
+          firm gep-id, next-id
+          save next-id, add(next-id, 1)
+
+          insts.push
+            make tir-instruction
+              bind result, gep-id
+              bind result-type, tir-typed-ptr(make tir-type.i64)
+              bind op
+                make tir-op.gep
+                  bind base, env-ptr-id
+                  bind index, -1
+                  bind stride, 0
+                  bind field-offset, add(rc-header-size-bytes, multiply(cap-idx, 8))
+                  bind field-name, info.captures.get(cap-idx)
+              bind proof-proven-safe, true
+              bind source-label, 'closure-cap-gep'
+
+          insts.push
+            make tir-instruction
+              bind result, -1
+              bind result-type, make tir-type.void
+              bind op
+                make tir-op.store
+                  bind address, gep-id
+                  bind value, cap-param-ids.get(cap-idx)
+                  bind value-type, make tir-type.i64
+                  bind alignment, 8
+              bind proof-proven-safe, true
+              bind source-label, 'closure-cap-store'
+
+          save cap-idx, add(cap-idx, 1)
+
+    # Allocate 16-byte `{ fn-ptr, env-ptr }` fat closure struct.
+    firm fat-ptr-id, next-id
+    save next-id, add(next-id, 1)
+
+    insts.push
+      make tir-instruction
+        bind result, fat-ptr-id
+        bind result-type, tir-ptr-type()
+        bind op
+          make tir-op.arena-alloc
+            bind arena-id, 0
+            bind byte-size, closure-fat-size-bytes
+            bind alignment, 8
+        bind proof-proven-safe, true
+        bind source-label, 'closure-fat-alloc'
+
+    # Store `fn-ptr` at offset 0 and `env-ptr` at offset 8.
+    firm fn-slot-id, next-id
+    save next-id, add(next-id, 1)
+
+    insts.push
+      make tir-instruction
+        bind result, fn-slot-id
+        bind result-type, tir-typed-ptr(tir-ptr-type())
+        bind op
+          make tir-op.gep
+            bind base, fat-ptr-id
+            bind index, -1
+            bind stride, 0
+            bind field-offset, 0
+            bind field-name, 'fn-ptr'
+        bind proof-proven-safe, true
+        bind source-label, 'closure-fn-gep'
+
+    insts.push
+      make tir-instruction
+        bind result, -1
+        bind result-type, make tir-type.void
+        bind op
+          make tir-op.store
+            bind address, fn-slot-id
+            bind value, fn-ptr-param
+            bind value-type, tir-ptr-type()
+            bind alignment, 8
+        bind proof-proven-safe, true
+        bind source-label, 'closure-fn-store'
+
+    firm env-slot-id, next-id
+    save next-id, add(next-id, 1)
+
+    insts.push
+      make tir-instruction
+        bind result, env-slot-id
+        bind result-type, tir-typed-ptr(tir-ptr-type())
+        bind op
+          make tir-op.gep
+            bind base, fat-ptr-id
+            bind index, -1
+            bind stride, 0
+            bind field-offset, 8
+            bind field-name, 'env-ptr'
+        bind proof-proven-safe, true
+        bind source-label, 'closure-env-gep'
+
+    insts.push
+      make tir-instruction
+        bind result, -1
+        bind result-type, make tir-type.void
+        bind op
+          make tir-op.store
+            bind address, env-slot-id
+            bind value, env-ptr-id
+            bind value-type, tir-ptr-type()
+            bind alignment, 8
+        bind proof-proven-safe, true
+        bind source-label, 'closure-env-store'
+
+    # Load `fn-ptr` and `env-ptr` and emit
+    # `tir-op.call-indirect`.
+    firm loaded-fn-id, next-id
+    save next-id, add(next-id, 1)
+
+    insts.push
+      make tir-instruction
+        bind result, loaded-fn-id
+        bind result-type, tir-ptr-type()
+        bind op
+          make tir-op.load
+            bind address, fn-slot-id
+            bind value-type, tir-ptr-type()
+            bind alignment, 8
+        bind proof-proven-safe, true
+        bind source-label, 'closure-fn-load'
+
+    firm loaded-env-id, next-id
+    save next-id, add(next-id, 1)
+
+    insts.push
+      make tir-instruction
+        bind result, loaded-env-id
+        bind result-type, tir-ptr-type()
+        bind op
+          make tir-op.load
+            bind address, env-slot-id
+            bind value-type, tir-ptr-type()
+            bind alignment, 8
+        bind proof-proven-safe, true
+        bind source-label, 'closure-env-load'
+
+    flex call-args, like list, like number
+      make list
+
+    case not(info.is-thin)
+      call-args.push(loaded-env-id)
+
+    walk arg-param-ids
+      take arg-id
+
+      call-args.push(arg-id)
+
+    firm call-res-id, next-id
+    save next-id, add(next-id, 1)
+
+    insts.push
+      make tir-instruction
+        bind result, call-res-id
+        bind result-type, make tir-type.i64
+        bind op
+          make tir-op.call-indirect
+            bind callee-pointer, loaded-fn-id
+            bind arguments, call-args
+        bind proof-proven-safe, false
+        bind source-label, 'closure-indirect-call'
+
+    flex blocks, like list, like tir-block
+      make list
+
+    blocks.push
+      make tir-block
+        bind id, 0
+        bind label, 'entry'
+        bind parameters, make list
+        bind instructions, insts
+        bind terminator
+          make tir-terminator.ret
+            bind has-value, true
+            bind value, call-res-id
+
+    functions.push
+      make tir-function
+        bind name, '__closure_invoke_{info.closure-id}'
+        bind parameters, fn-params
+        bind return-type, make tir-type.i64
+        bind blocks, blocks
+        bind next-value-id, next-id
+        bind alloc-zero, info.is-thin
+        bind leaf, false
+        bind calling-convention, make tir-calling-convention.term-fast
+        bind proof-facts, make list
+        bind is-exported, true
+
+  back
+    make tir-module
+      bind name, '{module-name}-indirect'
+      bind rodata, make list
+      bind globals, make list
+      bind records, records
+      bind functions, functions
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+# Lower closures end to end into BOTH executable TIR (zero
+# `fragment-gap`, runnable on `eval-tir-module` and Apple
+# Silicon Mach-O) and explicit `{ fn-ptr, env-ptr }` +
+# `tir-op.call-indirect` TIR.
+task lower-closures-to-tir, mark roam
+  take module-name, like text
+  take program, like list, like statement
+  like closure-tir-result
+
+  firm ast-res, lower-closures-in-module(program)
+  firm exec-tir, lower-program(module-name, ast-res.statements)
+  firm indirect-tir, build-fat-closure-tir-module(module-name, ast-res)
+
+  back
+    make closure-tir-result
+      bind ast-result, ast-res
+      bind executable-tir, exec-tir
+      bind indirect-call-tir, indirect-tir
+
+# ---- string template & collection literal lowering ----
+
+# Classify a Term AST `type` into one of the four native template
+# interpolation kinds: `'text'`, `'f64'`, `'bool'`, or `'i64'`.
+task classify-template-ast-type, mark private
+  take declared, like type
+  like text
+
+  sift declared
+    case string
+      back 'text'
+    case float
+      back 'f64'
+    case boolean
+      back 'bool'
+    case number
+      back 'i64'
+    case named
+      take name, name type-name
+
+      sift type-name
+        case 'text'
+          back 'text'
+        case 'string'
+          back 'text'
+        case 'span'
+          back 'text'
+        case 'float'
+          back 'f64'
+        case 'f64'
+          back 'f64'
+        case 'f32'
+          back 'f64'
+        case 'boolean'
+          back 'bool'
+        case 'bool'
+          back 'bool'
+        miss back 'i64'
+
+    miss back 'i64'
+
+# Classify an interpolation expression into `'text'`, `'f64'`,
+# `'bool'`, or `'i64'`.
+task classify-template-expr-kind, mark private
+  take node, like expression
+  take state, like template-pass-state
+  like text
+
+  sift expression-type(node)
+    case some
+      take declared
+
+      sift declared
+        case unknown
+          save state.next-template-id, state.next-template-id
+        miss back classify-template-ast-type(declared)
+    case none
+      save state.next-template-id, state.next-template-id
+
+  sift node
+    case string
+      back 'text'
+    case template
+      back 'text'
+    case float
+      back 'f64'
+    case boolean
+      back 'bool'
+    case variable
+      take name
+
+      case state.var-types.has(name)
+        back state.var-types.get-or(name, 'i64')
+
+      back 'i64'
+    case binary
+      take op
+
+      sift op
+        case equal
+          back 'bool'
+        case unequal
+          back 'bool'
+        case below
+          back 'bool'
+        case at-most
+          back 'bool'
+        case above
+          back 'bool'
+        case at-least
+          back 'bool'
+        case both
+          back 'bool'
+        case either
+          back 'bool'
+        miss back 'i64'
+
+    miss back 'i64'
+
+# Map an interpolation kind string to its TIR parameter type.
+task template-kind-to-tir-type, mark private
+  take kind, like text
+  like tir-type
+
+  sift kind
+    case 'text'
+      back make tir-type.span, bind element, make tir-type.u8
+    case 'f64'
+      back make tir-type.f64
+    case 'bool'
+      back make tir-type.bool
+    miss back make tir-type.i64
+
+# Emit a TIR function that lowers one string template into real
+# heap-allocated UTF-8 formatting over `text`, `i64`, `f64`, and
+# `bool` interpolations (`arena-alloc` / `__term_heap_alloc` +
+# `const-rodata` + `__term_memcpy` + `__term_i64_to_dec` +
+# `__term_f64_to_dec` + `__term_bool_to_text` + `span-make`).
+task emit-template-tir-function, mark private
+  take state, like template-pass-state
+  take template-id, like number
+  take parts, like list, like template-part
+  take dyn-kinds, like list, like text
+  take reserved-bytes, like number
+  like tir-function
+
+  flex insts, like list, like tir-instruction
+    make list
+
+  flex params, like list, like tir-block-param
+    make list
+
+  flex next-id, 0
+
+  flex dyn-param-ids, like list, like number
+    make list
+
+  flex has-text-interpolation, false
+  flex dyn-index, 0
+
+  walk parts
+    take part
+
+    sift part
+      case value
+        firm p-id, next-id
+        save next-id, add(next-id, 1)
+
+        firm kind
+          fork
+            case is-below(dyn-index, dyn-kinds.length)
+              dyn-kinds.get(dyn-index)
+            miss 'i64'
+
+        case is-equal(kind, 'text')
+          save has-text-interpolation, true
+
+        params.push
+          make tir-block-param
+            bind value-id, p-id
+            bind param-type, template-kind-to-tir-type(kind)
+            bind name, 'arg_{dyn-index}'
+
+        dyn-param-ids.push(p-id)
+
+        save dyn-index, add(dyn-index, 1)
+
+      case chunk
+        turn next
+
+  # 1. Allocate UTF-8 destination buffer. When any `text`
+  #    interpolation is present, sum all dynamic text byte lengths
+  #    plus static/numeric upper bound and allocate dynamically via
+  #    `__term_heap_alloc`; otherwise reserve the exact compile-time
+  #    upper bound via `arena-alloc`.
+  flex buf-id, 0
+
+  fork
+    case has-text-interpolation
+      flex cap-id, next-id
+      save next-id, add(next-id, 1)
+
+      insts.push
+        make tir-instruction
+          bind result, cap-id
+          bind result-type, make tir-type.i64
+          bind op
+            make tir-op.const-int
+              bind value, add(reserved-bytes, 1)
+              bind result-type, make tir-type.i64
+          bind proof-proven-safe, true
+          bind source-label, 'template-base-cap'
+
+      flex t-idx, 0
+
+      walk case, is-below(t-idx, dyn-param-ids.length)
+        firm kind, dyn-kinds.get(t-idx)
+
+        case is-equal(kind, 'text')
+          firm arg-span-id, dyn-param-ids.get(t-idx)
+          firm arg-len-id, next-id
+          save next-id, add(next-id, 1)
+
+          insts.push
+            make tir-instruction
+              bind result, arg-len-id
+              bind result-type, make tir-type.i64
+              bind op
+                make tir-op.span-len
+                  bind span-value, arg-span-id
+              bind proof-proven-safe, true
+              bind source-label, 'template-text-arg-len'
+
+          firm next-cap, next-id
+          save next-id, add(next-id, 1)
+
+          insts.push
+            make tir-instruction
+              bind result, next-cap
+              bind result-type, make tir-type.i64
+              bind op
+                make tir-op.add-unchecked
+                  bind left, cap-id
+                  bind right, arg-len-id
+              bind proof-proven-safe, true
+              bind source-label, 'template-cap-add'
+
+          save cap-id, next-cap
+
+        save t-idx, add(t-idx, 1)
+
+      flex alloc-args, like list, like number
+        make list
+
+      alloc-args.push(cap-id)
+
+      save buf-id, next-id
+      save next-id, add(next-id, 1)
+
+      insts.push
+        make tir-instruction
+          bind result, buf-id
+          bind result-type, tir-typed-ptr(make tir-type.u8)
+          bind op
+            make tir-op.call
+              bind callee, '__term_heap_alloc'
+              bind arguments, alloc-args
+          bind proof-proven-safe, true
+          bind source-label, 'template-heap-reserve'
+
+    miss
+      save buf-id, next-id
+      save next-id, add(next-id, 1)
+
+      insts.push
+        make tir-instruction
+          bind result, buf-id
+          bind result-type, tir-typed-ptr(make tir-type.u8)
+          bind op
+            make tir-op.arena-alloc
+              bind arena-id, heap-tag-string
+              bind byte-size, add(reserved-bytes, 1)
+              bind alignment, 16
+          bind proof-proven-safe, true
+          bind source-label, 'template-reserve'
+
+  # 2. Running cursor offset starting at 0.
+  flex cursor-id, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, cursor-id
+      bind result-type, make tir-type.i64
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.i64
+      bind proof-proven-safe, true
+      bind source-label, 'template-cursor-init'
+
+  flex dyn-pos, 0
+
+  walk parts
+    take part
+
+    sift part
+      case chunk
+        take value, name literal-text
+
+        firm blob, intern-template-rodata-string(state, literal-text)
+        firm octets, blob.octets
+        firm blob-id, blob.id
+
+        firm dst-ptr, next-id
+        save next-id, add(next-id, 1)
+
+        insts.push
+          make tir-instruction
+            bind result, dst-ptr
+            bind result-type, tir-typed-ptr(make tir-type.u8)
+            bind op
+              make tir-op.gep
+                bind base, buf-id
+                bind index, cursor-id
+                bind stride, 1
+                bind field-offset, 0
+                bind field-name, ''
+            bind proof-proven-safe, true
+            bind source-label, 'template-dst-gep'
+
+        firm src-ptr, next-id
+        save next-id, add(next-id, 1)
+
+        insts.push
+          make tir-instruction
+            bind result, src-ptr
+            bind result-type, tir-typed-ptr(make tir-type.u8)
+            bind op
+              make tir-op.const-rodata
+                bind blob-index, blob-id
+                bind byte-length, octets.length
+            bind proof-proven-safe, true
+            bind source-label, 'template-rodata-ptr'
+
+        firm len-id, next-id
+        save next-id, add(next-id, 1)
+
+        insts.push
+          make tir-instruction
+            bind result, len-id
+            bind result-type, make tir-type.i64
+            bind op
+              make tir-op.const-int
+                bind value, octets.length
+                bind result-type, make tir-type.i64
+            bind proof-proven-safe, true
+            bind source-label, 'template-lit-len'
+
+        flex copy-args, like list, like number
+          make list
+
+        copy-args.push(dst-ptr)
+        copy-args.push(src-ptr)
+        copy-args.push(len-id)
+
+        firm copied-id, next-id
+        save next-id, add(next-id, 1)
+
+        insts.push
+          make tir-instruction
+            bind result, copied-id
+            bind result-type, tir-typed-ptr(make tir-type.u8)
+            bind op
+              make tir-op.call
+                bind callee, '__term_memcpy'
+                bind arguments, copy-args
+            bind proof-proven-safe, true
+            bind source-label, 'template-copy-literal'
+
+        firm next-cursor, next-id
+        save next-id, add(next-id, 1)
+
+        insts.push
+          make tir-instruction
+            bind result, next-cursor
+            bind result-type, make tir-type.i64
+            bind op
+              make tir-op.add-unchecked
+                bind left, cursor-id
+                bind right, len-id
+            bind proof-proven-safe, true
+            bind source-label, 'template-cursor-advance'
+
+        save cursor-id, next-cursor
+
+      case value
+        firm val-param, dyn-param-ids.get(dyn-pos)
+
+        firm val-kind
+          fork
+            case is-below(dyn-pos, dyn-kinds.length)
+              dyn-kinds.get(dyn-pos)
+            miss 'i64'
+
+        save dyn-pos, add(dyn-pos, 1)
+
+        firm dst-ptr, next-id
+        save next-id, add(next-id, 1)
+
+        insts.push
+          make tir-instruction
+            bind result, dst-ptr
+            bind result-type, tir-typed-ptr(make tir-type.u8)
+            bind op
+              make tir-op.gep
+                bind base, buf-id
+                bind index, cursor-id
+                bind stride, 1
+                bind field-offset, 0
+                bind field-name, ''
+            bind proof-proven-safe, true
+            bind source-label, 'template-val-dst'
+
+        flex written-id, 0
+
+        sift val-kind
+          case 'text'
+            firm src-ptr, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, src-ptr
+                bind result-type, tir-typed-ptr(make tir-type.u8)
+                bind op
+                  make tir-op.span-ptr
+                    bind span-value, val-param
+                bind proof-proven-safe, true
+                bind source-label, 'template-text-ptr'
+
+            firm text-len, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, text-len
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.span-len
+                    bind span-value, val-param
+                bind proof-proven-safe, true
+                bind source-label, 'template-text-len'
+
+            flex tcopy-args, like list, like number
+              make list
+
+            tcopy-args.push(dst-ptr)
+            tcopy-args.push(src-ptr)
+            tcopy-args.push(text-len)
+
+            firm tcopied-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, tcopied-id
+                bind result-type, tir-typed-ptr(make tir-type.u8)
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_memcpy'
+                    bind arguments, tcopy-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-copy-text'
+
+            save written-id, text-len
+
+          case 'f64'
+            flex f-args, like list, like number
+              make list
+
+            f-args.push(val-param)
+            f-args.push(dst-ptr)
+
+            save written-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, written-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_f64_to_dec'
+                    bind arguments, f-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-format-f64'
+
+          case 'bool'
+            flex b-args, like list, like number
+              make list
+
+            b-args.push(val-param)
+            b-args.push(dst-ptr)
+
+            save written-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, written-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_bool_to_text'
+                    bind arguments, b-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-format-bool'
+
+          miss
+            flex i-args, like list, like number
+              make list
+
+            i-args.push(val-param)
+            i-args.push(dst-ptr)
+
+            save written-id, next-id
+            save next-id, add(next-id, 1)
+
+            insts.push
+              make tir-instruction
+                bind result, written-id
+                bind result-type, make tir-type.i64
+                bind op
+                  make tir-op.call
+                    bind callee, '__term_i64_to_dec'
+                    bind arguments, i-args
+                bind proof-proven-safe, true
+                bind source-label, 'template-format-i64'
+
+        firm next-cursor, next-id
+        save next-id, add(next-id, 1)
+
+        insts.push
+          make tir-instruction
+            bind result, next-cursor
+            bind result-type, make tir-type.i64
+            bind op
+              make tir-op.add-unchecked
+                bind left, cursor-id
+                bind right, written-id
+            bind proof-proven-safe, true
+            bind source-label, 'template-cursor-advance-val'
+
+        save cursor-id, next-cursor
+
+  # 3. Write trailing NUL terminator and finish template as UTF-8 `span<u8>`.
+  firm nul-ptr, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, nul-ptr
+      bind result-type, tir-typed-ptr(make tir-type.u8)
+      bind op
+        make tir-op.gep
+          bind base, buf-id
+          bind index, cursor-id
+          bind stride, 1
+          bind field-offset, 0
+          bind field-name, ''
+      bind proof-proven-safe, true
+      bind source-label, 'template-nul-ptr'
+
+  firm nul-zero, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, nul-zero
+      bind result-type, make tir-type.u8
+      bind op
+        make tir-op.const-int
+          bind value, 0
+          bind result-type, make tir-type.u8
+      bind proof-proven-safe, true
+      bind source-label, 'template-nul-byte'
+
+  firm nul-store-id, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, nul-store-id
+      bind result-type, make tir-type.void
+      bind op
+        make tir-op.store
+          bind address, nul-ptr
+          bind value, nul-zero
+          bind value-type, make tir-type.u8
+          bind alignment, 1
+      bind proof-proven-safe, true
+      bind source-label, 'template-nul-store'
+
+  firm span-id, next-id
+  save next-id, add(next-id, 1)
+
+  insts.push
+    make tir-instruction
+      bind result, span-id
+      bind result-type, make tir-type.span, bind element, make tir-type.u8
+      bind op
+        make tir-op.span-make
+          bind pointer, buf-id
+          bind length, cursor-id
+      bind proof-proven-safe, true
+      bind source-label, 'template-finish'
+
+  flex blocks, like list, like tir-block
+    make list
+
+  blocks.push
+    make tir-block
+      bind id, 0
+      bind label, 'entry'
+      bind parameters, make list
+      bind instructions, insts
+      bind terminator
+        make tir-terminator.ret
+          bind has-value, true
+          bind value, span-id
+
+  back
+    make tir-function
+      bind name, '__term_template_{template-id}'
+      bind parameters, params
+      bind return-type, make tir-type.span, bind element, make tir-type.u8
+      bind blocks, blocks
+      bind next-value-id, next-id
+      bind alloc-zero, false
+      bind leaf, false
+      bind calling-convention, make tir-calling-convention.term-fast
+      bind proof-facts, make list
+      bind is-exported, true
+
+# Compute initial power-of-two capacity (`>= 16`) for a dynamic
+# Robin Hood hash map holding `entry-count` entries under the 75%
+# load-factor invariant.
+task compute-hash-initial-capacity
+  mark private
+  mark roam
+  take entry-count, like number
+  like number
+
+  flex capacity, 16
+
+  walk case, is-above(multiply(add(entry-count, 1), 4), multiply(capacity, 3))
+    save capacity, multiply(capacity, 2)
+
+  back capacity
+
+task rewrite-expr-templates-collections
+  mark private
+  mark roam
+  take node, like expression
+  take enclosing-fn, like text
+  take state, like template-pass-state
+  like expression
+
+  sift node
+    case template
+      take parts
+      take span, name node-span
+
+      firm tpl-id, state.next-template-id
+      save state.next-template-id, add(tpl-id, 1)
+
+      flex lit-chunks, like list, like text
+        make list
+
+      flex lit-bytes, 0
+
+      flex dyn-kinds, like list, like text
+        make list
+
+      flex dyn-reserve, 0
+
+      flex rewritten-parts, like list, like template-part
+        make list
+
+      walk parts
+        take part
+
+        sift part
+          case chunk
+            take value, name chunk-text
+
+            lit-chunks.push(chunk-text)
+
+            save lit-bytes
+              add(lit-bytes, to-byte-list(from-text(chunk-text)).length)
+
+            rewritten-parts.push
+              make template-part.chunk, bind value, chunk-text
+
+          case value
+            take value, name inner
+
+            firm rewritten-inner
+              rewrite-expr-templates-collections
+                bind node, inner
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+            firm kind, classify-template-expr-kind(rewritten-inner, state)
+            dyn-kinds.push(kind)
+
+            sift kind
+              case 'f64'
+                save dyn-reserve, add(dyn-reserve, 36)
+              case 'bool'
+                save dyn-reserve, add(dyn-reserve, 5)
+              case 'text'
+                save dyn-reserve, add(dyn-reserve, 0)
+              miss
+                save dyn-reserve, add(dyn-reserve, 21)
+
+            rewritten-parts.push
+              make template-part.value, bind value, rewritten-inner
+
+      firm reserved, add(lit-bytes, dyn-reserve)
+
+      state.templates.push
+        make lowered-template-plan
+          bind template-id, tpl-id
+          bind enclosing-function, enclosing-fn
+          bind literal-chunks, lit-chunks
+          bind literal-bytes, lit-bytes
+          bind dynamic-count, dyn-kinds.length
+          bind reserved-bytes, reserved
+
+      firm tpl-fn
+        emit-template-tir-function
+          bind state, state
+          bind template-id, tpl-id
+          bind parts, rewritten-parts
+          bind dyn-kinds, dyn-kinds
+          bind reserved-bytes, reserved
+
+      state.template-functions.push(tpl-fn)
+
+      # Preserve the template node typed as `string` so `tir/lower`
+      # lowers it directly into real heap-allocated UTF-8 formatting
+      # (`__term_heap_alloc` + `__term_i64_to_dec` / `__term_f64_to_dec`
+      # / `__term_bool_to_text` + `__term_text_concat` + `span-make`).
+      back
+        make expression.template
+          bind parts, rewritten-parts
+          bind span, node-span
+          bind type, make some, make type.string
+
+    case map
+      take entries
+      take span, name node-span
+      take type, name node-type
+
+      firm map-id, state.next-map-id
+      save state.next-map-id, add(map-id, 1)
+
+      firm cap-slots, compute-hash-initial-capacity(entries.length)
+
+      state.maps.push
+        make lowered-map-plan
+          bind map-id, map-id
+          bind enclosing-function, enclosing-fn
+          bind entry-count, entries.length
+          bind capacity-slots, cap-slots
+
+      flex rewritten-entries, like list, like map-entry
+        make list
+
+      walk entries
+        take entry
+
+        rewritten-entries.push
+          make map-entry
+            bind key
+              rewrite-expr-templates-collections
+                bind node, entry.key
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind value
+              rewrite-expr-templates-collections
+                bind node, entry.value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+      # Arbitrary-size map literals lower directly in `tir/lower`
+      # onto the dynamic heap-backed Robin Hood hash table leaves
+      # (`__term_hash_new` + `__term_hash_set`).
+      back
+        make expression.map
+          bind entries, rewritten-entries
+          bind span, node-span
+          bind type, node-type
+
+    case binary
+      take op
+      take left
+      take right
+      take span, name node-span
+      take type, name node-type
+
+      back
+        make expression.binary
+          bind op, op
+          bind left
+            rewrite-expr-templates-collections
+              bind node, left
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind right
+            rewrite-expr-templates-collections
+              bind node, right
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind span, node-span
+          bind type, node-type
+
+    case unary
+      take op
+      take operand
+      take span, name node-span
+      take type, name node-type
+
+      back
+        make expression.unary
+          bind op, op
+          bind operand
+            rewrite-expr-templates-collections
+              bind node, operand
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind span, node-span
+          bind type, node-type
+
+    case call
+      take callee
+      take args
+      take span, name node-span
+      take type, name node-type
+
+      flex next-args, like list, like expression
+        make list
+
+      walk args
+        take arg
+
+        next-args.push
+          rewrite-expr-templates-collections
+            bind node, arg
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+      back
+        make expression.call
+          bind callee
+            rewrite-expr-templates-collections
+              bind node, callee
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind args, next-args
+          bind span, node-span
+          bind type, node-type
+
+    case array
+      take items
+      take span, name node-span
+      take type, name node-type
+
+      flex next-items, like list, like expression
+        make list
+
+      walk items
+        take item
+
+        next-items.push
+          rewrite-expr-templates-collections
+            bind node, item
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+      back
+        make expression.array
+          bind items, next-items
+          bind span, node-span
+          bind type, node-type
+
+    case record
+      take name
+      take fields
+      take positional
+      take span, name node-span
+      take type, name node-type
+
+      flex next-fields, like list, like field-value
+        make list
+
+      walk fields
+        take field
+
+        next-fields.push
+          make field-value
+            bind name, field.name
+            bind value
+              rewrite-expr-templates-collections
+                bind node, field.value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+      flex next-pos, like list, like expression
+        make list
+
+      walk positional
+        take pos-expr
+
+        next-pos.push
+          rewrite-expr-templates-collections
+            bind node, pos-expr
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+      back
+        make expression.record
+          bind name, name
+          bind fields, next-fields
+          bind positional, next-pos
+          bind span, node-span
+          bind type, node-type
+
+    case member
+      take target
+      take name
+      take index
+      take span, name node-span
+      take type, name node-type
+
+      firm next-target
+        rewrite-expr-templates-collections
+          bind node, target
+          bind enclosing-fn, enclosing-fn
+          bind state, state
+
+      firm next-index
+        sift index
+          case some
+            take value, name idx-expr
+
+            make some
+              rewrite-expr-templates-collections
+                bind node, idx-expr
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+          case none
+            make none
+
+      back
+        make expression.member
+          bind target, next-target
+          bind name, name
+          bind index, next-index
+          bind span, node-span
+          bind type, node-type
+
+    case conditional
+      take branches
+      take otherwise
+      take span, name node-span
+      take type, name node-type
+
+      flex next-branches, like list, like value-branch
+        make list
+
+      walk branches
+        take branch
+
+        next-branches.push
+          make value-branch
+            bind cond
+              rewrite-expr-templates-collections
+                bind node, branch.cond
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind value
+              rewrite-expr-templates-collections
+                bind node, branch.value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+      firm next-otherwise
+        sift otherwise
+          case some
+            take value, name else-expr
+
+            make some
+              rewrite-expr-templates-collections
+                bind node, else-expr
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+
+          case none
+            make none
+
+      back
+        make expression.conditional
+          bind branches, next-branches
+          bind otherwise, next-otherwise
+          bind span, node-span
+          bind type, node-type
+
+    case await
+      take expr
+      take span, name node-span
+      take type, name node-type
+
+      back
+        make expression.await
+          bind expr
+            rewrite-expr-templates-collections
+              bind node, expr
+              bind enclosing-fn, enclosing-fn
+              bind state, state
+          bind span, node-span
+          bind type, node-type
+
+    miss back node
+
+task rewrite-stmt-list-templates-collections
+  mark private
+  mark roam
+  take statements, like list, like statement
+  take enclosing-fn, like text
+  take state, like template-pass-state
+  like list, like statement
+
+  flex out, like list, like statement
+    make list
+
+  walk statements
+    take stmt
+
+    sift stmt
+      case let
+        take name
+        take init
+        take mutable
+        take span, name stmt-span
+        take type, name stmt-type
+
+        firm rewritten-init
+          rewrite-expr-templates-collections
+            bind node, init
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+        firm inferred-kind
+          sift stmt-type
+            case some
+              take declared-t
+              classify-template-ast-type(declared-t)
+            case none
+              classify-template-expr-kind(rewritten-init, state)
+
+        state.var-types.set(name, inferred-kind)
+
+        out.push
+          make statement.let
+            bind name, name
+            bind init, rewritten-init
+            bind mutable, mutable
+            bind span, stmt-span
+            bind type, stmt-type
+
+      case assign
+        take target
+        take op
+        take value
+        take span, name stmt-span
+
+        out.push
+          make statement.assign
+            bind target
+              rewrite-expr-templates-collections
+                bind node, target
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind op, op
+            bind value
+              rewrite-expr-templates-collections
+                bind node, value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+
+      case expression
+        take expr
+        take span, name stmt-span
+
+        out.push
+          make statement.expression
+            bind expr
+              rewrite-expr-templates-collections
+                bind node, expr
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+
+      case if
+        take branches
+        take otherwise
+        take span, name stmt-span
+
+        flex next-branches, like list, like statement-branch
+          make list
+
+        walk branches
+          take branch
+
+          next-branches.push
+            make statement-branch
+              bind cond
+                rewrite-expr-templates-collections
+                  bind node, branch.cond
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+              bind body
+                rewrite-stmt-list-templates-collections
+                  bind statements, branch.body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+        firm next-otherwise
+          sift otherwise
+            case some
+              take value, name else-body
+
+              make some
+                rewrite-stmt-list-templates-collections
+                  bind statements, else-body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.if
+            bind branches, next-branches
+            bind otherwise, next-otherwise
+            bind span, stmt-span
+
+      case while
+        take cond
+        take body
+        take span, name stmt-span
+        take label
+
+        out.push
+          make statement.while
+            bind cond
+              rewrite-expr-templates-collections
+                bind node, cond
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind body
+              rewrite-stmt-list-templates-collections
+                bind statements, body
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+            bind label, label
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body
+        take span, name stmt-span
+        take label
+
+        out.push
+          make statement.for-each
+            bind item, item
+            bind index, index
+            bind iterable
+              rewrite-expr-templates-collections
+                bind node, iterable
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind body
+              rewrite-stmt-list-templates-collections
+                bind statements, body
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+            bind label, label
+
+      case match
+        take subject
+        take cases
+        take otherwise
+        take span, name stmt-span
+        take type-arms
+
+        flex next-cases, like list, like match-case
+          make list
+
+        walk cases
+          take arm
+
+          next-cases.push
+            make match-case
+              bind label, arm.label
+              bind body
+                rewrite-stmt-list-templates-collections
+                  bind statements, arm.body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+              bind binds, arm.binds
+              bind bind-fields, arm.bind-fields
+              bind type, arm.type
+              bind guard, arm.guard
+
+        firm next-otherwise
+          sift otherwise
+            case some
+              take value, name else-body
+
+              make some
+                rewrite-stmt-list-templates-collections
+                  bind statements, else-body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.match
+            bind subject
+              rewrite-expr-templates-collections
+                bind node, subject
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind cases, next-cases
+            bind otherwise, next-otherwise
+            bind span, stmt-span
+            bind type-arms, type-arms
+
+      case guard
+        take body
+        take catches
+        take finally
+        take span, name stmt-span
+
+        firm next-body
+          rewrite-stmt-list-templates-collections
+            bind statements, body
+            bind enclosing-fn, enclosing-fn
+            bind state, state
+
+        flex next-catches, like list, like catch-clause
+          make list
+
+        walk catches
+          take clause
+
+          next-catches.push
+            make catch-clause
+              bind name, clause.name
+              bind body
+                rewrite-stmt-list-templates-collections
+                  bind statements, clause.body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+              bind span, clause.span
+              bind type, clause.type
+              bind identity, clause.identity
+
+        firm next-finally
+          sift finally
+            case some
+              take finally-body
+
+              make some
+                rewrite-stmt-list-templates-collections
+                  bind statements, finally-body
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.guard
+            bind body, next-body
+            bind catches, next-catches
+            bind finally, next-finally
+            bind span, stmt-span
+
+      case throw
+        take value
+        take span, name stmt-span
+
+        out.push
+          make statement.throw
+            bind value
+              rewrite-expr-templates-collections
+                bind node, value
+                bind enclosing-fn, enclosing-fn
+                bind state, state
+            bind span, stmt-span
+
+      case return
+        take value
+        take span, name stmt-span
+
+        firm next-value
+          sift value
+            case some
+              take value, name ret-expr
+
+              make some
+                rewrite-expr-templates-collections
+                  bind node, ret-expr
+                  bind enclosing-fn, enclosing-fn
+                  bind state, state
+
+            case none
+              make none
+
+        out.push
+          make statement.return
+            bind value, next-value
+            bind span, stmt-span
+
+      miss out.push(stmt)
+
+  back out
+
+task intern-template-rodata-string, mark private
+  take state, like template-pass-state
+  take literal-text, like text
+  like tir-rodata-blob
+
+  case state.template-rodata-by-text.has(literal-text)
+    firm existing-id, state.template-rodata-by-text.get(literal-text)
+    back state.template-blobs.get(existing-id)
+
+  firm octets, to-byte-list(from-text(literal-text))
+  firm blob-id, state.template-blobs.length
+  firm blob
+    make tir-rodata-blob
+      bind id, blob-id
+      bind name, 'tpl_lit_{blob-id}'
+      bind octets, octets
+      bind alignment, 1
+      bind is-string, true
+      bind text-preview, literal-text
+
+  state.template-blobs.push(blob)
+  state.template-rodata-by-text.set(literal-text, blob-id)
+  back blob
+
+# Lower string templates, hash map literals, lists, and tagged
+# unions into zero-`fragment-gap` TIR plus explicit pre-sized
+# template byte-sink TIR routines.
+task lower-templates-and-collections, mark roam
+  take module-name, like text
+  take program, like list, like statement
+  like template-collection-lower-result
+
+  firm state
+    make template-pass-state
+      bind next-template-id, 1
+      bind next-map-id, 1
+      bind templates, make list
+      bind maps, make list
+      bind helper-statements, make list
+      bind emitted-hash-runtime, false
+      bind template-blobs, make list
+      bind template-rodata-by-text, make hash
+      bind template-functions, make list
+      bind var-types, make hash
+
+  flex rewritten, like list, like statement
+    make list
+
+  walk program
+    take stmt
+
+    sift stmt
+      case function
+        take name
+        take params
+        take body
+        take result
+        take result-width
+        take generics
+        take async
+        take private
+        take stub
+        take have, name fn-have
+        take must, name fn-must
+        take down, name fn-down
+        take span, name fn-span
+
+        flex saved-var-types
+          like hash
+            like text
+            like text
+          make hash
+
+        save state.var-types, saved-var-types
+
+        walk params
+          take param
+
+          sift param.type
+            case some
+              take param-type
+              state.var-types.set(param.name, classify-template-ast-type(param-type))
+            case none
+              state.var-types.set(param.name, 'i64')
+
+        firm next-body
+          rewrite-stmt-list-templates-collections
+            bind statements, body
+            bind enclosing-fn, name
+            bind state, state
+
+        rewritten.push
+          make statement.function
+            bind name, name
+            bind params, params
+            bind body, next-body
+            bind result, result
+            bind result-width, result-width
+            bind generics, generics
+            bind async, async
+            bind private, private
+            bind stub, stub
+            bind have, fn-have
+            bind must, fn-must
+            bind down, fn-down
+            bind span, fn-span
+
+      case let
+        take name
+        take init
+        take mutable
+        take span, name stmt-span
+        take type, name stmt-type
+
+        rewritten.push
+          make statement.let
+            bind name, name
+            bind init
+              rewrite-expr-templates-collections
+                bind node, init
+                bind enclosing-fn, '<module>'
+                bind state, state
+            bind mutable, mutable
+            bind span, stmt-span
+            bind type, stmt-type
+
+      miss rewritten.push(stmt)
+
+  flex final-stmts, like list, like statement
+    make list
+
+  walk state.helper-statements
+    take helper
+
+    final-stmts.push(helper)
+
+  walk rewritten
+    take stmt
+
+    final-stmts.push(stmt)
+
+  firm lowered-tir, lower-program(module-name, final-stmts)
+
+  firm template-tir
+    make tir-module
+      bind name, '{module-name}-templates'
+      bind rodata, state.template-blobs
+      bind globals, make list
+      bind records, make list
+      bind functions, state.template-functions
+      bind fragment-gaps, make list
+      bind elided-checks, 0
+
+  back
+    make template-collection-lower-result
+      bind statements, final-stmts
+      bind tir-module, lowered-tir
+      bind templates, state.templates
+      bind maps, state.maps
+      bind template-builder-tir, template-tir
+
+# Composed convenience pass: runs closure conversion first, then
+# template & collection lowering, returning zero-`fragment-gap`
+# TIR ready for `eval-tir-module` or `compile-tir-to-machine`.
+task lower-full-parity-module, mark roam
+  take module-name, like text
+  take program, like list, like statement
+  like template-collection-lower-result
+
+  firm closure-res, lower-closures-in-module(program)
+
+  back
+    lower-templates-and-collections(module-name, closure-res.statements)

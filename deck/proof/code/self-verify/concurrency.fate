@@ -1,0 +1,1108 @@
+# Mechanized Concurrency, Session-Type, Resource-Pool, and LSP
+# Request-Response Liveness Self-Verification
+# (`@fate/proof/self-verify/concurrency`).
+#
+# Zero `mark open` claims, zero `mark base` axioms, zero baseline
+# obligations. Proves four concurrency and protocol families:
+#
+# 1. Lock-order DAG acyclicity: strict ascending rank acquisition
+#    (`is-below(held-rank, next-rank)`) rules out self-deadlock,
+#    AB/BA cycles, 3- and 4-thread wait cycles, and arbitrary
+#    k-hop circular wait across arbitrary thread interleavings.
+# 2. Session-type channel duality: dual send/receive and
+#    select/offer states satisfy exact involution, lockstep
+#    progress, message conservation, and zero-orphan close.
+# 3. Pool resource conservation: `checked-out + available == capacity`,
+#    non-negative availability, bounded checkout, batch transitions,
+#    and release-on-fault zero-leak cleanup.
+# 4. LSP pump request-response liveness: every well-formed request
+#    ID placed in the bounded queue produces either a response or
+#    a structured cancellation within bounded steps, with zero
+#    dropped IDs and zero duplicate replies.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/result
+  find result
+
+# ================================================================
+# 1. Lock-Order DAG Acyclicity & Deadlock Unreachability
+# ================================================================
+
+# Edge recording a worker acquiring `next-rank` while holding `held-rank`.
+form rank-acquisition-edge
+  link worker-name, like text
+  link held-rank, like number
+  link next-rank, like number
+
+# Verdict returned by `verify-rank-dag-edges`.
+form rank-dag-verdict
+  link acyclic, like boolean
+  link violating-worker, like text
+  link held-rank, like number
+  link next-rank, like number
+
+# Verify every cross-worker lock acquisition edge strictly ascends
+# in rank (`is-below(held-rank, next-rank)`), guaranteeing global
+# wait-for DAG acyclicity across arbitrary thread interleavings.
+task verify-rank-dag-edges
+  take edges, like list, like rank-acquisition-edge
+  like rank-dag-verdict
+
+  firm total, edges.length
+  flex index, 0
+
+  walk test
+    must is-minimum(index, 0)
+    must is-maximum(index, total)
+    down subtract(total, index)
+    hook test
+      and
+        is-below(index, total)
+        is-below(index, edges.length)
+    hook hold
+      firm edge, edges.get(index)
+
+      case
+        or
+          is-below(edge.held-rank, 0)
+          not(is-below(edge.held-rank, edge.next-rank))
+
+        back
+          make rank-dag-verdict
+            bind acyclic, false
+            bind violating-worker, edge.worker-name
+            bind held-rank, edge.held-rank
+            bind next-rank, edge.next-rank
+
+      save index, add(index, 1)
+
+  back
+    make rank-dag-verdict
+      bind acyclic, true
+      bind violating-worker, ''
+      bind held-rank, subtract(0, 1)
+      bind next-rank, subtract(0, 1)
+
+# Verified single ascending rank transition `held-rank < next-rank`.
+task verified-strict-rank-step
+  take held-rank, like number
+  take next-rank, like number
+
+  have is-minimum(held-rank, 0)
+  have is-below(held-rank, next-rank)
+
+  like number
+
+  must is-above(read(back), held-rank)
+  must is-minimum(subtract(read(back), held-rank), 1)
+  must is-equal(read(back), next-rank)
+
+  back next-rank
+
+# Verified strict rank gap `next-rank - held-rank >= 1`.
+task verified-rank-gap
+  take held-rank, like number
+  take next-rank, like number
+
+  have is-below(held-rank, next-rank)
+
+  like number
+
+  must is-minimum(read(back), 1)
+  must is-equal(add(held-rank, read(back)), next-rank)
+
+  back subtract(next-rank, held-rank)
+
+# Verified wait-for chain extension preserving `end >= start + hops`.
+task verified-wait-chain-hops
+  take hop-count, like number
+
+  have is-minimum(hop-count, 1)
+
+  like number
+
+  must is-above(read(back), hop-count)
+  must is-minimum(read(back), 2)
+  must is-equal(read(back), add(hop-count, 1))
+
+  back add(hop-count, 1)
+
+rule lock-order-irreflexive
+  seat rank, like integer
+  show hold
+    and
+      is-minimum(rank, rank)
+      is-equal(subtract(rank, rank), 0)
+  calm hold
+
+rule lock-order-asymmetric
+  seat held-rank, like integer
+  seat next-rank, like integer
+  have ascending, is-below(held-rank, next-rank)
+  show hold
+    and
+      is-above(next-rank, held-rank)
+      is-minimum(subtract(next-rank, held-rank), 1)
+  calm hold
+
+rule lock-order-distinct
+  seat held-rank, like integer
+  seat next-rank, like integer
+  have ascending, is-below(held-rank, next-rank)
+  show hold, is-unequal(next-rank, held-rank)
+  calm hold
+
+rule lock-order-transitive
+  seat first-rank, like integer
+  seat second-rank, like integer
+  seat third-rank, like integer
+  have first-edge, is-below(first-rank, second-rank)
+  have second-edge, is-below(second-rank, third-rank)
+  show hold
+    and
+      is-below(first-rank, third-rank)
+      is-minimum(subtract(third-rank, first-rank), 2)
+  calm hold
+
+rule lock-order-two-thread-ab-ba-unreachable
+  seat rank-a, like integer
+  seat rank-b, like integer
+  have thread-a-order, is-below(rank-a, rank-b)
+  show hold
+    and
+      is-above(rank-b, rank-a)
+      is-minimum(subtract(rank-b, rank-a), 1)
+  calm hold
+
+rule lock-order-three-thread-cycle-unreachable
+  seat first-rank, like integer
+  seat second-rank, like integer
+  seat third-rank, like integer
+  have edge-one, is-below(first-rank, second-rank)
+  have edge-two, is-below(second-rank, third-rank)
+  show hold
+    and
+      is-above(third-rank, first-rank)
+      is-minimum(subtract(third-rank, first-rank), 2)
+  calm hold
+
+rule lock-order-four-thread-cycle-unreachable
+  seat first-rank, like integer
+  seat second-rank, like integer
+  seat third-rank, like integer
+  seat fourth-rank, like integer
+  have edge-one, is-below(first-rank, second-rank)
+  have edge-two, is-below(second-rank, third-rank)
+  have edge-three, is-below(third-rank, fourth-rank)
+  show hold
+    and
+      is-above(fourth-rank, first-rank)
+      is-minimum(subtract(fourth-rank, first-rank), 3)
+  calm hold
+
+rule lock-order-k-hop-path-rank-strictly-increases
+  seat start-rank, like integer
+  seat end-rank, like integer
+  seat next-rank, like integer
+  seat path-length, like integer
+  have positive-length, is-minimum(path-length, 1)
+  have inductive-bound, is-minimum(end-rank, add(start-rank, path-length))
+  have next-edge, is-below(end-rank, next-rank)
+  show hold
+    and
+      is-minimum(next-rank, add(start-rank, add(path-length, 1)))
+      is-above(next-rank, start-rank)
+  calm hold
+
+rule lock-order-k-hop-path-no-return
+  seat start-rank, like integer
+  seat end-rank, like integer
+  seat path-length, like integer
+  have positive-length, is-minimum(path-length, 1)
+  have inductive-bound, is-minimum(end-rank, add(start-rank, path-length))
+  show hold, is-unequal(end-rank, start-rank)
+  calm hold
+
+rule lock-order-interleaving-monotonic-ceiling
+  seat thread-a-rank, like integer
+  seat thread-a-next, like integer
+  seat thread-b-rank, like integer
+  have valid-a, is-minimum(thread-a-rank, 0)
+  have valid-b, is-minimum(thread-b-rank, 0)
+  have step-a, is-below(thread-a-rank, thread-a-next)
+  show hold
+    and
+      is-minimum(thread-a-next, add(thread-a-rank, 1))
+      is-minimum(thread-a-next, 1)
+      is-minimum(thread-b-rank, 0)
+  calm hold
+
+# ================================================================
+# 2. Session-Type Channel Duality, Progress & Zero Orphans
+# ================================================================
+
+# Exact dual for transfer states: send (1) <-> receive (2).
+task dual-transfer-step
+  take role-code, like number
+
+  have is-minimum(role-code, 1)
+  have is-maximum(role-code, 2)
+
+  like number
+
+  must is-minimum(read(back), 1)
+  must is-maximum(read(back), 2)
+  must is-equal(read(back), subtract(3, role-code))
+
+  back subtract(3, role-code)
+
+# Exact dual for branching states: select (3) <-> offer (4).
+task dual-branch-step
+  take role-code, like number
+
+  have is-minimum(role-code, 3)
+  have is-maximum(role-code, 4)
+
+  like number
+
+  must is-minimum(read(back), 3)
+  must is-maximum(read(back), 4)
+  must is-equal(read(back), subtract(7, role-code))
+
+  back subtract(7, role-code)
+
+# Verified lockstep progress step on remaining session actions.
+task verified-session-step-progress
+  take remaining-steps, like number
+
+  have is-above(remaining-steps, 0)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-below(read(back), remaining-steps)
+  must is-equal(read(back), subtract(remaining-steps, 1))
+
+  back subtract(remaining-steps, 1)
+
+# Verified message conservation across send/receive counters.
+task verified-buffered-conservation
+  take sent-count, like number
+  take received-count, like number
+
+  have is-minimum(received-count, 0)
+  have is-minimum(sent-count, received-count)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-equal(add(received-count, read(back)), sent-count)
+
+  back subtract(sent-count, received-count)
+
+rule session-dual-send-to-receive
+  find dual-code, dual-transfer-step(1)
+  show hold, is-equal(dual-code, 2)
+
+rule session-dual-receive-to-send
+  find dual-code, dual-transfer-step(2)
+  show hold, is-equal(dual-code, 1)
+
+rule session-dual-transfer-involution
+  seat role-code, like integer
+  have lower, is-minimum(role-code, 1)
+  have upper, is-maximum(role-code, 2)
+  show hold
+    and
+      is-equal(subtract(3, subtract(3, role-code)), role-code)
+      is-minimum(subtract(3, role-code), 1)
+      is-maximum(subtract(3, role-code), 2)
+  calm hold
+
+rule session-dual-select-to-offer
+  find dual-code, dual-branch-step(3)
+  show hold, is-equal(dual-code, 4)
+
+rule session-dual-offer-to-select
+  find dual-code, dual-branch-step(4)
+  show hold, is-equal(dual-code, 3)
+
+rule session-dual-branch-involution
+  seat role-code, like integer
+  have lower, is-minimum(role-code, 3)
+  have upper, is-maximum(role-code, 4)
+  show hold
+    and
+      is-equal(subtract(7, subtract(7, role-code)), role-code)
+      is-minimum(subtract(7, role-code), 3)
+      is-maximum(subtract(7, role-code), 4)
+  calm hold
+
+rule session-dual-end-fixed-point
+  seat end-code, like integer
+  have is-end, is-equal(end-code, 0)
+  show hold
+    and
+      is-equal(end-code, 0)
+      is-minimum(end-code, 0)
+  calm hold
+
+rule session-dual-preserves-remaining-steps
+  seat left-steps, like integer
+  seat right-steps, like integer
+  have positive-left, is-above(left-steps, 0)
+  have matched-depth, is-equal(left-steps, right-steps)
+  show hold
+    and
+      is-equal(subtract(left-steps, 1), subtract(right-steps, 1))
+      is-minimum(subtract(left-steps, 1), 0)
+      is-below(subtract(left-steps, 1), left-steps)
+  calm hold
+
+rule session-fidelity-zero-orphan-send
+  seat capacity, like integer
+  seat sent-count, like integer
+  seat received-count, like integer
+  seat buffered, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have non-negative-received, is-minimum(received-count, 0)
+  have non-negative-buffered, is-minimum(buffered, 0)
+  have room-available, is-below(buffered, capacity)
+  have balance, is-equal(add(received-count, buffered), sent-count)
+  show hold
+    and
+      is-equal(add(received-count, add(buffered, 1)), add(sent-count, 1))
+      is-maximum(add(buffered, 1), capacity)
+      is-minimum(add(sent-count, 1), received-count)
+  calm hold
+
+rule session-fidelity-zero-orphan-receive
+  seat sent-count, like integer
+  seat received-count, like integer
+  seat buffered, like integer
+  have non-negative-received, is-minimum(received-count, 0)
+  have has-buffered, is-above(buffered, 0)
+  have balance, is-equal(add(received-count, buffered), sent-count)
+  show hold
+    and
+      is-equal(add(add(received-count, 1), subtract(buffered, 1)), sent-count)
+      is-minimum(subtract(buffered, 1), 0)
+      is-below(subtract(buffered, 1), buffered)
+  calm hold
+
+rule session-close-drain-zero-orphans
+  seat sent-count, like integer
+  seat received-count, like integer
+  seat buffered, like integer
+  have non-negative-received, is-minimum(received-count, 0)
+  have balance, is-equal(add(received-count, buffered), sent-count)
+  have drained, is-equal(buffered, 0)
+  show hold
+    and
+      is-equal(sent-count, received-count)
+      is-equal(subtract(sent-count, received-count), 0)
+  calm hold
+
+# ================================================================
+# 3. Pool Resource Conservation & Release-on-Fault Cleanup
+# ================================================================
+
+task verified-pool-batch-available
+  take capacity, like number
+  take checked-out, like number
+  take available, like number
+  take batch-size, like number
+
+  have is-above(capacity, 0)
+  have is-minimum(checked-out, 0)
+  have is-minimum(available, 0)
+  have is-minimum(batch-size, 0)
+  have is-maximum(batch-size, available)
+  have is-equal(add(checked-out, available), capacity)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-maximum(read(back), available)
+  must is-equal(add(add(checked-out, batch-size), read(back)), capacity)
+
+  back subtract(available, batch-size)
+
+rule pool-initial-conservation
+  seat capacity, like integer
+  have positive-capacity, is-above(capacity, 0)
+  show hold
+    and
+      is-equal(add(0, capacity), capacity)
+      is-minimum(capacity, 0)
+      is-maximum(0, capacity)
+  calm hold
+
+rule pool-acquire-conservation
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have non-negative-checked-out, is-minimum(checked-out, 0)
+  have has-available, is-above(available, 0)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(add(add(checked-out, 1), subtract(available, 1)), capacity)
+      is-minimum(subtract(available, 1), 0)
+      is-maximum(add(checked-out, 1), capacity)
+  calm hold
+
+rule pool-release-conservation
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have has-checked-out, is-above(checked-out, 0)
+  have non-negative-available, is-minimum(available, 0)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(add(subtract(checked-out, 1), add(available, 1)), capacity)
+      is-minimum(subtract(checked-out, 1), 0)
+      is-maximum(add(available, 1), capacity)
+  calm hold
+
+rule pool-release-on-fault-zero-leak
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have non-negative-checked-out, is-minimum(checked-out, 0)
+  have has-available, is-above(available, 0)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(subtract(add(checked-out, 1), 1), checked-out)
+      is-equal(add(subtract(available, 1), 1), available)
+      is-equal(add(subtract(add(checked-out, 1), 1), add(subtract(available, 1), 1)), capacity)
+  calm hold
+
+rule pool-batch-acquire-conservation
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  seat batch-size, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have non-negative-checked-out, is-minimum(checked-out, 0)
+  have non-negative-available, is-minimum(available, 0)
+  have non-negative-batch, is-minimum(batch-size, 0)
+  have batch-fits, is-maximum(batch-size, available)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(add(add(checked-out, batch-size), subtract(available, batch-size)), capacity)
+      is-minimum(subtract(available, batch-size), 0)
+      is-maximum(add(checked-out, batch-size), capacity)
+  calm hold
+
+rule pool-batch-release-on-fault-zero-leak
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  seat batch-size, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have non-negative-checked-out, is-minimum(checked-out, 0)
+  have non-negative-batch, is-minimum(batch-size, 0)
+  have batch-fits, is-maximum(batch-size, available)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(subtract(add(checked-out, batch-size), batch-size), checked-out)
+      is-equal(add(subtract(available, batch-size), batch-size), available)
+  calm hold
+
+rule pool-full-drain-restores-capacity
+  seat capacity, like integer
+  seat checked-out, like integer
+  seat available, like integer
+  have positive-capacity, is-above(capacity, 0)
+  have none-checked-out, is-equal(checked-out, 0)
+  have balanced, is-equal(add(checked-out, available), capacity)
+  show hold
+    and
+      is-equal(available, capacity)
+      is-minimum(available, 0)
+  calm hold
+
+# ================================================================
+# 4. LSP Pump Request-Response Liveness, No Drops, No Duplicates
+# ================================================================
+
+# Lifecycle outcome for a single LSP request identifier.
+form lsp-request-outcome
+  case outcome-pending
+  case outcome-answered
+    link response-code, like number
+  case outcome-cancelled
+
+# Structured error variants for bounded LSP pump queue operations.
+form lsp-pump-error
+  case invalid-queue-capacity
+    link capacity, like number
+  case queue-full
+    link capacity, like number
+  case invalid-request-identifier
+    link request-identifier, like number
+  case duplicate-request-identifier
+    link request-identifier, like number
+  case empty-queue
+
+# Executable bounded LSP pump state machine mirroring
+# `deck/language-server/code/pump.term`:
+# - cancels recorded before dispatch resolve queued IDs cleanly
+# - every accepted well-formed request ID resolves to either
+#   `outcome-answered` or `outcome-cancelled` (never both, never
+#   dropped) within at most `queue-capacity` dispatch steps.
+form lsp-pump-state, mark shared
+  link queue-capacity, like number
+  link queued-identifiers, like list, like number
+  link cancel-identifiers, like list, like number
+  link answered-identifiers, like list, like number
+  link cancelled-identifiers, like list, like number
+  link accepted-count, like number
+  link answered-count, like number
+  link cancelled-count, like number
+
+  task pending-count
+    take self
+    like number
+
+    back self.queued-identifiers.length
+
+  task has-seen-identifier
+    take self
+    take request-identifier, like number
+    like boolean
+
+    firm queued-total, self.queued-identifiers.length
+    flex index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, queued-total)
+      down subtract(queued-total, index)
+      hook test
+        and
+          is-below(index, queued-total)
+          is-below(index, self.queued-identifiers.length)
+      hook hold
+        case is-equal(self.queued-identifiers.get(index), request-identifier)
+          back true
+
+        save index, add(index, 1)
+
+    firm answered-total, self.answered-identifiers.length
+
+    save index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, answered-total)
+      down subtract(answered-total, index)
+      hook test
+        and
+          is-below(index, answered-total)
+          is-below(index, self.answered-identifiers.length)
+      hook hold
+        case is-equal(self.answered-identifiers.get(index), request-identifier)
+          back true
+
+        save index, add(index, 1)
+
+    firm cancelled-total, self.cancelled-identifiers.length
+
+    save index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, cancelled-total)
+      down subtract(cancelled-total, index)
+      hook test
+        and
+          is-below(index, cancelled-total)
+          is-below(index, self.cancelled-identifiers.length)
+      hook hold
+        case is-equal(self.cancelled-identifiers.get(index), request-identifier)
+          back true
+
+        save index, add(index, 1)
+
+    back false
+
+  task is-marked-cancelled
+    take self
+    take request-identifier, like number
+    like boolean
+
+    firm total, self.cancel-identifiers.length
+    flex index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, total)
+      down subtract(total, index)
+      hook test
+        and
+          is-below(index, total)
+          is-below(index, self.cancel-identifiers.length)
+      hook hold
+        case is-equal(self.cancel-identifiers.get(index), request-identifier)
+          back true
+
+        save index, add(index, 1)
+
+    back false
+
+  task count-replies-for
+    take self
+    take request-identifier, like number
+    like number
+
+    flex reply-count, 0
+    firm answered-total, self.answered-identifiers.length
+    flex index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, answered-total)
+      down subtract(answered-total, index)
+      hook test
+        and
+          is-below(index, answered-total)
+          is-below(index, self.answered-identifiers.length)
+      hook hold
+        case is-equal(self.answered-identifiers.get(index), request-identifier)
+          save reply-count, add(reply-count, 1)
+
+        save index, add(index, 1)
+
+    firm cancelled-total, self.cancelled-identifiers.length
+
+    save index, 0
+
+    walk test
+      must is-minimum(index, 0)
+      must is-maximum(index, cancelled-total)
+      down subtract(cancelled-total, index)
+      hook test
+        and
+          is-below(index, cancelled-total)
+          is-below(index, self.cancelled-identifiers.length)
+      hook hold
+        case is-equal(self.cancelled-identifiers.get(index), request-identifier)
+          save reply-count, add(reply-count, 1)
+
+        save index, add(index, 1)
+
+    back reply-count
+
+  task conservation-holds
+    take self
+    like boolean
+
+    firm pending, self.queued-identifiers.length
+    firm resolved, add(self.answered-count, self.cancelled-count)
+
+    back
+      and
+        is-above(self.queue-capacity, 0)
+        is-maximum(pending, self.queue-capacity)
+        is-equal(add(pending, resolved), self.accepted-count)
+        is-equal(self.answered-identifiers.length, self.answered-count)
+        is-equal(self.cancelled-identifiers.length, self.cancelled-count)
+
+  # Enqueue a well-formed positive request ID into the bounded queue.
+  task enqueue-request
+    take self
+    take request-identifier, like number
+    like result
+      like boolean
+      like lsp-pump-error
+
+    case is-maximum(request-identifier, 0)
+      back
+        make error
+          bind value
+            make lsp-pump-error.invalid-request-identifier
+              bind request-identifier, request-identifier
+
+    case is-minimum(self.queued-identifiers.length, self.queue-capacity)
+      back
+        make error
+          bind value
+            make lsp-pump-error.queue-full
+              bind capacity, self.queue-capacity
+
+    case self.has-seen-identifier(request-identifier)
+      back
+        make error
+          bind value
+            make lsp-pump-error.duplicate-request-identifier
+              bind request-identifier, request-identifier
+
+    self.queued-identifiers.push(request-identifier)
+
+    save self.accepted-count, add(self.accepted-count, 1)
+
+    back make okay, bind value, true
+
+  # Record an arrival-priority `$/cancelRequest` for `request-identifier`.
+  task record-cancel
+    take self
+    take request-identifier, like number
+    like boolean
+
+    case not(self.is-marked-cancelled(request-identifier))
+      self.cancel-identifiers.push(request-identifier)
+
+    back true
+
+  # Dispatch the oldest queued request in FIFO order: resolves to
+  # `outcome-cancelled` when marked cancelled, `outcome-answered`
+  # with `-32603` when `handler-failed` is true, or `0` on success.
+  task dispatch-next
+    take self
+    take handler-failed, like boolean
+    like result
+      like lsp-request-outcome
+      like lsp-pump-error
+
+    case is-equal(self.queued-identifiers.length, 0)
+      back make error, bind value, make lsp-pump-error.empty-queue
+
+    firm total, self.queued-identifiers.length
+    firm current-identifier, self.queued-identifiers.get(0)
+    flex remaining, like list, like number
+      make list
+    flex index, 1
+
+    walk test
+      must is-minimum(index, 1)
+      must is-maximum(index, total)
+      down subtract(total, index)
+      hook test
+        and
+          is-below(index, total)
+          is-below(index, self.queued-identifiers.length)
+      hook hold
+        remaining.push(self.queued-identifiers.get(index))
+
+        save index, add(index, 1)
+
+    save self.queued-identifiers, remaining
+
+    case self.is-marked-cancelled(current-identifier)
+      self.cancelled-identifiers.push(current-identifier)
+
+      save self.cancelled-count, add(self.cancelled-count, 1)
+
+      back make okay, bind value, make lsp-request-outcome.outcome-cancelled
+
+    self.answered-identifiers.push(current-identifier)
+
+    save self.answered-count, add(self.answered-count, 1)
+
+    case handler-failed
+      back
+        make okay
+          bind value
+            make lsp-request-outcome.outcome-answered
+              bind response-code, subtract(0, 32603)
+
+    back
+      make okay
+        bind value
+          make lsp-request-outcome.outcome-answered
+            bind response-code, 0
+
+# Construct an empty bounded LSP pump state machine.
+task make-lsp-pump-state
+  take queue-capacity, like number
+  like result
+    like lsp-pump-state
+    like lsp-pump-error
+
+  case is-maximum(queue-capacity, 0)
+    back
+      make error
+        bind value
+          make lsp-pump-error.invalid-queue-capacity
+            bind capacity, queue-capacity
+
+  flex empty-queued, like list, like number
+    make list
+  flex empty-cancels, like list, like number
+    make list
+  flex empty-answered, like list, like number
+    make list
+  flex empty-cancelled, like list, like number
+    make list
+
+  back
+    make okay
+      bind value
+        make lsp-pump-state
+          bind queue-capacity, queue-capacity
+          bind queued-identifiers, empty-queued
+          bind cancel-identifiers, empty-cancels
+          bind answered-identifiers, empty-answered
+          bind cancelled-identifiers, empty-cancelled
+          bind accepted-count, 0
+          bind answered-count, 0
+          bind cancelled-count, 0
+
+# Drain all queued requests within at most `queue-capacity` steps,
+# returning whether liveness (`pending == 0`), conservation
+# (`answered + cancelled == accepted`), and exact single-reply
+# delivery hold for every accepted request ID.
+form lsp-drain-report
+  link steps-taken, like number
+  link within-bound, like boolean
+  link all-resolved, like boolean
+  link zero-drops, like boolean
+  link zero-duplicates, like boolean
+
+task drain-lsp-pump-bounded
+  take pump, like lsp-pump-state
+  take fail-identifier, like number
+  like lsp-drain-report
+
+  flex maximum-steps, pump.queue-capacity
+
+  case is-below(maximum-steps, 0)
+    save maximum-steps, 0
+
+  flex steps, 0
+
+  walk test
+    must is-minimum(steps, 0)
+    must is-maximum(steps, maximum-steps)
+    down subtract(maximum-steps, steps)
+    hook test
+      and
+        is-below(steps, maximum-steps)
+        is-above(pump.queued-identifiers.length, 0)
+    hook hold
+      firm next-identifier, pump.queued-identifiers.get(0)
+      firm should-fail, is-equal(next-identifier, fail-identifier)
+
+      pump.dispatch-next(should-fail)
+
+      save steps, add(steps, 1)
+
+  flex no-duplicates, true
+  firm answered-total, pump.answered-identifiers.length
+  flex check-index, 0
+
+  walk test
+    must is-minimum(check-index, 0)
+    must is-maximum(check-index, answered-total)
+    down subtract(answered-total, check-index)
+    hook test
+      and
+        is-below(check-index, answered-total)
+        is-below(check-index, pump.answered-identifiers.length)
+    hook hold
+      firm identifier, pump.answered-identifiers.get(check-index)
+
+      case is-unequal(pump.count-replies-for(identifier), 1)
+        save no-duplicates, false
+
+      save check-index, add(check-index, 1)
+
+  firm cancelled-total, pump.cancelled-identifiers.length
+
+  save check-index, 0
+
+  walk test
+    must is-minimum(check-index, 0)
+    must is-maximum(check-index, cancelled-total)
+    down subtract(cancelled-total, check-index)
+    hook test
+      and
+        is-below(check-index, cancelled-total)
+        is-below(check-index, pump.cancelled-identifiers.length)
+    hook hold
+      firm identifier, pump.cancelled-identifiers.get(check-index)
+
+      case is-unequal(pump.count-replies-for(identifier), 1)
+        save no-duplicates, false
+
+      save check-index, add(check-index, 1)
+
+  firm resolved-total, add(pump.answered-count, pump.cancelled-count)
+
+  back
+    make lsp-drain-report
+      bind steps-taken, steps
+      bind within-bound, is-maximum(steps, maximum-steps)
+      bind all-resolved, is-equal(pump.queued-identifiers.length, 0)
+      bind zero-drops, is-equal(resolved-total, pump.accepted-count)
+      bind zero-duplicates, no-duplicates
+
+# Verified pure LSP bounded queue transition contracts.
+task verified-lsp-enqueue-pending
+  take pending, like number
+  take queue-capacity, like number
+
+  have is-minimum(pending, 0)
+  have is-below(pending, queue-capacity)
+
+  like number
+
+  must is-above(read(back), pending)
+  must is-maximum(read(back), queue-capacity)
+  must is-equal(read(back), add(pending, 1))
+
+  back add(pending, 1)
+
+task verified-lsp-dispatch-pending
+  take pending, like number
+
+  have is-above(pending, 0)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-below(read(back), pending)
+  must is-equal(read(back), subtract(pending, 1))
+
+  back subtract(pending, 1)
+
+task verified-lsp-cancel-drain-remaining
+  take cancel-sent, like number
+  take cancel-seen, like number
+
+  have is-minimum(cancel-seen, 0)
+  have is-below(cancel-seen, cancel-sent)
+
+  like number
+
+  must is-minimum(read(back), 0)
+  must is-below(read(back), subtract(cancel-sent, cancel-seen))
+  must is-equal(read(back), subtract(cancel-sent, add(cancel-seen, 1)))
+
+  back subtract(cancel-sent, add(cancel-seen, 1))
+
+# ---- Formally proved LSP pump liveness & safety rules ----
+
+rule lsp-pump-initial-conservation
+  seat queue-capacity, like integer
+  have positive-capacity, is-above(queue-capacity, 0)
+  show hold
+    and
+      is-equal(add(0, add(0, 0)), 0)
+      is-maximum(0, queue-capacity)
+  calm hold
+
+rule lsp-pump-enqueue-no-drop
+  seat queue-capacity, like integer
+  seat pending, like integer
+  seat answered, like integer
+  seat cancelled, like integer
+  seat accepted, like integer
+  have positive-capacity, is-above(queue-capacity, 0)
+  have non-negative-pending, is-minimum(pending, 0)
+  have non-negative-answered, is-minimum(answered, 0)
+  have non-negative-cancelled, is-minimum(cancelled, 0)
+  have has-room, is-below(pending, queue-capacity)
+  have conserved, is-equal(add(pending, add(answered, cancelled)), accepted)
+  show hold
+    and
+      is-equal(add(add(pending, 1), add(answered, cancelled)), add(accepted, 1))
+      is-maximum(add(pending, 1), queue-capacity)
+  calm hold
+
+rule lsp-pump-answer-liveness-step
+  seat pending, like integer
+  seat answered, like integer
+  seat cancelled, like integer
+  seat accepted, like integer
+  have has-pending, is-above(pending, 0)
+  have non-negative-answered, is-minimum(answered, 0)
+  have non-negative-cancelled, is-minimum(cancelled, 0)
+  have conserved, is-equal(add(pending, add(answered, cancelled)), accepted)
+  show hold
+    and
+      is-equal(add(subtract(pending, 1), add(add(answered, 1), cancelled)), accepted)
+      is-minimum(subtract(pending, 1), 0)
+      is-below(subtract(pending, 1), pending)
+  calm hold
+
+rule lsp-pump-cancel-liveness-step
+  seat pending, like integer
+  seat answered, like integer
+  seat cancelled, like integer
+  seat accepted, like integer
+  have has-pending, is-above(pending, 0)
+  have non-negative-answered, is-minimum(answered, 0)
+  have non-negative-cancelled, is-minimum(cancelled, 0)
+  have conserved, is-equal(add(pending, add(answered, cancelled)), accepted)
+  show hold
+    and
+      is-equal(add(subtract(pending, 1), add(answered, add(cancelled, 1))), accepted)
+      is-minimum(subtract(pending, 1), 0)
+      is-below(subtract(pending, 1), pending)
+  calm hold
+
+rule lsp-pump-drain-completeness
+  seat pending, like integer
+  seat answered, like integer
+  seat cancelled, like integer
+  seat accepted, like integer
+  have drained, is-equal(pending, 0)
+  have non-negative-answered, is-minimum(answered, 0)
+  have non-negative-cancelled, is-minimum(cancelled, 0)
+  have conserved, is-equal(add(pending, add(answered, cancelled)), accepted)
+  show hold
+    and
+      is-equal(add(answered, cancelled), accepted)
+      is-equal(subtract(accepted, add(answered, cancelled)), 0)
+  calm hold
+
+rule lsp-pump-single-reply-mutual-exclusion
+  seat answered-flag, like integer
+  seat cancelled-flag, like integer
+  have fresh-answered, is-equal(answered-flag, 0)
+  have fresh-cancelled, is-equal(cancelled-flag, 0)
+  show hold
+    and
+      is-equal(add(add(answered-flag, 1), cancelled-flag), 1)
+      is-equal(add(answered-flag, add(cancelled-flag, 1)), 1)
+      is-below(add(add(answered-flag, 1), cancelled-flag), 2)
+      is-below(add(answered-flag, add(cancelled-flag, 1)), 2)
+  calm hold
+
+rule lsp-pump-bounded-steps-liveness
+  seat queue-capacity, like integer
+  seat pending, like integer
+  have positive-capacity, is-above(queue-capacity, 0)
+  have has-pending, is-above(pending, 0)
+  have bounded-pending, is-maximum(pending, queue-capacity)
+  show hold
+    and
+      is-minimum(subtract(pending, 1), 0)
+      is-below(subtract(pending, 1), pending)
+      is-maximum(subtract(pending, 1), subtract(queue-capacity, 1))
+  calm hold
+
+rule lsp-pump-cancel-drain-progress
+  seat cancel-sent, like integer
+  seat cancel-seen, like integer
+  have non-negative-seen, is-minimum(cancel-seen, 0)
+  have pending-cancels, is-below(cancel-seen, cancel-sent)
+  show hold
+    and
+      is-maximum(add(cancel-seen, 1), cancel-sent)
+      is-minimum(subtract(cancel-sent, add(cancel-seen, 1)), 0)
+      is-below(subtract(cancel-sent, add(cancel-seen, 1)), subtract(cancel-sent, cancel-seen))
+  calm hold

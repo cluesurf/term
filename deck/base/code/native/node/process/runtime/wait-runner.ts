@@ -1,5 +1,5 @@
 // Node blocking subprocess runner over `node:child_process` `spawnSync`.
-// Reached only through `@term/base/process/run-wait`.
+// Reached only through `@fate/base/process/run-wait`.
 import { spawnSync as waitRunnerSpawnSync } from 'node:child_process'
 import { constants as waitRunnerOsConstants } from 'node:os'
 

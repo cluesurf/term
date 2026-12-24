@@ -1,0 +1,1732 @@
+# Native binary size breakdown (`term inspect size`) and static
+# source memory/zero-heap proof analyzer
+# (`term inspect memory`).
+#
+# Parses Mach-O 64-bit (`MH_MAGIC_64`) and ELF64 (`\x7fELF`)
+# headers, load commands, program headers, and section tables in
+# pure Term 4.0 with `dock-audit` W^X and constructor parity.
+# Statically audits `.term` source modules for heap allocations,
+# `Rc<RefCell>` sharing, closures, template strings, and dynamic
+# boxing to prove `alloc 0` on hot modules.
+
+load @fate/audit/dock-audit
+  find audit-native-binary
+
+load @fate/base/bit
+  find bitwise-and
+
+load @fate/base/bytes
+  find bytes
+  find byte-at-or
+  find length, name bytes-length
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-source-text
+  find read-bytes, name read-binary-bytes
+
+load @fate/base/json
+  find format, name json-format
+  find from-boolean, name json-boolean
+  find from-number, name json-number
+  find from-text, name json-text
+  find make-array, name json-array
+  find make-object, name json-object
+  find push-item, name json-push
+  find set-field, name json-set
+
+load @fate/base/list
+  find list
+
+load @fate/base/path
+  find resolve-path
+
+load @fate/base/text
+  find contains, name text-contains
+  find index-of
+  find rune-code-at
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/command/work/output/printer
+  find print-data
+
+load @fate/command/exception
+  find command-resource-absence
+
+# ---- Public forms ----
+
+form binary-section-entry
+  link name, like text
+  link segment, like text
+  link bytes, like number
+  link file-offset, like number
+  link flags, like number
+
+form binary-retention-reason
+  link section, like text
+  link bytes, like number
+  link reason, like text
+  link shrink-hint, like text
+
+form binary-size-report
+  link path, like text
+  link format, like text
+  link architecture, like text
+  link total-bytes, like number
+  link header-bytes, like number
+  link text-bytes, like number
+  link rodata-bytes, like number
+  link data-bytes, like number
+  link bss-bytes, like number
+  link signature-bytes, like number
+  link padding-bytes, like number
+  link wx-enforced, like boolean
+  link constructor-safe, like boolean
+  link constructors, like list, like text
+  link audit-passed, like boolean
+  link sections, like list, like binary-section-entry
+  link retention-reasons, like list, like binary-retention-reason
+
+form memory-allocation-site
+  link line, like number
+  link task-name, like text
+  link kind, like text
+  link detail, like text
+
+form source-memory-report
+  link path, like text
+  link alloc-zero-proven, like boolean
+  link task-count, like number
+  link heap-sites, like list, like memory-allocation-site
+  link rc-refcell-sites, like list, like memory-allocation-site
+  link unboxed-scalar-tasks, like list, like text
+  link stack-only-tasks, like list, like text
+  link recommendations, like list, like text
+
+# ---- Binary reading helpers ----
+
+task read-octet, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  case
+    or
+      is-below(offset, 0)
+      is-minimum(offset, bytes-length(data))
+
+    back -1
+
+  back byte-at-or(data, offset, -1)
+
+task read-u16-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, read-octet(data, offset)
+  firm byte-one, read-octet(data, add(offset, 1))
+
+  case or(is-below(byte-zero, 0), is-below(byte-one, 0))
+    back -1
+
+  back add(byte-zero, multiply(byte-one, 256))
+
+task read-u16-be, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, read-octet(data, offset)
+  firm byte-one, read-octet(data, add(offset, 1))
+
+  case or(is-below(byte-zero, 0), is-below(byte-one, 0))
+    back -1
+
+  back add(multiply(byte-zero, 256), byte-one)
+
+task read-u16, mark private
+  take data, like bytes
+  take offset, like number
+  take little-endian, like boolean
+  like number
+
+  case little-endian
+    back read-u16-le(data, offset)
+
+  back read-u16-be(data, offset)
+
+task read-u32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, read-octet(data, offset)
+  firm byte-one, read-octet(data, add(offset, 1))
+  firm byte-two, read-octet(data, add(offset, 2))
+  firm byte-three, read-octet(data, add(offset, 3))
+
+  case
+    or
+      is-below(byte-zero, 0)
+      is-below(byte-one, 0)
+      is-below(byte-two, 0)
+      is-below(byte-three, 0)
+
+    back -1
+
+  firm low, add(byte-zero, multiply(byte-one, 256))
+
+  firm high
+    add(multiply(byte-two, 65536), multiply(byte-three, 16777216))
+
+  back add(low, high)
+
+task read-u32-be, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-zero, read-octet(data, offset)
+  firm byte-one, read-octet(data, add(offset, 1))
+  firm byte-two, read-octet(data, add(offset, 2))
+  firm byte-three, read-octet(data, add(offset, 3))
+
+  case
+    or
+      is-below(byte-zero, 0)
+      is-below(byte-one, 0)
+      is-below(byte-two, 0)
+      is-below(byte-three, 0)
+
+    back -1
+
+  firm high, add(multiply(byte-zero, 16777216), multiply(byte-one, 65536))
+  firm low, add(multiply(byte-two, 256), byte-three)
+
+  back add(high, low)
+
+task read-u32, mark private
+  take data, like bytes
+  take offset, like number
+  take little-endian, like boolean
+  like number
+
+  case little-endian
+    back read-u32-le(data, offset)
+
+  back read-u32-be(data, offset)
+
+task read-u64, mark private
+  take data, like bytes
+  take offset, like number
+  take little-endian, like boolean
+  like number
+
+  firm first, read-u32(data, offset, little-endian)
+  firm second, read-u32(data, add(offset, 4), little-endian)
+
+  case or(is-below(first, 0), is-below(second, 0))
+    back -1
+  case little-endian
+    back add(first, multiply(second, 4294967296))
+
+  back add(multiply(first, 4294967296), second)
+
+task read-ascii-fixed, mark private
+  take data, like bytes
+  take start-offset, like number
+  take maximum-length, like number
+  like text
+
+  firm total, bytes-length(data)
+
+  flex output, ''
+  flex index, 0
+
+  walk case, is-below(index, maximum-length)
+    firm cursor, add(start-offset, index)
+
+    case is-minimum(cursor, total)
+      back output
+
+    firm octet, byte-at-or(data, cursor, 0)
+
+    case is-equal(octet, 0)
+      back output
+
+    save output, '{output}{rune-to-text(octet)}'
+    save index, add(index, 1)
+
+  back output
+
+task read-cstring-at, mark private
+  take data, like bytes
+  take start-offset, like number
+  take limit-offset, like number
+  like text
+
+  case
+    or
+      is-below(start-offset, 0)
+      is-minimum(start-offset, limit-offset)
+
+    back ''
+
+  flex output, ''
+  flex cursor, start-offset
+  flex steps, 0
+
+  walk case
+    and
+      is-below(cursor, limit-offset)
+      is-below(steps, 256)
+
+    firm octet, byte-at-or(data, cursor, 0)
+
+    case is-equal(octet, 0)
+      back output
+
+    save output, '{output}{rune-to-text(octet)}'
+    save cursor, add(cursor, 1)
+    save steps, add(steps, 1)
+
+  back output
+
+# ---- Retention reason builder ----
+
+task build-retention-reasons, mark private
+  take format, like text
+  take header-bytes, like number
+  take text-bytes, like number
+  take rodata-bytes, like number
+  take data-bytes, like number
+  take bss-bytes, like number
+  take signature-bytes, like number
+  take padding-bytes, like number
+  like list, like binary-retention-reason
+
+  flex reasons, like list, like binary-retention-reason
+    make list
+
+  case is-above(header-bytes, 0)
+    reasons.push
+      make binary-retention-reason
+        bind section, 'headers'
+        bind bytes, header-bytes
+        bind reason
+          'Container header, segment load commands, and section table metadata required by the OS loader.'
+        bind shrink-hint
+          'Compile with --emit machine --profile compact to strip optional symbol tables and pack minimal load headers.'
+
+  case is-above(text-bytes, 0)
+    reasons.push
+      make binary-retention-reason
+        bind section, 'text'
+        bind bytes, text-bytes
+        bind reason
+          'Executable machine instructions for reachable tasks and runtime entry stubs.'
+        bind shrink-hint
+          'Compile with --emit machine --profile compact to enable dead-task elimination and compact instruction selection.'
+
+  case is-above(rodata-bytes, 0)
+    reasons.push
+      make binary-retention-reason
+        bind section, 'rodata'
+        bind bytes, rodata-bytes
+        bind reason
+          'Read-only constant pools, UTF-8 string literals, and immutable lookup tables.'
+        bind shrink-hint
+          'Compile with --emit machine --profile compact to deduplicate constant pools and omit reflection strings.'
+
+  case is-above(data-bytes, 0)
+    reasons.push
+      make binary-retention-reason
+        bind section, 'data'
+        bind bytes, data-bytes
+        bind reason
+          'Initialized mutable static globals and runtime state tables.'
+        bind shrink-hint
+          'Compile with --emit machine --profile compact and prefer stack-only tasks to avoid mutable global storage.'
+
+  case is-above(bss-bytes, 0)
+    reasons.push
+      make binary-retention-reason
+        bind section, 'bss'
+        bind bytes, bss-bytes
+        bind reason
+          'Zero-initialized virtual memory reservation (0 file bytes on disk).'
+        bind shrink-hint
+          'Keep scratch buffers bounded or stack-allocated when targeting --emit machine --profile compact.'
+
+  case is-above(signature-bytes, 0)
+    reasons.push
+      make binary-retention-reason
+        bind section, 'signature'
+        bind bytes, signature-bytes
+        bind reason
+          'Apple Silicon LC_CODE_SIGNATURE ad-hoc SHA-256 page hashes required for macOS kernel execution.'
+        bind shrink-hint
+          'Shrinking __TEXT page count via --emit machine --profile compact reduces code-directory page hashes automatically.'
+
+  case is-above(padding-bytes, 0)
+    firm alignment-note
+      fork
+        case is-equal(format, 'macho64')
+          'Mach-O 16 KiB ARM64 page alignment and __LINKEDIT metadata padding required by dyld.'
+        miss
+          'ELF 4 KiB page alignment, symbol/string tables, and inter-segment file padding.'
+
+    reasons.push
+      make binary-retention-reason
+        bind section, 'padding'
+        bind bytes, padding-bytes
+        bind reason, alignment-note
+        bind shrink-hint
+          'Compile with --emit machine --profile compact to enable tiny static PIE packing and strip non-alloc tables.'
+
+  back reasons
+
+# ---- Mach-O 64-bit parser ----
+
+task analyze-macho-64, mark private
+  take path, like text
+  take data, like bytes
+  take little-endian, like boolean
+  like binary-size-report
+
+  firm total-bytes, bytes-length(data)
+  firm cpu-type, read-u32(data, 4, little-endian)
+  firm command-count, read-u32(data, 16, little-endian)
+  firm commands-size, read-u32(data, 20, little-endian)
+
+  firm architecture
+    fork
+      case is-equal(cpu-type, 16777228)
+        'aarch64'
+      miss
+        fork
+          case is-equal(cpu-type, 16777223)
+            'x86_64'
+          miss
+            'unknown'
+
+  firm header-bytes, add(32, commands-size)
+
+  flex text-bytes, 0
+  flex rodata-bytes, 0
+  flex data-bytes, 0
+  flex bss-bytes, 0
+  flex signature-bytes, 0
+  flex wx-enforced, true
+
+  flex sections, like list, like binary-section-entry
+    make list
+
+  flex command-offset, 32
+  flex command-index, 0
+  firm commands-end, add(32, commands-size)
+
+  walk case
+    and
+      is-below(command-index, command-count)
+      is-below(command-offset, commands-end)
+      is-maximum(add(command-offset, 8), total-bytes)
+
+    firm command-id, read-u32(data, command-offset, little-endian)
+    firm command-size, read-u32(data, add(command-offset, 4), little-endian)
+
+    fork
+      case
+        or
+          is-below(command-size, 8)
+          is-above(add(command-offset, command-size), total-bytes)
+
+        save command-index, command-count
+      miss
+        # LC_SEGMENT_64 = 25
+        case is-equal(command-id, 25)
+          firm initial-protection
+            read-u32(data, add(command-offset, 60), little-endian)
+
+          firm section-count
+            read-u32(data, add(command-offset, 64), little-endian)
+
+          # VM_PROT_WRITE (2) | VM_PROT_EXECUTE (4) == 6
+          case is-equal(bitwise-and(initial-protection, 6), 6)
+            save wx-enforced, false
+
+          flex section-index, 0
+          flex section-offset, add(command-offset, 72)
+
+          walk case
+            and
+              is-below(section-index, section-count)
+              is-maximum(add(section-offset, 80), add(command-offset, command-size))
+
+            firm section-name, read-ascii-fixed(data, section-offset, 16)
+
+            firm owner-segment
+              read-ascii-fixed(data, add(section-offset, 16), 16)
+
+            firm section-size
+              read-u64(data, add(section-offset, 40), little-endian)
+
+            firm section-file-offset
+              read-u32(data, add(section-offset, 48), little-endian)
+
+            firm section-flags
+              read-u32(data, add(section-offset, 64), little-endian)
+
+            firm section-type, bitwise-and(section-flags, 255)
+
+            sections.push
+              make binary-section-entry
+                bind name, section-name
+                bind segment, owner-segment
+                bind bytes, section-size
+                bind file-offset, section-file-offset
+                bind flags, section-flags
+
+            # S_ZEROFILL (1) or S_GB_ZEROFILL (12) or
+            # __bss / __common
+            fork
+              case
+                or
+                  is-equal(section-type, 1)
+                  is-equal(section-type, 12)
+                  is-equal(section-name, '__bss')
+                  is-equal(section-name, '__common')
+
+                save bss-bytes, add(bss-bytes, section-size)
+              miss
+                # __text / __stubs /
+                # S_ATTR_PURE_INSTRUCTIONS (0x80000000)
+                fork
+                  case
+                    or
+                      is-equal(section-name, '__text')
+                      is-equal(section-name, '__stubs')
+                      is-equal(section-name, '__stub_helper')
+                      is-unequal(bitwise-and(section-flags, 2147483648), 0)
+
+                    save text-bytes, add(text-bytes, section-size)
+                  miss
+                    fork
+                      case
+                        or
+                          is-equal(owner-segment, '__TEXT')
+                          is-equal(owner-segment, '__DATA_CONST')
+                          is-equal(section-name, '__const')
+                          is-equal(section-name, '__cstring')
+
+                        save rodata-bytes, add(rodata-bytes, section-size)
+                      miss
+                        save data-bytes, add(data-bytes, section-size)
+
+            save section-offset, add(section-offset, 80)
+            save section-index, add(section-index, 1)
+
+        # LC_CODE_SIGNATURE = 29
+        case is-equal(command-id, 29)
+          firm signature-size
+            read-u32(data, add(command-offset, 12), little-endian)
+
+          case is-above(signature-size, 0)
+            save signature-bytes, add(signature-bytes, signature-size)
+
+        save command-offset, add(command-offset, command-size)
+        save command-index, add(command-index, 1)
+
+  firm accounted
+    add add(add(header-bytes, text-bytes), add(rodata-bytes, data-bytes))
+      signature-bytes
+
+  firm padding-bytes
+    fork
+      case is-above(total-bytes, accounted)
+        subtract(total-bytes, accounted)
+      miss
+        0
+
+  flex allowed-exports, like list, like text
+    make list
+
+  allowed-exports.push('main')
+  allowed-exports.push('_main')
+
+  firm audit, audit-native-binary(data, allowed-exports)
+  firm constructor-safe, is-equal(audit.constructors.length, 0)
+
+  firm retention-reasons
+    build-retention-reasons
+      bind format, 'macho64'
+      bind header-bytes, header-bytes
+      bind text-bytes, text-bytes
+      bind rodata-bytes, rodata-bytes
+      bind data-bytes, data-bytes
+      bind bss-bytes, bss-bytes
+      bind signature-bytes, signature-bytes
+      bind padding-bytes, padding-bytes
+
+  back
+    make binary-size-report
+      bind path, path
+      bind format, 'macho64'
+      bind architecture, architecture
+      bind total-bytes, total-bytes
+      bind header-bytes, header-bytes
+      bind text-bytes, text-bytes
+      bind rodata-bytes, rodata-bytes
+      bind data-bytes, data-bytes
+      bind bss-bytes, bss-bytes
+      bind signature-bytes, signature-bytes
+      bind padding-bytes, padding-bytes
+      bind wx-enforced, wx-enforced
+      bind constructor-safe, constructor-safe
+      bind constructors, audit.constructors
+      bind audit-passed, audit.passed
+      bind sections, sections
+      bind retention-reasons, retention-reasons
+
+# ---- ELF64 parser ----
+
+task analyze-elf-64, mark private
+  take path, like text
+  take data, like bytes
+  like binary-size-report
+
+  firm total-bytes, bytes-length(data)
+  firm little-endian, is-equal(read-octet(data, 5), 1)
+  firm machine, read-u16(data, 18, little-endian)
+
+  firm architecture
+    fork
+      case is-equal(machine, 62)
+        'x86_64'
+      miss
+        fork
+          case is-equal(machine, 183)
+            'aarch64'
+          miss
+            fork
+              case is-equal(machine, 243)
+                'riscv64'
+              miss
+                'unknown'
+
+  firm program-header-offset, read-u64(data, 32, little-endian)
+  firm section-header-offset, read-u64(data, 40, little-endian)
+  firm elf-header-size, read-u16(data, 52, little-endian)
+  firm program-header-entry-size, read-u16(data, 54, little-endian)
+  firm program-header-count, read-u16(data, 56, little-endian)
+  firm section-header-entry-size, read-u16(data, 58, little-endian)
+  firm section-header-count, read-u16(data, 60, little-endian)
+  firm section-string-index, read-u16(data, 62, little-endian)
+
+  firm program-table-bytes
+    multiply(program-header-entry-size, program-header-count)
+
+  firm section-table-bytes
+    multiply(section-header-entry-size, section-header-count)
+
+  firm header-bytes
+    add(add(elf-header-size, program-table-bytes), section-table-bytes)
+
+  flex wx-enforced, true
+  flex fallback-text-bytes, 0
+  flex fallback-rodata-bytes, 0
+  flex fallback-data-bytes, 0
+  flex fallback-bss-bytes, 0
+
+  # Walk ELF64 program headers for W^X checks and stripped-ELF
+  # fallback.
+  flex program-index, 0
+
+  walk case
+    and
+      is-below(program-index, program-header-count)
+      is-minimum(program-header-entry-size, 56)
+
+    firm entry-offset
+      add program-header-offset
+        multiply(program-index, program-header-entry-size)
+
+    case is-maximum(add(entry-offset, 56), total-bytes)
+      firm segment-type, read-u32(data, entry-offset, little-endian)
+      firm segment-flags, read-u32(data, add(entry-offset, 4), little-endian)
+
+      firm segment-file-offset
+        read-u64(data, add(entry-offset, 8), little-endian)
+
+      firm segment-file-size
+        read-u64(data, add(entry-offset, 32), little-endian)
+
+      firm segment-memory-size
+        read-u64(data, add(entry-offset, 40), little-endian)
+
+      # PT_LOAD = 1
+      case is-equal(segment-type, 1)
+        # PF_X (1) | PF_W (2) == 3
+        case is-equal(bitwise-and(segment-flags, 3), 3)
+          save wx-enforced, false
+
+        flex payload-size, segment-file-size
+        firm initial-headers, add(elf-header-size, program-table-bytes)
+
+        case is-equal(segment-file-offset, 0)
+          fork
+            case is-above(segment-file-size, initial-headers)
+              save payload-size, subtract(segment-file-size, initial-headers)
+            miss
+              save payload-size, 0
+
+        fork
+          case is-unequal(bitwise-and(segment-flags, 1), 0)
+            save fallback-text-bytes, add(fallback-text-bytes, payload-size)
+          miss
+            fork
+              case is-unequal(bitwise-and(segment-flags, 2), 0)
+                save fallback-data-bytes, add(fallback-data-bytes, payload-size)
+              miss
+                save fallback-rodata-bytes
+                  add(fallback-rodata-bytes, payload-size)
+
+        case is-above(segment-memory-size, segment-file-size)
+          save fallback-bss-bytes
+            add fallback-bss-bytes
+              subtract(segment-memory-size, segment-file-size)
+
+      # PT_GNU_STACK = 0x6474e551 (1685382481) must not be
+      # executable
+      case is-equal(segment-type, 1685382481)
+        case is-unequal(bitwise-and(segment-flags, 1), 0)
+          save wx-enforced, false
+
+    save program-index, add(program-index, 1)
+
+  flex text-bytes, 0
+  flex rodata-bytes, 0
+  flex data-bytes, 0
+  flex bss-bytes, 0
+
+  flex sections, like list, like binary-section-entry
+    make list
+
+  # Locate .shstrtab if section headers exist.
+  flex string-table-offset, 0
+  flex string-table-limit, 0
+
+  case
+    and
+      is-above(section-header-count, 0)
+      is-above(section-header-offset, 0)
+      is-minimum(section-header-entry-size, 64)
+      is-below(section-string-index, section-header-count)
+
+    firm string-section-offset
+      add section-header-offset
+        multiply(section-string-index, section-header-entry-size)
+
+    case is-maximum(add(string-section-offset, 64), total-bytes)
+      firm table-start
+        read-u64(data, add(string-section-offset, 24), little-endian)
+
+      firm table-size
+        read-u64(data, add(string-section-offset, 32), little-endian)
+
+      case is-maximum(add(table-start, table-size), total-bytes)
+        save string-table-offset, table-start
+        save string-table-limit, add(table-start, table-size)
+
+  # Walk ELF64 section headers.
+  flex section-index, 0
+
+  walk case
+    and
+      is-below(section-index, section-header-count)
+      is-above(section-header-offset, 0)
+      is-minimum(section-header-entry-size, 64)
+
+    firm entry-offset
+      add section-header-offset
+        multiply(section-index, section-header-entry-size)
+
+    case is-maximum(add(entry-offset, 64), total-bytes)
+      firm name-offset, read-u32(data, entry-offset, little-endian)
+      firm section-type, read-u32(data, add(entry-offset, 4), little-endian)
+      firm section-flags, read-u64(data, add(entry-offset, 8), little-endian)
+
+      firm section-file-offset
+        read-u64(data, add(entry-offset, 24), little-endian)
+
+      firm section-size, read-u64(data, add(entry-offset, 32), little-endian)
+
+      firm section-name
+        fork
+          case is-above(string-table-limit, string-table-offset)
+            read-cstring-at data
+              add(string-table-offset, name-offset)
+              string-table-limit
+          miss
+            ''
+
+      # Skip SHT_NULL (0)
+      case is-unequal(section-type, 0)
+        sections.push
+          make binary-section-entry
+            bind name, section-name
+            bind segment, 'ELF'
+            bind bytes, section-size
+            bind file-offset, section-file-offset
+            bind flags, section-flags
+
+        # SHT_NOBITS = 8
+        fork
+          case
+            or
+              is-equal(section-type, 8)
+              is-equal(section-name, '.bss')
+
+            save bss-bytes, add(bss-bytes, section-size)
+          miss
+            # SHF_EXECINSTR = 4
+            fork
+              case
+                or
+                  is-equal(section-name, '.text')
+                  is-unequal(bitwise-and(section-flags, 4), 0)
+
+                save text-bytes, add(text-bytes, section-size)
+              miss
+                # SHF_ALLOC (2) | SHF_WRITE (1) == 3
+                fork
+                  case
+                    or
+                      is-equal(section-name, '.data')
+                      is-equal(bitwise-and(section-flags, 3), 3)
+
+                    save data-bytes, add(data-bytes, section-size)
+                  miss
+                    # SHF_ALLOC = 2
+                    case
+                      or
+                        is-equal(section-name, '.rodata')
+                        is-unequal(bitwise-and(section-flags, 2), 0)
+
+                      save rodata-bytes, add(rodata-bytes, section-size)
+
+    save section-index, add(section-index, 1)
+
+  # When stripped of section headers (e.g. tiny static PIE), use
+  # PT_LOAD breakdown.
+  case is-equal(section-header-count, 0)
+    save text-bytes, fallback-text-bytes
+    save rodata-bytes, fallback-rodata-bytes
+    save data-bytes, fallback-data-bytes
+    save bss-bytes, fallback-bss-bytes
+
+  firm accounted
+    add(add(header-bytes, text-bytes), add(rodata-bytes, data-bytes))
+
+  firm padding-bytes
+    fork
+      case is-above(total-bytes, accounted)
+        subtract(total-bytes, accounted)
+      miss
+        0
+
+  flex allowed-exports, like list, like text
+    make list
+
+  allowed-exports.push('_start')
+  allowed-exports.push('main')
+
+  firm audit, audit-native-binary(data, allowed-exports)
+  firm constructor-safe, is-equal(audit.constructors.length, 0)
+
+  firm retention-reasons
+    build-retention-reasons
+      bind format, 'elf64'
+      bind header-bytes, header-bytes
+      bind text-bytes, text-bytes
+      bind rodata-bytes, rodata-bytes
+      bind data-bytes, data-bytes
+      bind bss-bytes, bss-bytes
+      bind signature-bytes, 0
+      bind padding-bytes, padding-bytes
+
+  back
+    make binary-size-report
+      bind path, path
+      bind format, 'elf64'
+      bind architecture, architecture
+      bind total-bytes, total-bytes
+      bind header-bytes, header-bytes
+      bind text-bytes, text-bytes
+      bind rodata-bytes, rodata-bytes
+      bind data-bytes, data-bytes
+      bind bss-bytes, bss-bytes
+      bind signature-bytes, 0
+      bind padding-bytes, padding-bytes
+      bind wx-enforced, wx-enforced
+      bind constructor-safe, constructor-safe
+      bind constructors, audit.constructors
+      bind audit-passed, audit.passed
+      bind sections, sections
+      bind retention-reasons, retention-reasons
+
+# ---- Public binary size analysis entrypoints ----
+
+# Analyze raw Mach-O 64-bit or ELF64 bytes directly.
+task analyze-binary-bytes
+  take path, like text
+  take data, like bytes
+  like binary-size-report
+
+  firm total-bytes, bytes-length(data)
+
+  case is-minimum(total-bytes, 4)
+    firm magic-le, read-u32-le(data, 0)
+
+    # MH_MAGIC_64 (0xfeedfacf = 4277009103)
+    case is-equal(magic-le, 4277009103)
+      back analyze-macho-64(path, data, true)
+
+    # MH_CIGAM_64 (0xcffaedfe = 3489328638)
+    case is-equal(magic-le, 3489328638)
+      back analyze-macho-64(path, data, false)
+
+    # ELF magic: 0x7f 'E' 'L' 'F' and ELFCLASS64 (2)
+    case
+      and
+        is-minimum(total-bytes, 64)
+        is-equal(read-octet(data, 0), 127)
+        is-equal(read-octet(data, 1), 69)
+        is-equal(read-octet(data, 2), 76)
+        is-equal(read-octet(data, 3), 70)
+        is-equal(read-octet(data, 4), 2)
+
+      back analyze-elf-64(path, data)
+
+  flex empty-constructors, like list, like text
+    make list
+
+  flex empty-sections, like list, like binary-section-entry
+    make list
+
+  flex reasons, like list, like binary-retention-reason
+    make list
+
+  reasons.push
+    make binary-retention-reason
+      bind section, 'unknown'
+      bind bytes, total-bytes
+      bind reason
+        'Unrecognized binary header (expected Mach-O 64-bit MH_MAGIC_64 or ELF64).'
+      bind shrink-hint
+        'Emit a native executable with term build --emit machine --profile compact.'
+
+  back
+    make binary-size-report
+      bind path, path
+      bind format, 'unknown'
+      bind architecture, 'unknown'
+      bind total-bytes, total-bytes
+      bind header-bytes, 0
+      bind text-bytes, 0
+      bind rodata-bytes, 0
+      bind data-bytes, 0
+      bind bss-bytes, 0
+      bind signature-bytes, 0
+      bind padding-bytes, total-bytes
+      bind wx-enforced, false
+      bind constructor-safe, false
+      bind constructors, empty-constructors
+      bind audit-passed, false
+      bind sections, empty-sections
+      bind retention-reasons, reasons
+
+# Read a binary file from disk and return its structured size
+# and safety report.
+task inspect-binary-size
+  take file-path, like text
+  like binary-size-report
+
+  firm data, read-binary-bytes(file-path)
+  back analyze-binary-bytes(file-path, data)
+
+# Serialize `binary-size-report` to deterministic JSON.
+task binary-size-report-to-json
+  take report, like binary-size-report
+  like text
+
+  firm root, json-object()
+
+  json-set(root, 'path', json-text(report.path))
+  json-set(root, 'format', json-text(report.format))
+  json-set(root, 'architecture', json-text(report.architecture))
+  json-set(root, 'total_bytes', json-number(report.total-bytes))
+  json-set(root, 'header_bytes', json-number(report.header-bytes))
+  json-set(root, 'text_bytes', json-number(report.text-bytes))
+  json-set(root, 'rodata_bytes', json-number(report.rodata-bytes))
+  json-set(root, 'data_bytes', json-number(report.data-bytes))
+  json-set(root, 'bss_bytes', json-number(report.bss-bytes))
+  json-set(root, 'signature_bytes', json-number(report.signature-bytes))
+  json-set(root, 'padding_bytes', json-number(report.padding-bytes))
+  json-set(root, 'wx_enforced', json-boolean(report.wx-enforced))
+  json-set root, 'constructor_safe', json-boolean(report.constructor-safe)
+  json-set(root, 'audit_passed', json-boolean(report.audit-passed))
+
+  firm constructors-array, json-array()
+
+  walk report.constructors
+    take constructor-name
+
+    json-push(constructors-array, json-text(constructor-name))
+
+  json-set(root, 'constructors', constructors-array)
+
+  firm sections-array, json-array()
+
+  walk report.sections
+    take section
+
+    firm entry, json-object()
+
+    json-set(entry, 'name', json-text(section.name))
+    json-set(entry, 'segment', json-text(section.segment))
+    json-set(entry, 'bytes', json-number(section.bytes))
+    json-set(entry, 'file_offset', json-number(section.file-offset))
+    json-set(entry, 'flags', json-number(section.flags))
+    json-push(sections-array, entry)
+
+  json-set(root, 'sections', sections-array)
+
+  firm reasons-array, json-array()
+
+  walk report.retention-reasons
+    take item
+
+    firm entry, json-object()
+
+    json-set(entry, 'section', json-text(item.section))
+    json-set(entry, 'bytes', json-number(item.bytes))
+    json-set(entry, 'reason', json-text(item.reason))
+    json-set(entry, 'shrink_hint', json-text(item.shrink-hint))
+    json-push(reasons-array, entry)
+
+  json-set(root, 'retention_reasons', reasons-array)
+  back json-format(root)
+
+# Format `binary-size-report` for human terminal output.
+task binary-size-report-to-text
+  take report, like binary-size-report
+  like text
+
+  flex output, 'Binary Size Report: {report.path}\n'
+
+  save output
+    '{output}  format:           {report.format} ({report.architecture})\n'
+
+  save output, '{output}  total_bytes:      {report.total-bytes}\n'
+  save output, '{output}  header_bytes:     {report.header-bytes}\n'
+  save output, '{output}  text_bytes:       {report.text-bytes}\n'
+  save output, '{output}  rodata_bytes:     {report.rodata-bytes}\n'
+  save output, '{output}  data_bytes:       {report.data-bytes}\n'
+  save output, '{output}  bss_bytes:        {report.bss-bytes}\n'
+  save output, '{output}  signature_bytes:  {report.signature-bytes}\n'
+  save output, '{output}  padding_bytes:    {report.padding-bytes}\n'
+  save output, '{output}  wx_enforced:      {report.wx-enforced}\n'
+  save output, '{output}  constructor_safe: {report.constructor-safe}\n'
+  save output, '{output}  audit_passed:     {report.audit-passed}\n'
+
+  case is-above(report.retention-reasons.length, 0)
+    save output, '{output}\nRetention Reasons:\n'
+
+    walk report.retention-reasons
+      take item
+
+      save output
+        '{output}  - {item.section} ({item.bytes} B): {item.reason}\n'
+
+      save output, '{output}    hint: {item.shrink-hint}\n'
+
+  back output
+
+# ---- Static source memory analyzer (`term inspect memory`) ----
+
+task leading-spaces, mark private
+  take line, like text
+  like number
+
+  firm total, rune-count(line)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(line, index)
+
+    case is-unequal(code, 32)
+      back index
+
+    save index, add(index, 1)
+
+  back index
+
+task strip-inline-comment, mark private
+  take line, like text
+  like text
+
+  firm total, rune-count(line)
+
+  flex in-single, false
+  flex escaped, false
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(line, index)
+
+    fork
+      case escaped
+        save escaped, false
+      miss
+        fork
+          case is-equal(code, 92)
+            save escaped, true
+          miss
+            fork
+              case is-equal(code, 39)
+                save in-single, not(in-single)
+              miss
+                case and(not(in-single), is-equal(code, 35))
+                  back substring(line, 0, index)
+
+    save index, add(index, 1)
+
+  back line
+
+task has-template-interpolation, mark private
+  take line, like text
+  like boolean
+
+  firm total, rune-count(line)
+
+  flex in-single, false
+  flex escaped, false
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(line, index)
+
+    fork
+      case escaped
+        save escaped, false
+      miss
+        fork
+          case is-equal(code, 92)
+            save escaped, true
+          miss
+            fork
+              case is-equal(code, 39)
+                save in-single, not(in-single)
+              miss
+                case and(in-single, is-equal(code, 123))
+                  back true
+
+    save index, add(index, 1)
+
+  back false
+
+task extract-first-word, mark private
+  take text-value, like text
+  like text
+
+  firm cleaned, trim(text-value)
+  firm total, rune-count(cleaned)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(cleaned, index)
+
+    case
+      or
+        is-equal(code, 32)
+        is-equal(code, 44)
+        is-equal(code, 40)
+        is-equal(code, 9)
+
+      back substring(cleaned, 0, index)
+
+    save index, add(index, 1)
+
+  back cleaned
+
+task is-scalar-type-name, mark private
+  take type-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(type-name, 'number')
+      is-equal(type-name, 'float')
+      is-equal(type-name, 'boolean')
+      is-equal(type-name, 'void')
+      is-equal(type-name, 'u8')
+      is-equal(type-name, 'u16')
+      is-equal(type-name, 'u32')
+      is-equal(type-name, 'u64')
+      is-equal(type-name, 'i8')
+      is-equal(type-name, 'i16')
+      is-equal(type-name, 'i32')
+      is-equal(type-name, 'i64')
+      is-equal(type-name, 'f32')
+      is-equal(type-name, 'f64')
+
+task list-contains-text, mark private
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take item
+
+    case is-equal(item, wanted)
+      back true
+
+  back false
+
+# Statically analyze `.term` source text for heap allocations,
+# `Rc<RefCell>` sharing, closures, template allocations, and
+# dynamic boxing.
+task analyze-source-memory
+  take file-path, like text
+  take source-text, like text
+  like source-memory-report
+
+  firm lines, split(source-text, '\n')
+
+  flex shared-forms, like list, like text
+    make list
+
+  flex heap-sites, like list, like memory-allocation-site
+    make list
+
+  flex rc-refcell-sites, like list, like memory-allocation-site
+    make list
+
+  flex unboxed-scalar-tasks, like list, like text
+    make list
+
+  flex stack-only-tasks, like list, like text
+    make list
+
+  # Pass 1: collect all `form <name>, mark shared` declarations.
+  flex scan-index, 0
+  flex current-form-name, ''
+
+  walk case, is-below(scan-index, lines.length)
+    firm raw-line, lines.get(scan-index)
+    firm code-line, strip-inline-comment(raw-line)
+    firm indent, leading-spaces(code-line)
+    firm trimmed, trim(code-line)
+    firm line-number, add(scan-index, 1)
+
+    fork
+      case
+        and
+          is-equal(indent, 0)
+          starts-with(trimmed, 'form ')
+
+        firm form-name
+          extract-first-word(substring(trimmed, 5, rune-count(trimmed)))
+
+        save current-form-name, form-name
+
+        case text-contains(trimmed, 'mark shared')
+          shared-forms.push(form-name)
+
+          rc-refcell-sites.push
+            make memory-allocation-site
+              bind line, line-number
+              bind task-name, form-name
+              bind kind, 'rc-refcell-form'
+              bind detail
+                'form {form-name} declares mark shared (Rc<RefCell> heap allocation)'
+      miss
+        fork
+          case
+            and
+              is-equal(indent, 0)
+              is-above(rune-count(trimmed), 0)
+
+            save current-form-name, ''
+          miss
+            case
+              and
+                is-present(current-form-name)
+                is-equal(trimmed, 'mark shared')
+
+              case not(list-contains-text(shared-forms, current-form-name))
+                shared-forms.push(current-form-name)
+
+                rc-refcell-sites.push
+                  make memory-allocation-site
+                    bind line, line-number
+                    bind task-name, current-form-name
+                    bind kind, 'rc-refcell-form'
+                    bind detail
+                      'form {current-form-name} declares mark shared (Rc<RefCell> heap allocation)'
+
+    save scan-index, add(scan-index, 1)
+
+  # Pass 2: walk every task and classify allocations and scalar
+  # purity.
+  flex current-task, ''
+  flex current-task-has-heap, false
+  flex current-task-scalar-only, true
+  flex task-count, 0
+  flex line-index, 0
+
+  walk case, is-below(line-index, lines.length)
+    firm raw-line, lines.get(line-index)
+    firm code-line, strip-inline-comment(raw-line)
+    firm indent, leading-spaces(code-line)
+    firm trimmed, trim(code-line)
+    firm line-number, add(line-index, 1)
+
+    fork
+      case
+        and
+          is-equal(indent, 0)
+          starts-with(trimmed, 'task ')
+
+        # Flush previous task before starting the next one.
+        case is-present(current-task)
+          case not(current-task-has-heap)
+            stack-only-tasks.push(current-task)
+
+            case current-task-scalar-only
+              unboxed-scalar-tasks.push(current-task)
+
+        firm next-name
+          extract-first-word(substring(trimmed, 5, rune-count(trimmed)))
+
+        save current-task, next-name
+        save current-task-has-heap, false
+        save current-task-scalar-only, true
+        save task-count, add(task-count, 1)
+      miss
+        fork
+          case
+            and
+              is-equal(indent, 0)
+              is-above(rune-count(trimmed), 0)
+
+            # Leaving top-level task block.
+            case is-present(current-task)
+              case not(current-task-has-heap)
+                stack-only-tasks.push(current-task)
+
+                case current-task-scalar-only
+                  unboxed-scalar-tasks.push(current-task)
+
+              save current-task, ''
+          miss
+            case
+              and
+                is-present(current-task)
+                is-above(rune-count(trimmed), 0)
+
+              # Check parameter / return types for scalar
+              # purity.
+              case starts-with(trimmed, 'like ')
+                firm type-name
+                  extract-first-word(substring(trimmed, 5, rune-count(trimmed)))
+
+                case not(is-scalar-type-name(type-name))
+                  save current-task-scalar-only, false
+
+              case text-contains(trimmed, ', like ')
+                firm like-pos, index-of(trimmed, ', like ')
+
+                firm after-like
+                  substring(trimmed, add(like-pos, 7), rune-count(trimmed))
+
+                firm type-name, extract-first-word(after-like)
+
+                case not(is-scalar-type-name(type-name))
+                  save current-task-scalar-only, false
+
+              # Detect `make list` heap allocation.
+              case text-contains(trimmed, 'make list')
+                save current-task-has-heap, true
+                save current-task-scalar-only, false
+
+                heap-sites.push
+                  make memory-allocation-site
+                    bind line, line-number
+                    bind task-name, current-task
+                    bind kind, 'list-allocation'
+                    bind detail, 'make list allocates a growable heap vector'
+
+              # Detect `make hash` heap allocation.
+              case text-contains(trimmed, 'make hash')
+                save current-task-has-heap, true
+                save current-task-scalar-only, false
+
+                heap-sites.push
+                  make memory-allocation-site
+                    bind line, line-number
+                    bind task-name, current-task
+                    bind kind, 'hash-allocation'
+                    bind detail, 'make hash allocates a heap hash table'
+
+              # Detect byte buffer allocations.
+              case
+                or
+                  text-contains(trimmed, 'make-byte-sink')
+                  text-contains(trimmed, 'make-byte-builder')
+
+                save current-task-has-heap, true
+                save current-task-scalar-only, false
+
+                heap-sites.push
+                  make memory-allocation-site
+                    bind line, line-number
+                    bind task-name, current-task
+                    bind kind, 'buffer-allocation'
+                    bind detail
+                      'byte sink/builder allocates a growable heap buffer'
+
+              # Detect template string interpolation
+              # allocation.
+              case has-template-interpolation(code-line)
+                save current-task-has-heap, true
+                save current-task-scalar-only, false
+
+                heap-sites.push
+                  make memory-allocation-site
+                    bind line, line-number
+                    bind task-name, current-task
+                    bind kind, 'template-allocation'
+                    bind detail
+                      'string template interpolation allocates a formatted heap string'
+
+              # Detect nested closure (`task` inside a task
+              # body).
+              case
+                and
+                  is-above(indent, 0)
+                  or
+                    is-equal(trimmed, 'task')
+                    starts-with(trimmed, 'task ')
+
+                save current-task-has-heap, true
+                save current-task-scalar-only, false
+
+                heap-sites.push
+                  make memory-allocation-site
+                    bind line, line-number
+                    bind task-name, current-task
+                    bind kind, 'closure-allocation'
+                    bind detail
+                      'nested task expression captures a heap closure environment'
+
+              # Detect dynamic boxing / dynamic bind
+              # dispatch.
+              case
+                or
+                  text-contains(trimmed, 'like dynamic')
+                  starts-with(trimmed, 'bind ')
+
+                case text-contains(trimmed, 'like dynamic')
+                  save current-task-has-heap, true
+                  save current-task-scalar-only, false
+
+                  heap-sites.push
+                    make memory-allocation-site
+                      bind line, line-number
+                      bind task-name, current-task
+                      bind kind, 'dynamic-boxing'
+                      bind detail
+                        'like dynamic boxes values on the heap (Rc<dyn Any>)'
+
+              # Detect instantiation of `mark shared` forms
+              # (`Rc<RefCell>`).
+              case text-contains(trimmed, 'make ')
+                firm make-pos, index-of(trimmed, 'make ')
+
+                firm after-make
+                  substring(trimmed, add(make-pos, 5), rune-count(trimmed))
+
+                firm constructed-name, extract-first-word(after-make)
+
+                case list-contains-text(shared-forms, constructed-name)
+                  save current-task-has-heap, true
+                  save current-task-scalar-only, false
+
+                  rc-refcell-sites.push
+                    make memory-allocation-site
+                      bind line, line-number
+                      bind task-name, current-task
+                      bind kind, 'rc-refcell-allocation'
+                      bind detail
+                        'make {constructed-name} allocates shared Rc<RefCell<{constructed-name}>>'
+
+    save line-index, add(line-index, 1)
+
+  # Flush final task if the file ended inside a task body.
+  case is-present(current-task)
+    case not(current-task-has-heap)
+      stack-only-tasks.push(current-task)
+
+      case current-task-scalar-only
+        unboxed-scalar-tasks.push(current-task)
+
+  firm alloc-zero-proven
+    and
+      is-equal(heap-sites.length, 0)
+      is-equal(rc-refcell-sites.length, 0)
+
+  flex recommendations, like list, like text
+    make list
+
+  fork
+    case alloc-zero-proven
+      recommendations.push 'Proven zero-heap (alloc 0): all tasks are stack-only and ready for --emit machine --profile compact.'
+    miss
+      flex has-list-or-hash, false
+      flex has-template, false
+      flex has-closure, false
+      flex has-dynamic, false
+
+      walk heap-sites
+        take site
+
+        case
+          or
+            is-equal(site.kind, 'list-allocation')
+            is-equal(site.kind, 'hash-allocation')
+            is-equal(site.kind, 'buffer-allocation')
+
+          save has-list-or-hash, true
+
+        case is-equal(site.kind, 'template-allocation')
+          save has-template, true
+
+        case is-equal(site.kind, 'closure-allocation')
+          save has-closure, true
+
+        case is-equal(site.kind, 'dynamic-boxing')
+          save has-dynamic, true
+
+      case has-list-or-hash
+        recommendations.push 'Replace make list / make hash in hot loops with fixed-capacity stack arrays or bump-arena slices to reach alloc 0.'
+
+      case is-above(rc-refcell-sites.length, 0)
+        recommendations.push 'Remove mark shared from hot-path forms and return updated value structs to eliminate Rc<RefCell> heap allocations.'
+
+      case has-template
+        recommendations.push 'Move string template interpolation out of hot compute tasks into logging/reporting boundaries.'
+
+      case has-closure
+        recommendations.push 'Hoist nested closures to top-level tasks with explicit parameters to avoid closure environment allocation.'
+
+      case has-dynamic
+        recommendations.push 'Replace like dynamic with concrete typed forms so values stay unboxed in registers or on the stack.'
+
+  back
+    make source-memory-report
+      bind path, file-path
+      bind alloc-zero-proven, alloc-zero-proven
+      bind task-count, task-count
+      bind heap-sites, heap-sites
+      bind rc-refcell-sites, rc-refcell-sites
+      bind unboxed-scalar-tasks, unboxed-scalar-tasks
+      bind stack-only-tasks, stack-only-tasks
+      bind recommendations, recommendations
+
+# Read a `.term` file from disk and return its static memory
+# report.
+task inspect-source-memory
+  take file-path, like text
+  like source-memory-report
+
+  firm source-text, read-source-text(file-path)
+  back analyze-source-memory(file-path, source-text)
+
+# Serialize `source-memory-report` to deterministic JSON.
+task source-memory-report-to-json
+  take report, like source-memory-report
+  like text
+
+  firm root, json-object()
+
+  json-set(root, 'path', json-text(report.path))
+
+  json-set root
+    'alloc_zero_proven'
+    json-boolean(report.alloc-zero-proven)
+
+  json-set(root, 'task_count', json-number(report.task-count))
+
+  firm heap-array, json-array()
+
+  walk report.heap-sites
+    take site
+
+    firm entry, json-object()
+
+    json-set(entry, 'line', json-number(site.line))
+    json-set(entry, 'task', json-text(site.task-name))
+    json-set(entry, 'kind', json-text(site.kind))
+    json-set(entry, 'detail', json-text(site.detail))
+    json-push(heap-array, entry)
+
+  json-set(root, 'heap_sites', heap-array)
+
+  firm rc-array, json-array()
+
+  walk report.rc-refcell-sites
+    take site
+
+    firm entry, json-object()
+
+    json-set(entry, 'line', json-number(site.line))
+    json-set(entry, 'task', json-text(site.task-name))
+    json-set(entry, 'kind', json-text(site.kind))
+    json-set(entry, 'detail', json-text(site.detail))
+    json-push(rc-array, entry)
+
+  json-set(root, 'rc_refcell_sites', rc-array)
+
+  firm scalar-array, json-array()
+
+  walk report.unboxed-scalar-tasks
+    take task-name
+
+    json-push(scalar-array, json-text(task-name))
+
+  json-set(root, 'unboxed_scalar_tasks', scalar-array)
+
+  firm stack-array, json-array()
+
+  walk report.stack-only-tasks
+    take task-name
+
+    json-push(stack-array, json-text(task-name))
+
+  json-set(root, 'stack_only_tasks', stack-array)
+
+  firm recommendations-array, json-array()
+
+  walk report.recommendations
+    take item
+
+    json-push(recommendations-array, json-text(item))
+
+  json-set(root, 'recommendations', recommendations-array)
+  back json-format(root)
+
+# Format `source-memory-report` for human terminal output.
+task source-memory-report-to-text
+  take report, like source-memory-report
+  like text
+
+  flex output, 'Source Memory Report: {report.path}\n'
+
+  save output
+    '{output}  alloc_zero_proven:    {report.alloc-zero-proven}\n'
+
+  save output, '{output}  task_count:           {report.task-count}\n'
+
+  save output
+    '{output}  heap_sites:           {report.heap-sites.length}\n'
+
+  save output
+    '{output}  rc_refcell_sites:     {report.rc-refcell-sites.length}\n'
+
+  save output
+    '{output}  unboxed_scalar_tasks: {report.unboxed-scalar-tasks.length}\n'
+
+  save output
+    '{output}  stack_only_tasks:     {report.stack-only-tasks.length}\n'
+
+  case is-above(report.heap-sites.length, 0)
+    save output, '{output}\nHeap Allocation Sites:\n'
+
+    walk report.heap-sites
+      take site
+
+      save output
+        '{output}  - line {site.line} ({site.task-name}) [{site.kind}]: {site.detail}\n'
+
+  case is-above(report.rc-refcell-sites.length, 0)
+    save output, '{output}\nRc<RefCell> Shared Sites:\n'
+
+    walk report.rc-refcell-sites
+      take site
+
+      save output
+        '{output}  - line {site.line} ({site.task-name}) [{site.kind}]: {site.detail}\n'
+
+  case is-above(report.recommendations.length, 0)
+    save output, '{output}\nRecommendations:\n'
+
+    walk report.recommendations
+      take item
+
+      save output, '{output}  - {item}\n'
+
+  back output
+
+# ---- CLI dispatch helpers ----
+
+task call-inspect-size
+  take root, like text
+  take target, like text
+  take json-output, like boolean
+  like void
+
+  firm resolved, resolve-path(root, target)
+
+  case not(path-exists(resolved))
+    halt command-resource-absence
+      bind resource, 'inspect-size'
+      bind path, resolved
+
+  firm report, inspect-binary-size(resolved)
+
+  fork
+    case json-output
+      print-data(binary-size-report-to-json(report))
+    miss
+      print-data(binary-size-report-to-text(report))
+
+task call-inspect-memory
+  take root, like text
+  take target, like text
+  take json-output, like boolean
+  like void
+
+  firm resolved, resolve-path(root, target)
+
+  case not(path-exists(resolved))
+    halt command-resource-absence
+      bind resource, 'inspect-memory'
+      bind path, resolved
+
+  firm report, inspect-source-memory(resolved)
+
+  fork
+    case json-output
+      print-data(source-memory-report-to-json(report))
+    miss
+      print-data(source-memory-report-to-text(report))
