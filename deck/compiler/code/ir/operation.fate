@@ -23,7 +23,11 @@ load @fate/base/maybe
 
 load @fate/base/text
   find ends-with
+  find last-index-of
+  find rune-code-at
+  find rune-count
   find starts-with
+  find substring
 
 load @fate/compiler/compile/node
   find binding
@@ -68,6 +72,10 @@ form operation-registry, mark shared
     like hash
       like text
       like text
+  link bit-native-aliases
+    like hash
+      like text
+      like boolean
 
 task no-operation, mark private
   back
@@ -339,6 +347,56 @@ task native-bit-operation-for-bind
 
   back make none
 
+# Map a `global:bit` native member name (`bit.and`, `bit.or`, ...)
+# back to its public `@term/base/bit` semantic operation identity
+# so forwarder/small-task inlining preserves canonical identity.
+task native-bit-operation-for-member
+  take member-name, like text
+  like maybe, like operation-identity
+
+  case is-equal(member-name, 'and')
+    back builtin-bit-operation('bitwise-and')
+  case is-equal(member-name, 'or')
+    back builtin-bit-operation('bitwise-or')
+  case is-equal(member-name, 'exclusive-or')
+    back builtin-bit-operation('bitwise-exclusive-or')
+  case is-equal(member-name, 'not')
+    back builtin-bit-operation('bitwise-not')
+  case is-equal(member-name, 'shift-left')
+    back builtin-bit-operation('shift-left')
+  case is-equal(member-name, 'shift-right')
+    back builtin-bit-operation('shift-right')
+  case is-equal(member-name, 'shift-right-unsigned')
+    back builtin-bit-operation('unsigned-shift-right')
+  case is-equal(member-name, 'multiply-32')
+    back builtin-bit-operation('multiply-32')
+
+  back make none
+
+# Strip a trailing module-merge disambiguation suffix (`__<digits>`)
+# from a symbol name, leaving ordinary names untouched.
+task strip-disambiguation-suffix, mark private
+  take name, like text
+  like text
+
+  firm cut, last-index-of(name, '__')
+  firm total, rune-count(name)
+
+  case or(is-maximum(cut, 0), is-maximum(total, add(cut, 2)))
+    back name
+
+  flex cursor, add(cut, 2)
+
+  walk case, is-below(cursor, total)
+    firm code, rune-code-at(name, cursor)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back name
+
+    save cursor, add(cursor, 1)
+
+  back substring(name, 0, cut)
+
 # Lookup a `@term/base/list` pipeline operation by declaration
 # name.
 task builtin-list-operation
@@ -398,12 +456,18 @@ task make-operation-registry
       like text
       like text
     make hash
+  flex bit-native-aliases
+    like hash
+      like text
+      like boolean
+    make hash
 
   back
     make operation-registry
       bind by-symbol, by-symbol
       bind shadowed-symbols, shadowed-symbols
       bind inline-aliases, inline-aliases
+      bind bit-native-aliases, bit-native-aliases
 
 # Record a shadowing declaration for `symbol-name`, removing any
 # prior stdlib mapping.
@@ -418,6 +482,9 @@ task mark-symbol-shadowed
 
   case registry.inline-aliases.has(symbol-name)
     registry.inline-aliases.delete(symbol-name)
+
+  case registry.bit-native-aliases.has(symbol-name)
+    registry.bit-native-aliases.delete(symbol-name)
 
 # Scan top-level declarations in `program`, registering
 # canonical `@term/base/bit` and `@term/base/list` operations
@@ -437,14 +504,24 @@ task register-program-operations
 
         fork
           case is-base-bit-file(origin-file)
-            sift builtin-bit-operation(function-name)
+            firm base-name, strip-disambiguation-suffix(function-name)
+
+            sift builtin-bit-operation(base-name)
               case some
                 take identity
 
                 case not(registry.shadowed-symbols.has(function-name))
                   registry.by-symbol.set(function-name, identity)
               case none
-                no-operation()
+                sift native-bit-operation-for-bind(base-name)
+                  case some
+                    take native-identity
+
+                    case not(registry.shadowed-symbols.has(function-name))
+                      registry.by-symbol.set(function-name, native-identity)
+                      registry.inline-aliases.set(function-name, operation-key(native-identity))
+                  case none
+                    no-operation()
           miss
             fork
               case is-base-list-file(origin-file)
@@ -467,7 +544,9 @@ task register-program-operations
 
         fork
           case is-base-bit-file(origin-file)
-            sift native-bit-operation-for-bind(bind-name)
+            firm base-bind-name, strip-disambiguation-suffix(bind-name)
+
+            sift native-bit-operation-for-bind(base-bind-name)
               case some
                 take identity
 
@@ -482,7 +561,21 @@ task register-program-operations
 
       case native
         take alias, name native-alias
-        mark-symbol-shadowed(registry, native-alias)
+        take module, name native-module
+        take file, name native-file
+
+        firm native-file-maybe, make some, native-file
+        firm is-bit-native-file
+          or
+            is-base-bit-file(origin-file)
+            and(is-present(native-file), is-base-bit-file(native-file-maybe))
+
+        fork
+          case and(is-equal(native-module, 'global:bit'), is-bit-native-file)
+            case not(registry.shadowed-symbols.has(native-alias))
+              registry.bit-native-aliases.set(native-alias, true)
+          miss
+            mark-symbol-shadowed(registry, native-alias)
 
       case let
         take name, name binding-name
@@ -561,6 +654,57 @@ task resolve-call-operation
           back make none
         case none
           back make none
+
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          back make none
+        case none
+          sift member-target
+            case variable
+              take name, name receiver-name
+              take binding, name receiver-binding
+
+              sift receiver-binding
+                case some
+                  take found-receiver-binding
+
+                  # `statement.native` aliases (`bind bit, name 'global:bit'`)
+                  # resolve to `binding.deferred`, so only local and
+                  # parameter bindings shadow a native alias receiver.
+                  sift found-receiver-binding
+                    case parameter
+                      back make none
+                    case local
+                      back make none
+                    miss no-operation()
+
+                case none
+                  no-operation()
+
+              case
+                or
+                  registry.shadowed-symbols.has(receiver-name)
+                  not(registry.bit-native-aliases.has(receiver-name))
+
+                back make none
+
+              sift native-bit-operation-for-member(member-name)
+                case some
+                  take member-identity
+
+                  case is-equal(member-identity.arity, argument-count)
+                    back make some, member-identity
+
+                  back make none
+                case none
+                  back make none
+
+            miss back make none
 
     miss back make none
 
