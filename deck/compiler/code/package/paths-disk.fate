@@ -36,6 +36,7 @@ load @fate/base/text
   find ends-with
   find index-of
   find contains
+  find replace-all
 
 load @fate/base/text/unicode
   find to-runes
@@ -47,6 +48,10 @@ load @fate/base/url/percent
 
 load @fate/base/environment
   find variable, name environment-variable
+  find directory, name current-directory
+
+load @fate/base/process/current
+  find program-file
 
 load @fate/base/file/blocking
   find read, name disk-read
@@ -411,6 +416,241 @@ task stdlib-base-from
     save depth, add(depth, 1)
 
   back make none
+
+task is-absolute-disk-path
+  take normalized, like text
+  like boolean
+
+  case starts-with(normalized, '/')
+    back true
+
+  case is-below(normalized.length, 3)
+    back false
+
+  firm drive-separator
+    substring
+      bind value, normalized
+      bind start-index, 1
+      bind end-index, 3
+
+  back is-equal(drive-separator, ':/')
+
+task normalize-toolchain-slashes, mark private
+  take raw-path, like text
+  like text
+
+  back
+    replace-all
+      bind value, raw-path
+      bind search, '\\'
+      bind replacement, '/'
+
+task is-third-party-toolchain-path, mark private
+  take path, like text
+  like boolean
+
+  case is-absent(path)
+    back false
+
+  firm normalized, normalize-toolchain-slashes(path)
+
+  back
+    or
+      starts-with(normalized, 'link/')
+      starts-with(normalized, 'node_modules/')
+      contains(normalized, '/link/')
+      contains(normalized, '/node_modules/')
+
+task has-installed-toolchain-sentinels, mark private
+  take deck-directory, like text
+  like boolean
+
+  firm base-sentinel, disk-join-path(disk-join-path(disk-join-path(deck-directory, 'base'), 'code'), 'float.fate')
+  firm diagnostic-sentinel, disk-join-path(disk-join-path(disk-join-path(deck-directory, 'compiler'), 'code'), 'parser')
+  firm parser-sentinel, disk-join-path(diagnostic-sentinel, 'diagnostic.fate')
+
+  back and(disk-exists(base-sentinel), disk-exists(parser-sentinel))
+
+task has-dev-workspace-sentinels, mark private
+  take deck-directory, like text
+  like boolean
+
+  firm base-sentinel, disk-join-path(disk-join-path(disk-join-path(deck-directory, 'base'), 'code'), 'float.fate')
+  firm sandbox-sentinel, disk-join-path(disk-join-path(disk-join-path(disk-join-path(deck-directory, 'compiler'), 'code'), 'check'), 'sandbox.fate')
+  firm gate-sentinel, disk-join-path(disk-join-path(disk-join-path(disk-join-path(disk-join-path(deck-directory, 'compiler'), 'code'), 'compile'), 'program'), 'gate.fate')
+
+  back
+    and
+      disk-exists(base-sentinel)
+      disk-exists(sandbox-sentinel)
+      disk-exists(gate-sentinel)
+
+task canonical-deck-above, mark private
+  take start-directory, like text
+  take maximum-depth, like number
+  take require-dev-sentinels, like boolean
+  like text
+
+  case is-absent(start-directory)
+    back ''
+
+  flex cursor, start-directory
+  flex depth, 0
+
+  walk case, is-below(depth, maximum-depth)
+    firm deck-directory, disk-join-path(cursor, 'deck')
+
+    case not(is-third-party-toolchain-path(deck-directory))
+      flex matches, false
+
+      fork
+        case require-dev-sentinels
+          save matches, has-dev-workspace-sentinels(deck-directory)
+        miss
+          save matches, has-installed-toolchain-sentinels(deck-directory)
+
+      case matches
+        firm resolved, normalize-toolchain-slashes(real-of(deck-directory))
+
+        case not(is-third-party-toolchain-path(resolved))
+          back resolved
+
+    firm parent, dirname-of(cursor)
+
+    case is-equal(parent, cursor)
+      back ''
+
+    save cursor, parent
+    save depth, add(depth, 1)
+
+  back ''
+
+task installed-home-toolchain-deck-root, mark private
+  like text
+
+  flex home-directory, environment-variable('HOME')
+
+  case is-absent(home-directory)
+    save home-directory, environment-variable('USERPROFILE')
+
+  case is-absent(home-directory)
+    back ''
+
+  firm call-directory, disk-join-path(disk-join-path(disk-join-path(disk-join-path(home-directory, '.base'), '@fate'), 'code'), 'call')
+  flex binary-path, disk-join-path(call-directory, 'fate')
+
+  case not(disk-exists(binary-path))
+    save binary-path, disk-join-path(call-directory, 'fate.exe')
+
+  case not(disk-exists(binary-path))
+    back ''
+
+  firm resolved-binary, real-of(binary-path)
+
+  back
+    canonical-deck-above
+      bind start-directory, dirname-of(resolved-binary)
+      bind maximum-depth, 4
+      bind require-dev-sentinels, false
+
+# Resolves the canonical on-disk first-party toolchain `deck/`
+# root: pinned `FATE_STDLIB`/`TERM_STDLIB` first (never falling
+# back to CWD when explicitly pinned), then ancestors of the
+# running binary (`program-file()`), then the installed toolchain
+# linked at `~/.base/@fate/code/call/fate`, then a strict
+# 3-sentinel dev workspace ancestor of `current-directory()`.
+task canonical-toolchain-deck-root
+  like text
+
+  fork
+    mark unsafe
+    firm pinned-fate, environment-variable('FATE_STDLIB')
+    firm pinned-term, environment-variable('TERM_STDLIB')
+
+    case or(is-present(pinned-fate), is-present(pinned-term))
+      flex pinned-root, pinned-fate
+
+      case is-absent(pinned-root)
+        save pinned-root, pinned-term
+
+      firm candidate-deck, dirname-of(pinned-root)
+
+      case
+        and
+          not(is-third-party-toolchain-path(candidate-deck))
+          has-installed-toolchain-sentinels(candidate-deck)
+
+        firm resolved-pinned, normalize-toolchain-slashes(real-of(candidate-deck))
+
+        case not(is-third-party-toolchain-path(resolved-pinned))
+          back resolved-pinned
+
+      back ''
+
+    firm running-program, program-file()
+
+    case is-present(running-program)
+      firm from-program
+        canonical-deck-above
+          bind start-directory, dirname-of(running-program)
+          bind maximum-depth, 6
+          bind require-dev-sentinels, false
+
+      case is-present(from-program)
+        back from-program
+
+    firm from-installed, installed-home-toolchain-deck-root()
+
+    case is-present(from-installed)
+      back from-installed
+
+    back
+      canonical-deck-above
+        bind start-directory, current-directory()
+        bind maximum-depth, 10
+        bind require-dev-sentinels, true
+
+  halt take
+    take problem
+    back ''
+
+# Resolves the canonical on-disk `@fate/base` `code/` directory
+# anchored to `FATE_STDLIB`/`TERM_STDLIB` or the verified
+# first-party toolchain `deck/` root.
+task canonical-stdlib-code-root
+  like text
+
+  fork
+    mark unsafe
+    firm pinned-fate, environment-variable('FATE_STDLIB')
+    firm pinned-term, environment-variable('TERM_STDLIB')
+
+    case or(is-present(pinned-fate), is-present(pinned-term))
+      flex pinned-root, pinned-fate
+
+      case is-absent(pinned-root)
+        save pinned-root, pinned-term
+
+      firm pinned-code, disk-join-path(pinned-root, 'code')
+
+      case disk-exists(pinned-code)
+        back normalize-toolchain-slashes(real-of(pinned-code))
+
+      back ''
+
+    firm deck-root, canonical-toolchain-deck-root()
+
+    case is-present(deck-root)
+      firm base-code, disk-join-path(disk-join-path(deck-root, 'base'), 'code')
+
+      case disk-exists(base-code)
+        back normalize-toolchain-slashes(real-of(base-code))
+
+    back ''
+
+  halt take
+    take problem
+    back ''
 
 # ---- the resolvers ----
 # a module a resolver found: its canonical path, its text, and
