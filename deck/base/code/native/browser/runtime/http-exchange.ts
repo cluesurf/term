@@ -1,3 +1,4 @@
+// minimal-shim-ok: browser Fetch ReadableStream, credentials, AbortSignal, and binary/FormData body bridge
 // HTTP exchanges over the page's fetch, held by number, as the node shim holds them. A page's fetch answers a redirect
 // under `manual` as an opaque one (status 0, no headers), so a page sees no hop to follow: only node and the native
 // backends answer it as it is. `open` sends the request, its body as bytes (none when empty), redirects followed only
@@ -95,11 +96,12 @@ const httpExchange = {
   open: async (
     method: string,
     url: string,
-    body: Uint8Array,
+    body: Uint8Array | ArrayBuffer | Blob | FormData | string,
     header: Map<string, string>,
     timeout: number,
     follow: boolean,
     externalSignal?: AbortSignal,
+    credentials: 'include' | 'same-origin' | 'omit' = 'same-origin',
   ): Promise<string[]> => {
     const limit = Math.max(0, timeout)
     const deadline = httpExchangeNow() + limit
@@ -130,11 +132,29 @@ const httpExchange = {
     const init: RequestInit = {
       method,
       headers: Object.fromEntries(header),
+      credentials:
+        credentials === 'include' || credentials === 'omit' ? credentials : 'same-origin',
       signal: controller.signal,
       redirect: follow ? 'follow' : 'manual',
     }
-    if (body.length > 0) {
-      init.body = body as Uint8Array<ArrayBuffer>
+    if (typeof body === 'string') {
+      if (body.length > 0) {
+        init.body = body
+      }
+    } else if (body instanceof Uint8Array) {
+      if (body.byteLength > 0) {
+        init.body = body as Uint8Array<ArrayBuffer>
+      }
+    } else if (body instanceof ArrayBuffer) {
+      if (body.byteLength > 0) {
+        init.body = body
+      }
+    } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
+      if (body.size > 0) {
+        init.body = body
+      }
+    } else if (typeof FormData !== 'undefined' && body instanceof FormData) {
+      init.body = body
     }
     try {
       const response = await fetch(url, init)

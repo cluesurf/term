@@ -1,0 +1,595 @@
+# Wave 1 Item 3 route lowering tests: persistent ancestor
+# layouts, cancellation-guarded loaders, intent prefetch
+# metadata, per-history-entry scroll restoration, and
+# declarative catch/pending/not-found boundaries.
+
+load @term/base/list
+  find contains, name list-contains
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/compile/node
+  find bind-target
+  find dock-component
+  find dock-route
+  find dock-send
+  find expression
+  find statement
+  find statement-branch
+
+load @term/compiler/compile/route-lower
+  find advance-route-loader-generation
+  find build-route-prefetch-entry
+  find cancel-route-loader-tracker
+  find collect-route-prefetch-manifest
+  find commit-route-loader-generation
+  find diff-layout-chains
+  find diff-layout-segments
+  find is-route-loader-generation-current
+  find layout-chain-segment
+  find lookup-route-scroll-position
+  find lower-routes
+  find make-route-loader-tracker
+  find make-route-scroll-store
+  find prefetch-policy-of
+  find record-route-scroll-position
+  find resolve-layout-chain
+  find resolve-layout-segments
+  find resolve-route-boundaries
+  find resolve-table-not-found-view
+  find scroll-policy-of
+
+form route-ast-probe, mark shared
+  link calls, like list text
+  link strings, like list text
+  link guard-count, like number
+
+firm test-origin
+  make position
+    bind line, 1
+    bind column, 1
+
+firm test-span
+  make span
+    bind start, test-origin
+    bind end, test-origin
+
+task text-directive
+  take name, like text
+  take value, like text
+  like dock-send
+
+  firm expression-node
+    make expression.string
+      bind value
+      bind span, test-span
+
+  back
+    make dock-send
+      bind name
+      bind value, make some, expression-node
+
+task variable-directive
+  take name, like text
+  take target, like text
+  like dock-send
+
+  firm expression-node
+    make expression.variable
+      bind name, target
+      bind span, test-span
+
+  back
+    make dock-send
+      bind name
+      bind value, make some, expression-node
+
+task make-route-node
+  take path, like text
+  take view-name, like text
+  take directives, like list dock-send
+  take children, like list dock-route
+    fall make list
+  like dock-route
+
+  flex maybe-component, like maybe dock-component
+    make none
+
+  case is-present(view-name)
+    save maybe-component
+      make some
+        make dock-component
+          bind name, view-name
+          bind props, make list
+
+  back
+    make dock-route
+      bind path
+      bind aliases, make list
+      bind note, ''
+      bind takes, make list
+      bind methods, make list
+      bind calls, make list
+      bind component, maybe-component
+      bind page, true
+      bind passes, false
+      bind hidden, false
+      bind directives
+      bind sends, make list
+      bind hooks, make list
+      bind children
+      bind span, test-span
+
+task layout-route
+  take path, like text
+  take view-name, like text
+  take layout-name, like text
+  like dock-route
+
+  back
+    make-route-node
+      bind path
+      bind view-name
+      bind directives, make list, text-directive('layout', layout-name)
+
+task lower-browser-route
+  take route, like dock-route
+  like list statement
+
+  flex program, like list statement
+    make list
+
+  program.push
+    make statement.dock
+      bind route
+      bind span, test-span
+
+  back lower-routes(program, 'browser')
+
+task probe-expression
+  mark roam
+  take node, like expression
+  take report, like route-ast-probe
+
+  sift node
+    case string
+      report.strings.push(value)
+    case call
+      sift callee
+        case variable
+          report.calls.push(name)
+        miss 0
+
+      probe-expression(callee, report)
+
+      walk args
+        take argument-node
+        probe-expression(argument-node, report)
+    case await
+      probe-expression(expr, report)
+    case unary
+      probe-expression(operand, report)
+    case binary
+      probe-expression(left, report)
+      probe-expression(right, report)
+    case closure
+      probe-statements(body, report)
+    miss 0
+
+task probe-statements
+  mark roam
+  take statements, like list statement
+  take report, like route-ast-probe
+
+  walk statements
+    take item
+
+    sift item
+      case expression
+        probe-expression(expr, report)
+      case let
+        probe-expression(init, report)
+      case assign
+        probe-expression(value, report)
+      case return
+        sift value
+          case some
+            take returned
+            probe-expression(returned, report)
+          case none
+            0
+      case if
+        walk branches
+          take branch
+          probe-expression(branch.cond, report)
+          probe-statements(branch.body, report)
+
+        sift otherwise
+          case some
+            take fallback-body
+            probe-statements(fallback-body, report)
+          case none
+            0
+      case guard
+        save report.guard-count, add(report.guard-count, 1)
+        probe-statements(body, report)
+
+        walk catches
+          take clause
+          probe-statements(clause.body, report)
+      case function
+        probe-statements(body, report)
+      miss 0
+
+task collect-probe
+  take statements, like list statement
+  like route-ast-probe
+
+  firm report
+    make route-ast-probe
+      bind calls, make list
+      bind strings, make list
+      bind guard-count, 0
+
+  probe-statements(statements, report)
+  back report
+
+task list-contains-substring
+  take items, like list text
+  take needle, like text
+  like boolean
+
+  walk items
+    take item
+
+    case text-contains(item, needle)
+      back true
+
+  back false
+
+task browser-bind-code
+  take statements, like list statement
+  take target-name, like text
+  like text
+
+  walk statements
+    take item
+
+    sift item
+      case
+        bind
+        case is-equal(name, target-name)
+          walk targets
+            take target-entry
+
+            case is-equal(target-entry.env, 'browser')
+              back target-entry.expression
+      miss 0
+
+  back ''
+
+# ---- 1. Persistent ancestor layouts ----
+
+test 'layout chain diffing retains shared ancestors across sibling routes and unmounts inner-to-outer across branches'
+  firm root-route
+    layout-route
+      bind path, '/'
+      bind view-name, ''
+      bind layout-name, 'app-shell'
+  firm dashboard-route
+    layout-route
+      bind path, '/dashboard'
+      bind view-name, ''
+      bind layout-name, 'dashboard-shell'
+  firm overview-route
+    layout-route
+      bind path, '/dashboard/overview'
+      bind view-name, 'overview-page'
+      bind layout-name, 'overview-shell'
+  firm settings-route
+    layout-route
+      bind path, '/dashboard/settings'
+      bind view-name, 'settings-page'
+      bind layout-name, 'settings-shell'
+  firm marketing-route
+    layout-route
+      bind path, '/marketing'
+      bind view-name, 'marketing-page'
+      bind layout-name, 'marketing-shell'
+
+  flex all-routes, like list dock-route
+    make list
+  all-routes.push
+    root-route
+    dashboard-route
+    overview-route
+    settings-route
+    marketing-route
+
+  firm overview-chain, resolve-layout-chain(overview-route, all-routes)
+  firm settings-chain, resolve-layout-chain(settings-route, all-routes)
+  firm marketing-chain, resolve-layout-chain(marketing-route, all-routes)
+  firm sibling-diff, diff-layout-chains(overview-chain, settings-chain)
+  want is-equal(sibling-diff.shared-prefix, 2)
+  want is-equal(get(sibling-diff.retained-layouts, 0), 'app-shell')
+  want is-equal(get(sibling-diff.retained-layouts, 1), 'dashboard-shell')
+  want is-equal(get(sibling-diff.unmount-layouts, 0), 'overview-shell')
+  want is-equal(get(sibling-diff.mount-layouts, 0), 'settings-shell')
+
+  firm cross-diff, diff-layout-chains(overview-chain, marketing-chain)
+  want is-equal(cross-diff.shared-prefix, 1)
+  want is-equal(get(cross-diff.retained-layouts, 0), 'app-shell')
+  want is-equal(cross-diff.unmount-layouts.length, 2)
+  want is-equal(get(cross-diff.unmount-layouts, 0), 'overview-shell')
+  want is-equal(get(cross-diff.unmount-layouts, 1), 'dashboard-shell')
+  want is-equal(get(cross-diff.mount-layouts, 0), 'marketing-shell')
+
+  firm resolved-segments, resolve-layout-segments(overview-route, all-routes)
+  want is-equal(resolved-segments.length, 3)
+  want is-equal(get(resolved-segments, 0).segment-identifier, '/')
+  want is-equal(get(resolved-segments, 1).segment-identifier, '/dashboard')
+
+  firm shell-segment
+    make layout-chain-segment
+      bind segment-identifier, '/'
+      bind layout-name, 'app-shell'
+      bind parameter-value, ''
+  firm first-user-segment
+    make layout-chain-segment
+      bind segment-identifier, '/users/:id'
+      bind layout-name, 'user-shell'
+      bind parameter-value, '42'
+  firm second-user-segment
+    make layout-chain-segment
+      bind segment-identifier, '/users/:id'
+      bind layout-name, 'user-shell'
+      bind parameter-value, '99'
+  firm parameter-diff
+    diff-layout-segments
+      bind previous-segments
+        make list
+          shell-segment
+          first-user-segment
+      bind next-segments
+        make list
+          shell-segment
+          second-user-segment
+  want is-equal(parameter-diff.shared-prefix, 1)
+  want is-equal(get(parameter-diff.retained-layouts, 0), 'app-shell')
+  want is-equal(get(parameter-diff.unmount-layouts, 0), 'user-shell')
+  want is-equal(get(parameter-diff.mount-layouts, 0), 'user-shell')
+
+test 'browser route lowering emits persistent layout slot reconciliation helpers'
+  firm child-route
+    layout-route
+      bind path, '/docs'
+      bind view-name, 'docs-page'
+      bind layout-name, 'section-shell'
+  firm root-route
+    make-route-node
+      bind path, '/'
+      bind view-name, ''
+      bind directives, make list, text-directive('layout', 'app-shell')
+      bind children, make list, child-route
+
+  firm lowered, lower-browser-route(root-route)
+  firm report, collect-probe(lowered)
+  firm retain-code, browser-bind-code(lowered, '__route-retain-layouts')
+
+  want is-present(retain-code)
+  want is-present(browser-bind-code(lowered, '__route-save-layout-slot'))
+  want is-present(browser-bind-code(lowered, '__route-layout-slot'))
+  want list-contains(report.calls, '__route-retain-layouts')
+  want list-contains(report.calls, '__route-layout-slot')
+  want list-contains(report.calls, '__route-save-layout-slot')
+  want list-contains-substring(report.strings, 'app-shell|section-shell')
+  want text-contains(retain-code, 'sharedPrefix')
+  want text-contains(retain-code, 'unmountLayouts')
+  want text-contains(retain-code, 'mountLayouts')
+
+# ---- 2. Cancellation-guarded loaders ----
+
+test 'loader generation tracker rejects stale out-of-order and cancelled commits'
+  firm tracker, make-route-loader-tracker()
+  firm first-guard, advance-route-loader-generation(tracker, '/items/1')
+  firm second-guard, advance-route-loader-generation(tracker, '/items/2')
+
+  want not(is-route-loader-generation-current(tracker, first-guard))
+  want is-route-loader-generation-current(tracker, second-guard)
+  want not(commit-route-loader-generation(tracker, first-guard))
+  want commit-route-loader-generation(tracker, second-guard)
+  want is-equal(tracker.committed-route-key, '/items/2')
+  want is-equal(tracker.committed-generation, second-guard.generation)
+
+  firm third-guard, advance-route-loader-generation(tracker, '/items/3')
+
+  cancel-route-loader-tracker(tracker)
+
+  want not(is-route-loader-generation-current(tracker, third-guard))
+  want not(commit-route-loader-generation(tracker, third-guard))
+  want is-equal(tracker.committed-route-key, '/items/2')
+
+test 'browser route with load directive emits generation cancellation guards and abort wiring'
+  firm article-route
+    make-route-node
+      bind path, '/articles/:slug'
+      bind view-name, 'article-page'
+      bind directives, make list, variable-directive('load', 'load-article')
+
+  firm lowered, lower-browser-route(article-route)
+  firm report, collect-probe(lowered)
+  firm fetch-code, browser-bind-code(lowered, '__route-fetch-data')
+
+  want is-present(browser-bind-code(lowered, '__route-begin-loader'))
+  want is-present(browser-bind-code(lowered, '__route-is-loader-current'))
+  want is-present(browser-bind-code(lowered, '__route-cancel-loader'))
+  want list-contains(report.calls, '__route-begin-loader')
+  want list-contains(report.calls, '__route-is-loader-current')
+  want text-contains(fetch-code, '__term_route_loader_abort')
+  want text-contains(fetch-code, 'fetchInit.signal')
+
+# ---- 3. Intent prefetch metadata & scroll restoration ----
+
+test 'prefetch policy allows read-only routes, refuses mutating action and api routes, and emits browser metadata'
+  flex intent-directives, like list dock-send
+    make list
+  intent-directives.push
+    text-directive('prefetch', 'Intent')
+    text-directive('scroll', 'top')
+
+  flex api-directives, like list dock-send
+    make list
+  api-directives.push
+    variable-directive('api', 'handle-health')
+    text-directive('prefetch', 'intent')
+
+  firm page-route
+    make-route-node
+      bind path, '/books/:slug'
+      bind view-name, 'book-page'
+      bind directives, intent-directives
+  firm action-route
+    make-route-node
+      bind path, '/notes/:id/delete!'
+      bind view-name, ''
+      bind directives, make list, text-directive('prefetch', 'intent')
+  firm api-route
+    make-route-node
+      bind path, '/health'
+      bind view-name, ''
+      bind directives, api-directives
+
+  want is-equal(prefetch-policy-of(page-route), 'intent')
+  want is-equal(prefetch-policy-of(action-route), 'none')
+  want is-equal(prefetch-policy-of(api-route), 'none')
+  want is-equal(scroll-policy-of(page-route), 'top')
+
+  firm page-entry, build-route-prefetch-entry(page-route)
+
+  want page-entry.allowed
+  want is-equal(page-entry.chunk-url, '/base/routes/books.js')
+
+  flex route-list, like list dock-route
+    make list
+  route-list.push
+    page-route
+    action-route
+    api-route
+
+  firm manifest, collect-route-prefetch-manifest(route-list)
+  want is-equal(manifest.length, 1)
+  want is-equal(get(manifest, 0).path, '/books/:slug')
+
+  firm lowered, lower-browser-route(page-route)
+  firm report, collect-probe(lowered)
+  firm prefetch-code, browser-bind-code(lowered, '__route-prefetch-entry')
+  firm scroll-code, browser-bind-code(lowered, '__route-restore-scroll')
+  want is-present(prefetch-code)
+  want is-present(browser-bind-code(lowered, '__route-save-scroll'))
+  want is-present(scroll-code)
+  want list-contains(report.calls, '__route-prefetch-entry')
+  want list-contains(report.calls, '__route-save-scroll')
+  want list-contains(report.calls, '__route-restore-scroll')
+  want not(list-contains(report.calls, 'set-meta'))
+  want text-contains(prefetch-code, 'data-term-prefetch')
+  want text-contains(scroll-code, '__termNavId')
+
+test 'scroll store tracks coordinates independently per history entry identifier'
+  firm store, make-route-scroll-store()
+
+  record-route-scroll-position
+    bind store
+    bind entry-identifier, 1
+    bind horizontal, 0
+    bind vertical, 420
+  record-route-scroll-position
+    bind store
+    bind entry-identifier, 3
+    bind horizontal, 12
+    bind vertical, 980
+
+  sift lookup-route-scroll-position(store, 1)
+    case some
+      take saved
+      want is-equal(saved.vertical, 420)
+    case none
+      halt 'expected saved scroll position for entry 1'
+
+  sift lookup-route-scroll-position(store, 3)
+    case some
+      take saved
+      want is-equal(saved.horizontal, 12)
+      want is-equal(saved.vertical, 980)
+    case none
+      halt 'expected saved scroll position for entry 3'
+
+  sift lookup-route-scroll-position(store, 99)
+    case some
+      halt 'unexpected scroll entry for unseen identifier 99'
+    case none
+      want true
+
+# ---- 4. Declarative catch / pending / not-found boundaries ----
+
+test 'route boundaries lower catch with reset, pending before await, and scoped not-found inside retained layouts'
+  flex root-directives, like list dock-send
+    make list
+  root-directives.push
+    text-directive('layout', 'app-shell')
+    variable-directive('catch', 'app-error-view')
+    variable-directive('not-found', 'app-missing-view')
+
+  flex post-directives, like list dock-send
+    make list
+  post-directives.push
+    variable-directive('load', 'load-post')
+    variable-directive('pending', 'post-loading-view')
+    variable-directive('not-found', 'post-missing-view')
+
+  firm post-route
+    make-route-node
+      bind path, '/posts/:id'
+      bind view-name, 'post-page'
+      bind directives, post-directives
+  firm root-route
+    make-route-node
+      bind path, '/'
+      bind view-name, ''
+      bind directives, root-directives
+      bind children, make list, post-route
+
+  flex flat-routes, like list dock-route
+    make list
+  flat-routes.push
+    root-route
+    post-route
+
+  firm resolved, resolve-route-boundaries(post-route, flat-routes)
+
+  want is-equal(resolved.catch-view, 'app-error-view')
+  want is-equal(resolved.pending-view, 'post-loading-view')
+  want is-equal(resolved.not-found-view, 'post-missing-view')
+  want is-equal(resolve-table-not-found-view(flat-routes), 'app-missing-view')
+
+  firm lowered, lower-browser-route(root-route)
+  firm report, collect-probe(lowered)
+
+  want is-present(browser-bind-code(lowered, '__route-retain-layouts'))
+  want is-present(browser-bind-code(lowered, '__route-is-not-found'))
+  want is-above(report.guard-count, 0)
+  want list-contains(report.calls, 'post-loading-view')
+  want list-contains(report.calls, 'app-error-view')
+  want list-contains(report.calls, 'post-missing-view')
+  want list-contains(report.calls, 'app-missing-view')
+  want list-contains(report.calls, 'app-shell')
+  want not(list-contains(report.calls, 'set-meta'))

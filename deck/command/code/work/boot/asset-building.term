@@ -76,6 +76,16 @@ load @term/compiler/compile/look/css
   find head-name
   find arg-name
 
+load @term/compiler/compile/look/knit-css
+  find compile-knit-css
+  find knit-css-result
+
+load @term/compiler/compile/minting/base
+  find mill
+
+load @term/compiler/compile/node
+  find statement
+
 load @term/compiler/compile/side-files
   find is-look-tree
 
@@ -168,6 +178,8 @@ form style-sheet-output
     like hash
       like text
       like text
+  link content-hash, like text
+    fall ''
 
 # one diagnostic produced while validating a look stylesheet
 form style-build-error
@@ -183,6 +195,10 @@ form style-build-result
   link errors, like list, like style-build-error
   link used-names, like list, like text
   link purged, like boolean
+  link knit-hash, like text
+    fall ''
+  link knit-rule-count, like number
+    fall 0
 
 # candidate class tokens extracted from project views and helper
 # code
@@ -902,6 +918,9 @@ task write-sheets-manifest, mark private
     json-set(obj, 'logical', json-text(one.logical))
     json-set(obj, 'scope', json-text(one.scope))
 
+    case is-present(one.content-hash)
+      json-set(obj, 'hash', json-text(one.content-hash))
+
     firm map-obj, json-object()
 
     walk hash-entries(one.class-map)
@@ -917,10 +936,129 @@ task write-sheets-manifest, mark private
   json-set(root, 'stylesheets', list-arr)
   write-asset-file(path-join(out-dir, 'sheets.json'), stringify-indented(root, 2))
 
+# Deterministic tone-encoded cache key for compiled `knit.css` output.
+task knit-css-cache-key
+  take css, like text
+  like text
+
+  case is-absent(css)
+    back ''
+
+  firm digest, hash-text(css)
+  firm prefix
+    substring
+      bind value, digest
+      bind start-index, 0
+      bind end-index, 8
+
+  back tone-encode(prefix)
+
+# Collect all milled statements across project `.term`/`.tree` sources and compile
+# deduplicated atomic `knit` CSS rules (mold presets, variants, dynamic CSS variables).
+task compile-project-knit-css
+  take app-dir, like text
+  like knit-css-result
+
+  firm collector
+    make file-collector
+      bind files, make list
+
+  walk-project-files
+    bind root-dir, app-dir
+    bind current-dir, app-dir
+    bind collector
+
+  flex statements, like list statement
+    make list
+
+  walk collector.files
+    take file, like text
+    firm rel, relative-path(app-dir, file)
+    firm skip-file
+      or
+        is-look-sheet-path(rel)
+        is-equal(rel, 'deck.term')
+        is-equal(rel, 'deck.tree')
+
+    case skip-file
+      turn next
+
+    risk
+      firm content, read-whole(file)
+      firm src
+        make token-source
+          bind file
+          bind text, content
+      firm parsed, parse(src)
+
+      case parsed.ok
+        case is-look-tree(parsed.tree)
+          turn next
+
+        firm milled
+          mill
+            bind tree, parsed.tree
+            bind file
+            bind role, make none
+            bind lean, false
+            bind recover, true
+
+        walk milled.program
+          take stmt
+          statements.push(stmt)
+
+      hook halt
+        take problem
+        firm ignored, problem
+
+  back compile-knit-css(statements)
+
+# Compile `knit` styles from an already-milled `program` and write `host/client/style/knit.css`
+# plus a `host/client/style/sheets.json` entry whenever atomic rules are emitted.
+task build-knit-styles-from-program
+  take app-dir, like text
+  take program, like list statement
+  like knit-css-result
+
+  firm compiled, compile-knit-css(program)
+
+  case or(is-equal(compiled.rule-count, 0), is-absent(compiled.css))
+    back compiled
+
+  firm build-dir, path-join(app-dir, 'host/client')
+  firm out-dir, path-join(build-dir, 'style')
+  firm knit-path, path-join(out-dir, 'knit.css')
+  firm knit-hash, knit-css-cache-key(compiled.css)
+
+  make-folder(out-dir)
+  write-asset-file(knit-path, compiled.css)
+
+  flex empty-map, like hash text text
+    make hash
+  flex outputs, like list style-sheet-output
+    make list
+
+  outputs.push
+    make style-sheet-output
+      bind file, knit-path
+      bind logical, 'style/knit.css'
+      bind scope, ''
+      bind class-map, empty-map
+      bind content-hash, knit-hash
+
+  write-sheets-manifest
+    bind out-dir
+    bind outputs
+    bind purged, false
+
+  back compiled
+
 # Recompile every discovered look stylesheet (`style/*.term` and
-# `*.look.term`) into `host/client/style/*.css` with automatic JIT
-# class purging and module scoping, without mutating printer
-# state (safe to run from background watch tasks).
+# `*.look.term`) AND deduplicated `knit` atomic styles into
+# `host/client/style/*.css` (`host/client/style/knit.css`) with
+# automatic JIT class purging, deterministic content hashes, and
+# module scoping, without mutating printer state (safe to run from
+# background watch tasks).
 task compile-styles-quiet, mark private
   take app-dir, like text
   like style-build-result
@@ -940,10 +1078,10 @@ task compile-styles-quiet, mark private
     make list
   flex all-ok, true
 
-  case is-above(discovered.length, 0)
-    firm build-dir, path-join(app-dir, 'host/client')
-    firm out-dir, path-join(build-dir, 'style')
+  firm build-dir, path-join(app-dir, 'host/client')
+  firm out-dir, path-join(build-dir, 'style')
 
+  case is-above(discovered.length, 0)
     make-folder(out-dir)
 
     walk discovered
@@ -976,6 +1114,8 @@ task compile-styles-quiet, mark private
                 bind only, scanned.names
                 bind restricted, restricted
 
+            firm look-hash, knit-css-cache-key(compiled.css)
+
             write-asset-file(path-join(build-dir, entry.logical), compiled.css)
             written-sheets.push(entry.logical)
             outputs.push
@@ -984,12 +1124,39 @@ task compile-styles-quiet, mark private
                 bind logical, entry.logical
                 bind scope, compiled.scope
                 bind class-map, compiled.class-map
+                bind content-hash, look-hash
 
       halt take
         take problem
         save all-ok, false
 
-    write-sheets-manifest(out-dir, outputs, restricted)
+  firm knit-compiled, compile-project-knit-css(app-dir)
+  flex knit-hash, ''
+
+  case and(is-above(knit-compiled.rule-count, 0), is-present(knit-compiled.css))
+    make-folder(out-dir)
+
+    firm knit-path, path-join(out-dir, 'knit.css')
+    save knit-hash, knit-css-cache-key(knit-compiled.css)
+    write-asset-file(knit-path, knit-compiled.css)
+    written-sheets.push('style/knit.css')
+
+    flex knit-class-map, like hash text text
+      make hash
+
+    outputs.push
+      make style-sheet-output
+        bind file, knit-path
+        bind logical, 'style/knit.css'
+        bind scope, ''
+        bind class-map, knit-class-map
+        bind content-hash, knit-hash
+
+  case is-above(outputs.length, 0)
+    write-sheets-manifest
+      bind out-dir
+      bind outputs
+      bind purged, restricted
 
   back
     make style-build-result
@@ -999,6 +1166,8 @@ task compile-styles-quiet, mark private
       bind errors, errors
       bind used-names, scanned.names
       bind purged, restricted
+      bind knit-hash
+      bind knit-rule-count, knit-compiled.rule-count
 
 # Recompile every discovered look stylesheet (`style/*.term` and
 # `*.look.term`) into `host/client/style/*.css` with automatic JIT
