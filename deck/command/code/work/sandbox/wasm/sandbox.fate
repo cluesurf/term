@@ -402,66 +402,479 @@ task path-within-root, mark private
 
   back starts-with(clean-candidate, '{clean-root}/')
 
-task is-rfc1918-172-host, mark private
-  take lowered-host, like text
+task integer-quotient, mark private
+  take dividend, like number
+  take divisor, like number
+  like number
+
+  back divide(subtract(dividend, modulo(dividend, divisor)), divisor)
+
+task hex-digit-value, mark private
+  take code-point, like number
+  like number
+
+  case and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+    back subtract(code-point, 48)
+
+  case and(is-minimum(code-point, 97), is-maximum(code-point, 102))
+    back add(subtract(code-point, 97), 10)
+
+  case and(is-minimum(code-point, 65), is-maximum(code-point, 70))
+    back add(subtract(code-point, 65), 10)
+
+  back -1
+
+task normalize-network-host, mark private
+  take raw-host, like text
+  like text
+
+  flex cleaned, to-lower-case(trim(raw-host))
+
+  case is-absent(cleaned)
+    back ''
+
+  case starts-with(cleaned, '[')
+    case not(ends-with(cleaned, ']'))
+      back ''
+
+    save cleaned, substring(cleaned, 1, subtract(rune-count(cleaned), 1))
+
+  walk case
+    and
+      is-above(rune-count(cleaned), 0)
+      ends-with(cleaned, '.')
+
+    save cleaned, substring(cleaned, 0, subtract(rune-count(cleaned), 1))
+
+  back cleaned
+
+task parse-ipv4-component, mark private
+  take component, like text
+  like number
+
+  firm total, rune-count(component)
+
+  case is-equal(total, 0)
+    back -1
+
+  flex radix, 10
+  flex start-index, 0
+
+  case and(is-above(total, 2), or(starts-with(component, '0x'), starts-with(component, '0X')))
+    save radix, 16
+    save start-index, 2
+
+  case and(is-equal(radix, 10), is-above(total, 1), starts-with(component, '0'))
+    save radix, 8
+    save start-index, 1
+
+  case is-minimum(start-index, total)
+    back -1
+
+  flex accumulator, 0
+  flex index, start-index
+
+  walk case, is-below(index, total)
+    firm digit, hex-digit-value(rune-code-at(component, index))
+
+    case or(is-below(digit, 0), is-minimum(digit, radix))
+      back -1
+
+    save accumulator, add(multiply(accumulator, radix), digit)
+
+    case is-above(accumulator, 4294967295)
+      back -1
+
+    save index, add(index, 1)
+
+  back accumulator
+
+task parse-canonical-ipv4, mark private
+  take host-value, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  case is-absent(host-value)
+    back empty
+
+  firm parts, split(host-value, '.')
+  firm part-count, parts.length
+
+  case or(is-below(part-count, 1), is-above(part-count, 4))
+    back empty
+
+  flex parsed-parts, like list, like number
+    make list
+
+  walk parts
+    take piece
+    firm parsed, parse-ipv4-component(piece)
+
+    case is-below(parsed, 0)
+      back empty
+
+    parsed-parts.push(parsed)
+
+  flex packed, 0
+
+  sift part-count
+    case 1
+      save packed, parsed-parts.get(0)
+    case 2
+      firm first, parsed-parts.get(0)
+      firm second, parsed-parts.get(1)
+
+      case or(is-above(first, 255), is-above(second, 16777215))
+        back empty
+
+      save packed, add(multiply(first, 16777216), second)
+    case 3
+      firm first, parsed-parts.get(0)
+      firm second, parsed-parts.get(1)
+      firm third, parsed-parts.get(2)
+
+      case or(is-above(first, 255), is-above(second, 255), is-above(third, 65535))
+        back empty
+
+      save packed, add(add(multiply(first, 16777216), multiply(second, 65536)), third)
+    case 4
+      firm first, parsed-parts.get(0)
+      firm second, parsed-parts.get(1)
+      firm third, parsed-parts.get(2)
+      firm fourth, parsed-parts.get(3)
+
+      case or(is-above(first, 255), is-above(second, 255), is-above(third, 255), is-above(fourth, 255))
+        back empty
+
+      save packed
+        add
+          add(add(multiply(first, 16777216), multiply(second, 65536)), multiply(third, 256))
+          fourth
+    miss
+      back empty
+
+  firm octet-four, modulo(packed, 256)
+  firm remainder-one, integer-quotient(packed, 256)
+  firm octet-three, modulo(remainder-one, 256)
+  firm remainder-two, integer-quotient(remainder-one, 256)
+  firm octet-two, modulo(remainder-two, 256)
+  firm octet-one, integer-quotient(remainder-two, 256)
+
+  flex octets, like list, like number
+    make list
+
+  octets.push(octet-one)
+  octets.push(octet-two)
+  octets.push(octet-three)
+  octets.push(octet-four)
+  back octets
+
+task is-blocked-ipv4-octets, mark private
+  take octets, like list, like number
   like boolean
 
-  case not(starts-with(lowered-host, '172.'))
+  case not(is-equal(octets.length, 4))
     back false
 
-  firm parts, split(lowered-host, '.')
+  firm first, octets.get(0)
+  firm second, octets.get(1)
+  firm third, octets.get(2)
 
-  case is-below(parts.length, 2)
+  # 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 224.0.0.0/4 (multicast & reserved)
+  case or(is-equal(first, 0), is-equal(first, 10), is-equal(first, 127), is-minimum(first, 224))
+    back true
+
+  # 100.64.0.0/10 CGNAT / shared address space
+  case and(is-equal(first, 100), is-minimum(second, 64), is-maximum(second, 127))
+    back true
+
+  # 169.254.0.0/16 link-local & cloud metadata
+  case and(is-equal(first, 169), is-equal(second, 254))
+    back true
+
+  # 172.16.0.0/12 RFC1918
+  case and(is-equal(first, 172), is-minimum(second, 16), is-maximum(second, 31))
+    back true
+
+  # 192.168.0.0/16 RFC1918 & 192.0.0.0/24 IETF protocol assignments
+  case and(is-equal(first, 192), or(is-equal(second, 168), and(is-equal(second, 0), is-equal(third, 0))))
+    back true
+
+  # 198.18.0.0/15 benchmarking
+  case and(is-equal(first, 198), or(is-equal(second, 18), is-equal(second, 19)))
+    back true
+
+  back false
+
+task parse-ipv6-hex-group, mark private
+  take group-text, like text
+  like number
+
+  firm total, rune-count(group-text)
+
+  case or(is-equal(total, 0), is-above(total, 4))
+    back -1
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm digit, hex-digit-value(rune-code-at(group-text, index))
+
+    case is-below(digit, 0)
+      back -1
+
+    save value, add(multiply(value, 16), digit)
+    save index, add(index, 1)
+
+  back value
+
+task parse-ipv6-side-groups, mark private
+  take side-text, like text
+  take allow-trailing-ipv4, like boolean
+  like list, like number
+
+  flex output, like list, like number
+    make list
+
+  case is-absent(side-text)
+    back output
+
+  firm pieces, split(side-text, ':')
+  flex index, 0
+
+  walk case, is-below(index, pieces.length)
+    firm piece, pieces.get(index)
+    firm is-last, is-equal(add(index, 1), pieces.length)
+
+    fork
+      case and(allow-trailing-ipv4, is-last, is-minimum(index-of(piece, '.'), 0))
+        firm octets, parse-canonical-ipv4(piece)
+
+        case not(is-equal(octets.length, 4))
+          flex invalid, like list, like number
+            make list
+          invalid.push(-1)
+          back invalid
+
+        output.push(add(multiply(octets.get(0), 256), octets.get(1)))
+        output.push(add(multiply(octets.get(2), 256), octets.get(3)))
+      miss
+        firm parsed, parse-ipv6-hex-group(piece)
+
+        case is-below(parsed, 0)
+          flex invalid, like list, like number
+            make list
+          invalid.push(-1)
+          back invalid
+
+        output.push(parsed)
+
+    save index, add(index, 1)
+
+  back output
+
+task parse-canonical-ipv6, mark private
+  take host-value, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  case is-below(index-of(host-value, ':'), 0)
+    back empty
+
+  flex cleaned, host-value
+  firm zone-index, index-of(cleaned, '%')
+
+  case is-minimum(zone-index, 0)
+    save cleaned, substring(cleaned, 0, zone-index)
+
+  firm double-colon, index-of(cleaned, '::')
+
+  fork
+    case is-minimum(double-colon, 0)
+      firm left-text, substring(cleaned, 0, double-colon)
+      firm right-text, substring(cleaned, add(double-colon, 2), rune-count(cleaned))
+
+      case is-minimum(index-of(right-text, '::'), 0)
+        back empty
+
+      firm left-groups, parse-ipv6-side-groups(left-text, false)
+
+      case and(is-above(left-groups.length, 0), is-below(left-groups.get(0), 0))
+        back empty
+
+      firm right-groups, parse-ipv6-side-groups(right-text, true)
+
+      case and(is-above(right-groups.length, 0), is-below(right-groups.get(0), 0))
+        back empty
+
+      firm missing, subtract(8, add(left-groups.length, right-groups.length))
+
+      case is-below(missing, 1)
+        back empty
+
+      flex groups, like list, like number
+        make list
+
+      walk left-groups
+        take group-value
+        groups.push(group-value)
+
+      flex zero-index, 0
+
+      walk case, is-below(zero-index, missing)
+        groups.push(0)
+        save zero-index, add(zero-index, 1)
+
+      walk right-groups
+        take group-value
+        groups.push(group-value)
+
+      back groups
+    miss
+      firm groups, parse-ipv6-side-groups(cleaned, true)
+
+      case or(not(is-equal(groups.length, 8)), is-below(groups.get(0), 0))
+        back empty
+
+      back groups
+
+task embedded-ipv4-octets, mark private
+  take high-group, like number
+  take low-group, like number
+  like list, like number
+
+  flex octets, like list, like number
+    make list
+
+  octets.push(integer-quotient(high-group, 256))
+  octets.push(modulo(high-group, 256))
+  octets.push(integer-quotient(low-group, 256))
+  octets.push(modulo(low-group, 256))
+  back octets
+
+task is-blocked-ipv6-groups, mark private
+  take groups, like list, like number
+  like boolean
+
+  case not(is-equal(groups.length, 8))
     back false
 
-  firm second-octet, parse-positive-integer(parts.get(1))
+  firm group-zero, groups.get(0)
+  firm group-one, groups.get(1)
+  firm group-two, groups.get(2)
+  firm group-three, groups.get(3)
+  firm group-four, groups.get(4)
+  firm group-five, groups.get(5)
+  firm group-six, groups.get(6)
+  firm group-seven, groups.get(7)
 
-  back
+  firm first-five-zero
     and
-      is-minimum(second-octet, 16)
-      is-maximum(second-octet, 31)
+      is-equal(group-zero, 0)
+      is-equal(group-one, 0)
+      is-equal(group-two, 0)
+      is-equal(group-three, 0)
+      is-equal(group-four, 0)
 
-task is-blocked-network-host, mark private
+  # Unspecified `::`, loopback `::1`, and IPv4-compatible `::/96`
+  case and(first-five-zero, is-equal(group-five, 0))
+    back true
+
+  # IPv4-mapped `::ffff:0:0/96`
+  case and(first-five-zero, is-equal(group-five, 65535))
+    back is-blocked-ipv4-octets(embedded-ipv4-octets(group-six, group-seven))
+
+  # NAT64 `64:ff9b::/96`
+  case
+    and
+      is-equal(group-zero, 100)
+      is-equal(group-one, 65435)
+      is-equal(group-two, 0)
+      is-equal(group-three, 0)
+      is-equal(group-four, 0)
+      is-equal(group-five, 0)
+
+    back is-blocked-ipv4-octets(embedded-ipv4-octets(group-six, group-seven))
+
+  # 6to4 `2002::/16`
+  case is-equal(group-zero, 8194)
+    back is-blocked-ipv4-octets(embedded-ipv4-octets(group-one, group-two))
+
+  # ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`, multicast `ff00::/8`
+  case is-minimum(group-zero, 64512)
+    back true
+
+  back false
+
+# Canonical SSRF host classifier blocking loopback, RFC1918,
+# CGNAT (`100.64.0.0/10`), link-local, cloud metadata, IPv4
+# decimal/octal/hex/short encodings, IPv6 ULA/link-local/multicast/
+# loopback/unspecified, IPv4-mapped/NAT64/6to4 IPv6, and malformed
+# host literals.
+task is-blocked-network-host
   take raw-host, like text
   like boolean
 
-  firm lowered, to-lower-case(trim(raw-host))
+  firm trimmed, to-lower-case(trim(raw-host))
 
-  case is-absent(lowered)
+  case is-absent(trimmed)
     back true
-  case has-control-rune(lowered)
-    back true
-  case
-    or
-      text-contains(lowered, '*')
-      text-contains(lowered, '/')
-      text-contains(lowered, ' ')
-      text-contains(lowered, '@')
-
+  case has-control-rune(trimmed)
     back true
   case
     or
-      is-equal(lowered, 'localhost')
-      ends-with(lowered, '.localhost')
-      is-equal(lowered, '0.0.0.0')
-      is-equal(lowered, '::1')
+      text-contains(trimmed, '*')
+      text-contains(trimmed, '/')
+      text-contains(trimmed, ' ')
+      text-contains(trimmed, '@')
+      text-contains(trimmed, '?')
+      text-contains(trimmed, '#')
+      text-contains(trimmed, '\\')
 
     back true
+
+  firm normalized, normalize-network-host(trimmed)
+
+  case is-absent(normalized)
+    back true
+
   case
     or
-      is-equal(lowered, '[::1]')
-      is-equal(lowered, 'metadata.google.internal')
-      starts-with(lowered, '127.')
-      starts-with(lowered, '10.')
+      text-contains(normalized, '[')
+      text-contains(normalized, ']')
+      starts-with(normalized, '-')
 
     back true
+
   case
     or
-      starts-with(lowered, '169.254.')
-      starts-with(lowered, '192.168.')
-      starts-with(lowered, 'fe80:')
-      is-rfc1918-172-host(lowered)
+      is-equal(normalized, 'localhost')
+      ends-with(normalized, '.localhost')
+      is-equal(normalized, 'metadata.google.internal')
+      is-equal(normalized, 'metadata.goog')
+      is-equal(normalized, 'instance-data')
+      ends-with(normalized, '.local')
+      ends-with(normalized, '.internal')
 
+    back true
+
+  firm ipv4-octets, parse-canonical-ipv4(normalized)
+
+  case is-equal(ipv4-octets.length, 4)
+    back is-blocked-ipv4-octets(ipv4-octets)
+
+  firm ipv6-groups, parse-canonical-ipv6(normalized)
+
+  case is-equal(ipv6-groups.length, 8)
+    back is-blocked-ipv6-groups(ipv6-groups)
+
+  # Any remaining colon indicates a malformed IPv6 or port-smuggled literal.
+  case is-minimum(index-of(normalized, ':'), 0)
     back true
 
   back false
@@ -792,9 +1205,14 @@ task grant-wasm-network
   like wasm-sandbox-policy
 
   firm grants, copy-network-grants(policy.network-grants)
+  flex normalized-host, normalize-network-host(host)
+
+  case is-absent(normalized-host)
+    save normalized-host, to-lower-case(trim(host))
+
   firm entry
     make wasm-network-grant
-      bind host, to-lower-case(trim(host))
+      bind host, normalized-host
       bind port, port
       bind protocol, to-lower-case(trim(protocol))
 
@@ -857,17 +1275,18 @@ task check-wasm-network-access
   case is-below(policy.stage, 4)
     back false
 
-  firm normalized-host, to-lower-case(trim(host))
-
-  case is-blocked-network-host(normalized-host)
+  case is-blocked-network-host(host)
     back false
+
+  firm normalized-host, normalize-network-host(host)
 
   walk policy.network-grants
     take grant
+    firm grant-host, normalize-network-host(grant.host)
 
     case
       and
-        is-equal(grant.host, normalized-host)
+        is-equal(grant-host, normalized-host)
         is-equal(grant.port, port)
 
       back true
@@ -1405,8 +1824,9 @@ task build-wasm-sandbox-arguments
     arguments.push('--env')
     arguments.push 'TERM_VIRTUAL_CLOCK_STEP_NANOSECONDS={policy.clock-policy.tick-step-nanoseconds}'
 
-  # Stage 4: explicit network allowlist (default deny, never
-  # `--inherit-network`).
+  # Stage 4: explicit network allowlist metadata (NEVER pass raw
+  # `-S http=y` or `--inherit-network` to external `wasmtime` CLI,
+  # because CLI `-S http=y` grants unrestricted outbound HTTP).
   case
     and
       is-minimum(policy.stage, 4)
@@ -1414,22 +1834,10 @@ task build-wasm-sandbox-arguments
 
     flex allowed-endpoints, like list, like text
       make list
-    flex needs-http, false
 
     walk policy.network-grants
       take grant
       allowed-endpoints.push('{grant.protocol}://{grant.host}:{grant.port}')
-
-      case
-        or
-          is-equal(grant.protocol, 'https')
-          is-equal(grant.protocol, 'http')
-
-        save needs-http, true
-
-    case needs-http
-      arguments.push('-S')
-      arguments.push('http=y')
 
     arguments.push('--env')
     arguments.push('TERM_SANDBOX_ALLOWED_NETWORK={allowed-endpoints.join(',')}')
@@ -1502,6 +1910,29 @@ task build-wasm-sandbox-command
         bind code, first-violation.code
         bind error, first-violation.message
         bind violations, validation.violations
+
+  # Fail closed when outbound network allowlist grants are requested on
+  # external `wasmtime` CLI: raw `-S http=y` grants unrestricted outbound
+  # network access and cannot enforce per-host allowlists.
+  case is-above(policy.network-grants.length, 0)
+    push-violation
+      bind violations, violations
+      bind violation-code, 'sandbox/network-allowlist-unsupported'
+      bind stage-number, 4
+      bind field-name, 'network-grants'
+      bind message
+        'external wasmtime CLI cannot enforce per-host network allowlists; refusing to enable unrestricted WASI HTTP'
+
+    back
+      make wasm-sandbox-command
+        bind okay, false
+        bind executable, ''
+        bind arguments, empty-arguments
+        bind granted-capabilities, empty-capabilities
+        bind code, 'sandbox/network-allowlist-unsupported'
+        bind error
+          'external wasmtime CLI cannot enforce per-host network allowlists; refusing to enable unrestricted WASI HTTP'
+        bind violations, violations
 
   firm cleaned-runtime, trim(runtime-path)
 
@@ -1793,7 +2224,7 @@ task run-wasm-sandbox, mark async
           bind policy, policy
           bind command-arguments, command.arguments
           bind program-arguments, program-arguments
-          bind virtual-clock-ticks, 1
+          bind virtual-clock-ticks, 0
           bind exit-code, 0
           bind fuel-consumed, 0
           bind standard-output, capped-output.content
@@ -1832,7 +2263,7 @@ task run-wasm-sandbox, mark async
         bind policy, policy
         bind command-arguments, command.arguments
         bind program-arguments, program-arguments
-        bind virtual-clock-ticks, 1
+        bind virtual-clock-ticks, 0
         bind exit-code, process-result.code
         bind fuel-consumed, consumed-fuel
         bind standard-output, capped-output.content
@@ -1863,7 +2294,7 @@ task run-wasm-sandbox, mark async
             bind policy, policy
             bind command-arguments, command.arguments
             bind program-arguments, program-arguments
-            bind virtual-clock-ticks, 1
+            bind virtual-clock-ticks, 0
             bind exit-code, 124
             bind fuel-consumed, policy.fuel-limit
             bind standard-output, capped-output.content

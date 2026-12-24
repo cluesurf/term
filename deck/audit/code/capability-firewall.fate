@@ -61,13 +61,16 @@ load @fate/base/ordering
 
 load @fate/base/path
   find join, name firewall-path-join
+  find normalize-path, name firewall-normalize-path
   find resolve-path, name firewall-resolve-path
 
 load @fate/base/text
   find ends-with, name firewall-ends-with
   find index-of, name firewall-index-of
   find replace-all, name firewall-replace-all
+  find rune-code-at, name firewall-rune-code-at
   find rune-count, name firewall-rune-count
+  find split, name firewall-split
   find starts-with, name firewall-starts-with
   find substring, name firewall-substring
   find to-lower-case, name firewall-to-lower-case
@@ -79,7 +82,6 @@ load @fate/compiler/check/sandbox
   find check-program-foreign-gate
   find check-sandbox-graph
   find diff-capability-rows
-  find is-trusted-foreign-deck
   find make-sandbox-policy
   find parse-sandbox-policy-checked
   find policy-with-allow
@@ -120,9 +122,6 @@ load @fate/package/version
 
 load @fate/package/workspace-finding
   find find-workspaces
-
-load ./code-scanning
-  find find-source-files
 
 load ./dependency/graph
   find read-dependency-graph
@@ -609,6 +608,75 @@ task canonicalize-capability-list, mark private
 
   back sort-text-list(output)
 
+task scope-has-forbidden-rune, mark private
+  take scope-value, like text
+  like boolean
+
+  firm length, firewall-rune-count(scope-value)
+  flex index, 0
+
+  walk case, is-below(index, length)
+    firm code, firewall-rune-code-at(scope-value, index)
+
+    case or(is-equal(code, 0), is-equal(code, 92))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task path-scope-has-parent-segment, mark private
+  take scope-value, like text
+  like boolean
+
+  walk firewall-split(scope-value, '/')
+    take segment
+
+    case is-equal(segment, '..')
+      back true
+
+  back false
+
+task normalize-file-scope, mark private
+  take raw-scope, like text
+  like text
+
+  case is-absent(raw-scope)
+    back ''
+
+  case scope-has-forbidden-rune(raw-scope)
+    back ''
+
+  case path-scope-has-parent-segment(raw-scope)
+    back ''
+
+  firm normalized, firewall-normalize-path(raw-scope)
+
+  case path-scope-has-parent-segment(normalized)
+    back ''
+
+  flex trimmed, normalized
+
+  walk case
+    and
+      is-above(firewall-rune-count(trimmed), 1)
+      firewall-ends-with(trimmed, '/')
+
+    save trimmed
+      firewall-substring(trimmed, 0, subtract(firewall-rune-count(trimmed), 1))
+
+  back trimmed
+
+task is-file-capability-base, mark private
+  take base-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(base-name, 'file/read')
+      is-equal(base-name, 'file/write')
+      is-equal(base-name, 'file/*')
+
 # Check whether one explicit grant satisfies a requested
 # capability, enforcing strict scope attenuation and family
 # boundaries (fail-closed on any mismatch).
@@ -662,6 +730,27 @@ task capability-grant-satisfies
 
   case is-absent(requested-scope)
     back false
+
+  case or(scope-has-forbidden-rune(granted-scope), scope-has-forbidden-rune(requested-scope))
+    back false
+
+  case is-file-capability-base(granted-base)
+    firm granted-normalized, normalize-file-scope(granted-scope)
+    firm requested-normalized, normalize-file-scope(requested-scope)
+
+    case or(is-absent(granted-normalized), is-absent(requested-normalized))
+      back false
+
+    case is-equal(requested-normalized, granted-normalized)
+      back true
+
+    case is-equal(granted-normalized, '/')
+      back firewall-starts-with(requested-normalized, '/')
+
+    case is-equal(granted-normalized, '.')
+      back not(firewall-starts-with(requested-normalized, '/'))
+
+    back firewall-starts-with(requested-normalized, '{granted-normalized}/')
 
   case is-equal(requested-scope, granted-scope)
     back true
@@ -756,8 +845,10 @@ task to-sandbox-capability-tag, mark private
 task inspect-unit-crypto-and-foreign, mark private
   take unit, like sandbox-unit
   take extra-trusted, like list, like text
+  take dependency-path, like list, like text
   take evidence-out, like list, like firewall-capability-evidence
   take foreign-out, like list, like firewall-capability-evidence
+  take audit-errors-out, like list, like firewall-violation
   like void
 
   firm source-record
@@ -768,6 +859,25 @@ task inspect-unit-crypto-and-foreign, mark private
   firm parsed, firewall-parse-tree(source-record)
 
   case not(parsed.ok)
+    flex empty-chain, like list, like text
+      make list
+
+    audit-errors-out.push
+      make-violation-record
+        bind kind, 'parse-error'
+        bind severity, 'critical'
+        bind dependency, unit.deck
+        bind parent-dependency, ''
+        bind dependency-path, dependency-path
+        bind module, unit.file
+        bind symbol, 'parse'
+        bind capability, 'audit/unparsed'
+        bind line, 1
+        bind column, 1
+        bind chain, empty-chain
+        bind message, 'Dependency {unit.deck} source file {unit.file} failed to parse and cannot be audited safely'
+        bind hint, 'Fix syntax errors or reject malformed dependency source files'
+
     back
 
   # 1. Inspect parsed imports for `@fate/base/crypto*` /
@@ -833,6 +943,25 @@ task inspect-unit-crypto-and-foreign, mark private
   firm milled, firewall-mint-mill(parsed.tree, unit.file, no-role, false)
 
   case not(milled.ok)
+    flex empty-chain, like list, like text
+      make list
+
+    audit-errors-out.push
+      make-violation-record
+        bind kind, 'mill-error'
+        bind severity, 'critical'
+        bind dependency, unit.deck
+        bind parent-dependency, ''
+        bind dependency-path, dependency-path
+        bind module, unit.file
+        bind symbol, 'mill'
+        bind capability, 'audit/unmilled'
+        bind line, 1
+        bind column, 1
+        bind chain, empty-chain
+        bind message, 'Dependency {unit.deck} source file {unit.file} failed to mill and cannot be audited safely'
+        bind hint, 'Inspect malformed syntax or unsupported DSL forms in dependency source files'
+
     back
 
   flex file-decks
@@ -841,7 +970,14 @@ task inspect-unit-crypto-and-foreign, mark private
       like text
     make hash
 
-  file-decks.set(unit.file, unit.deck)
+  # Never allow a dependency to self-exempt via `@fate/`, `@term/`,
+  # or `@tool/` name prefixes unless explicitly trusted in policy.
+  flex effective-foreign-deck, 'dependency:{unit.deck}'
+
+  case list-has-text(extra-trusted, unit.deck)
+    save effective-foreign-deck, unit.deck
+
+  file-decks.set(unit.file, effective-foreign-deck)
 
   firm foreign-diagnostics
     check-program-foreign-gate
@@ -942,6 +1078,30 @@ task evaluate-capability-firewall
 
   flex violations, like list, like firewall-violation
     make list
+
+  case is-equal(effective-mode, 'off')
+    flex empty-path, like list, like text
+      make list
+    flex empty-chain, like list, like text
+      make list
+
+    violations.push
+      make-violation-record
+        bind kind, 'invalid-policy'
+        bind severity, 'critical'
+        bind dependency, 'policy'
+        bind parent-dependency, ''
+        bind dependency-path, empty-path
+        bind module, root
+        bind symbol, 'firewall'
+        bind capability, 'audit/policy'
+        bind line, 1
+        bind column, 1
+        bind chain, empty-chain
+        bind message, 'Firewall mode `off` is forbidden; dependencies must be audited under `strict` or `warn`'
+        bind hint, 'Set `firewall strict` (or `firewall warn`) instead of `firewall off`'
+
+    save effective-mode, 'strict'
 
   flex policy-deck-grants
     like hash
@@ -1051,19 +1211,18 @@ task evaluate-capability-firewall
         walk case, is-below(ancestor-index, ancestor-limit)
           firm ancestor-name, path.get(ancestor-index)
 
-          case raw-grants-by-name.has(ancestor-name)
-            firm ancestor-explicit, raw-grants-by-name.get(ancestor-name)
-
-            case is-above(ancestor-explicit.length, 0)
+          fork
+            case raw-grants-by-name.has(ancestor-name)
+              firm ancestor-explicit, raw-grants-by-name.get(ancestor-name)
               save ancestor-ceiling, attenuate-grants(ancestor-explicit, ancestor-ceiling)
+            miss
+              save ancestor-ceiling, make list
 
           save ancestor-index, add(ancestor-index, 1)
 
-        fork
-          case is-above(own-grants.length, 0)
-            effective-grants-by-name.set(deck-name, attenuate-grants(own-grants, ancestor-ceiling))
-          miss
-            effective-grants-by-name.set(deck-name, ancestor-ceiling)
+        # Transitive dependencies default to pure (`[]`) unless
+        # explicitly granted, and are always bounded by ancestor ceiling.
+        effective-grants-by-name.set(deck-name, attenuate-grants(own-grants, ancestor-ceiling))
 
   # Build sandbox policy mirroring effective grants and run the
   # compiler's `audit-capabilities` + `check-sandbox-graph`.
@@ -1178,22 +1337,39 @@ task evaluate-capability-firewall
       deck-evidence.push(evidence-item)
 
   # Run crypto import check and `check-program-foreign-gate` per unit.
+  flex audit-failed-by-deck
+    like hash
+      like text
+      like boolean
+    make hash
+
   walk units
     take unit
 
     case not(descriptor-by-name.has(unit.deck))
       turn next
 
+    firm unit-descriptor, descriptor-by-name.get(unit.deck)
+
     flex unit-crypto, like list, like firewall-capability-evidence
       make list
     flex unit-foreign, like list, like firewall-capability-evidence
+      make list
+    flex unit-audit-errors, like list, like firewall-violation
       make list
 
     inspect-unit-crypto-and-foreign
       bind unit, unit
       bind extra-trusted, extra-trusted
+      bind dependency-path, unit-descriptor.dependency-path
       bind evidence-out, unit-crypto
       bind foreign-out, unit-foreign
+      bind audit-errors-out, unit-audit-errors
+
+    walk unit-audit-errors
+      take audit-error
+      violations.push(audit-error)
+      audit-failed-by-deck.set(unit.deck, true)
 
     firm deck-caps, inferred-by-deck.get(unit.deck)
     firm deck-evidence, evidence-by-deck.get(unit.deck)
@@ -1246,19 +1422,52 @@ task evaluate-capability-firewall
 
     case is-present(descriptor.directory)
       case firewall-path-exists(descriptor.directory)
-        firm walked-paths, firewall-walk-directory(descriptor.directory)
-        flex empty-exports, like list, like text
+        flex walked-paths, like list, like text
           make list
+        flex walk-failed, false
 
-        walk walked-paths
-          take file-path
+        fork
+          mark unsafe
+          save walked-paths, firewall-walk-directory(descriptor.directory)
 
-          case is-native-binary-file(file-path)
-            firm binary-report, audit-native-file(file-path, empty-exports)
+        halt take
+          take walk-problem
+          save walk-failed, true
 
-            walk binary-report.findings
-              take binary-finding
-              binary-findings.push(binary-finding)
+        fork
+          case walk-failed
+            audit-failed-by-deck.set(deck-name, true)
+            flex empty-walk-chain, like list, like text
+              make list
+
+            violations.push
+              make-violation-record
+                bind kind, 'io-error'
+                bind severity, 'critical'
+                bind dependency, deck-name
+                bind parent-dependency, ''
+                bind dependency-path, descriptor.dependency-path
+                bind module, descriptor.directory
+                bind symbol, 'walk'
+                bind capability, 'audit/unreadable'
+                bind line, 1
+                bind column, 1
+                bind chain, empty-walk-chain
+                bind message, 'Dependency {deck-name} directory {descriptor.directory} could not be traversed for native binary audit'
+                bind hint, 'Verify filesystem permissions and integrity for the dependency directory'
+          miss
+            flex empty-exports, like list, like text
+              make list
+
+            walk walked-paths
+              take file-path
+
+              case is-native-binary-file(file-path)
+                firm binary-report, audit-native-file(file-path, empty-exports)
+
+                walk binary-report.findings
+                  take binary-finding
+                  binary-findings.push(binary-finding)
 
     firm is-transitive
       and
@@ -1271,8 +1480,10 @@ task evaluate-capability-firewall
       save parent-name
         descriptor.dependency-path.get(subtract(descriptor.dependency-path.length, 2))
 
-    firm trusted-deck, is-trusted-foreign-deck(deck-name, extra-trusted)
-    flex package-passed, true
+    # Only explicitly policy-listed decks are trusted; never blanket-trust
+    # `@fate/`, `@term/`, or `@tool/` package name prefixes.
+    firm trusted-deck, list-has-text(extra-trusted, deck-name)
+    flex package-passed, not(audit-failed-by-deck.has(deck-name))
 
     case not(trusted-deck)
       walk inferred
@@ -1427,7 +1638,7 @@ task evaluate-capability-firewall
 
   flex overall-passed, is-equal(violations.length, 0)
 
-  case or(is-equal(effective-mode, 'off'), is-equal(effective-mode, 'warn'))
+  case is-equal(effective-mode, 'warn')
     save overall-passed, true
 
   back
@@ -1822,36 +2033,127 @@ task compute-module-identifier, mark private
 
   back '{deck-name}/{relative}'
 
+task is-ignored-dependency-path, mark private
+  take deck-directory, like text
+  take file-path, like text
+  like boolean
+
+  firm normalized-deck, firewall-replace-all(deck-directory, '\\', '/')
+  firm normalized-file, firewall-replace-all(file-path, '\\', '/')
+  flex relative, normalized-file
+
+  case firewall-starts-with(normalized-file, '{normalized-deck}/')
+    save relative
+      firewall-substring
+        normalized-file
+        add(firewall-rune-count(normalized-deck), 1)
+        firewall-rune-count(normalized-file)
+
+  walk firewall-split(relative, '/')
+    take segment
+
+    firm ignored-segment
+      or
+        is-equal(segment, 'node_modules')
+        is-equal(segment, 'host')
+        is-equal(segment, '.git')
+        is-equal(segment, 'link')
+        is-equal(segment, '.base')
+        is-equal(segment, 'tmp')
+        is-equal(segment, '.term')
+
+    case ignored-segment
+      back true
+
+  back false
+
+task is-auditable-source-file, mark private
+  take file-path, like text
+  like boolean
+
+  firm normalized, firewall-replace-all(file-path, '\\', '/')
+
+  firm has-source-extension
+    or
+      firewall-ends-with(normalized, '.fate')
+      firewall-ends-with(normalized, '.term')
+      firewall-ends-with(normalized, '.tree')
+
+  case not(has-source-extension)
+    back false
+
+  firm is-manifest-file
+    or
+      firewall-ends-with(normalized, '/deck.fate')
+      firewall-ends-with(normalized, '/deck.term')
+      firewall-ends-with(normalized, '/deck.tree')
+      firewall-ends-with(normalized, '/lock.fate')
+      firewall-ends-with(normalized, '/lock.term')
+      firewall-ends-with(normalized, '/lock.tree')
+      is-equal(normalized, 'deck.fate')
+      is-equal(normalized, 'deck.term')
+      is-equal(normalized, 'deck.tree')
+      is-equal(normalized, 'lock.fate')
+      is-equal(normalized, 'lock.term')
+      is-equal(normalized, 'lock.tree')
+
+  back not(is-manifest-file)
+
 task collect-units-for-deck, mark private
   take deck-name, like text
   take deck-directory, like text
+  take dependency-path, like list, like text
   take units-out, like list, like sandbox-unit
+  take io-errors-out, like list, like firewall-violation
   like void
 
   case is-absent(deck-directory)
     back
 
-  firm code-directory, firewall-path-join(deck-directory, 'code')
-  flex scan-root, deck-directory
+  case not(firewall-path-exists(deck-directory))
+    back
 
-  case firewall-path-exists(code-directory)
-    save scan-root, code-directory
+  flex walked-files, like list, like text
+    make list
+  flex walk-failed, false
 
-  firm source-files, find-source-files(scan-root)
+  fork
+    mark unsafe
+    save walked-files, firewall-walk-directory(deck-directory)
 
-  walk source-files
+  halt take
+    take walk-problem
+    save walk-failed, true
+
+  case walk-failed
+    flex empty-chain, like list, like text
+      make list
+
+    io-errors-out.push
+      make-violation-record
+        bind kind, 'io-error'
+        bind severity, 'critical'
+        bind dependency, deck-name
+        bind parent-dependency, ''
+        bind dependency-path, dependency-path
+        bind module, deck-directory
+        bind symbol, 'walk'
+        bind capability, 'audit/unreadable'
+        bind line, 1
+        bind column, 1
+        bind chain, empty-chain
+        bind message, 'Dependency {deck-name} directory {deck-directory} could not be scanned by the capability firewall'
+        bind hint, 'Verify filesystem permissions and integrity for the dependency directory'
+
+    back
+
+  walk sort-text-list(walked-files)
     take file-path
 
-    firm is-manifest-file
-      or
-        firewall-ends-with(file-path, '/deck.fate')
-        firewall-ends-with(file-path, '/deck.term')
-        firewall-ends-with(file-path, '/deck.tree')
-        firewall-ends-with(file-path, '/lock.fate')
-        firewall-ends-with(file-path, '/lock.term')
-        firewall-ends-with(file-path, '/lock.tree')
+    case is-ignored-dependency-path(deck-directory, file-path)
+      turn next
 
-    case is-manifest-file
+    case not(is-auditable-source-file(file-path))
       turn next
 
     flex source-text, ''
@@ -1866,6 +2168,25 @@ task collect-units-for-deck, mark private
       save read-failed, true
 
     case read-failed
+      flex empty-chain, like list, like text
+        make list
+
+      io-errors-out.push
+        make-violation-record
+          bind kind, 'io-error'
+          bind severity, 'critical'
+          bind dependency, deck-name
+          bind parent-dependency, ''
+          bind dependency-path, dependency-path
+          bind module, file-path
+          bind symbol, 'read'
+          bind capability, 'audit/unreadable'
+          bind line, 1
+          bind column, 1
+          bind chain, empty-chain
+          bind message, 'Dependency {deck-name} source file {file-path} could not be read and cannot be audited safely'
+          bind hint, 'Verify file permissions and remove unreadable or broken symlink source files'
+
       turn next
 
     firm module-identifier, compute-module-identifier(deck-name, deck-directory, file-path)
@@ -2140,6 +2461,9 @@ task audit-capability-firewall
   flex units, like list, like sandbox-unit
     make list
 
+  flex io-errors, like list, like firewall-violation
+    make list
+
   walk sort-text-list(descriptor-map.keys())
     take package-name
     firm descriptor, descriptor-map.get(package-name)
@@ -2157,15 +2481,79 @@ task audit-capability-firewall
     case options.check-binaries
       descriptor-list.push(descriptor)
 
-    collect-units-for-deck(package-name, effective-directory, units)
+    collect-units-for-deck
+      bind deck-name, package-name
+      bind deck-directory, effective-directory
+      bind dependency-path, descriptor.dependency-path
+      bind units-out, units
+      bind io-errors-out, io-errors
 
-  firm base-report
+  firm evaluated-report
     evaluate-capability-firewall
       bind root, root
       bind mode, effective-mode
       bind descriptors, descriptor-list
       bind units, units
       bind extra-policy, loaded-policy
+
+  flex base-violations, like list, like firewall-violation
+    make list
+
+  walk evaluated-report.violations
+    take item
+    base-violations.push(item)
+
+  flex io-failed-decks
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk io-errors
+    take item
+    base-violations.push(item)
+    io-failed-decks.set(item.dependency, true)
+
+  flex base-packages, like list, like firewall-package-entry
+    make list
+
+  walk evaluated-report.packages
+    take package-entry
+    flex entry-passed, package-entry.passed
+
+    case io-failed-decks.has(package-entry.name)
+      save entry-passed, false
+
+    base-packages.push
+      make firewall-package-entry
+        bind name, package-entry.name
+        bind version, package-entry.version
+        bind direct, package-entry.direct
+        bind dependency-path, package-entry.dependency-path
+        bind granted-capabilities, package-entry.granted-capabilities
+        bind effective-grants, package-entry.effective-grants
+        bind inferred-capabilities, package-entry.inferred-capabilities
+        bind evidence, package-entry.evidence
+        bind has-foreign-surface, package-entry.has-foreign-surface
+        bind binary-findings, package-entry.binary-findings
+        bind passed, entry-passed
+
+  flex base-passed, is-equal(base-violations.length, 0)
+
+  case is-equal(evaluated-report.mode, 'warn')
+    save base-passed, true
+
+  firm base-report
+    make firewall-report
+      bind passed, base-passed
+      bind mode, evaluated-report.mode
+      bind root, evaluated-report.root
+      bind package-count, evaluated-report.package-count
+      bind pure-count, evaluated-report.pure-count
+      bind privileged-count, evaluated-report.privileged-count
+      bind packages, base-packages
+      bind violations, base-violations
+      bind baseline-diff, evaluated-report.baseline-diff
 
   case is-absent(options.baseline-path)
     back base-report
@@ -2189,7 +2577,7 @@ task audit-capability-firewall
 
   flex final-passed, is-equal(merged-violations.length, 0)
 
-  case or(is-equal(effective-mode, 'off'), is-equal(effective-mode, 'warn'))
+  case is-equal(base-report.mode, 'warn')
     save final-passed, true
 
   back

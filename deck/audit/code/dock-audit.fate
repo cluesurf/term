@@ -232,10 +232,108 @@ task read-u64, mark private
 
   case or(is-below(first, 0), is-below(second, 0))
     back -1
-  case little-endian
-    back add(first, multiply(second, 4294967296))
 
-  back add(multiply(first, 4294967296), second)
+  flex low-word, first
+  flex high-word, second
+
+  case not(little-endian)
+    save low-word, second
+    save high-word, first
+
+  # Reject any u64 >= 2^53 (high-word >= 2^21 = 2097152) to prevent
+  # IEEE-754 precision loss on JS and signed i64 overflow on Rust.
+  case is-above(high-word, 2097151)
+    back -1
+
+  back add(low-word, multiply(high-word, 4294967296))
+
+task is-u64-nonzero, mark private
+  take octets, like list, like number
+  take offset, like number
+  like boolean
+
+  case
+    or
+      is-below(offset, 0)
+      is-above(add(offset, 8), octets.length)
+
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, 8)
+    case is-above(get(octets, add(offset, index)), 0)
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task is-valid-span, mark private
+  take offset, like number
+  take size, like number
+  take total-length, like number
+  like boolean
+
+  case
+    or
+      is-below(offset, 0)
+      is-below(size, 0)
+      is-above(offset, total-length)
+
+    back false
+
+  back is-maximum(size, subtract(total-length, offset))
+
+task is-valid-table, mark private
+  take offset, like number
+  take count, like number
+  take entry-size, like number
+  take total-length, like number
+  like boolean
+
+  case
+    or
+      is-below(offset, 0)
+      is-below(count, 0)
+      is-below(entry-size, 0)
+      is-above(offset, total-length)
+
+    back false
+
+  case or(is-equal(count, 0), is-equal(entry-size, 0))
+    back true
+
+  firm remaining, subtract(total-length, offset)
+
+  case is-above(count, divide(remaining, entry-size))
+    back false
+
+  back is-maximum(multiply(count, entry-size), remaining)
+
+task dynamic-constructor-tag-name, mark private
+  take tag-value, like number
+  like text
+
+  sift tag-value
+    case 12
+      back 'DT_INIT'
+    case 13
+      back 'DT_FINI'
+    case 25
+      back 'DT_INIT_ARRAY'
+    case 26
+      back 'DT_FINI_ARRAY'
+    case 27
+      back 'DT_INIT_ARRAYSZ'
+    case 28
+      back 'DT_FINI_ARRAYSZ'
+    case 32
+      back 'DT_PREINIT_ARRAY'
+    case 33
+      back 'DT_PREINIT_ARRAYSZ'
+    miss
+      back ''
 
 task read-cstring, mark private
   take octets, like list, like number
@@ -488,10 +586,112 @@ task audit-elf64-octets, mark private
     back report
 
   firm little-endian, is-equal(elf-data, 1)
+  firm program-table-offset, read-u64(octets, 32, little-endian)
   firm section-table-offset, read-u64(octets, 40, little-endian)
+  firm program-entry-size, read-u16(octets, 54, little-endian)
+  firm program-count, read-u16(octets, 56, little-endian)
   firm section-entry-size, read-u16(octets, 58, little-endian)
   firm section-count, read-u16(octets, 60, little-endian)
   firm shstrtab-index, read-u16(octets, 62, little-endian)
+
+  # Inspect ELF64 program headers BEFORE any stripped-section early
+  # return so stripped binaries still expose PT_DYNAMIC constructors
+  # and writable+executable PT_LOAD / PT_GNU_STACK segments.
+  case is-above(program-count, 0)
+    case
+      or
+        is-below(program-entry-size, 56)
+        not(is-valid-table(program-table-offset, program-count, program-entry-size, octets.length))
+
+      report.findings.push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'ELF64 program header table exceeds binary bounds'
+
+      save report.passed, false
+      back report
+
+    flex program-index, 0
+
+    walk case, is-below(program-index, program-count)
+      firm program-header
+        add(program-table-offset, multiply(program-index, program-entry-size))
+
+      firm segment-type, read-u32(octets, program-header, little-endian)
+      firm segment-flags, read-u32(octets, add(program-header, 4), little-endian)
+      firm segment-offset, read-u64(octets, add(program-header, 8), little-endian)
+      firm segment-file-size, read-u64(octets, add(program-header, 32), little-endian)
+
+      firm segment-executable, is-equal(modulo(segment-flags, 2), 1)
+      firm segment-writable, is-minimum(modulo(segment-flags, 4), 2)
+
+      # PT_LOAD (1) with both PF_W and PF_X
+      case
+        and
+          is-equal(segment-type, 1)
+          segment-writable
+          segment-executable
+
+        report.findings.push
+          make-finding
+            bind kind, 'writable-executable-segment'
+            bind target, target-label
+            bind detail
+              'ELF64 PT_LOAD program header {program-index} is both writable and executable (W+X)'
+
+      # PT_GNU_STACK (0x6474e551 = 1685382481) with PF_X
+      case
+        and
+          is-equal(segment-type, 1685382481)
+          segment-executable
+
+        report.findings.push
+          make-finding
+            bind kind, 'writable-executable-segment'
+            bind target, target-label
+            bind detail
+              'ELF64 PT_GNU_STACK program header {program-index} requests an executable stack (PF_X)'
+
+      # PT_DYNAMIC (2): walk 16-byte Elf64_Dyn entries for init/fini tags
+      case is-equal(segment-type, 2)
+        fork
+          case not(is-valid-span(segment-offset, segment-file-size, octets.length))
+            report.findings.push
+              make-finding
+                bind kind, 'truncated-binary'
+                bind target, target-label
+                bind detail, 'ELF64 PT_DYNAMIC segment exceeds binary bounds'
+          miss
+            flex dynamic-cursor, segment-offset
+            firm dynamic-limit, add(segment-offset, segment-file-size)
+
+            walk case, is-maximum(add(dynamic-cursor, 16), dynamic-limit)
+              firm dynamic-tag, read-u64(octets, dynamic-cursor, little-endian)
+
+              case is-equal(dynamic-tag, 0)
+                halt
+
+              firm constructor-label, dynamic-constructor-tag-name(dynamic-tag)
+
+              case
+                and
+                  is-present(constructor-label)
+                  is-u64-nonzero(octets, add(dynamic-cursor, 8))
+
+                case not(contains-text-value(report.constructors, constructor-label))
+                  report.constructors.push(constructor-label)
+
+                report.findings.push
+                  make-finding
+                    bind kind, 'static-constructor'
+                    bind target, target-label
+                    bind detail
+                      'Forbidden ELF64 dynamic constructor/destructor entry {constructor-label} (d_tag={dynamic-tag})'
+
+              save dynamic-cursor, add(dynamic-cursor, 16)
+
+      save program-index, add(program-index, 1)
 
   case is-equal(section-count, 0)
     report.findings.push
@@ -507,7 +707,7 @@ task audit-elf64-octets, mark private
   case
     or
       is-below(section-entry-size, 64)
-      is-above(add(section-table-offset, multiply(section-count, section-entry-size)), octets.length)
+      not(is-valid-table(section-table-offset, section-count, section-entry-size, octets.length))
 
     report.findings.push
       make-finding
@@ -531,10 +731,7 @@ task audit-elf64-octets, mark private
     save shstrtab-size
       read-u64(octets, add(shstr-header, 32), little-endian)
 
-    case
-      or
-        is-below(shstrtab-offset, 0)
-        is-above(add(shstrtab-offset, shstrtab-size), octets.length)
+    case not(is-valid-span(shstrtab-offset, shstrtab-size, octets.length))
 
       report.findings.push
         make-finding
@@ -618,7 +815,7 @@ task audit-elf64-octets, mark private
         case
           or
             is-below(symbol-stride, 24)
-            is-above(add(section-offset, section-size), octets.length)
+            not(is-valid-span(section-offset, section-size, octets.length))
 
           report.findings.push
             make-finding
@@ -636,14 +833,11 @@ task audit-elf64-octets, mark private
             firm strtab-size
               read-u64(octets, add(strtab-header, 32), little-endian)
 
-            case is-maximum(add(strtab-offset, strtab-size), octets.length)
-              firm symbol-count, divide(section-size, symbol-stride)
-              flex symbol-index, 0
+            case is-valid-span(strtab-offset, strtab-size, octets.length)
+              flex symbol-cursor, section-offset
+              firm symbol-limit, add(section-offset, section-size)
 
-              walk case, is-below(symbol-index, symbol-count)
-                firm symbol-cursor
-                  add(section-offset, multiply(symbol-index, symbol-stride))
-
+              walk case, is-maximum(add(symbol-cursor, symbol-stride), symbol-limit)
                 firm symbol-name-offset
                   read-u32(octets, symbol-cursor, little-endian)
 
@@ -671,7 +865,7 @@ task audit-elf64-octets, mark private
                   case not(contains-text-value(report.exports, symbol-name))
                     report.exports.push(symbol-name)
 
-                save symbol-index, add(symbol-index, 1)
+                save symbol-cursor, add(symbol-cursor, symbol-stride)
 
     save section-index, add(section-index, 1)
 
@@ -864,8 +1058,8 @@ task audit-macho64-octets, mark private
           fork
             case
               or
-                is-above(add(symbol-offset, multiply(symbol-count, 16)), octets.length)
-                is-above(add(string-offset, string-size), octets.length)
+                not(is-valid-table(symbol-offset, symbol-count, 16, octets.length))
+                not(is-valid-span(string-offset, string-size, octets.length))
 
               report.findings.push
                 make-finding
@@ -1031,7 +1225,7 @@ task audit-macho-fat-octets
       case
         or
           is-equal(slice-size, 0)
-          is-above(add(slice-offset, slice-size), octets.length)
+          not(is-valid-span(slice-offset, slice-size, octets.length))
 
         report.findings.push
           make-finding

@@ -598,46 +598,112 @@ task pin-text, mark private
 
   back '\{\n  "sequence": {sequence},\n  "digest": {digest},\n  "keys": {lines}\n\}'
 
-# the pin a file holds, or none when it is missing, not JSON or
-# not a pin
+# Hard cap on key-set chain hops verified during TOFU or key
+# rotation. Exceeding this bound always halts fail-closed rather
+# than pinning an unverified chain.
+task max-key-chain-hops
+  like number
+
+  back 256
+
+# the pin a file holds, or none ONLY when the file does not exist
+# (`ENOENT` / `absence`). Any read error, corrupt JSON, or invalid
+# pin schema halts fail-closed so tampering can never downgrade
+# an existing pin back to trust-on-first-use.
 task read-pin, mark private
   take file, like text
   like maybe, like key-pin
 
+  halt oci-failure
+
+  flex written, ''
+  flex missing, false
+
   fork
     mark unsafe
-    firm written, read-text(file)
-    firm pinned, json-parse(written)
-    firm sequence, json-field(pinned, 'sequence')
-    firm digest, json-field(pinned, 'digest')
-    firm keys, json-field(pinned, 'keys')
-    case not(is-safe-whole(sequence))
-      back make none
-    case not(and(json-is-text(digest), is-sha256-digest(text-of(digest))))
-      back make none
-    case not(json-is-array(keys))
-      back make none
-    firm count, json-size(keys)
-    flex at, 0
-    flex texts, true
-    walk case, and(texts, is-below(at, count))
-      save texts, json-is-text(json-item(keys, at))
-      save at, add(at, 1)
-    case not(texts)
-      back make none
-    firm pin-sequence, whole-of(sequence)
-    firm pin-digest, text-of(digest)
-    firm pin-keys, texts-of(keys)
-    firm pin
-      make key-pin
-        bind sequence, pin-sequence
-        bind digest, pin-digest
-        bind keys, pin-keys
-    back make some, pin
+    save written, read-text(file)
 
   halt take
     take problem
+    fork
+      case is-equal(problem.form, 'absence')
+        save missing, true
+      miss
+        halt oci-failure
+          bind thing, 'could not read key set pin file {file}'
+
+  case missing
     back make none
+
+  flex pinned, json-null()
+
+  fork
+    mark unsafe
+    save pinned, json-parse(written)
+
+  halt take
+    take problem
+    halt oci-failure
+      bind thing, 'key set pin file {file} is corrupted (invalid JSON); refusing trust-on-first-use downgrade'
+
+  case not(json-is-object(pinned))
+    halt oci-failure
+      bind thing, 'key set pin file {file} is malformed (not a JSON object); refusing trust-on-first-use downgrade'
+
+  firm sequence, json-field(pinned, 'sequence')
+  firm digest, json-field(pinned, 'digest')
+  firm keys, json-field(pinned, 'keys')
+
+  flex sequence-valid, false
+  flex digest-valid, false
+  flex keys-valid, false
+
+  fork
+    mark unsafe
+    save sequence-valid, and(is-safe-whole(sequence), is-minimum(json-as-number(sequence), 1.0))
+    save digest-valid, and(json-is-text(digest), is-sha256-digest(text-of(digest)))
+    save keys-valid, is-key-list(keys, 256)
+
+  halt take
+    take problem
+    halt oci-failure
+      bind thing, 'key set pin file {file} failed validation; refusing trust-on-first-use downgrade'
+
+  case not(sequence-valid)
+    halt oci-failure
+      bind thing, 'key set pin file {file} has an invalid sequence number; refusing trust-on-first-use downgrade'
+
+  case not(digest-valid)
+    halt oci-failure
+      bind thing, 'key set pin file {file} has an invalid digest; refusing trust-on-first-use downgrade'
+
+  case not(keys-valid)
+    halt oci-failure
+      bind thing, 'key set pin file {file} has an invalid key list; refusing trust-on-first-use downgrade'
+
+  flex pin-sequence, 0
+  flex pin-digest, ''
+  flex pin-keys, like list, like text
+    make list
+
+  fork
+    mark unsafe
+    save pin-sequence, whole-of(sequence)
+    save pin-digest, text-of(digest)
+    save pin-keys, texts-of(keys)
+
+  halt take
+    take problem
+    halt oci-failure
+      bind thing, 'key set pin file {file} failed decoding; refusing trust-on-first-use downgrade'
+
+  firm pin
+    make key-pin
+      bind sequence, pin-sequence
+      bind digest, pin-digest
+      bind keys, pin-keys
+
+  back make some, pin
 
 task write-pin, mark private
   take file, like text
@@ -830,20 +896,35 @@ task trusted-keys
   sift pin-found
     case none
       # first use: the served generation must still be
-      # internally sound, all the way back to the first
+      # internally sound, all the way back to genesis within
+      # the hop cap; never pin an unverified chain.
+      firm hop-limit, max-key-chain-hops()
       flex step, make some, served
       flex hops, 0
       flex walking, true
+      flex reached-genesis, false
 
-      walk case, and(walking, is-below(hops, 10000))
+      walk case, and(walking, is-below(hops, hop-limit))
         sift step
           case some
             take at
             save step, verify-step(transport, repository, scope, at)
+            save hops, add(hops, 1)
+
+            sift step
+              case none
+                save reached-genesis, true
+                save walking, false
+              case some
+                firm continuing, 0
           case none
+            save reached-genesis, true
             save walking, false
 
-        save hops, add(hops, 1)
+      case not(reached-genesis)
+        halt oci-failure
+          bind thing
+            'key set chain of {scope} exceeded the maximum depth of {hop-limit} generations without reaching genesis'
 
       write-pin file
         make key-pin
@@ -865,10 +946,19 @@ task trusted-keys
           bind thing
             'the registry serves key set {served-sequence} of {scope}, but generation {pinned-sequence} was already accepted: a rollback or a replaced key set'
 
+      firm hop-limit, max-key-chain-hops()
+      firm generation-gap, subtract(served-sequence, pinned-sequence)
+
+      case is-above(generation-gap, hop-limit)
+        halt oci-failure
+          bind thing
+            'key set rotation of {scope} spans {generation-gap} generations, over the limit of {hop-limit}'
+
       # walk back from the served generation to the pinned one,
-      # every step verified
+      # every step verified within the hop cap
       flex step, make some, served
       flex reached, ''
+      flex hops, 0
       flex walking, true
 
       walk case, walking
@@ -879,7 +969,13 @@ task trusted-keys
 
             fork
               case is-above(whole-of(json-field(at.set, 'sequence')), pinned-sequence)
+                case is-minimum(hops, hop-limit)
+                  halt oci-failure
+                    bind thing
+                      'key set rotation of {scope} exceeded the maximum depth of {hop-limit} hops without reaching pinned generation {pinned-sequence}'
+
                 save step, verify-step(transport, repository, scope, at)
+                save hops, add(hops, 1)
               miss
                 save walking, false
 

@@ -96,9 +96,13 @@ load @fate/compiler/parser/diagnostic
   find marker
   find severity
   find span
+  find zero-span
   find diagnose
   find diagnostic-input
   find diagnostic-name
+
+load @fate/compiler/compile/proof-elide
+  find set-emit-proofs-verified
 
 load @fate/compiler/compile/node
   find binary-op
@@ -1063,14 +1067,24 @@ task proof-environment-flag-enabled, mark private
 
   back true
 
+task proof-flag-enabled, mark private
+  take fate-name, like text
+  take term-name, like text
+  like boolean
+
+  back
+    or
+      proof-environment-flag-enabled(fate-name)
+      proof-environment-flag-enabled(term-name)
+
 task proofs-explicitly-requested, mark private
   like boolean
 
   back
     or
-      proof-environment-flag-enabled('TERM_PROVE')
-      proof-environment-flag-enabled('TERM_PROVE_STRICT')
-      proof-environment-flag-enabled('TERM_PROVE_FRESH')
+      proof-flag-enabled('FATE_PROVE', 'TERM_PROVE')
+      proof-flag-enabled('FATE_PROVE_STRICT', 'TERM_PROVE_STRICT')
+      proof-flag-enabled('FATE_PROVE_FRESH', 'TERM_PROVE_FRESH')
 
 task proofs-requested, mark private
   take given, like proofs-given
@@ -1265,8 +1279,57 @@ task statements-have-proof-obligations, mark private
             case none
               firm no-refine, 0
 
+          sift param.fallback
+            case some
+              take fallback-expression
+
+              case expression-has-proof-obligations(fallback-expression)
+                back true
+            case none
+              firm no-param-fallback, 0
+
         case statements-have-proof-obligations(body)
           back true
+
+      case record-type
+        take hold, name form-hold
+        take indices, name form-indices
+        take invariants, name form-invariants
+        take fields, name form-fields
+        take variants, name form-variants
+        take derive-ext, name form-derive-ext
+        take simp, name form-simp
+
+        case
+          or
+            form-hold
+            form-derive-ext
+            form-simp
+            is-above(form-indices.length, 0)
+            is-above(form-invariants.length, 0)
+
+          back true
+
+        walk form-fields
+          take form-field
+
+          sift form-field.fallback
+            case some
+              take field-fallback
+
+              case expression-has-proof-obligations(field-fallback)
+                back true
+            case none
+              firm no-field-fallback, 0
+
+        walk form-variants
+          take form-variant
+
+          walk form-variant.index-values
+            take index-expr
+
+            case expression-has-proof-obligations(index-expr)
+              back true
 
       case bind
         take params
@@ -1350,6 +1413,15 @@ task statements-have-proof-obligations, mark private
 
         walk cases
           take arm
+
+          sift arm.guard
+            case some
+              take guard-expression
+
+              case expression-has-proof-obligations(guard-expression)
+                back true
+            case none
+              firm no-arm-guard, 0
 
           case statements-have-proof-obligations(arm.body)
             back true
@@ -1806,10 +1878,12 @@ task program-proofs
   firm skip-emit-proofs
     and
       not(proofs-explicitly-requested())
-      proof-environment-flag-enabled('TERM_EMIT_BUILD')
-      not(proof-environment-flag-enabled('TERM_EMIT_PROOFS'))
+      proof-flag-enabled('FATE_EMIT_BUILD', 'TERM_EMIT_BUILD')
+      not(proof-flag-enabled('FATE_EMIT_PROOFS', 'TERM_EMIT_PROOFS'))
 
   case skip-emit-proofs
+    set-emit-proofs-verified(false)
+
     save run.open-claims, make list
     save run.kernel
       make program-kernel
@@ -1828,10 +1902,12 @@ task program-proofs
     maybe-log-proof-replay-profile(given.holds)
     back make proofs-answer, bind refused, make none
 
+  set-emit-proofs-verified(true)
+
   firm needs-proofs, or(has-proof-obligations(run.program), explicit-proofs)
 
   case not(needs-proofs)
-    firm skip-tier0, proof-environment-flag-enabled('TERM_EMIT_BUILD')
+    firm skip-tier0, proof-flag-enabled('FATE_EMIT_BUILD', 'TERM_EMIT_BUILD')
 
     save run.open-claims, make list
     save run.kernel
@@ -1911,7 +1987,7 @@ task program-proofs
             bind failed, make list
         save run.hold-warnings, make list
 
-    firm fast-vacuity-strict, proof-environment-flag-enabled('TERM_PROVE_STRICT')
+    firm fast-vacuity-strict, proof-flag-enabled('FATE_PROVE_STRICT', 'TERM_PROVE_STRICT')
     firm fast-vacuity-diags
       collect-program-vacuity-diagnostics
         bind program, run.program
@@ -1945,17 +2021,22 @@ task program-proofs
 
     save run.hold-warnings, fast-vacuity-warnings
 
-    firm fast-totality-errors, positivity-errors(run.program, file)
-    firm fast-strict-termination, strict-termination-flag-enabled()
+    firm fast-positivity, positivity-findings-of(run.program, file)
+    firm fast-strict-termination, strict-termination-flag-enabled(given.switches)
     firm fast-totality-findings
       safe-termination-findings(run.program, file, given.refine, fast-strict-termination)
 
-    case is-above(fast-totality-errors.length, 0)
-      back proofs-refusal(fast-totality-errors)
+    case is-above(fast-positivity.errors.length, 0)
+      back proofs-refusal(fast-positivity.errors)
     case is-above(fast-totality-findings.errors.length, 0)
       back proofs-refusal(fast-totality-findings.errors)
 
-    save run.totality-warnings, fast-totality-findings.warnings
+    flex merged-fast-warnings, like list, like diagnostic
+      make list
+
+    push-all(merged-fast-warnings, fast-positivity.warnings)
+    push-all(merged-fast-warnings, fast-totality-findings.warnings)
+    save run.totality-warnings, merged-fast-warnings
 
     maybe-log-proof-replay-profile(given.holds)
     back make proofs-answer, bind refused, make none
@@ -2319,14 +2400,19 @@ task program-proofs
     case all-own-non-roam-terminating(run.program, file, cached-terminating)
       save run.totality-warnings, positivity.warnings
     miss
-      firm strict-termination, strict-termination-flag-enabled()
+      firm strict-termination, strict-termination-flag-enabled(given.switches)
       firm totality-findings
         safe-termination-findings(run.program, file, given.refine, strict-termination)
 
       case is-above(totality-findings.errors.length, 0)
         back proofs-refusal(totality-findings.errors)
 
-      save run.totality-warnings, totality-findings.warnings
+      flex merged-totality-warnings, like list, like diagnostic
+        make list
+
+      push-all(merged-totality-warnings, positivity.warnings)
+      push-all(merged-totality-warnings, totality-findings.warnings)
+      save run.totality-warnings, merged-totality-warnings
 
   maybe-log-proof-replay-profile(given.holds)
   back make proofs-answer, bind refused, make none
@@ -2352,27 +2438,46 @@ task safe-termination-findings, mark private
 
   halt take
     take problem
-    flex empty-errors, make list
-    flex empty-warnings, make list
+    flex detail, 'internal termination analysis exception'
+
+    sift problem
+      case failure
+        take note
+        save detail, note
+      miss
+        save detail, 'internal termination analysis exception'
+
+    flex failed-errors, like list, like diagnostic
+      make list
+    flex empty-warnings, like list, like diagnostic
+      make list
+
+    failed-errors.push
+      diagnose
+        make diagnostic-name.unverified-proof
+        make diagnostic-input
+          bind file, file
+          bind span, zero-span()
+          bind message
+            make some
+              'Termination analysis failed internally and failed closed: {detail}'
 
     back
       make positivity-findings
-        bind errors, empty-errors
+        bind errors, failed-errors
         bind warnings, empty-warnings
 
 task strict-termination-flag-enabled, mark private
+  take switches, like checker-switches
   like boolean
 
-  case not(has-variable('TERM_STRICT_TERMINATION'))
-    back false
-
-  firm raw, variable('TERM_STRICT_TERMINATION')
+  case switches.strict-termination
+    back true
 
   back
-    and
-      is-present(raw)
-      is-unequal(raw, '0')
-      is-unequal(raw, 'false')
+    or
+      proof-flag-enabled('FATE_STRICT_TERMINATION', 'TERM_STRICT_TERMINATION')
+      proof-flag-enabled('FATE_STRICT', 'TERM_STRICT')
 
 task maybe-log-proof-replay-profile, mark private
   take state, like hold-state

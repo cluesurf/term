@@ -47,23 +47,25 @@ load @fate/base/environment
   find variable, name env-variable
   find has-variable, name has-env-variable
 
-load @fate/base/environment/path
-  find known-directory
-
-load @fate/base/time
-  find now-instant
+load @fate/base/uuid
+  find version4
 
 load @fate/base/file
   find remove, name remove-file
 
 load @fate/base/file/blocking
   find exists, name path-exists
-  find write-path
   find resolve-real
   find remove-empty-folder
 
-load @fate/base/file/directory
-  find make, name make-folder
+load @fate/base/file/create
+  find write-new
+
+load @fate/base/file/permission
+  find write, name write-mode
+
+load @fate/base/file/temporary
+  find make, name make-temporary
 
 load @fate/base/process/tool
   find find-tool
@@ -401,15 +403,21 @@ task os-sandbox-policy-with-capabilities
       bind max-output-bytes, policy.max-output-bytes
 
 # ---- path validation and Seatbelt escaping ----
-# Reject control characters (NUL, LF, CR, etc.) so paths can
-# never inject S-expressions or flags.
+# Reject control characters (NUL, LF, CR, etc.), leading `-`
+# option injection, and `::` WASI delimiter smuggling so paths
+# can never inject S-expressions or CLI flags.
 task is-safe-sandbox-path
   take raw, like text
   like boolean
 
   firm cleaned, trim(raw)
 
-  case is-absent(cleaned)
+  case
+    or
+      is-absent(cleaned)
+      starts-with(cleaned, '-')
+      contains(cleaned, '::')
+
     back false
 
   firm total, rune-count(cleaned)
@@ -425,6 +433,73 @@ task is-safe-sandbox-path
     save idx, add(idx, 1)
 
   back true
+
+task is-safe-sandbox-env-entry, mark private
+  take raw, like text
+  like boolean
+
+  firm cleaned, trim(raw)
+
+  case or(is-absent(cleaned), starts-with(cleaned, '-'))
+    back false
+
+  firm total, rune-count(cleaned)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(cleaned, index)
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back false
+
+    save index, add(index, 1)
+
+  firm equals-index, index-of(cleaned, '=')
+
+  case is-equal(equals-index, 0)
+    back false
+
+  flex key-part, cleaned
+
+  case is-above(equals-index, 0)
+    save key-part, substring(cleaned, 0, equals-index)
+
+  firm key-length, rune-count(key-part)
+
+  case is-equal(key-length, 0)
+    back false
+
+  flex key-index, 0
+
+  walk case, is-below(key-index, key-length)
+    firm code, rune-code-at(key-part, key-index)
+    firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-underscore, is-equal(code, 95)
+
+    case is-equal(key-index, 0)
+      case not(or(is-upper, is-lower, is-underscore))
+        back false
+
+    case not(or(is-upper, is-lower, is-digit, is-underscore))
+      back false
+
+    save key-index, add(key-index, 1)
+
+  back true
+
+task first-unsafe-policy-env, mark private
+  take policy, like os-sandbox-policy
+  like text
+
+  walk policy.allow-env
+    take entry, like text
+
+    case not(is-safe-sandbox-env-entry(entry))
+      back entry
+
+  back ''
 
 # Escape a validated path for a Seatbelt string literal: `\` ->
 # `\\` and `"` -> `\"`.
@@ -582,7 +657,18 @@ task build-seatbelt-profile
   lines.push('(allow process-info* (target self))')
   lines.push('(allow signal (target self))')
   lines.push('(allow sysctl-read)')
-  lines.push('(allow mach-lookup)')
+  lines.push('(allow mach-lookup')
+  lines.push('  (global-name "com.apple.system.logger")')
+  lines.push('  (global-name "com.apple.system.notification_center")')
+
+  fork
+    case policy.allow-net
+      lines.push('  (global-name "com.apple.system.opendirectoryd.libinfo")')
+      lines.push('  (global-name "com.apple.dnssd.service")')
+      lines.push('  (global-name "com.apple.SystemConfiguration.configd"))')
+    miss
+      lines.push('  (global-name "com.apple.system.opendirectoryd.libinfo"))')
+
   lines.push('(allow file-read-metadata)')
   lines.push('(allow file-map-executable)')
   lines.push('(allow file-read*')
@@ -595,11 +681,9 @@ task build-seatbelt-profile
   lines.push('  (literal "/dev/null")')
   lines.push('  (literal "/dev/urandom")')
   lines.push('  (literal "/dev/random")')
-  lines.push('  (literal "/dev/dtracehelper")')
-  lines.push('  (literal "/dev/tty"))')
+  lines.push('  (literal "/dev/dtracehelper"))')
   lines.push('(allow file-write*')
-  lines.push('  (literal "/dev/null")')
-  lines.push('  (literal "/dev/tty"))')
+  lines.push('  (literal "/dev/null"))')
 
   # Combine explicit read-roots, write-roots (writable implies
   # readable), and work-dir.
@@ -752,6 +836,15 @@ task build-bwrap-args
     args.push(cwd)
 
   args.push('--')
+
+  case is-above(policy.max-memory-mb, 0)
+    firm memory-limit-kilobytes, multiply(policy.max-memory-mb, 1024)
+    args.push('/bin/sh')
+    args.push('-c')
+    args.push('ulimit -v "$1" && shift && exec "$@"')
+    args.push('fate-sandbox-limit')
+    args.push('{memory-limit-kilobytes}')
+
   args.push(executable)
 
   walk program-args
@@ -792,11 +885,17 @@ task build-os-sandbox-command
   take profile-path, like text
   like os-sandbox-command
 
-  case is-equal(trim(executable), '')
+  case not(is-safe-sandbox-path(executable))
     back
       refused-command 'unsupported'
         'sandbox/invalid-executable'
-        'sandbox executable path is empty'
+        'sandbox executable path is empty, unsafe, or starts with a leading hyphen'
+
+  case is-below(policy.max-memory-mb, 0)
+    back
+      refused-command 'unsupported'
+        'sandbox/invalid-memory-limit'
+        'sandbox max-memory-mb must be non-negative'
 
   firm bad-path, first-unsafe-policy-path(policy)
 
@@ -804,7 +903,15 @@ task build-os-sandbox-command
     back
       refused-command 'unsupported'
         'sandbox/invalid-path'
-        'sandbox path contains disallowed control characters or is empty'
+        'sandbox path contains disallowed control characters, leading hyphen, or is empty'
+
+  firm bad-env, first-unsafe-policy-env(policy)
+
+  case is-present(bad-env)
+    back
+      refused-command 'unsupported'
+        'sandbox/invalid-env'
+        'sandbox environment entry contains invalid characters or starts with a leading hyphen'
 
   firm mode, parse-sandbox-mode(policy.mode)
 
@@ -844,6 +951,15 @@ task build-os-sandbox-command
 
     sb-args.push('-f')
     sb-args.push(profile-path)
+
+    case is-above(policy.max-memory-mb, 0)
+      firm memory-limit-kilobytes, multiply(policy.max-memory-mb, 1024)
+      sb-args.push('/bin/sh')
+      sb-args.push('-c')
+      sb-args.push('ulimit -v "$1" && shift && exec "$@"')
+      sb-args.push('fate-sandbox-limit')
+      sb-args.push('{memory-limit-kilobytes}')
+
     sb-args.push(executable)
 
     walk program-args
@@ -893,20 +1009,33 @@ task build-os-sandbox-command
 
 # ---- WASM delegation ----
 # Translate an `os-sandbox-policy` into a `wasm-policy` for
-# `wasm-runner.term`.
+# `wasm-runner.term`, strictly preserving `::ro` on read-only roots
+# and keeping writable roots separate.
 task os-policy-to-wasm
   take policy, like os-sandbox-policy
   like wasm-policy
+
+  flex seen-writes, make list
+
+  walk policy.write-roots
+    take one, like text
+    firm cleaned, clean-root-path(one)
+
+    case is-present(cleaned)
+      save seen-writes, add-unique-text(seen-writes, cleaned)
 
   flex dirs, make list
 
   walk policy.read-roots
     take one, like text
-    save dirs, add-unique-text(dirs, one)
+    firm cleaned, clean-root-path(one)
 
-  walk policy.write-roots
+    case and(is-present(cleaned), not(has-text(seen-writes, cleaned)))
+      save dirs, add-unique-text(dirs, '{cleaned}::{cleaned}::ro')
+
+  walk seen-writes
     take one, like text
-    save dirs, add-unique-text(dirs, one)
+    save dirs, add-unique-text(dirs, '{one}::{one}')
 
   firm has-grants, or(is-above(dirs.length, 0), is-above(policy.allow-env.length, 0))
   flex base-profile, 'pure'
@@ -954,34 +1083,38 @@ task run-sandboxed-wasm, mark async
       bind error, res.error
 
 # ---- host preparation & live execution ----
-form seatbelt-seq, mark shared
-  link value, like number
-
-firm seatbelt-counter, make seatbelt-seq, bind value, 0
-
-task next-seatbelt-profile-path, mark private
+task create-private-seatbelt-profile-path
+  mark async
+  mark private
   like text
 
-  flex temp-root, known-directory('temp')
+  firm sandbox-directory, make-temporary('directory', 'fate-sandbox-', '', wait true)
+  write-mode(sandbox-directory, 448, wait true)
+  back path-join(sandbox-directory, 'profile-{version4()}.sb')
 
-  case is-absent(temp-root)
-    save temp-root, '/tmp'
+task remove-empty-sandbox-directory, mark private
+  take profile-path, like text
+  like void
 
-  firm sb-dir, path-join(temp-root, 'term-sandbox')
+  case is-absent(profile-path)
+    back
 
-  case not(path-exists(sb-dir))
-    make-folder(sb-dir)
+  firm parent-directory, path-directory(profile-path)
 
-  firm stamp, now-instant().to-epoch-milliseconds()
-  firm seq, add(seatbelt-counter.value, 1)
-  save seatbelt-counter.value, seq
-
-  back path-join(sb-dir, 'profile-{stamp}-{seq}.sb')
+  case contains(parent-directory, 'fate-sandbox-')
+    fork
+      mark unsafe
+      firm dropped, remove-empty-folder(parent-directory)
+      case dropped
+        void
+    halt take
+      take ignored
+      void
 
 # Prepare a ready-to-spawn OS sandbox command on the current
 # host (resolving tools and writing the Seatbelt `.sb` profile
-# file on macOS). Fails closed whenever confinement cannot be
-# guaranteed.
+# file atomically via O_EXCL inside a private 0700 mkdtemp folder
+# on macOS). Fails closed whenever confinement cannot be guaranteed.
 task prepare-os-sandbox-launch, mark async
   take executable, like text
   take program-args, like list, like text
@@ -1001,8 +1134,16 @@ task prepare-os-sandbox-launch, mark async
 
   flex profile-path, ''
 
-  case is-equal(platform, 'darwin')
-    save profile-path, next-seatbelt-profile-path()
+  case and(is-equal(platform, 'darwin'), is-present(seatbelt-path))
+    fork
+      mark unsafe
+      save profile-path, create-private-seatbelt-profile-path(wait true)
+    halt take
+      take problem
+      back
+        refused-command 'seatbelt'
+          'sandbox/profile-write-failed'
+          'could not create private 0700 directory for macOS Seatbelt profile; refusing to run unsandboxed'
 
   firm cmd
     build-os-sandbox-command platform
@@ -1014,14 +1155,29 @@ task prepare-os-sandbox-launch, mark async
       profile-path
 
   case not(cmd.ok)
+    remove-empty-sandbox-directory(profile-path)
     back cmd
 
   case and(is-equal(cmd.backend, 'seatbelt'), is-present(cmd.profile))
-    case not(write-path(profile-path, cmd.profile))
+    flex wrote-exclusively, false
+
+    fork
+      mark unsafe
+      save wrote-exclusively, write-new(profile-path, cmd.profile)
+
+      case wrote-exclusively
+        write-mode(profile-path, 384, wait true)
+
+    halt take
+      take problem
+      save wrote-exclusively, false
+
+    case not(wrote-exclusively)
+      remove-empty-sandbox-directory(profile-path)
       back
         refused-command 'seatbelt'
           'sandbox/profile-write-failed'
-          'could not write macOS Seatbelt profile to {profile-path}; refusing to run unsandboxed'
+          'could not exclusively write macOS Seatbelt profile to {profile-path}; refusing to run unsandboxed'
 
   back cmd
 
@@ -1038,12 +1194,7 @@ task cleanup-seatbelt-profile
       mark unsafe
       case path-exists(profile-file)
         remove-file(profile-file)
-      flex parent-dir, path-directory(profile-file)
-      case ends-with(parent-dir, '/term-sandbox')
-        firm dropped, remove-empty-folder(parent-dir)
-
-        case dropped
-          save parent-dir, parent-dir
+      remove-empty-sandbox-directory(profile-file)
 
     halt take
       take problem

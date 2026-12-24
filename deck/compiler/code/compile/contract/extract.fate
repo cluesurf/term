@@ -2,6 +2,15 @@
 # `statement` AST (`record-type`, `form-field`, `form-variant`, `invariants`)
 # and `extract-application-graph` routes — zero ad-hoc source scanning.
 
+load @fate/base/bit
+  find bitwise-and
+  find unsigned-shift-right
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
 load @fate/base/hash
   find hash
 
@@ -24,6 +33,9 @@ load @fate/base/text
   find starts-with
   find substring
   find to-lower-case
+
+load @fate/base/text/unicode
+  find rune-to-text
 
 load @fate/compiler/check/eliminate
   find utf16-order
@@ -93,13 +105,93 @@ load ./model
 
 # ---- Naming & classification helpers ----
 
+task sql-hex-nibble, mark private
+  take nibble, like number
+  like text
+
+  sift nibble
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'a'
+    case 11
+      back 'b'
+    case 12
+      back 'c'
+    case 13
+      back 'd'
+    case 14
+      back 'e'
+    case 15
+      back 'f'
+    miss
+      back '0'
+
+# Sanitize a Fate symbol into a strictly safe lowercase ASCII SQL
+# identifier (`[a-z_][a-z0-9_]*`), hex-escaping any byte outside
+# `[a-z0-9_]` so punctuation, quotes, semicolons, whitespace, or
+# newlines can never inject SQL syntax.
 task to-sql-identifier
   take raw, like text
   like text
 
   flex normalized, replace-all(to-lower-case(raw), '-', '_')
   save normalized, replace-all(normalized, '!', '_action')
-  back normalized
+  firm raw-bytes, bytes-from-text(normalized)
+  firm total, bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back '_unnamed'
+
+  flex pieces, like list, like text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, 0
+    firm is-lower-or-underscore
+      or
+        and is-minimum(octet, 97), is-maximum(octet, 122)
+        is-equal(octet, 95)
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+
+    fork
+      case or(is-lower-or-underscore, and(is-above(index, 0), is-digit))
+        pieces.push(rune-to-text(octet))
+      case and(is-equal(index, 0), is-digit)
+        pieces.push('_')
+        pieces.push(rune-to-text(octet))
+      miss
+        firm high, bitwise-and(unsigned-shift-right(octet, 4), 15)
+        firm low, bitwise-and(octet, 15)
+        pieces.push('_x{sql-hex-nibble(high)}{sql-hex-nibble(low)}_')
+
+    save index, add(index, 1)
+
+  back join(pieces, '')
 
 task is-sensitive-column, mark private
   take field-name, like text
@@ -152,7 +244,8 @@ task sql-quote-string, mark private
   take raw, like text
   like text
 
-  firm escaped, replace-all(raw, '\'', '\'\'')
+  firm without-nul, replace-all(raw, rune-to-text(0), '')
+  firm escaped, replace-all(without-nul, '\'', '\'\'')
   back '\'{escaped}\''
 
 task fallback-to-sql, mark private
@@ -246,9 +339,10 @@ task expression-callee-name, mark private
     miss
       back ''
 
-task render-expression-sql, mark private
+task render-expression-sql-for
   mark roam
   take expr, like expression
+  take is-sqlite, like boolean
   like text
 
   sift expr
@@ -260,10 +354,18 @@ task render-expression-sql, mark private
     case boolean
       take value, name flag-value
       fork
-        case flag-value
-          back 'TRUE'
+        case is-sqlite
+          fork
+            case flag-value
+              back '1'
+            miss
+              back '0'
         miss
-          back 'FALSE'
+          fork
+            case flag-value
+              back 'TRUE'
+            miss
+              back 'FALSE'
     case string
       take value, name text-value
       back sql-quote-string(text-value)
@@ -278,14 +380,14 @@ task render-expression-sql, mark private
       take operand, name unary-operand
       sift unary-operator
         case negate
-          back '(-{render-expression-sql(unary-operand)})'
+          back '(-{render-expression-sql-for(unary-operand, is-sqlite)})'
         case not
-          back '(NOT {render-expression-sql(unary-operand)})'
+          back '(NOT {render-expression-sql-for(unary-operand, is-sqlite)})'
     case binary
       take op, name binary-operator
       take left, name left-operand
       take right, name right-operand
-      back '({render-expression-sql(left-operand)} {binary-op-sql(binary-operator)} {render-expression-sql(right-operand)})'
+      back '({render-expression-sql-for(left-operand, is-sqlite)} {binary-op-sql(binary-operator)} {render-expression-sql-for(right-operand, is-sqlite)})'
     case call
       take callee, name call-target
       take args, name call-arguments
@@ -296,7 +398,7 @@ task render-expression-sql, mark private
           make list
         walk call-arguments
           take argument-expr
-          parts.push(render-expression-sql(argument-expr))
+          parts.push(render-expression-sql-for(argument-expr, is-sqlite))
         back '({join(parts, ' AND ')})'
 
       case and(is-equal(callee-name, 'or'), is-minimum(call-arguments.length, 2))
@@ -304,7 +406,7 @@ task render-expression-sql, mark private
           make list
         walk call-arguments
           take argument-expr
-          parts.push(render-expression-sql(argument-expr))
+          parts.push(render-expression-sql-for(argument-expr, is-sqlite))
         back '({join(parts, ' OR ')})'
 
       case and(is-equal(callee-name, 'not'), is-equal(call-arguments.length, 1))
@@ -315,40 +417,56 @@ task render-expression-sql, mark private
             take args, name inner-args
             firm inner-name, expression-callee-name(inner-callee)
             case and(or(is-equal(inner-name, 'is-equal'), is-equal(inner-name, 'is-same')), is-equal(inner-args.length, 2))
-              back '({render-expression-sql(inner-args.get(0))} <> {render-expression-sql(inner-args.get(1))})'
+              back '({render-expression-sql-for(inner-args.get(0), is-sqlite)} <> {render-expression-sql-for(inner-args.get(1), is-sqlite)})'
           miss
             void
-        back '(NOT {render-expression-sql(inner)})'
+        back '(NOT {render-expression-sql-for(inner, is-sqlite)})'
 
       case and(or(is-equal(callee-name, 'is-equal'), is-equal(callee-name, 'is-same')), is-equal(call-arguments.length, 2))
-        back '({render-expression-sql(call-arguments.get(0))} = {render-expression-sql(call-arguments.get(1))})'
+        back '({render-expression-sql-for(call-arguments.get(0), is-sqlite)} = {render-expression-sql-for(call-arguments.get(1), is-sqlite)})'
 
       case and(or(is-equal(callee-name, 'is-unequal'), is-equal(callee-name, 'is-different')), is-equal(call-arguments.length, 2))
-        back '({render-expression-sql(call-arguments.get(0))} <> {render-expression-sql(call-arguments.get(1))})'
+        back '({render-expression-sql-for(call-arguments.get(0), is-sqlite)} <> {render-expression-sql-for(call-arguments.get(1), is-sqlite)})'
 
       case and(is-equal(callee-name, 'is-minimum'), is-equal(call-arguments.length, 2))
-        back '({render-expression-sql(call-arguments.get(0))} >= {render-expression-sql(call-arguments.get(1))})'
+        back '({render-expression-sql-for(call-arguments.get(0), is-sqlite)} >= {render-expression-sql-for(call-arguments.get(1), is-sqlite)})'
 
       case and(is-equal(callee-name, 'is-maximum'), is-equal(call-arguments.length, 2))
-        back '({render-expression-sql(call-arguments.get(0))} <= {render-expression-sql(call-arguments.get(1))})'
+        back '({render-expression-sql-for(call-arguments.get(0), is-sqlite)} <= {render-expression-sql-for(call-arguments.get(1), is-sqlite)})'
 
       case and(is-equal(callee-name, 'is-above'), is-equal(call-arguments.length, 2))
-        back '({render-expression-sql(call-arguments.get(0))} > {render-expression-sql(call-arguments.get(1))})'
+        back '({render-expression-sql-for(call-arguments.get(0), is-sqlite)} > {render-expression-sql-for(call-arguments.get(1), is-sqlite)})'
 
       case and(is-equal(callee-name, 'is-below'), is-equal(call-arguments.length, 2))
-        back '({render-expression-sql(call-arguments.get(0))} < {render-expression-sql(call-arguments.get(1))})'
+        back '({render-expression-sql-for(call-arguments.get(0), is-sqlite)} < {render-expression-sql-for(call-arguments.get(1), is-sqlite)})'
 
       case and(is-equal(callee-name, 'rune-count'), is-equal(call-arguments.length, 1))
-        back 'char_length({render-expression-sql(call-arguments.get(0))})'
+        fork
+          case is-sqlite
+            back 'length({render-expression-sql-for(call-arguments.get(0), is-sqlite)})'
+          miss
+            back 'char_length({render-expression-sql-for(call-arguments.get(0), is-sqlite)})'
 
       flex rendered-arguments, like list, like text
         make list
       walk call-arguments
         take argument-expr
-        rendered-arguments.push(render-expression-sql(argument-expr))
+        rendered-arguments.push(render-expression-sql-for(argument-expr, is-sqlite))
       back '{to-sql-identifier(callee-name)}({join(rendered-arguments, ', ')})'
     miss
-      back 'TRUE'
+      fork
+        case is-sqlite
+          back '1'
+        miss
+          back 'TRUE'
+
+task render-expression-sql, mark private
+  # roam-reason: delegates to mutually recursive SQL AST expression renderer
+  mark roam
+  take expr, like expression
+  like text
+
+  back render-expression-sql-for(expr, false)
 
 task render-expression-source, mark private
   mark roam

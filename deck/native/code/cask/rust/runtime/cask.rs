@@ -48,12 +48,89 @@ mod cask {
         Some(format!("{}://{}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase()))
     }
 
+    fn hex_nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn percent_decode_bytes(input: &str) -> Option<Vec<u8>> {
+        let raw = input.as_bytes();
+        let mut out = Vec::with_capacity(raw.len());
+        let mut index = 0usize;
+        while index < raw.len() {
+            if raw[index] == b'%' {
+                if index + 2 >= raw.len() {
+                    return None;
+                }
+                let high = hex_nibble(raw[index + 1])?;
+                let low = hex_nibble(raw[index + 2])?;
+                let decoded = (high << 4) | low;
+                if decoded == 0 {
+                    return None;
+                }
+                out.push(decoded);
+                index += 3;
+            } else {
+                if raw[index] == 0 {
+                    return None;
+                }
+                out.push(raw[index]);
+                index += 1;
+            }
+        }
+        Some(out)
+    }
+
+    fn file_uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+        if uri.len() < 7 || !uri[..7].eq_ignore_ascii_case("file://") {
+            return None;
+        }
+        let after_scheme = &uri[7..];
+        let without_qf = after_scheme
+            .split(|c| c == '?' || c == '#')
+            .next()
+            .unwrap_or("");
+        let path_part = if without_qf.starts_with('/') {
+            without_qf
+        } else if without_qf.len() >= 10 && without_qf[..10].eq_ignore_ascii_case("localhost/") {
+            &without_qf[9..]
+        } else {
+            return None;
+        };
+        let decoded_bytes = percent_decode_bytes(path_part)?;
+        let decoded = String::from_utf8(decoded_bytes).ok()?;
+        if decoded.contains('\\') || decoded.contains('\0') {
+            return None;
+        }
+        let path = std::path::PathBuf::from(&decoded);
+        for component in path.components() {
+            if matches!(component, std::path::Component::ParentDir) {
+                return None;
+            }
+        }
+        Some(path)
+    }
+
     fn normalize_file_prefix(path: &str) -> String {
         let canonical = std::fs::canonicalize(path)
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| path.to_string());
         let trimmed = canonical.trim_end_matches('/');
         format!("file://{}/", trimmed)
+    }
+
+    fn is_valid_app_name(name: &str) -> bool {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains("..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
     }
 
     fn is_navigation_allowed(
@@ -68,13 +145,25 @@ mod cask {
             return false;
         }
         if let Some(prefix) = allowed_bundle_prefix {
-            if uri.starts_with(prefix) && !uri.contains("..") && !uri.contains('\\') {
-                return true;
+            if let Some(root_raw) = prefix.strip_prefix("file://").map(|s| s.trim_end_matches('/')) {
+                if let (Some(target_path), Ok(canonical_root)) =
+                    (file_uri_to_path(uri), std::fs::canonicalize(root_raw))
+                {
+                    if let Ok(canonical_target) = std::fs::canonicalize(&target_path) {
+                        if canonical_target.starts_with(&canonical_root) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         if let Some(origin) = allowed_origin {
-            if extract_origin(uri).as_deref() == Some(origin) {
-                return true;
+            if let Some(found) = extract_origin(uri) {
+                if (found.starts_with("https://") || found.starts_with("http://"))
+                    && found == origin
+                {
+                    return true;
+                }
             }
         }
         false
@@ -145,6 +234,9 @@ mod cask {
     // a directory of the app's own, named `name`, for what it keeps between runs. Linux: `$XDG_DATA_HOME/<name>`,
     // which is `~/.local/share/<name>` by default. Windows: `%APPDATA%\<name>`
     pub fn data_path(name: String) -> String {
+        if !is_valid_app_name(&name) {
+            return String::new();
+        }
         let base = if cfg!(windows) {
             std::env::var_os("APPDATA").map(std::path::PathBuf::from)
         } else {
@@ -339,10 +431,12 @@ mod cask {
         }
 
         pub fn load_bundle(handle: CaskWindow, path: String) -> () {
-            *handle.0.allowed_bundle_prefix.borrow_mut() = Some(normalize_file_prefix(&path));
+            let prefix = normalize_file_prefix(&path);
+            let root_trimmed = prefix.strip_prefix("file://").unwrap_or(&path).trim_end_matches('/');
+            *handle.0.allowed_bundle_prefix.borrow_mut() = Some(prefix.clone());
             *handle.0.allowed_origin.borrow_mut() = None;
             handle.0.page_generation.set(handle.0.page_generation.get().wrapping_add(1));
-            handle.0.webview.load_uri(&format!("file://{}/index.html", path));
+            handle.0.webview.load_uri(&format!("file://{}/index.html", root_trimmed));
         }
 
         pub fn load_url(handle: CaskWindow, url: String) -> () {
